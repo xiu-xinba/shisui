@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "默认能力：主窗口 + 文件选择对话框",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

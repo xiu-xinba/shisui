@@ -1,0 +1,378 @@
+//! 本地持仓存取（%APPDATA%\ashare-quant\holdings.json）与代码→新浪符号映射。
+//!
+//! 写入采用“同目录临时文件 + sync_all + rename”的原子替换，并在覆盖前备份为
+//! `holdings.json.bak`；读取遇到损坏 JSON 时显式报错，不再静默当成空持仓。
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// 进程内串行化 holdings.json 的读写；跨进程由 rename 的原子性保证读者不会看到半个文件。
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Holding {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub shares: f64,
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(base).join("ashare-quant");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn holdings_path() -> PathBuf {
+    data_dir().join("holdings.json")
+}
+
+pub fn load_holdings() -> Result<Vec<Holding>> {
+    let _guard = STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("持仓存储锁已损坏，请重启软件"))?;
+    load_holdings_from(&holdings_path())
+}
+
+pub fn save_holdings(holdings: &[Holding]) -> Result<()> {
+    let _guard = STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("持仓存储锁已损坏，请重启软件"))?;
+    save_holdings_to(&holdings_path(), holdings)
+}
+
+/// 读取指定文件：不存在视为首次使用（空列表）；存在但读取/解析失败时返回错误，
+/// 错误中带上路径与 `.bak` 恢复提示。不会自动改读 `.bak`，避免掩盖损坏。
+fn load_holdings_from(path: &Path) -> Result<Vec<Holding>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Vec<Holding>>(&text).with_context(|| {
+            format!(
+                "{} 损坏，无法解析；可从 {}.bak 恢复",
+                path.display(),
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "读取 {} 失败；若文件损坏，可从 {}.bak 恢复",
+                path.display(),
+                path.display()
+            )
+        }),
+    }
+}
+
+/// 原子写入指定文件：备份旧文件 → 写同目录唯一临时文件并 sync_all → rename 覆盖。
+/// 任一步失败都会清理临时文件，目标文件保持原样。
+fn save_holdings_to(path: &Path, holdings: &[Holding]) -> Result<()> {
+    let data = serde_json::to_vec_pretty(holdings)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("持仓路径无效：{}", path.display()))?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建持仓目录 {} 失败", dir.display()))?;
+
+    // 0. 目标已存在则必须先能解析：损坏时拒绝覆盖，不备份、不写临时文件、不碰目标。
+    //    （文件不存在时 load_holdings_from 返回 Ok(空)，即首次使用允许保存。）
+    if let Err(e) = load_holdings_from(path) {
+        return Err(e).context("现有 holdings.json 损坏，拒绝覆盖；请修复或恢复 .bak 后再保存");
+    }
+
+    // 1. 备份旧文件；备份失败直接中止，不覆盖目标。
+    match std::fs::metadata(path) {
+        Ok(_) => {
+            let bak = backup_path(path);
+            std::fs::copy(path, &bak)
+                .with_context(|| format!("备份 {} 到 {} 失败", path.display(), bak.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("检查持仓文件 {} 失败", path.display()));
+        }
+    }
+
+    // 2. 写同目录唯一临时文件（PID + 纳秒 + 序号），create_new 防止撞名。
+    let (tmp, mut file) = create_temp_file(path)
+        .with_context(|| format!("创建持仓临时文件失败（{}）", path.display()))?;
+    let written = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file); // Windows 下需先关闭句柄，rename 才能替换目标。
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("写入临时文件 {} 失败", tmp.display()));
+    }
+
+    // 3. 原子替换目标；失败时删除临时文件，旧文件保持不变。
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "替换 {} 失败（原文件未改动）：临时文件 {}",
+                path.display(),
+                tmp.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn create_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("holdings.json");
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{base}.tmp.{pid}.{nanos}.{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法创建唯一的临时文件",
+    ))
+}
+
+/// ETF/股票代码 → 新浪行情符号：5/6 开头为沪市，1/0/3 开头为深市。
+pub fn sina_symbol(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let prefix = match code.chars().next()? {
+        '5' | '6' => "sh",
+        '1' | '0' | '3' => "sz",
+        _ => return None,
+    };
+    Some(format!("{prefix}{code}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 独立的临时目录：放在 target/test-tmp 下，避免碰真实 APPDATA，也不依赖系统临时目录权限。
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-tmp")
+                .join(format!(
+                    "store-{tag}-{}-{nanos}-{}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+            std::fs::create_dir_all(&path).expect("创建测试临时目录失败");
+            Self { path }
+        }
+
+        fn holdings(&self) -> PathBuf {
+            self.path.join("holdings.json")
+        }
+
+        fn bak(&self) -> PathBuf {
+            self.path.join("holdings.json.bak")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample(code: &str, name: &str, cost: f64, shares: f64) -> Holding {
+        Holding {
+            code: code.into(),
+            name: name.into(),
+            cost,
+            shares,
+        }
+    }
+
+    #[test]
+    fn symbol_mapping() {
+        assert_eq!(sina_symbol("510300").as_deref(), Some("sh510300"));
+        assert_eq!(sina_symbol("159915").as_deref(), Some("sz159915"));
+        assert_eq!(sina_symbol("512880").as_deref(), Some("sh512880"));
+        assert!(sina_symbol("abc").is_none());
+        assert!(sina_symbol("51030").is_none());
+        assert!(sina_symbol("").is_none());
+    }
+
+    #[test]
+    fn holdings_roundtrip_serde() {
+        let items = vec![Holding {
+            code: "510300".into(),
+            name: "沪深300ETF".into(),
+            cost: 3.9,
+            shares: 1000.0,
+        }];
+        let text = serde_json::to_string(&items).unwrap();
+        let back: Vec<Holding> = serde_json::from_str(&text).unwrap();
+        assert_eq!(back[0].code, "510300");
+        assert!((back[0].shares - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_file_loads_as_empty() {
+        let dir = TempDir::new("missing");
+        let got = load_holdings_from(&dir.holdings()).expect("文件不存在应视为空持仓");
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn save_then_load_roundtrip() {
+        let dir = TempDir::new("roundtrip");
+        let path = dir.holdings();
+        let items = vec![sample("510300", "沪深300ETF", 3.9, 1000.0)];
+        save_holdings_to(&path, &items).unwrap();
+
+        let back = load_holdings_from(&path).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].code, "510300");
+        assert_eq!(back[0].name, "沪深300ETF");
+        assert!((back[0].cost - 3.9).abs() < 1e-9);
+        assert!((back[0].shares - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn corrupt_json_reports_error_and_keeps_file() {
+        let dir = TempDir::new("corrupt");
+        let path = dir.holdings();
+        std::fs::write(&path, "{bad").unwrap();
+
+        let err = load_holdings_from(&path).expect_err("损坏的 JSON 必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("holdings.json"), "错误应包含路径：{msg}");
+        assert!(
+            msg.contains("holdings.json.bak"),
+            "错误应提示 .bak 恢复：{msg}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn non_array_json_reports_error() {
+        let dir = TempDir::new("nonarray");
+        let path = dir.holdings();
+        std::fs::write(&path, r#"{"code":"510300"}"#).unwrap();
+        assert!(load_holdings_from(&path).is_err());
+    }
+
+    #[test]
+    fn save_backs_up_previous_file() {
+        let dir = TempDir::new("backup");
+        let path = dir.holdings();
+        let old = vec![sample("510300", "旧持仓", 1.0, 100.0)];
+        let new = vec![sample("159915", "新持仓", 2.0, 200.0)];
+
+        save_holdings_to(&path, &old).unwrap();
+        save_holdings_to(&path, &new).unwrap();
+
+        let bak = load_holdings_from(&dir.bak()).expect("备份文件应可解析");
+        assert_eq!(bak.len(), 1);
+        assert_eq!(bak[0].code, "510300");
+        let now = load_holdings_from(&path).unwrap();
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].code, "159915");
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_corrupt_target() {
+        let dir = TempDir::new("refuse-corrupt");
+        let path = dir.holdings();
+        std::fs::write(&path, "{bad").unwrap();
+        std::fs::write(
+            dir.bak(),
+            r#"[{"code":"510300","name":"备份持仓","cost":3.9,"shares":1000.0}]"#,
+        )
+        .unwrap();
+
+        let target_before = std::fs::read(&path).unwrap();
+        let bak_before = std::fs::read(dir.bak()).unwrap();
+        let new = [sample("159915", "新持仓", 2.0, 200.0)];
+
+        let err = save_holdings_to(&path, &new).expect_err("损坏的目标文件必须拒绝覆盖");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("拒绝覆盖"), "错误应说明拒绝覆盖：{msg}");
+
+        assert_eq!(std::fs::read(&path).unwrap(), target_before);
+        assert_eq!(std::fs::read(dir.bak()).unwrap(), bak_before);
+        let left: Vec<String> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.iter().all(|n| !n.contains(".tmp")),
+            "拒绝覆盖时不应留下临时文件：{left:?}"
+        );
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp() {
+        let dir = TempDir::new("atomic");
+        let path = dir.holdings();
+        save_holdings_to(&path, &[sample("510300", "沪深300ETF", 3.9, 1000.0)]).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: Vec<Holding> = serde_json::from_str(&text).expect("目标文件应是完整 JSON");
+        assert_eq!(parsed.len(), 1);
+
+        let left: Vec<String> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.iter().all(|n| !n.contains(".tmp")),
+            "目录中不应遗留临时文件：{left:?}"
+        );
+    }
+
+    #[test]
+    fn empty_holdings_roundtrip() {
+        let dir = TempDir::new("empty");
+        let path = dir.holdings();
+        save_holdings_to(&path, &[]).unwrap();
+        assert!(load_holdings_from(&path).unwrap().is_empty());
+    }
+}

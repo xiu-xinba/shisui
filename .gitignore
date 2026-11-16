@@ -1,0 +1,24 @@
+# Rust / Tauri build output
+/src-tauri/target/
+/src-tauri/gen/
+
+# Generated installers / local release payload
+/dist/
+/backup/
+
+# Tooling state
+.mimosa/
+**/.mimosa/
+
+# Local user data and secrets
+ai_config.json
+holdings.json
+reports/
+
+# Temporary files
+*.bak
+*.tmp
+*.log
+*.pdb
+Thumbs.db
+.DS_Store

@@ -1,0 +1,41 @@
+/* 研判页 · 历史顶底对照表 */
+.bt-row {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr 1fr 1fr 1fr;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12.5px;
+  color: var(--label-2);
+  font-variant-numeric: tabular-nums;
+}
+.bt-head {
+  color: var(--label-3);
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  padding-top: 0;
+}
+.bt-head span:not(:first-child) { text-align: right; }
+.bt-row .num { text-align: right; }
+.bt-t { color: var(--label); font-weight: 600; }
+.bt-t .bt-d {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--label-3);
+}
+.bt-note {
+  margin-top: 12px;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: var(--label-3);
+}
+@media (max-width: 680px) {
+  .bt-row { grid-template-columns: 1.3fr 1fr 1fr; }
+  .bt-row span:nth-child(4),
+  .bt-row span:nth-child(5) { display: none; }
+}
+
+.dim2 { color: var(--label-3); font-size: 11.5px; }

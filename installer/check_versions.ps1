@@ -1,0 +1,86 @@
+﻿[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+
+$installerDir = $PSScriptRoot
+$root = Split-Path -Parent $installerDir
+$cargoToml = Join-Path $root "src-tauri\Cargo.toml"
+$tauriConf = Join-Path $root "src-tauri\tauri.conf.json"
+$setupNsi = Join-Path $installerDir "setup.nsi"
+$indexHtml = Join-Path $root "src\index.html"
+
+foreach ($path in @($cargoToml, $tauriConf, $setupNsi, $indexHtml)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "找不到版本检查所需文件：$path"
+    }
+}
+
+$cargoText = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
+$cargoMatch = [regex]::Match($cargoText, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
+if (-not $cargoMatch.Success) {
+    throw "无法从 src-tauri/Cargo.toml 读取 [package] version"
+}
+$cargoVersion = $cargoMatch.Groups[1].Value
+
+$partsMatch = [regex]::Match($cargoVersion, '^(\d+)\.(\d+)\.(\d+)$')
+if (-not $partsMatch.Success) {
+    throw "Cargo 版本 '$cargoVersion' 必须是三段数字（如 1.2.1），才能生成 NSIS 四段版本"
+}
+$expected4 = "$($partsMatch.Groups[1].Value).$($partsMatch.Groups[2].Value).$($partsMatch.Groups[3].Value).0"
+
+$tauriText = Get-Content -LiteralPath $tauriConf -Raw -Encoding UTF8
+try {
+    $tauri = $tauriText | ConvertFrom-Json
+} catch {
+    throw "src-tauri/tauri.conf.json 不是有效 JSON：$($_.Exception.Message)"
+}
+$tauriVersion = [string]$tauri.version
+
+$setupText = Get-Content -LiteralPath $setupNsi -Raw -Encoding UTF8
+$setupVersionMatch = [regex]::Match($setupText, '(?m)^\s*!define\s+PRODUCT_VERSION\s+"([^"]+)"\s*$')
+$setupVersion4Match = [regex]::Match($setupText, '(?m)^\s*!define\s+PRODUCT_VERSION4\s+"([^"]+)"\s*$')
+
+$setupVersion = if ($setupVersionMatch.Success) { $setupVersionMatch.Groups[1].Value } else { "<缺失>" }
+$setupVersion4 = if ($setupVersion4Match.Success) { $setupVersion4Match.Groups[1].Value } else { "<缺失>" }
+
+$indexText = Get-Content -LiteralPath $indexHtml -Raw -Encoding UTF8
+
+Write-Output "Cargo.toml:              $cargoVersion"
+Write-Output "tauri.conf.json:         $tauriVersion"
+Write-Output "setup.nsi fallback:      $setupVersion"
+Write-Output "setup.nsi 4-part:        $setupVersion4"
+Write-Output "src/index.html 侧栏:     动态（id=side-version）"
+
+$errors = @()
+if ($tauriVersion -ne $cargoVersion) {
+    $errors += "tauri.conf.json 的 version '$tauriVersion' 与 Cargo '$cargoVersion' 不一致"
+}
+if (-not $setupVersionMatch.Success) {
+    $errors += "setup.nsi 缺少 !define PRODUCT_VERSION 回退定义"
+} elseif ($setupVersion -ne $cargoVersion) {
+    $errors += "setup.nsi 的 PRODUCT_VERSION 回退值 '$setupVersion' 与 Cargo '$cargoVersion' 不一致"
+}
+if (-not $setupVersion4Match.Success) {
+    $errors += "setup.nsi 缺少 !define PRODUCT_VERSION4 回退定义"
+} elseif ($setupVersion4 -ne $expected4) {
+    $errors += "setup.nsi 的 PRODUCT_VERSION4 回退值 '$setupVersion4' 与期望 '$expected4' 不一致"
+}
+if ($setupText -notmatch 'VIProductVersion\s+"\$\{PRODUCT_VERSION4\}"') {
+    $errors += "setup.nsi 的 VIProductVersion 必须使用 PRODUCT_VERSION4 宏"
+}
+if ($indexText -notmatch 'id="side-version"') {
+    $errors += "src/index.html 的侧栏版本缺少 id=side-version，无法动态填充"
+}
+if ($indexText -match 'id="side-version"[^>]*>v\d+\.\d+\.\d+') {
+    $errors += "src/index.html 的侧栏仍硬编码了版本号，应改为动态填充"
+}
+
+if ($errors.Count -gt 0) {
+    foreach ($e in $errors) {
+        Write-Output "ERROR: $e"
+    }
+    throw "版本检查失败：发现 $($errors.Count) 处不一致"
+}
+
+Write-Output "OK: Cargo / tauri.conf / setup.nsi fallback 一致；侧栏版本为动态。"

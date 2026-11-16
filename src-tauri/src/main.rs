@@ -1,0 +1,923 @@
+//! 《拾穗》Tauri 2 桌面版 —— Rust 核心 + Web 前端
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod core;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use core::data::MarketSnapshot;
+use core::ocr::OcrLine;
+use core::signals::EtfSignal;
+use core::store::Holding;
+
+#[derive(Serialize)]
+struct SignalView {
+    holding: Holding,
+    signal: Option<EtfSignal>,
+    error: Option<String>,
+    closes: Vec<f64>,
+    dates: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct OcrResponse {
+    lines: Vec<OcrLine>,
+    preview: Vec<Holding>,
+}
+
+#[tauri::command]
+async fn fetch_market() -> Result<MarketSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| core::data::fetch_market().map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn load_holdings() -> Result<Vec<Holding>, String> {
+    core::store::load_holdings().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
+    core::store::save_holdings(&holdings).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn compute_signals(holdings: Vec<Holding>) -> Vec<SignalView> {
+    tauri::async_runtime::spawn_blocking(move || {
+        holdings
+            .into_iter()
+            .filter(|h| !h.code.trim().is_empty())
+            .map(|h| {
+                let built = (|| -> Result<SignalView, String> {
+                    let symbol = core::store::sina_symbol(&h.code)
+                        .ok_or_else(|| "代码格式无效（需 6 位数字）".to_string())?;
+                    let points =
+                        core::data::sina_kline(&symbol, 250).map_err(|e| format!("{e:#}"))?;
+                    let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
+                    let dates: Vec<String> = points.iter().map(|p| p.date.clone()).collect();
+                    let sig = core::signals::etf_signal(&h.code, &h.name, &closes)?;
+                    Ok(SignalView {
+                        holding: h.clone(),
+                        signal: Some(sig),
+                        error: None,
+                        closes,
+                        dates,
+                    })
+                })();
+                built.unwrap_or_else(|e| SignalView {
+                    holding: h.clone(),
+                    signal: None,
+                    error: Some(e),
+                    closes: vec![],
+                    dates: vec![],
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn run_ocr(path: String) -> Result<OcrResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // 走进程级缓存入口：Environment 与 OcrEngine 都只初始化一次，后续导入直接复用。
+        let (lines, preview) = core::ocr::with_ocr_engine(|engine| {
+            let lines = engine
+                .recognize(&path)
+                .map_err(|e| anyhow::anyhow!("识别失败：{e:#}"))?;
+            let preview = core::ocr::parse_holdings(&lines);
+            Ok((lines, preview))
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        Ok(OcrResponse { lines, preview })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn dev_ocr_test() -> Option<String> {
+    std::env::var("OCR_TEST_IMAGE").ok()
+}
+
+/// F11 切换真全屏（沉浸模式，无标题栏）
+#[tauri::command]
+fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let current = window.is_fullscreen().map_err(|e| e.to_string())?;
+    window.set_fullscreen(!current).map_err(|e| e.to_string())?;
+    Ok(!current)
+}
+
+const PREVIEW_PREFIX: &str = "preview_";
+const PREVIEW_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
+static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn preview_extension(source: &Path) -> Result<String, String> {
+    let ext = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some(ext) if PREVIEW_EXTS.contains(&ext) => Ok(ext.to_string()),
+        Some(ext) if !ext.is_empty() => Err(format!(
+            "不支持的图片格式：.{ext}；请选择 png/jpg/jpeg/bmp"
+        )),
+        _ => Err("无法识别图片格式；请选择 png/jpg/jpeg/bmp".to_string()),
+    }
+}
+
+/// 只认本程序生成的 preview_<纳秒>_<序号>.<扩展名>，避免误删用户放进目录的同名前缀文件。
+fn is_generated_preview(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if !PREVIEW_EXTS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+    {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix(PREVIEW_PREFIX) else {
+        return false;
+    };
+    let Some((nanos, seq)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    !nanos.is_empty()
+        && !seq.is_empty()
+        && nanos.bytes().all(|byte| byte.is_ascii_digit())
+        && seq.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// 只删除本程序生成的预览图，保留预览目录里的其他文件。
+fn cleanup_old_previews(dir: &Path, keep: &[&Path]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.iter().any(|kept| path == *kept)
+            || !path.is_file()
+            || !is_generated_preview(&path)
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(preview_dir)
+        .map_err(|e| format!("创建 OCR 预览目录失败：{e}"))?;
+    let ext = preview_extension(source)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = preview_dir.join(format!("{PREVIEW_PREFIX}{nanos}_{seq}.{ext}"));
+
+    std::fs::copy(source, &dest).map_err(|e| format!("复制 OCR 预览图失败：{e}"))?;
+    // 复制成功后再清理旧文件；keep 防止误删本次目标，source 防止误删用户刚选中的文件。
+    cleanup_old_previews(preview_dir, &[dest.as_path(), source]);
+    Ok(dest)
+}
+
+#[tauri::command]
+fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("图片", &["png", "jpg", "jpeg", "bmp"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+
+    let source = picked
+        .into_path()
+        .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
+    let preview_dir = core::store::data_dir().join("ocr_preview");
+    let dest = copy_preview_image(&source, &preview_dir)?;
+    dest.to_str()
+        .map(|path| Some(path.to_string()))
+        .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
+}
+
+// ---------- AI 解读（OpenAI 兼容 API） ----------
+
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+struct AiConfig {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+fn ai_config_path() -> std::path::PathBuf {
+    core::store::data_dir().join("ai_config.json")
+}
+
+#[tauri::command]
+fn clear_data_cache() {
+    core::data::clear_cache();
+}
+
+#[tauri::command]
+fn get_ai_config() -> AiConfig {
+    std::fs::read_to_string(ai_config_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<AiConfig>(&text).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_ai_config(cfg: AiConfig) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(ai_config_path(), text).map_err(|e| format!("写入 ai_config.json 失败：{e}"))
+}
+
+const AI_SYSTEM: &str = "你是遵循李大霄《投资战略（第三版）》框架的谨慎中文投资分析助手。只基于给定数据，用『余钱投资、理性投资、价值投资、长期投资』的视角，按六维框架做研判：估值锚（分位水平、股债比较）、情绪与量能（反向指标）、结构分化（核心资产 vs 高估品种）、供求与政策、杠杆水位、风向标（汇金/社保/ETF/外资）。强调：只买最低估最优质龙头，远离高估五类（小、新、差、题材、伪成长）。输出 250-450 字，结构：一句总览 / 机会 / 风险 / 注意点。必须注明：分析仅供参考，不构成投资建议；框架推演不代表李大霄本人观点。";
+
+const AI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// OpenCode Zen 等网关要求携带会话 ID，否则返回 MissingSessionID。
+fn ai_session_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mix = n ^ ((std::process::id() as u128) << 96) ^ n.rotate_left(29);
+    format!("{:032x}", mix)
+}
+
+fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
+    let url = format!("{}/chat/completions", base_url.trim().trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": model,
+        "temperature": 0.4,
+        "messages": [
+            { "role": "system", "content": AI_SYSTEM },
+            { "role": "user", "content": prompt }
+        ]
+    });
+    let resp = ureq::post(&url)
+        .set("Authorization", &format!("Bearer {api_key}"))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("User-Agent", AI_UA)
+        .set("x-opencode-session", &ai_session_id())
+        .timeout(std::time::Duration::from_secs(90))
+        .send_json(body)
+        .map_err(|e| format!("AI 请求失败：{e}"))?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("响应解析失败：{e}"))?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            format!(
+                "响应缺少 content：{}",
+                text.chars().take(300).collect::<String>()
+            )
+        })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn ai_chat(prompt: String, base_url: String, api_key: String, model: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || ai_request(&prompt, &base_url, &api_key, &model))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
+    tauri::async_runtime::spawn_blocking(core::quota::fetch_quotas)
+        .await
+        .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+struct AppStatus {
+    version: String,
+    data_dir: String,
+    cache_size: u64,
+    report_count: usize,
+    latest_report: Option<String>,
+    latest_report_date: Option<String>,
+    last_run: Option<String>,
+    last_error: Option<String>,
+    task_enabled: bool,
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_size(&p);
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+fn decode_utf16(raw: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = raw
+        .iter()
+        .step_by(2)
+        .zip(raw.iter().skip(1).step_by(2))
+        .map(|(&a, &b)| {
+            if little_endian {
+                u16::from_le_bytes([a, b])
+            } else {
+                u16::from_be_bytes([a, b])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// schtasks 的输出可能是 UTF-8、带 BOM 的 UTF-16，或没有 BOM 的 UTF-16LE。
+/// 这里不引入额外编码依赖，只覆盖 schtasks 实际会输出的几种形式。
+fn decode_schtasks_output(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&raw[2..], true);
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&raw[2..], false);
+    }
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&raw[3..]).into_owned();
+    }
+    // 无 BOM 的 UTF-16LE 会包含 0x00 字节；XML 本身是 ASCII/UTF-8 时不会。
+    if raw.contains(&0) {
+        return decode_utf16(raw, true);
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+/// 任务 XML 中明确写了 <Enabled>false</Enabled> 才算禁用。
+/// schtasks 查询失败或输出为空时由调用方返回 false；正常 XML 缺少 Enabled 元素时视为启用。
+fn task_enabled_from_xml(xml: &str) -> bool {
+    if xml.trim().is_empty() {
+        return false;
+    }
+    !xml.contains("<Enabled>false</Enabled>")
+}
+
+fn schtasks_query() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = match std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", "Shisui Daily Report", "/XML"])
+            .creation_flags(0x08000000)
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return false,
+        };
+        if !output.status.success() {
+            return false;
+        }
+        task_enabled_from_xml(&decode_schtasks_output(&output.stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn app_status() -> AppStatus {
+    let data_dir = core::store::data_dir();
+    let reports = data_dir.join("reports");
+    let cache = data_dir.join("cache");
+    let mut names: Vec<String> = std::fs::read_dir(&reports)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let report_count = names
+        .iter()
+        .filter(|n| n.starts_with("report_") && n.ends_with(".md"))
+        .count();
+    let latest = names
+        .iter()
+        .rev()
+        .find(|n| n.starts_with("report_") && n.ends_with(".md"));
+    let latest_report = latest.map(|n| reports.join(n).display().to_string());
+    let latest_report_date =
+        latest.map(|n| n.trim_start_matches("report_").trim_end_matches(".md").to_string());
+    let last_run = std::fs::read_to_string(reports.join("last_run.txt"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    let last_error = std::fs::read_to_string(reports.join("last_error.txt"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    AppStatus {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        data_dir: data_dir.display().to_string(),
+        cache_size: dir_size(&cache),
+        report_count,
+        latest_report,
+        latest_report_date,
+        last_run,
+        last_error,
+        task_enabled: schtasks_query(),
+    }
+}
+
+#[tauri::command]
+async fn get_app_status() -> Result<AppStatus, String> {
+    tauri::async_runtime::spawn_blocking(app_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn check_update() -> core::update::UpdateInfo {
+    core::update::check()
+}
+
+#[tauri::command]
+fn install_update() -> Result<String, String> {
+    core::update::install()
+}
+
+#[tauri::command]
+async fn run_report_now() -> Result<String, String> {
+    let result =
+        tauri::async_runtime::spawn_blocking(core::report::generate_daily_report).await;
+    match result {
+        Ok(Ok(path)) => {
+            let _ = record_report_success(&path);
+            Ok(path.display().to_string())
+        }
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            let _ = record_report_failure(&msg);
+            Err(msg)
+        }
+        Err(join_err) => {
+            let msg = format!("报告生成线程异常退出：{join_err}");
+            let _ = record_report_failure(&msg);
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+fn set_daily_task(enabled: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let tr = format!("\"{}\" --report", exe.display());
+            let out = std::process::Command::new("schtasks")
+                .args([
+                    "/Create",
+                    "/F",
+                    "/TN",
+                    "Shisui Daily Report",
+                    "/TR",
+                    tr.as_str(),
+                    "/SC",
+                    "WEEKLY",
+                    "/D",
+                    "MON,TUE,WED,THU,FRI",
+                    "/ST",
+                    "16:10",
+                ])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok("已开启每日自动研判（工作日 16:10）".to_string())
+            } else {
+                Err(format!(
+                    "开启失败：{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        } else {
+            let out = std::process::Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", "Shisui Daily Report"])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok("已关闭每日自动研判".to_string())
+            } else {
+                Err(format!(
+                    "关闭失败：{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_folder(kind: String) -> Result<(), String> {
+    let data_dir = core::store::data_dir();
+    let dir = match kind.as_str() {
+        "reports" => data_dir.join("reports"),
+        "updates" => data_dir.join("updates"),
+        _ => data_dir,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .creation_flags(0x08000000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开目录失败：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
+fn main() {
+    // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
+    if std::env::args().skip(1).any(|a| a == "--report") {
+        run_report_mode();
+        return;
+    }
+    // AI 连通性自检：读取本机 ai_config.json，结果写入 reports/ai_test.txt
+    if std::env::args().skip(1).any(|a| a == "--ai-test") {
+        run_ai_test();
+        return;
+    }
+    // 额度自检：结果写入 reports/quota_test.json
+    if std::env::args().skip(1).any(|a| a == "--quota-test") {
+        run_quota_test();
+        return;
+    }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            fetch_market,
+            load_holdings,
+            save_holdings,
+            compute_signals,
+            run_ocr,
+            pick_image,
+            dev_ocr_test,
+            toggle_fullscreen,
+            clear_data_cache,
+            get_ai_config,
+            save_ai_config,
+            ai_chat,
+            fetch_quotas,
+            get_app_status,
+            run_report_now,
+            set_daily_task,
+            open_folder,
+            check_update,
+            install_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+fn reports_dir() -> std::path::PathBuf {
+    core::store::data_dir().join("reports")
+}
+
+/// 成功状态：写 last_run.txt，并删除旧的 last_error.txt。
+/// 状态写入失败只返回 io::Error，由调用方忽略，不掩盖报告本身的错误。
+fn record_report_success_in(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("last_run.txt"), format!("OK {}", path.display()))?;
+    let _ = std::fs::remove_file(dir.join("last_error.txt"));
+    Ok(())
+}
+
+fn record_report_success(path: &std::path::Path) -> std::io::Result<()> {
+    record_report_success_in(&reports_dir(), path)
+}
+
+/// 失败状态：写 last_error.txt，并删除旧的 last_run.txt。
+/// 即使 last_error.txt 写不进去，也要清掉旧的“成功”标记，避免状态页继续显示成功。
+fn record_report_failure_in(dir: &std::path::Path, message: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let written = std::fs::write(dir.join("last_error.txt"), message);
+    let _ = std::fs::remove_file(dir.join("last_run.txt"));
+    written
+}
+
+fn record_report_failure(message: &str) -> std::io::Result<()> {
+    record_report_failure_in(&reports_dir(), message)
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
+/// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。
+/// 用 catch_unwind 兜住 panic，保证 --report 无界面运行时也能落盘失败原因并退出 1。
+fn run_report_mode() {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        core::report::generate_daily_report,
+    ));
+    match outcome {
+        Ok(Ok(path)) => {
+            let _ = record_report_success(&path);
+        }
+        Ok(Err(e)) => {
+            let _ = record_report_failure(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        Err(payload) => {
+            let msg = format!("报告生成 panic：{}", panic_payload_message(payload));
+            let _ = record_report_failure(&msg);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// AI 连通性自检：不写 Key，只记录端点、模型与返回内容。
+fn run_ai_test() {
+    let dir = core::store::data_dir().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg = get_ai_config();
+    let text = match ai_request(
+        "这是连接测试，请只回复四个字：连接成功",
+        &cfg.base_url,
+        &cfg.api_key,
+        &cfg.model,
+    ) {
+        Ok(content) => format!(
+            "OK\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
+            cfg.base_url,
+            cfg.model,
+            cfg.api_key.len(),
+            content
+        ),
+        Err(e) => format!(
+            "ERROR\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
+            cfg.base_url,
+            cfg.model,
+            cfg.api_key.len(),
+            e
+        ),
+    };
+    let _ = std::fs::write(dir.join("ai_test.txt"), &text);
+    if text.starts_with("ERROR") {
+        std::process::exit(1);
+    }
+}
+
+/// 额度自检：把聚合结果写成 JSON，便于无界面排查。
+fn run_quota_test() {
+    let dir = core::store::data_dir().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let cards = core::quota::fetch_quotas();
+    let text = serde_json::to_string_pretty(&cards).unwrap_or_else(|_| "[]".to_string());
+    let _ = std::fs::write(dir.join("quota_test.json"), text);
+}
+
+#[cfg(test)]
+mod report_status_tests {
+    use super::{record_report_failure_in, record_report_success_in};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("report-status-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    #[test]
+    fn success_writes_last_run_and_clears_error() {
+        let dir = scratch("success");
+        std::fs::write(dir.join("last_error.txt"), "旧错误").unwrap();
+        std::fs::write(dir.join("last_run.txt"), "OK 旧").unwrap();
+
+        record_report_success_in(&dir, Path::new("D:/reports/report_20261113.md")).unwrap();
+
+        let run = std::fs::read_to_string(dir.join("last_run.txt")).unwrap();
+        assert!(run.starts_with("OK "), "last_run 应保留 OK 前缀：{run}");
+        assert!(
+            run.contains("report_20261113.md"),
+            "last_run 应包含报告路径：{run}"
+        );
+        assert!(
+            !dir.join("last_error.txt").exists(),
+            "成功后应删除旧的 last_error.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_writes_last_error_and_clears_run() {
+        let dir = scratch("failure");
+        std::fs::write(dir.join("last_run.txt"), "OK 旧").unwrap();
+
+        record_report_failure_in(&dir, "行情拉取失败: timeout").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("last_error.txt")).unwrap(),
+            "行情拉取失败: timeout"
+        );
+        assert!(
+            !dir.join("last_run.txt").exists(),
+            "失败后应删除旧的 last_run.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_removes_stale_run_even_if_error_cannot_be_written() {
+        let dir = scratch("failure-io");
+        std::fs::write(dir.join("last_run.txt"), "OK 旧").unwrap();
+        // 同名目录让 last_error.txt 写入失败，验证旧成功标记仍被清除。
+        std::fs::create_dir(dir.join("last_error.txt")).unwrap();
+
+        assert!(record_report_failure_in(&dir, "boom").is_err());
+        assert!(
+            !dir.join("last_run.txt").exists(),
+            "写 last_error 失败时也必须清掉旧的 last_run"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod task_status_tests {
+    use super::{decode_schtasks_output, task_enabled_from_xml};
+
+    #[test]
+    fn enabled_xml_is_reported_as_enabled() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task>
+  <Settings>
+    <Enabled>true</Enabled>
+  </Settings>
+</Task>"#;
+        assert!(task_enabled_from_xml(xml));
+    }
+
+    #[test]
+    fn disabled_xml_is_reported_as_disabled() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task>
+  <Settings>
+    <Enabled>false</Enabled>
+  </Settings>
+</Task>"#;
+        assert!(!task_enabled_from_xml(xml));
+    }
+
+    #[test]
+    fn xml_without_enabled_element_is_treated_as_enabled() {
+        let xml = r#"<Task><Settings><Hidden>false</Hidden></Settings></Task>"#;
+        assert!(task_enabled_from_xml(xml));
+    }
+
+    #[test]
+    fn empty_xml_is_not_enabled() {
+        assert!(!task_enabled_from_xml("  "));
+    }
+
+    #[test]
+    fn utf16le_bom_output_is_decoded_before_checking_status() {
+        let xml = "<Task><Settings><Enabled>false</Enabled></Settings></Task>";
+        let mut raw = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let decoded = decode_schtasks_output(&raw);
+        assert_eq!(decoded, xml);
+        assert!(!task_enabled_from_xml(&decoded));
+    }
+
+    #[test]
+    fn utf8_bom_output_is_decoded() {
+        let xml = "<Task><Settings><Enabled>true</Enabled></Settings></Task>";
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(xml.as_bytes());
+
+        assert_eq!(decode_schtasks_output(&raw), xml);
+        assert!(task_enabled_from_xml(&decode_schtasks_output(&raw)));
+    }
+}
+
+#[cfg(test)]
+mod ocr_preview_tests {
+    use super::copy_preview_image;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("ocr-preview-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建预览测试目录");
+        dir
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("写入测试文件");
+    }
+
+    #[test]
+    fn copies_image_cleans_old_previews_and_keeps_source() {
+        let dir = scratch("copy");
+        let source = dir.join("source.PNG");
+        write(&source, b"source-image");
+        let preview_dir = dir.join("ocr_preview");
+        std::fs::create_dir_all(&preview_dir).expect("创建预览目录");
+        let old_preview = preview_dir.join("preview_1_1.png");
+        write(&old_preview, b"old-preview");
+        let unrelated = preview_dir.join("keep.png");
+        write(&unrelated, b"unrelated");
+        let lookalike = preview_dir.join("preview_manual.png");
+        write(&lookalike, b"not-generated");
+
+        let first = copy_preview_image(&source, &preview_dir).expect("第一次复制预览图");
+        assert!(first.starts_with(&preview_dir));
+        assert!(first
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("preview_")));
+        assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&first).expect("读取第一份预览"), b"source-image");
+        assert!(source.exists(), "用户原图必须保留");
+        assert!(!old_preview.exists(), "旧预览图应被清理");
+        assert!(unrelated.exists(), "非本程序生成的文件不能删除");
+        assert!(lookalike.exists(), "仅前缀相同但非本程序命名的文件不能删除");
+
+        let second = copy_preview_image(&source, &preview_dir).expect("第二次复制预览图");
+        assert_ne!(first, second, "每次预览图文件名必须唯一");
+        assert!(!first.exists(), "上一份预览图应被清理");
+        assert!(second.exists());
+        assert!(source.exists(), "连续复制不能删除用户原图");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unknown_extension_without_writing_preview() {
+        let dir = scratch("reject");
+        let source = dir.join("source.gif");
+        write(&source, b"not-supported");
+        let preview_dir = dir.join("ocr_preview");
+
+        let error = copy_preview_image(&source, &preview_dir).expect_err("未知扩展名必须报错");
+        assert!(error.contains("不支持"), "错误应明确说明格式不支持：{error}");
+        assert!(source.exists(), "报错时也不能删除用户原图");
+        assert!(
+            std::fs::read_dir(&preview_dir)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "报错时不应生成预览文件"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

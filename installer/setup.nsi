@@ -1,0 +1,373 @@
+﻿; 拾穗 NSIS 安装脚本（版本由 Cargo.toml / build_release.ps1 传入）
+Unicode true
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+
+!define PRODUCT_NAME "拾穗"
+!ifndef PRODUCT_VERSION
+  !define PRODUCT_VERSION "1.2.2"
+!endif
+!ifndef PRODUCT_VERSION4
+  !define PRODUCT_VERSION4 "1.2.2.0"
+!endif
+!define PRODUCT_PUBLISHER "拾穗"
+!define PRODUCT_EXE "Shisui.exe"
+!define PRODUCT_DIR "Shisui"
+!define LEGACY_NAME "持仓参谋"
+!define LEGACY_DIR "CangMou"
+!define LEGACY_EXE "CangMou.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_DIR}"
+; 微软官方 WebView2 Runtime 检测键（EdgeUpdate Clients）
+!define WEBVIEW2_CLIENT_GUID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!define WEBVIEW2_DOWNLOAD_URL "https://developer.microsoft.com/microsoft-edge/webview2/"
+
+; 安装状态变量。用自定义变量而不是 $R8/$R9，避免与 FileFunc 等宏的寄存器用法混淆
+Var UpgradeInstall
+Var TaskExists
+
+; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
+!ifndef PRODUCT_OUTFILE
+  !define PRODUCT_OUTFILE "..\dist\Shisui-Setup-${PRODUCT_VERSION}.exe"
+!endif
+
+Name "${PRODUCT_NAME}"
+BrandingText "${PRODUCT_NAME} v${PRODUCT_VERSION}"
+OutFile "${PRODUCT_OUTFILE}"
+InstallDir "$LOCALAPPDATA\Programs\${PRODUCT_DIR}"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+ShowInstDetails show
+ShowUninstDetails show
+
+VIProductVersion "${PRODUCT_VERSION4}"
+VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
+VIAddVersionKey "FileDescription" "${PRODUCT_NAME} 安装程序"
+VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "© 2026 ${PRODUCT_PUBLISHER}"
+VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
+
+!define MUI_ICON "..\src-tauri\icons\icon.ico"
+!define MUI_UNICON "..\src-tauri\icons\icon.ico"
+!define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${PRODUCT_NAME}"
+!define MUI_WELCOMEPAGE_TEXT "将安装 ${PRODUCT_NAME} v${PRODUCT_VERSION} —— 面向 A 股 ETF 的本地量化研判工具。$\r$\n$\r$\n· 完全本地运行，行情来自公开接口$\r$\n· 持仓、设置与研判报告只保存在本机$\r$\n· 支持原位升级，自动读取旧版安装位置$\r$\n· 按《李大霄投资战略（第三版）》框架推演，不构成投资建议"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "若检测到旧版，安装程序会沿用原安装位置；也可在此修改。持仓、设置与研判报告不会被删除。"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${PRODUCT_NAME}"
+!define MUI_FINISHPAGE_NOREBOOTSUPPORT
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ; $UpgradeInstall=1 表示检测到旧安装（升级）；$TaskExists=1 表示当前已存在拾穗计划任务
+  StrCpy $UpgradeInstall 0
+  StrCpy $TaskExists 0
+
+  ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录
+  StrCpy $0 ""
+  ReadRegStr $1 HKCU "Software\${PRODUCT_DIR}" "InstallDir"
+  ${If} $1 != ""
+    StrCpy $0 $1
+  ${Else}
+    ReadRegStr $1 HKCU "${UNINST_KEY}" "InstallLocation"
+    ${If} $1 != ""
+      StrCpy $0 $1
+    ${Else}
+      ReadRegStr $1 HKCU "Software\${LEGACY_DIR}" "InstallDir"
+      ${If} $1 != ""
+        StrCpy $0 $1
+      ${Else}
+        ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
+        ${If} $1 != ""
+          StrCpy $0 $1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $0 == ""
+    IfFileExists "$LOCALAPPDATA\Programs\${LEGACY_DIR}\*.*" 0 +2
+      StrCpy $0 "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+  ${EndIf}
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\*.*"
+    ; 仅在用户没有通过 /D 指定自定义目录时沿用旧路径
+    ${If} $INSTDIR == "$LOCALAPPDATA\Programs\${PRODUCT_DIR}"
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+
+  ; 判断是否升级：注册表旧目录中仍有旧版 exe、旧默认目录或当前默认目录已有程序
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\${PRODUCT_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\${LEGACY_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+  ${If} ${FileExists} "$LOCALAPPDATA\Programs\${PRODUCT_DIR}\${PRODUCT_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+  ${If} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${LEGACY_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+  ; /D 指定的目录中若已有新版或旧版程序（便携版/旧版残留），同样按升级处理
+  ${If} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
+    StrCpy $UpgradeInstall 1
+  ${EndIf}
+
+  ; 只查询任务是否存在；禁用任务也算存在，后续保留其禁用状态
+  nsExec::Exec 'schtasks /Query /TN "Shisui Daily Report"'
+  Pop $0
+  ${If} $0 == "0"
+    StrCpy $TaskExists 1
+  ${EndIf}
+
+  Call CheckWebView2
+  Call CheckVCRuntime
+  Call CloseRunningApps
+FunctionEnd
+
+; 检查 WebView2 Runtime。安装器是 32 位进程，32 位注册表视图在 64 位 Windows 上
+; 会映射到 WOW6432Node；这是微软文档给出的 EdgeUpdate Clients 检测方式。
+Function CheckWebView2
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT_GUID}" "pv"
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT_GUID}" "pv"
+  ${EndIf}
+  ${If} $0 == ""
+  ${OrIf} $0 == "0.0.0.0"
+    MessageBox MB_OK|MB_ICONSTOP "未检测到 Microsoft Edge WebView2 Runtime。$\r$\n$\r$\n${PRODUCT_NAME} 需要 WebView2 才能显示界面。Windows 11 通常自带；部分 Windows 10 可能需要手动安装。$\r$\n$\r$\n请从以下地址下载并安装 WebView2 Runtime，然后重新运行安装程序：$\r$\n${WEBVIEW2_DOWNLOAD_URL}" /SD IDOK
+    Abort
+  ${EndIf}
+  SetRegView lastused
+FunctionEnd
+
+; VC++ 运行库只做警告，不阻断安装；OCR（onnxruntime）在干净系统上可能依赖它。
+Function CheckVCRuntime
+  ; 优先用 Sysnative 访问 64 位系统目录，避免 32 位安装器被 WOW64 重定向到 SysWOW64。
+  StrCpy $R7 "$WINDIR\System32"
+  ${If} ${FileExists} "$WINDIR\Sysnative\*.*"
+    StrCpy $R7 "$WINDIR\Sysnative"
+  ${EndIf}
+  ${IfNot} ${FileExists} "$R7\vcruntime140.dll"
+  ${OrIfNot} ${FileExists} "$R7\msvcp140.dll"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "未检测到 Microsoft Visual C++ 2015-2022 Redistributable（vcruntime140.dll / msvcp140.dll）。$\r$\n$\r$\nOCR 截图识别可能无法使用。建议安装 Microsoft Visual C++ 2015-2022 Redistributable（x64）后重新运行程序。$\r$\n$\r$\n安装程序将继续。" /SD IDOK
+  ${EndIf}
+FunctionEnd
+
+; 更新前关闭正在运行的新版/旧版程序，避免 exe 被占用。
+; 注意：tasklist 的输出编码在 NSIS/nsExec 下不可靠，改用 PowerShell 的退出码检测。
+Function CloseRunningApps
+  IfSilent close_silent
+
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name Shisui -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到 ${PRODUCT_NAME} 正在运行，安装程序需要先关闭它。是否继续？" IDYES kill_new IDNO abort_new
+    Goto done_new
+    kill_new:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
+      Sleep 1500
+      Goto done_new
+    abort_new:
+      Abort
+    done_new:
+  ${EndIf}
+
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name CangMou -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到旧版程序正在运行，安装程序需要先关闭它。是否继续？" IDYES kill_old IDNO abort_old
+    Goto done_old
+    kill_old:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+      Sleep 1500
+      Goto done_old
+    abort_old:
+      Abort
+    done_old:
+  ${EndIf}
+  Goto close_done
+
+  close_silent:
+    ; 静默升级没有交互窗口，直接结束两类进程；不存在时 taskkill 的失败可忽略
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+    Sleep 1500
+
+  close_done:
+FunctionEnd
+
+Section "主程序（必需）" SecMain
+  SetShellVarContext current
+  SetOutPath "$INSTDIR"
+
+  ; 原位升级：清理旧品牌文件、快捷方式、任务与注册表，避免出现两份安装
+  Delete "$INSTDIR\${LEGACY_EXE}"
+  Delete "$INSTDIR\使用说明.txt"
+  Delete "$INSTDIR\task_setup.log"
+  Delete "$DESKTOP\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
+  RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+  ; 只删除旧品牌任务；Shisui Daily Report 可能承载用户当前的启用/禁用选择，升级时保留
+  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+  File "..\dist\Shisui\${PRODUCT_EXE}"
+  File "..\dist\Shisui\README.txt"
+  File "..\dist\Shisui\THIRD_PARTY_NOTICES.md"
+  File "..\dist\Shisui\daily_report.cmd"
+  File /r "..\dist\Shisui\assets"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\使用说明.lnk" "$INSTDIR\README.txt"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\立即生成研判报告.lnk" "$INSTDIR\daily_report.cmd" "" "$INSTDIR\${PRODUCT_EXE}" 0
+  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\研判报告文件夹.lnk" "$APPDATA\ashare-quant\reports"
+  CreateDirectory "$APPDATA\ashare-quant\reports"
+  CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
+
+  WriteRegStr HKCU "Software\${PRODUCT_DIR}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${PRODUCT_EXE}"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
+SectionEnd
+
+Function un.CloseRunningApps
+  IfSilent un_close_silent
+
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name Shisui -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到 ${PRODUCT_NAME} 正在运行，卸载程序需要先关闭它。是否继续？" IDYES un_kill_new IDNO un_abort_new
+    Goto un_done_new
+    un_kill_new:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
+      Sleep 1500
+      Goto un_done_new
+    un_abort_new:
+      Abort
+    un_done_new:
+  ${EndIf}
+
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name CangMou -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到旧版程序正在运行，卸载程序需要先关闭它。是否继续？" IDYES un_kill_old IDNO un_abort_old
+    Goto un_done_old
+    un_kill_old:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+      Sleep 1500
+      Goto un_done_old
+    un_abort_old:
+      Abort
+    un_done_old:
+  ${EndIf}
+  Goto un_close_done
+
+  un_close_silent:
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+    Sleep 1500
+
+  un_close_done:
+FunctionEnd
+
+; 仅在确认任务不存在且需要创建时调用；/F 只在这里用于幂等创建
+Function CreateDailyTask
+  nsExec::ExecToLog 'schtasks /Create /F /TN "Shisui Daily Report" /TR "\$\"$INSTDIR\${PRODUCT_EXE}\$\" --report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 16:10'
+FunctionEnd
+
+Section "每日自动研判（工作日 16:10）" SecDaily
+  ${If} $TaskExists == 1
+    DetailPrint "检测到已有计划任务，保留其启用/禁用状态，不重新创建。"
+  ${ElseIf} $UpgradeInstall == 1
+  ${AndIf} ${Silent}
+    DetailPrint "静默升级且未发现计划任务，按用户此前选择不创建。"
+  ${Else}
+    Call CreateDailyTask
+  ${EndIf}
+SectionEnd
+
+Section "Uninstall"
+  Call un.CloseRunningApps
+  SetShellVarContext current
+  Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\使用说明.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\立即生成研判报告.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\研判报告文件夹.lnk"
+  RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
+
+  Delete "$DESKTOP\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
+  RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+
+  nsExec::Exec 'schtasks /Delete /F /TN "Shisui Daily Report"'
+  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+  Delete "$INSTDIR\daily_report.cmd"
+  Delete "$INSTDIR\task_setup.log"
+
+  Delete "$INSTDIR\${PRODUCT_EXE}"
+  Delete "$INSTDIR\README.txt"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\${LEGACY_EXE}"
+  Delete "$INSTDIR\使用说明.txt"
+  RMDir /r "$INSTDIR\assets"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "${UNINST_KEY}"
+  DeleteRegKey HKCU "Software\${PRODUCT_DIR}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+  DeleteRegKey HKCU "Software\${LEGACY_DIR}"
+  RMDir /r "$LOCALAPPDATA\com.shisui.desk"
+  RMDir /r "$LOCALAPPDATA\com.cangmou.desk"
+  RMDir /r "$APPDATA\com.cangmou.desk"
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "拾穗主程序、OCR 模型与使用说明。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDaily} "安装后工作日 16:10 自动生成研判报告，保存在 %APPDATA%\ashare-quant\reports（需电脑开机）。"
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Function .onGUIEnd
+FunctionEnd

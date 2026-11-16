@@ -1,0 +1,26 @@
+[package]
+name = "shisui"
+version = "1.2.2"
+description = "拾穗（持仓参谋）—— A股 ETF 量化分析桌面软件"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anyhow = "1"
+ureq = { version = "2.10", features = ["json"] }
+encoding_rs = "0.8"
+image = "0.25"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
+calamine = "0.38.0"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
