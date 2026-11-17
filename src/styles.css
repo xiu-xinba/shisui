@@ -40,7 +40,7 @@
   --primary-gradient: linear-gradient(135deg, #B84725 0%, #A13F20 100%);
   --glow-a: rgba(238, 106, 67, 0.11);
   --glow-b: rgba(255, 168, 56, 0.06);
-  --sans: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
+  --sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
           "Microsoft YaHei", "PingFang SC", sans-serif;
 }
 

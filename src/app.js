@@ -2889,7 +2889,11 @@ function sheetHead(title) {
 
 /* ---------- 启动 ---------- */
 let storedTheme = "dark";
-try { storedTheme = localStorage.getItem("cm-theme") || "dark"; } catch (e) {}
+try { storedTheme = localStorage.getItem("cm-theme"); } catch (e) {}
+if (storedTheme !== "light" && storedTheme !== "dark") {
+  // 首次启动没有保存偏好时，跟随系统深浅色。
+  storedTheme = window.matchMedia?.("(prefers-color-scheme: light)")?.matches ? "light" : "dark";
+}
 try {
   densityName = localStorage.getItem("cm-density") === "compact" ? "compact" : "comfortable";
 } catch (e) {}
