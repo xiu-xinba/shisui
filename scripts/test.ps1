@@ -1,0 +1,125 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+    本地完整测试：版本一致性 + Rust 单测 + 前端语法 + 持仓模型测试。
+
+.DESCRIPTION
+    不启动 GUI、不读取真实持仓/AI Key/报告、不写 dist、不调用打包或发布脚本。
+    任一步失败立即 exit 1，全部通过后输出 TEST_OK。
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/test.ps1
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Users\you\.dsh\tools\node-shim\node.cmd"
+#>
+[CmdletBinding()]
+param(
+    [string]$NodePath = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$cargoDir = Join-Path $repoRoot "src-tauri"
+$nodeTestFile = Join-Path $repoRoot "tests\holdings-model.test.js"
+
+function Stop-WithError([string]$Message) {
+    Write-Host ""
+    Write-Host "TEST_FAILED: $Message" -ForegroundColor Red
+    exit 1
+}
+
+function Write-Step([string]$Message) {
+    Write-Host ""
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Assert-LastExit([string]$StepName, [string]$Hint = "") {
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $text = "$StepName 失败（exit $code）"
+        if ($Hint) { $text = "$text。$Hint" }
+        Stop-WithError $text
+    }
+}
+
+function Resolve-NodeExe {
+    if ($NodePath) {
+        if (-not (Test-Path -LiteralPath $NodePath -PathType Leaf)) {
+            Stop-WithError "指定的 -NodePath 不存在：$NodePath"
+        }
+        return (Resolve-Path -LiteralPath $NodePath).Path
+    }
+
+    $cmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+
+    $candidates = @()
+    $localAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA")
+    if ($localAppData) {
+        $candidates += (Join-Path $localAppData "Programs\nodejs\node.exe")
+    }
+    $candidates += "C:\Program Files\nodejs\node.exe"
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+
+    Stop-WithError "未找到 node。请安装 Node.js，或用 -NodePath 指定可执行文件（例如 -NodePath `"C:\Program Files\nodejs\node.exe`"）。"
+}
+
+if (-not (Test-Path -LiteralPath $cargoDir -PathType Container)) {
+    Stop-WithError "找不到 src-tauri 目录：$cargoDir（脚本应位于 scripts\ 下）"
+}
+if (-not (Test-Path -LiteralPath $nodeTestFile -PathType Leaf)) {
+    Stop-WithError "找不到前端测试文件：$nodeTestFile"
+}
+
+$nodeExe = Resolve-NodeExe
+$cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargoCmd -or -not $cargoCmd.Source) {
+    Stop-WithError "未找到 cargo。请先安装 Rust 工具链（https://rustup.rs/）。"
+}
+
+# 与打包脚本一致：关闭开发/测试 profile 的调试信息，避免部分 MSVC 环境的 D8050。
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
+$env:CARGO_PROFILE_TEST_DEBUG = "0"
+
+Write-Host "仓库根目录：$repoRoot"
+Write-Host "node       ：$nodeExe"
+Write-Host "cargo      ：$($cargoCmd.Source)"
+
+Push-Location $repoRoot
+try {
+    Write-Step "版本一致性检查（installer/check_versions.ps1）"
+    # 该脚本失败时直接 throw，由 $ErrorActionPreference = "Stop" 终止。
+    & (Join-Path $repoRoot "installer\check_versions.ps1")
+
+    Write-Step "Rust 单测（cargo test --offline）"
+    Push-Location $cargoDir
+    try {
+        & $cargoCmd.Source test --offline
+        Assert-LastExit "cargo test" "如果错误与 MSVC/link.exe 相关，请在 Developer PowerShell 中运行，或先执行 vcvars64.bat。"
+    } finally {
+        Pop-Location
+    }
+
+    Write-Step "前端语法检查（node --check src/app.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\app.js")
+    Assert-LastExit "node --check src/app.js"
+
+    Write-Step "前端语法检查（node --check src/holdings-model.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\holdings-model.js")
+    Assert-LastExit "node --check src/holdings-model.js"
+
+    Write-Step "持仓模型测试（node --test tests/holdings-model.test.js）"
+    & $nodeExe --test $nodeTestFile
+    Assert-LastExit "node --test tests/holdings-model.test.js"
+
+    Write-Host ""
+    Write-Host "TEST_OK" -ForegroundColor Green
+} finally {
+    Pop-Location
+}

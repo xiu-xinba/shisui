@@ -73,6 +73,24 @@ Shisui.exe --quota-test
 # 结果写入 %APPDATA%\ashare-quant\reports\quota_test.json
 ```
 
+## 开发与测试
+
+本地完整检查（不启动 GUI，不读取真实持仓、AI Key 或报告）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1
+```
+
+本机 `node` 不在 PATH 时，用 `-NodePath` 指定可执行文件：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Users\31948\.dsh\tools\node-shim\node.cmd"
+```
+
+脚本依次执行：版本一致性检查（`installer/check_versions.ps1`）、Rust 单测（`cargo test --offline`）、`node --check` 检查 `src/app.js` 与 `src/holdings-model.js`、持仓模型测试（`node --test tests/holdings-model.test.js`）。任一步失败立即退出并返回 1，全部通过时输出 `TEST_OK`。
+
+GitHub Actions（`.github/workflows/ci.yml`）在 push 到 `main`、提交 PR 和手动触发时运行同类检查（版本一致性、`cargo test --locked`、两个前端语法检查、前端测试）；工作流只做验证，不打包、不安装、不上传产物。
+
 ## 功能
 
 - **总览**：一页看清市场温度、沪深300、成交额与持仓市值；今日结论、持仓信号、PE 锚、结构与风险

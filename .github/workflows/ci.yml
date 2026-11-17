@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+
+      - name: Version consistency
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/check_versions.ps1
+
+      - name: Rust tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Frontend syntax (app.js)
+        shell: pwsh
+        run: node --check src/app.js
+
+      - name: Frontend syntax (holdings-model.js)
+        shell: pwsh
+        run: node --check src/holdings-model.js
+
+      - name: Frontend tests
+        shell: pwsh
+        run: node --test tests/holdings-model.test.js
