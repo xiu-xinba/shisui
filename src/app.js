@@ -1373,9 +1373,8 @@ function renderImportResult() {
   const prev = $("#import-preview");
   if (!prev) return;
   const isFile = state.ocr.kind === "file";
-  const existingCodes = new Set(state.rows.map((row) => String(row.code ?? "").trim()));
-  const newCount = state.ocr.preview.filter((row) => !existingCodes.has(String(row.code ?? "").trim())).length;
-  const updateCount = state.ocr.preview.length - newCount;
+  // 预览计数直接仿真实际合并逻辑，避免无效行被误计成新增/更新。
+  const sim = HM.mergeOcr(state.rows, state.ocr.preview);
   const rowsHtml = state.ocr.preview.map((row, i) => `
     <div class="row-grid">
       <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}">
@@ -1389,8 +1388,9 @@ function renderImportResult() {
   const metaText = [
     sourceText,
     asOfText,
-    `新增 ${newCount}`,
-    `更新 ${updateCount}`,
+    `新增 ${sim.added}`,
+    `更新 ${sim.updated}`,
+    sim.skipped ? `跳过 ${sim.skipped} 行无效` : "",
   ].filter(Boolean).join(" · ");
   prev.innerHTML = `
     <div class="rs-card" style="margin-top:14px">
