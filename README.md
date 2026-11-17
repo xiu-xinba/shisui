@@ -94,7 +94,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 push 到 `main`、提交 PR �
 ## 功能
 
 - **总览**：一页看清市场温度、沪深300、成交额与持仓市值；今日结论、持仓信号、PE 锚、结构与风险
-- **持仓**：紧凑持仓列表；点击行查看信号详情与走势；截图 OCR 导入；AI 解读
+- **持仓**：紧凑持仓列表；点击行查看信号详情与走势；支持券商持仓文件导入与截图 OCR 导入；AI 解读
 - **研判**：结论常驻 + 六个分栏（估值锚 / 情绪量能 / 结构分化 / 杠杆资金 / 历史顶底 / 条件清单）
 - **设置**：外观（深浅色 / 密度 / 动效）、AI 模型（保存 / 测试连接）、AI 额度、每日研判（状态 / 立即生成 / 打开报告 / 开关计划任务）、数据与缓存、关于
 - **AI 解读**：设置中填 OpenAI 兼容 API（已适配 OpenCode Zen 网关的 `User-Agent` + `x-opencode-session` 头）；Key 仅存本机 `ai_config.json`
@@ -111,6 +111,7 @@ ashare-quant-tauri/
     report.rs                  # 无界面每日研判报告（Markdown）
     quota.rs                   # AI 套餐额度聚合（OpenCode Go / Codex / Copilot / Claude）
     store.rs                   # 持仓存取
+    holdings_import.rs         # 券商持仓文件导入
     ocr.rs                     # PP-OCRv4 管线（det+rec，ONNX Runtime）
   src/                         # 前端（无构建步骤，纯 HTML/CSS/JS + 本地化 ECharts）
   assets/ocr/                  # OCR 模型 + onnxruntime.dll（运行时读取 exe 同级目录）
