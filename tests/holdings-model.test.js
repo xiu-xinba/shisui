@@ -1,0 +1,239 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const HM = require("../src/holdings-model.js");
+
+test("normalizeRow trims strings, converts numbers and preserves unknown fields", () => {
+  const out = HM.normalizeRow({
+    code: " 510300 ",
+    name: " 沪深300 ",
+    cost: "3.900",
+    shares: "1000",
+    extra: "kept",
+  });
+  assert.deepEqual(out, {
+    code: "510300",
+    name: "沪深300",
+    cost: 3.9,
+    shares: 1000,
+    extra: "kept",
+  });
+});
+
+test("validateRow accepts a valid row and allows an empty name and negative cost", () => {
+  const ok = HM.validateRow({ code: "510300", name: "", cost: -1.25, shares: 0 });
+  assert.equal(ok.error, null);
+  assert.equal(ok.field, null);
+  assert.deepEqual(ok.row, { code: "510300", name: "", cost: -1.25, shares: 0 });
+});
+
+test("validateRow rejects a non-6-digit code", () => {
+  for (const code of ["51030", "5103000", "51030A"]) {
+    const res = HM.validateRow({ code, name: "", cost: 1, shares: 1 });
+    assert.equal(res.error, "代码需为 6 位数字");
+    assert.equal(res.field, "code");
+  }
+});
+
+test("validateRow rejects negative shares", () => {
+  const res = HM.validateRow({ code: "510300", name: "", cost: 1, shares: -1 });
+  assert.equal(res.error, "份额需为不小于 0 的数字");
+  assert.equal(res.field, "shares");
+});
+
+test("validateRow rejects non-finite cost and shares", () => {
+  const nanCost = HM.validateRow({ code: "510300", name: "", cost: NaN, shares: 1 });
+  assert.equal(nanCost.error, "成本价需为数字");
+  assert.equal(nanCost.field, "cost");
+
+  const infCost = HM.validateRow({ code: "510300", name: "", cost: Infinity, shares: 1 });
+  assert.equal(infCost.error, "成本价需为数字");
+  assert.equal(infCost.field, "cost");
+
+  const infShares = HM.validateRow({ code: "510300", name: "", cost: 1, shares: Infinity });
+  assert.equal(infShares.error, "份额需为不小于 0 的数字");
+  assert.equal(infShares.field, "shares");
+});
+
+test("upsert appends without mutating the input array", () => {
+  const rows = [{ code: "510300", name: "旧", cost: 1, shares: 1 }];
+  const before = JSON.stringify(rows);
+  const res = HM.upsert(rows, { code: " 510500 ", name: " 新 ", cost: "2", shares: "3" }, null);
+  assert.equal(res.error, null);
+  assert.notEqual(res.rows, rows);
+  assert.deepEqual(rows, JSON.parse(before));
+  assert.equal(res.rows.length, 2);
+  assert.deepEqual(res.rows[1], { code: "510500", name: "新", cost: 2, shares: 3 });
+  assert.equal(res.row, res.rows[1]);
+});
+
+test("upsert edits only the target index", () => {
+  const rows = [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ];
+  const res = HM.upsert(rows, { code: "510300", name: "甲改", cost: 3, shares: 4 }, 0);
+  assert.equal(res.error, null);
+  assert.equal(res.rows.length, 2);
+  assert.deepEqual(res.rows[0], { code: "510300", name: "甲改", cost: 3, shares: 4 });
+  assert.deepEqual(res.rows[1], rows[1]);
+  assert.deepEqual(rows[0], { code: "510300", name: "甲", cost: 1, shares: 1 });
+});
+
+test("upsert preserves unknown fields on the edited row without mutating inputs", () => {
+  const original = { code: "510300", name: "甲", cost: 1, shares: 1, source: "ocr", as_of: "2026-11-16" };
+  const rows = [original, { code: "510500", name: "乙", cost: 2, shares: 2 }];
+  const input = { code: "510300", name: "甲改", cost: 3, shares: 4 };
+  const beforeRows = JSON.stringify(rows);
+  const beforeOriginal = JSON.stringify(original);
+  const beforeInput = JSON.stringify(input);
+
+  const res = HM.upsert(rows, input, 0);
+
+  assert.equal(res.error, null);
+  assert.notEqual(res.rows[0], original);
+  assert.deepEqual(res.rows[0], {
+    code: "510300",
+    name: "甲改",
+    cost: 3,
+    shares: 4,
+    source: "ocr",
+    as_of: "2026-11-16",
+  });
+  assert.equal(JSON.stringify(rows), beforeRows);
+  assert.equal(JSON.stringify(original), beforeOriginal);
+  assert.equal(JSON.stringify(input), beforeInput);
+});
+
+test("upsert rejects a duplicate code in another row", () => {
+  const rows = [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ];
+  const res = HM.upsert(rows, { code: "510500", name: "重复", cost: 3, shares: 3 }, 0);
+  assert.equal(res.rows, null);
+  assert.equal(res.error, "该代码已在持仓中");
+  assert.equal(res.field, "code");
+});
+
+test("upsert allows editing a row when its code is unchanged", () => {
+  const rows = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  const res = HM.upsert(rows, { code: "510300", name: "甲改", cost: 2, shares: 2 }, 0);
+  assert.equal(res.error, null);
+  assert.deepEqual(res.rows[0], { code: "510300", name: "甲改", cost: 2, shares: 2 });
+});
+
+test("upsert rejects an out-of-range edit index", () => {
+  const rows = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  for (const index of [-1, 1, 1.5]) {
+    const res = HM.upsert(rows, { code: "510300", name: "甲改", cost: 2, shares: 2 }, index);
+    assert.equal(res.rows, null);
+    assert.equal(res.error, "持仓位置无效");
+  }
+});
+
+test("remove returns a new array and leaves the input unchanged", () => {
+  const rows = [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ];
+  const res = HM.remove(rows, 1);
+  assert.equal(res.error, null);
+  assert.notEqual(res.rows, rows);
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].code, "510300");
+  assert.equal(rows.length, 2);
+});
+
+test("remove rejects an invalid index", () => {
+  const rows = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  for (const index of [-1, 1, 1.5, null]) {
+    const res = HM.remove(rows, index);
+    assert.equal(res.rows, null);
+    assert.equal(res.error, "持仓位置无效");
+  }
+});
+
+test("mergeOcr counts added, updated and skipped rows without mutating inputs", () => {
+  const rows = [{ code: "510300", name: "旧", cost: 1, shares: 10, extra: "keep" }];
+  const preview = [
+    { code: " 510300 ", name: "新", cost: "2", shares: "20", foo: "bar" },
+    { code: "510500", name: "新行", cost: 3, shares: 30, note: "new" },
+    { code: "ABC123", name: "坏代码", cost: 1, shares: 1 },
+    { code: "510500", name: "零份额", cost: 1, shares: 0 },
+    { code: "510500", name: "负份额", cost: 1, shares: -1 },
+    { code: "510900", name: "非数字成本", cost: "abc", shares: 1 },
+    { code: "510900", name: "无限份额", cost: 1, shares: Infinity },
+    { code: "510800", name: "另一行", cost: 4, shares: 40 },
+  ];
+  const beforeRows = JSON.stringify(rows);
+  const beforePreview = JSON.stringify(preview);
+  const res = HM.mergeOcr(rows, preview);
+  assert.equal(res.added, 2);
+  assert.equal(res.updated, 1);
+  assert.equal(res.skipped, 5);
+  assert.equal(res.rows.length, 3);
+  assert.equal(res.rows[0].extra, "keep");
+  assert.equal(res.rows[0].foo, "bar");
+  assert.equal(res.rows[0].name, "新");
+  assert.equal(res.rows[1].code, "510500");
+  assert.equal(res.rows[1].note, "new");
+  assert.equal(JSON.stringify(rows), beforeRows);
+  assert.equal(JSON.stringify(preview), beforePreview);
+});
+
+test("mergeOcr treats a repeated new code as an update", () => {
+  const res = HM.mergeOcr([], [
+    { code: "510300", name: "第一次", cost: 1, shares: 1 },
+    { code: "510300", name: "第二次", cost: 2, shares: 2 },
+  ]);
+  assert.equal(res.added, 1);
+  assert.equal(res.updated, 1);
+  assert.equal(res.skipped, 0);
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].name, "第二次");
+});
+
+test("isDraftDirty ignores whitespace-only differences", () => {
+  const original = { code: "510300", name: "沪深300", cost: "3.900", shares: "1000" };
+  const draft = { code: " 510300 ", name: "沪深300 ", cost: " 3.900", shares: "1000 " };
+  assert.equal(HM.isDraftDirty(original, draft), false);
+});
+
+test("isDraftDirty detects a change in any of the four fields", () => {
+  const original = { code: "510300", name: "沪深300", cost: "3.900", shares: "1000" };
+  const changed = [
+    { code: "510500" },
+    { name: "沪深300ETF" },
+    { cost: "3.901" },
+    { shares: "1200" },
+  ];
+  for (const patch of changed) {
+    assert.equal(HM.isDraftDirty(original, { ...original, ...patch }), true);
+  }
+});
+
+test("isDraftDirty treats null and empty objects as clean", () => {
+  assert.equal(HM.isDraftDirty(null, null), false);
+  assert.equal(HM.isDraftDirty({}, {}), false);
+  assert.equal(HM.isDraftDirty(undefined, {}), false);
+  assert.equal(HM.isDraftDirty({ code: "510300" }, { code: "510300" }), false);
+});
+
+test("isDraftDirty treats a missing field as an empty string", () => {
+  // 原值非空、草稿缺失 -> 视为改动
+  assert.equal(HM.isDraftDirty({ code: "510300" }, {}), true);
+  // 双方都缺失 -> 干净
+  assert.equal(HM.isDraftDirty({}, { code: "" }), false);
+});
+
+test("isDraftDirty does not mutate its inputs", () => {
+  const original = { code: " 510300 ", name: " 沪深300 ", cost: " 3.900", shares: " 1000 " };
+  const draft = { code: "510301", name: "新", cost: "4", shares: "1" };
+  const beforeOriginal = JSON.stringify(original);
+  const beforeDraft = JSON.stringify(draft);
+  assert.equal(HM.isDraftDirty(original, draft), true);
+  assert.equal(JSON.stringify(original), beforeOriginal);
+  assert.equal(JSON.stringify(draft), beforeDraft);
+});

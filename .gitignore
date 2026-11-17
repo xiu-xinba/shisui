@@ -22,3 +22,7 @@ reports/
 *.pdb
 Thumbs.db
 .DS_Store
+
+# Update signing keys (never commit)
+update-signing-key.pem
+*.update-key.pem

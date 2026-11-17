@@ -3,27 +3,29 @@
    ============================================================ */
 const inv = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (s) => document.querySelector(s);
-const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}"><use href="#i-${name}"/></svg>`;
+const HM = window.ShisuiHoldingsModel;
+if (!HM) throw new Error("holdings-model.js 未加载");
+const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
 
 /* ---------- 主题 ---------- */
 const THEMES = {
   dark: {
     up: "#FF5A4A", down: "#34CF7C", hold: "#FFA838", blue: "#4C9FFF", teal: "#5FC8E8",
-    label2: "rgba(246,236,226,0.58)", label3: "rgba(246,236,226,0.34)",
-    label4: "rgba(246,236,226,0.16)",
-    axis: "rgba(246,236,226,0.46)", grid: "rgba(255,235,220,0.06)",
-    ringTrack: "rgba(255,235,220,0.08)", ma60: "rgba(246,236,226,0.35)",
+    label2: "#B9B1AA", label3: "#A39A92",
+    label4: "rgba(246,236,226,0.24)",
+    axis: "#B9B1AA", grid: "rgba(255,235,220,0.06)",
+    ringTrack: "rgba(255,235,220,0.08)", ma60: "#A39A92",
     tooltipBg: "rgba(38,31,27,0.97)", tooltipFg: "#F6EFE8",
     areaTop: "rgba(76,159,255,0.22)", areaBottom: "rgba(76,159,255,0)",
   },
   light: {
-    up: "#E8402F", down: "#2FB35B", hold: "#E8890C", blue: "#0A84FF", teal: "#2FA8D8",
-    label2: "rgba(70,52,42,0.64)", label3: "rgba(70,52,42,0.42)",
-    label4: "rgba(70,52,42,0.18)",
-    axis: "rgba(70,52,42,0.60)", grid: "rgba(120,92,72,0.10)",
-    ringTrack: "rgba(70,52,42,0.14)", ma60: "rgba(70,52,42,0.40)",
+    up: "#A0281E", down: "#155F34", hold: "#844800", blue: "#0056A3", teal: "#0B607A",
+    label2: "#5A493F", label3: "#6A584D",
+    label4: "rgba(70,52,42,0.22)",
+    axis: "#5A493F", grid: "rgba(120,92,72,0.10)",
+    ringTrack: "rgba(70,52,42,0.14)", ma60: "#6A584D",
     tooltipBg: "rgba(255,253,250,0.98)", tooltipFg: "#241C17",
-    areaTop: "rgba(10,132,255,0.18)", areaBottom: "rgba(10,132,255,0)",
+    areaTop: "rgba(0,86,163,0.18)", areaBottom: "rgba(10,132,255,0)",
   },
 };
 let themeName = "dark";
@@ -38,6 +40,8 @@ function applyDisplayPrefs() {
 
 const state = {
   market: null,
+  marketError: null,
+  marketLoading: false,
   rows: [],
   holdingsError: null,
   signals: [],
@@ -50,6 +54,7 @@ const state = {
   quotasAt: 0,
   appStatus: null,
   settingsSection: "appearance",
+  aiDirty: false,
   researchTab: "valuation",
   sheetChart: null,
 };
@@ -65,6 +70,8 @@ function updateThemeButton() {
 function applyTheme(name, rerender = true) {
   themeName = name === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = themeName;
+  // 原生标题栏跟随主题；失败不影响前端换肤。不等待返回。
+  inv("set_window_theme", { theme: themeName }).catch(() => {});
   try { localStorage.setItem("cm-theme", themeName); } catch (e) {}
   updateThemeButton();
   if (!rerender) return;
@@ -119,16 +126,56 @@ function settingsLabel(section) {
   return SETTINGS_LABELS[section] || SETTINGS_LABELS.appearance;
 }
 
-function navigate(page, opts = {}) {
+function needsAiLeaveConfirm() {
+  return currentPage === "settings" && state.settingsSection === "ai" && state.aiDirty;
+}
+
+async function confirmLeaveAiDirty() {
+  if (!needsAiLeaveConfirm()) return true;
+  let ok = false;
+  try {
+    ok = await confirm("AI 配置尚未保存，放弃修改？");
+  } catch (e) {
+    return false; // 对话框异常时留在当前面板
+  }
+  if (ok) state.aiDirty = false;
+  return ok;
+}
+
+function syncNavAria(page, section) {
+  document.querySelectorAll(".nav-item[data-nav]").forEach((btn) => {
+    let current;
+    if (btn.dataset.nav === "settings") {
+      const sec = btn.dataset.section || "appearance";
+      current = page === "settings" && (sec === "quota" ? section === "quota" : section !== "quota");
+    } else {
+      current = btn.dataset.nav === page;
+    }
+    if (current) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".side-action[data-nav='settings']").forEach((btn) => {
+    if (page === "settings" && section !== "quota") btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+}
+
+async function navigate(page, opts = {}) {
   if (!PAGE_META[page]) page = "overview";
+  const section = page === "settings"
+    ? (SETTINGS_LABELS[opts.section] ? opts.section : state.settingsSection || "appearance")
+    : state.settingsSection;
+
+  // 点击当前页/当前分区：不重渲染，也不弹“放弃修改”。
+  if (page === currentPage && (page !== "settings" || section === state.settingsSection)) return;
+
+  if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
+
   currentPage = page;
   if (page !== "research" && state.idxChart) {
     try { state.idxChart.dispose(); } catch (e) {}
     state.idxChart = null;
   }
-  const section = page === "settings"
-    ? (SETTINGS_LABELS[opts.section] ? opts.section : state.settingsSection || "appearance")
-    : state.settingsSection;
   if (page === "settings") state.settingsSection = section;
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -143,6 +190,7 @@ function navigate(page, opts = {}) {
   document.querySelectorAll(".side-action[data-nav='settings']").forEach((btn) => {
     btn.classList.toggle("active", page === "settings" && section !== "quota");
   });
+  syncNavAria(page, section);
   document.querySelectorAll(".pane").forEach((p) =>
     p.classList.toggle("active", p.id === "tab-" + page));
 
@@ -167,26 +215,47 @@ document.addEventListener("click", (e) => {
   navigate(nav.dataset.nav, { section: nav.dataset.section });
 });
 
-/* ---------- 顶栏 / 状态 ---------- */
-$("#btn-refresh").addEventListener("click", async () => {
-  const btn = $("#btn-refresh");
-  if (btn) btn.disabled = true;
-  try {
-    try { await inv("clear_data_cache"); } catch (e) {}
-    await Promise.all([loadMarket(), computeSignals()]);
-  } finally {
-    if (btn) btn.disabled = false;
+// 错误横幅里的重试按钮用事件委托，隐藏 pane 中的实例同样生效。
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-retry-market]")) {
+    e.preventDefault();
+    refreshMarket();
   }
 });
 
+// 非 button 的 data-nav 卡片（如总览持仓信号）需要键盘入口。
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const nav = e.target.closest?.("[data-nav]");
+  if (!nav || nav.tagName === "BUTTON") return;
+  e.preventDefault();
+  navigate(nav.dataset.nav, { section: nav.dataset.section });
+});
+
+/* ---------- 顶栏 / 状态 ---------- */
+$("#btn-refresh").addEventListener("click", refreshMarket);
+
 function setStatus() {
-  const m = state.market;
-  if (m) {
-    $("#status-date").textContent = `数据 ${m.trade_date}`;
-    $("#status-src").textContent = `数据源 ${m.source_note} · PE 分位为主，点位分位仅参考`;
+  const date = $("#status-date");
+  const src = $("#status-src");
+  if (!date || !src) return;
+  if (state.marketLoading) {
+    date.textContent = state.market ? `数据 ${state.market.trade_date} · 刷新中…` : "行情加载中…";
+    src.textContent = "正在获取行情…";
+    return;
+  }
+  if (state.marketError) {
+    date.textContent = state.market ? `数据 ${state.market.trade_date} · 刷新失败` : "行情加载失败";
+    src.textContent = state.market ? "显示上次数据 · 点刷新重试" : "点刷新重试";
+    return;
+  }
+  if (state.market) {
+    const m = state.market;
+    date.textContent = `数据 ${m.trade_date}`;
+    src.textContent = `数据源 ${m.source_note} · PE 分位为主，点位分位仅参考`;
   } else {
-    $("#status-date").textContent = "";
-    $("#status-src").textContent = "数据加载中…";
+    date.textContent = "";
+    src.textContent = "数据加载中…";
   }
 }
 
@@ -197,22 +266,67 @@ function loadingPage(title, text) {
     </div>`;
 }
 
+// 行情错误横幅：有旧数据时标明“显示上次数据”，无数据时由失败页承载。
+function marketErrorBanner() {
+  if (!state.marketError) return "";
+  const m = state.market;
+  const msg = m
+    ? `行情刷新失败，当前显示 ${m.trade_date || "上次"} 的数据：${state.marketError}`
+    : `行情加载失败：${state.marketError}`;
+  return `<div class="rs-note market-banner" role="alert">
+    <span>${esc(msg)}</span>
+    <button class="btn btn-ghost btn-sm" data-retry-market ${state.marketLoading ? "disabled" : ""}>重试行情</button>
+  </div>`;
+}
+
+function marketFailurePage(title) {
+  return `<div class="page-head"><h1>${esc(title)}</h1><div class="sub" style="color:var(--red)">行情加载失败</div></div>
+    <div class="rs-card">${marketErrorBanner()}</div>`;
+}
+
 /* ---------- 行情加载 ---------- */
 async function loadMarket() {
-  const pane = $("#tab-overview");
-  if (pane && !state.market) pane.innerHTML = loadingPage("总览", "正在从新浪 / 东方财富拉取行情…");
+  if (state.marketLoading) return;
+  state.marketLoading = true;
+  const btn = $("#btn-refresh");
+  if (btn) btn.disabled = true;
+  setStatus();
+
+  // 无旧数据时先把 loading 页顶上去；有旧数据则保持原样，避免闪白。
+  if (!state.market) {
+    if (currentPage === "overview") renderOverview();
+    else if (currentPage === "research") renderResearch();
+  }
+
   try {
     state.market = await inv("fetch_market");
-    if (currentPage === "overview") renderOverview();
-    if (currentPage === "research") renderResearch();
+    state.marketError = null;
   } catch (e) {
-    if (pane) {
-      pane.innerHTML = `<div class="page-head"><h1>总览</h1><div class="sub" style="color:var(--red)">行情数据拉取失败</div></div>
-        <div class="rs-card" style="color:var(--label-2);font-size:13px;white-space:pre-wrap">${esc(e)}</div>
-        <div class="rs-note">请检查网络后点右上角「刷新」重试。</div>`;
-    }
+    state.marketError = String(e);
+    // 不覆盖 state.market：旧数据保留，横幅标明“当前显示上次数据”。
   } finally {
+    state.marketLoading = false;
+    if (btn) btn.disabled = false;
     setStatus();
+    if (currentPage === "overview") renderOverview();
+    else if (currentPage === "research") renderResearch();
+    else if (currentPage === "holdings") renderHoldings();
+  }
+}
+
+async function refreshMarket() {
+  if (state.marketLoading) return;
+  const top = $("#btn-refresh");
+  if (top) top.disabled = true;
+  document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
+  try {
+    try { await inv("clear_data_cache"); } catch (e) {}
+    await Promise.all([loadMarket(), computeSignals()]);
+  } finally {
+    if (top && top.isConnected) top.disabled = false;
+    document.querySelectorAll("[data-retry-market]").forEach((b) => {
+      if (b.isConnected) b.disabled = false;
+    });
   }
 }
 
@@ -392,7 +506,8 @@ function renderOverview() {
   const pane = $("#tab-overview");
   if (!pane) return;
   if (!state.market) {
-    pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
+    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("总览");
+    else pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
     return;
   }
   const m = state.market;
@@ -427,6 +542,8 @@ function renderOverview() {
       </div>
       <div class="sub">市场温度、估值锚与持仓信号的一页概览；细节进入「研判」。</div>
     </div>
+
+    ${marketErrorBanner()}
 
     <div class="ov-snapshot">
       <div class="ov-cell">
@@ -476,7 +593,7 @@ function renderOverview() {
         <div class="ov-signal-list">
           ${validSignals.length ? validSignals.map((v) => {
             const s = v.signal;
-            return `<div class="ov-signal" data-nav="holdings">
+            return `<div class="ov-signal" data-nav="holdings" role="button" tabindex="0">
               <span><span class="ov-signal-name">${esc(s.name)}</span><br><span class="ov-signal-code">${esc(s.code)}</span></span>
               <span class="verdict ${verdictClass(s.verdict)}">${esc(s.verdict)}</span>
               <span class="ov-signal-code">${s.score > 0 ? "+" : ""}${s.score}</span>
@@ -622,6 +739,8 @@ function renderHoldings() {
       </div>
     </div>
 
+    ${marketErrorBanner()}
+
     <div class="hold-summary">
       <div class="ov-cell"><div class="ov-k">总市值</div><div class="ov-v">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</div><div class="ov-s">按最新收盘价</div></div>
       <div class="ov-cell"><div class="ov-k">总成本</div><div class="ov-v">${stats.cost > 0 ? fmtWan(stats.cost) : "—"}</div><div class="ov-s">按持仓成本价</div></div>
@@ -676,6 +795,7 @@ function openHoldingForm(index) {
   const editing = index !== null && index !== undefined;
   const r = editing ? state.rows[index] : { code: "", name: "", cost: 0, shares: 0 };
   openSheet(`${sheetHead(editing ? "编辑持仓" : "添加持仓")}
+    <div id="hf-error" class="error" role="alert" hidden style="margin-bottom:10px"></div>
     <div class="form-row"><label>ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" value="${esc(r.code)}"></div>
     <div class="form-row"><label>名称</label><input id="hf-name" placeholder="沪深300ETF" value="${esc(r.name)}"></div>
     <div class="form-row"><label>成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" value="${r.cost ? Number(r.cost).toFixed(3) : ""}"></div>
@@ -688,37 +808,128 @@ function openHoldingForm(index) {
       <button class="btn btn-primary" id="hf-save">${icon("check")}保存</button>
     </div>`);
 
-  $("#hf-cancel")?.addEventListener("click", closeSheet);
-  $("#hf-save")?.addEventListener("click", async () => {
-    const code = $("#hf-code").value.trim();
-    if (!/^\d{6}$/.test(code)) { alert("代码需为 6 位数字"); return; }
-    const row = {
-      code,
-      name: $("#hf-name").value.trim(),
-      cost: Number($("#hf-cost").value) || 0,
-      shares: Number($("#hf-shares").value) || 0,
-    };
-    if (editing) state.rows[index] = row;
-    else state.rows.push(row);
+  const readDraft = () => ({
+    code: $("#hf-code")?.value ?? "",
+    name: $("#hf-name")?.value ?? "",
+    cost: $("#hf-cost")?.value ?? "",
+    shares: $("#hf-shares")?.value ?? "",
+  });
+  const initialDraft = readDraft();
+
+  const saveBtn = $("#hf-save");
+  const deleteBtn = $("#hf-delete");
+  const cancelBtn = $("#hf-cancel");
+  const errorBox = $("#hf-error");
+  const saveHtml = saveBtn ? saveBtn.innerHTML : "";
+  let busy = false;
+
+  const showError = (msg) => {
+    if (errorBox && errorBox.isConnected) {
+      errorBox.textContent = msg || "";
+      errorBox.hidden = !msg;
+    }
+  };
+  const focusField = (field) => {
+    const id = { code: "#hf-code", cost: "#hf-cost", shares: "#hf-shares" }[field];
+    if (id) $(id)?.focus();
+  };
+  const setBusy = (on, label) => {
+    if (saveBtn && saveBtn.isConnected) {
+      saveBtn.disabled = on;
+      if (on && label) saveBtn.textContent = label;
+      else if (!on) saveBtn.innerHTML = saveHtml;
+    }
+    if (deleteBtn && deleteBtn.isConnected) deleteBtn.disabled = on;
+    if (cancelBtn && cancelBtn.isConnected) cancelBtn.disabled = on;
+  };
+
+  // 用户主动关闭时先过这里：保存/删除中拒绝关闭；有改动才弹未保存确认。
+  sheetCloseGuard = async () => {
+    if (busy) {
+      showError("正在保存，请稍候…");
+      return false;
+    }
+    if (!HM.isDraftDirty(initialDraft, readDraft())) return true;
     try {
-      await inv("save_holdings", { holdings: state.rows });
-      closeSheet();
+      return Boolean(await confirm("持仓尚未保存，放弃修改？"));
+    } catch (e) {
+      return false;
+    }
+  };
+
+  cancelBtn?.addEventListener("click", () => requestCloseSheet());
+  saveBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    const row = {
+      code: $("#hf-code")?.value ?? "",
+      name: $("#hf-name")?.value ?? "",
+      cost: $("#hf-cost")?.value ?? "",
+      shares: $("#hf-shares")?.value ?? "",
+    };
+    const res = HM.upsert(state.rows, row, editing ? index : null);
+    if (res.error) {
+      showError(res.error);
+      focusField(res.field);
+      return;
+    }
+    busy = true;
+    showError("");
+    setBusy(true, "保存中…");
+    try {
+      await inv("save_holdings", { holdings: res.rows });
+      // 后端保存成功后才更新内存，失败时 state.rows 保持原样。
+      state.rows = res.rows;
+      if (saveBtn && saveBtn.isConnected) closeSheet();
       renderHoldings();
       await computeSignals();
     } catch (e) {
-      alert("保存失败：" + e);
+      showError("保存失败：" + e);
+    } finally {
+      busy = false;
+      setBusy(false);
     }
   });
-  $("#hf-delete")?.addEventListener("click", async () => {
-    if (!(await confirm("删除这只持仓？"))) return;
-    state.rows.splice(index, 1);
+  deleteBtn?.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    setBusy(true);
+    let confirmed;
     try {
-      await inv("save_holdings", { holdings: state.rows });
-      closeSheet();
+      confirmed = await confirm("删除这只持仓？");
+    } catch (e) {
+      busy = false;
+      setBusy(false);
+      return;
+    }
+    if (!confirmed) {
+      busy = false;
+      setBusy(false);
+      return;
+    }
+    if (!saveBtn || !saveBtn.isConnected) {
+      busy = false;
+      setBusy(false);
+      return;
+    }
+    showError("");
+    const res = HM.remove(state.rows, index);
+    if (res.error) {
+      showError(res.error);
+      busy = false;
+      setBusy(false);
+      return;
+    }
+    try {
+      await inv("save_holdings", { holdings: res.rows });
+      state.rows = res.rows;
+      if (saveBtn && saveBtn.isConnected) closeSheet();
       renderHoldings();
       await computeSignals();
     } catch (e) {
-      alert("删除失败：" + e);
+      showError("删除失败：" + e);
+    } finally {
+      busy = false;
+      setBusy(false);
     }
   });
 }
@@ -763,7 +974,7 @@ function openHoldingDetail(index) {
     </div>`, { wide: true });
 
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
-  $("#hd-close")?.addEventListener("click", closeSheet);
+  $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
   if (s) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
 }
 
@@ -781,9 +992,10 @@ function initHoldingChart(divId, v) {
     return +(sum / w).toFixed(4);
   });
   const chart = echarts.init(div, null, { renderer: "canvas" });
+  const animate = motionName !== "reduced";
   chart.setOption({
-    animation: true,
-    animationDuration: 600,
+    animation: animate,
+    animationDuration: animate ? 600 : 0,
     animationEasing: "cubicOut",
     grid: { left: 4, right: 10, top: 30, bottom: 2, containLabel: true },
     legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
@@ -835,12 +1047,12 @@ function renderImportShell(root = "#import-root") {
     <div class="toolbar">
       <button id="btn-pick" class="btn btn-primary btn-sm">${icon("photo")}选择持仓截图</button>
       <span id="ocr-spin" class="spinner"></span>
-      <span id="ocr-status" class="hint">PP-OCRv4 · 本地识别，离线可用</span>
+      <span id="ocr-status" class="hint" role="status" aria-live="polite" aria-atomic="true">PP-OCRv4 · 本地识别，离线可用</span>
     </div>
-    <div id="import-error"></div>
+    <div id="import-error" role="alert" aria-atomic="true"></div>
     <div id="import-preview"></div>
     <div id="import-image"></div>
-    <div id="import-notice"></div>
+    <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="import-raw"></div>`;
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   $("#import-preview").innerHTML = emptyImportHtml();
@@ -1012,23 +1224,36 @@ function renderImportResult() {
 }
 
 async function mergePreview() {
-  const valid = state.ocr.preview.filter((r) => r.code.trim().length === 6);
-  if (valid.length === 0) {
-    $("#import-notice").innerHTML = `<div class="error">没有可导入的行（代码需为 6 位数字）。</div>`;
+  const notice = $("#import-notice");
+  const res = HM.mergeOcr(state.rows, state.ocr.preview);
+  if (res.added + res.updated === 0) {
+    if (notice) {
+      notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，份额需大于 0）${res.skipped ? `；已跳过 ${res.skipped} 行` : ""}。</div>`;
+    }
     return;
   }
-  valid.forEach((p) => {
-    const existing = state.rows.find((r) => r.code.trim() === p.code.trim());
-    if (existing) Object.assign(existing, p);
-    else state.rows.push({ ...p });
-  });
+  const btn = $("#btn-merge");
+  if (btn && btn.disabled) return;
+  const btnHtml = btn ? btn.innerHTML : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "合并中…";
+  }
+  if (notice) notice.innerHTML = "";
   try {
-    await inv("save_holdings", { holdings: state.rows });
-    closeSheet();
+    await inv("save_holdings", { holdings: res.rows });
+    // 只有保存成功后才更新内存；失败时 state.rows 保持原样。
+    state.rows = res.rows;
+    if (btn && btn.isConnected) closeSheet();
     renderHoldings();
     await computeSignals();
   } catch (e) {
-    $("#import-notice").innerHTML = `<div class="error">保存失败：${esc(e)}</div>`;
+    if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}</div>`;
+  } finally {
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.innerHTML = btnHtml;
+    }
   }
 }
 
@@ -1064,7 +1289,8 @@ function renderResearch() {
   const pane = $("#tab-research");
   if (!pane) return;
   if (!state.market) {
-    pane.innerHTML = loadingPage("研判", "行情数据加载中…");
+    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("研判");
+    else pane.innerHTML = loadingPage("研判", "行情数据加载中…");
     return;
   }
   if (state.idxChart) { try { state.idxChart.dispose(); } catch (e) {} state.idxChart = null; }
@@ -1082,6 +1308,8 @@ function renderResearch() {
       <div class="sub">${esc(state.market.trade_date)} 收盘 · 按《李大霄投资战略（第三版）》方法论推演 · 不代表作者本人观点</div>
     </div>
 
+    ${marketErrorBanner()}
+
     <div class="card conclusion-card">
       <div class="conclusion-head">
         ${chip(model.badge, model.badgeTone)}
@@ -1096,17 +1324,38 @@ function renderResearch() {
     </div>
 
     <div class="research-tabs-wrap">
-      <div class="research-tabs" role="tablist">
-        ${RESEARCH_TABS.map(([k, label]) => `<button data-rtab="${k}" class="${k === tab ? "active" : ""}">${label}</button>`).join("")}
+      <div class="research-tabs" role="tablist" aria-label="研判分区" aria-orientation="horizontal">
+        ${RESEARCH_TABS.map(([k, label]) => `<button type="button" role="tab" id="rtab-${k}" data-rtab="${k}" aria-controls="rs-body" aria-selected="${k === tab}" tabindex="${k === tab ? 0 : -1}" class="${k === tab ? "active" : ""}">${label}</button>`).join("")}
       </div>
     </div>
-    <div id="rs-body">${researchSectionHtml(model, tab)}</div>
+    <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
     <div class="sample-note">数据：${esc(state.market.source_note)} · PE 分位来自中证指数官网（近 10 年）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日，无历史分位）· 股债性价比同时展示盈利收益率与股息率两种口径 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。框架推演不代表作者本人观点；分析仅供参考，不构成投资建议。</div>`;
 
-  pane.querySelectorAll("[data-rtab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.researchTab = btn.dataset.rtab;
-      renderResearch();
+  const tabs = [...pane.querySelectorAll("[data-rtab]")];
+  const activateTab = (key, focus) => {
+    if (state.researchTab === key) {
+      if (focus) document.getElementById(`rtab-${key}`)?.focus();
+      return;
+    }
+    state.researchTab = key;
+    renderResearch();
+    if (focus) requestAnimationFrame(() => {
+      if (currentPage === "research" && state.researchTab === key) {
+        document.getElementById(`rtab-${key}`)?.focus();
+      }
+    });
+  };
+  tabs.forEach((btn, index) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.rtab, true));
+    btn.addEventListener("keydown", (e) => {
+      let next = null;
+      if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabs.length - 1;
+      else return;
+      e.preventDefault();
+      activateTab(tabs[next].dataset.rtab, true);
     });
   });
   $("#rs-ai")?.addEventListener("click", openAiReview);
@@ -1357,9 +1606,10 @@ function renderIndexChart() {
   const dates = datesAll.slice(-n);
   const ma = maAll.slice(-n);
   const chart = echarts.init(div, null, { renderer: "canvas" });
+  const animate = motionName !== "reduced";
   chart.setOption({
-    animation: true,
-    animationDuration: 550,
+    animation: animate,
+    animationDuration: animate ? 550 : 0,
     animationEasing: "cubicOut",
     grid: { left: 4, right: 12, top: 10, bottom: 2, containLabel: true },
     tooltip: {
@@ -1441,8 +1691,8 @@ function renderSettings(section) {
       <div class="sub">外观、AI 模型与额度、每日研判和数据管理。</div>
     </div>
     <div class="settings-layout">
-      <nav class="settings-nav">
-        ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}">${label}</button>`).join("")}
+      <nav class="settings-nav" aria-label="设置分区">
+        ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${label}</button>`).join("")}
       </nav>
       <div class="settings-panel" id="settings-panel"></div>
     </div>`;
@@ -1452,16 +1702,29 @@ function renderSettings(section) {
   renderSettingsPanel(section);
 }
 
-function selectSettingsSection(section) {
+async function selectSettingsSection(section) {
+  // 点击当前 AI 分区：不重渲染、不弹确认（输入保持不变）。
+  if (section === state.settingsSection && section === "ai") return;
+
+  if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
+
   state.settingsSection = section;
-  document.querySelectorAll("[data-settings]").forEach((btn) =>
-    btn.classList.toggle("active", btn.dataset.settings === section));
+  document.querySelectorAll("[data-settings]").forEach((btn) => {
+    const active = btn.dataset.settings === section;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
   $("#crumb-page").textContent = `设置 · ${settingsLabel(section)}`;
   const nav = document.querySelectorAll(".nav-item[data-nav='settings']");
   nav.forEach((btn) => {
     const btnSec = btn.dataset.section || "appearance";
     btn.classList.toggle("active", btnSec === "quota" ? section === "quota" : section !== "quota");
   });
+  document.querySelectorAll(".side-action[data-nav='settings']").forEach((btn) => {
+    btn.classList.toggle("active", section !== "quota");
+  });
+  syncNavAria("settings", section);
   renderSettingsPanel(section);
 }
 
@@ -1483,23 +1746,23 @@ function renderAppearancePanel(panel) {
     <div class="settings-section">
       <div class="setting-row">
         <div class="label"><b>主题</b><span>切换后立即生效</span></div>
-        <div class="theme-choice">
-          <button data-theme-choice="dark" class="${themeName === "dark" ? "active" : ""}">${icon("moon")}深色</button>
-          <button data-theme-choice="light" class="${themeName === "light" ? "active" : ""}">${icon("sun")}浅色</button>
+        <div class="theme-choice" role="group" aria-label="主题">
+          <button data-theme-choice="dark" class="${themeName === "dark" ? "active" : ""}" aria-pressed="${themeName === "dark"}">${icon("moon")}深色</button>
+          <button data-theme-choice="light" class="${themeName === "light" ? "active" : ""}" aria-pressed="${themeName === "light"}">${icon("sun")}浅色</button>
         </div>
       </div>
       <div class="setting-row">
         <div class="label"><b>界面密度</b><span>紧凑模式减少留白，适合小屏或信息密集时使用</span></div>
-        <div class="theme-choice">
-          <button data-density-choice="comfortable" class="${densityName === "comfortable" ? "active" : ""}">舒适</button>
-          <button data-density-choice="compact" class="${densityName === "compact" ? "active" : ""}">紧凑</button>
+        <div class="theme-choice" role="group" aria-label="界面密度">
+          <button data-density-choice="comfortable" class="${densityName === "comfortable" ? "active" : ""}" aria-pressed="${densityName === "comfortable"}">舒适</button>
+          <button data-density-choice="compact" class="${densityName === "compact" ? "active" : ""}" aria-pressed="${densityName === "compact"}">紧凑</button>
         </div>
       </div>
       <div class="setting-row">
-        <div class="label"><b>动效</b><span>关闭入场与悬停动画</span></div>
-        <div class="theme-choice">
-          <button data-motion-choice="full" class="${motionName === "full" ? "active" : ""}">完整</button>
-          <button data-motion-choice="reduced" class="${motionName === "reduced" ? "active" : ""}">减少</button>
+        <div class="label"><b>动效</b><span>减少页面与图表动效（入场、悬停、图表动画）</span></div>
+        <div class="theme-choice" role="group" aria-label="动效">
+          <button data-motion-choice="full" class="${motionName === "full" ? "active" : ""}" aria-pressed="${motionName === "full"}">完整</button>
+          <button data-motion-choice="reduced" class="${motionName === "reduced" ? "active" : ""}" aria-pressed="${motionName === "reduced"}">减少</button>
         </div>
       </div>
     </div>
@@ -1529,59 +1792,94 @@ function renderAppearancePanel(panel) {
 }
 
 function renderAiPanel(panel) {
+  state.aiDirty = false;
   panel.innerHTML = `
     <h2>AI 模型</h2>
     <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>，不会上传到拾穗服务器。</div>
-    <div class="form-row"><label>API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1"></div>
-    <div class="form-row"><label>模型</label><input id="ai-model" placeholder="deepseek-v4.1-flash"></div>
-    <div class="form-row"><label>API Key</label><input id="ai-key" type="password" placeholder="sk-…"></div>
-    <div class="settings-status" id="ai-status">读取本机配置中…</div>
+    <div class="form-row"><label>API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
+    <div class="form-row"><label>模型</label><input id="ai-model" placeholder="deepseek-v4.1-flash" disabled></div>
+    <div class="form-row"><label>API Key</label><input id="ai-key" type="password" placeholder="sk-…" disabled></div>
+    <div class="settings-status" id="ai-status" role="status" aria-live="polite" aria-atomic="true">读取本机配置中…</div>
     <div class="setting-actions" style="margin-top:16px">
-      <button class="btn btn-primary btn-sm" id="ai-save">${icon("check")}保存</button>
-      <button class="btn btn-ghost btn-sm" id="ai-test">测试连接</button>
+      <button class="btn btn-primary btn-sm" id="ai-save" disabled>${icon("check")}保存</button>
+      <button class="btn btn-ghost btn-sm" id="ai-test" disabled>测试连接</button>
     </div>`;
+  const urlInput = $("#ai-url");
+  const modelInput = $("#ai-model");
+  const keyInput = $("#ai-key");
   const status = $("#ai-status");
+  const saveBtn = $("#ai-save");
+  const testBtn = $("#ai-test");
+  if (!urlInput || !modelInput || !keyInput) return;
+
+  // 用户一旦编辑就标记未保存；异步回填 value 不触发 input，因此加载完成时仍为干净态。
+  [urlInput, modelInput, keyInput].forEach((el) => {
+    el.addEventListener("input", () => { state.aiDirty = true; });
+  });
+
+  const setStatus = (text, cls = "settings-status") => {
+    if (status && status.isConnected) {
+      status.textContent = text;
+      status.className = cls;
+    }
+  };
+  const read = () => ({
+    base_url: urlInput.value.trim(),
+    model: modelInput.value.trim(),
+    api_key: keyInput.value.trim(),
+  });
+
   (async () => {
     let cfg = { base_url: "", model: "", api_key: "" };
-    try { cfg = await inv("get_ai_config"); } catch (e) {}
-    if (!$("#ai-url")) return;
-    $("#ai-url").value = cfg.base_url || "";
-    $("#ai-model").value = cfg.model || "";
-    $("#ai-key").value = cfg.api_key || "";
-    if (status) {
-      status.textContent = cfg.api_key
-        ? `已配置 · ${cfg.model || "未命名模型"}`
-        : "尚未配置。填写后可使用 AI 解读。";
-      status.className = "settings-status" + (cfg.api_key ? " ok" : "");
-    }
-  })();
-  const read = () => ({
-    base_url: $("#ai-url").value.trim(),
-    model: $("#ai-model").value.trim(),
-    api_key: $("#ai-key").value.trim(),
-  });
-  $("#ai-save")?.addEventListener("click", async () => {
-    const cfg = read();
-    try {
-      await inv("save_ai_config", { cfg });
-      status.textContent = "已保存到本机。";
-      status.className = "settings-status ok";
-    } catch (e) {
-      status.textContent = "保存失败：" + e;
-      status.className = "settings-status err";
-    }
-  });
-  $("#ai-test")?.addEventListener("click", async () => {
-    const cfg = read();
-    if (!cfg.base_url || !cfg.model || !cfg.api_key) {
-      status.textContent = "请先填写 Base URL、模型和 Key。";
-      status.className = "settings-status err";
+    let loadError = "";
+    try { cfg = await inv("get_ai_config"); } catch (e) { loadError = String(e); }
+    // 关键：切换分区/重新渲染后，旧输入框已断开，不能写新 panel。
+    if (!urlInput.isConnected || !modelInput.isConnected || !keyInput.isConnected) return;
+    urlInput.value = cfg.base_url || "";
+    modelInput.value = cfg.model || "";
+    keyInput.value = cfg.api_key || "";
+    urlInput.disabled = false;
+    modelInput.disabled = false;
+    keyInput.disabled = false;
+    if (saveBtn && saveBtn.isConnected) saveBtn.disabled = false;
+    if (testBtn && testBtn.isConnected) testBtn.disabled = false;
+    if (loadError) {
+      setStatus("读取配置失败，可手动填写后保存：" + loadError, "settings-status err");
       return;
     }
-    const btn = $("#ai-test");
-    if (btn) btn.disabled = true;
-    status.textContent = "正在连接…";
-    status.className = "settings-status";
+    setStatus(
+      cfg.api_key ? `已配置 · ${cfg.model || "未命名模型"}` : "尚未配置。填写后可使用 AI 解读。",
+      "settings-status" + (cfg.api_key ? " ok" : "")
+    );
+  })();
+
+  saveBtn?.addEventListener("click", async () => {
+    if (saveBtn.disabled) return;
+    const inputs = [urlInput, modelInput, keyInput];
+    saveBtn.disabled = true;
+    // 保存期间禁止继续编辑，避免请求飞行中修改后被成功回调误清 dirty。
+    inputs.forEach((el) => { el.disabled = true; });
+    try {
+      await inv("save_ai_config", { cfg: read() });
+      state.aiDirty = false;
+      setStatus("已保存到本机。", "settings-status ok");
+    } catch (e) {
+      setStatus("保存失败：" + e, "settings-status err");
+    } finally {
+      inputs.forEach((el) => { if (el.isConnected) el.disabled = false; });
+      if (saveBtn.isConnected) saveBtn.disabled = false;
+    }
+  });
+
+  testBtn?.addEventListener("click", async () => {
+    const cfg = read();
+    if (!cfg.base_url || !cfg.model || !cfg.api_key) {
+      setStatus("请先填写 Base URL、模型和 Key。", "settings-status err");
+      return;
+    }
+    if (testBtn.disabled) return;
+    testBtn.disabled = true;
+    setStatus("正在连接…");
     try {
       const text = await inv("ai_chat", {
         prompt: "这是连接测试，请只回复四个字：连接成功",
@@ -1589,13 +1887,11 @@ function renderAiPanel(panel) {
         api_key: cfg.api_key,
         model: cfg.model,
       });
-      status.textContent = `连接成功：${String(text).slice(0, 80)}`;
-      status.className = "settings-status ok";
+      setStatus(`连接成功：${String(text).slice(0, 80)}`, "settings-status ok");
     } catch (e) {
-      status.textContent = "连接失败：" + e;
-      status.className = "settings-status err";
+      setStatus("连接失败：" + e, "settings-status err");
     } finally {
-      if (btn) btn.disabled = false;
+      if (testBtn.isConnected) testBtn.disabled = false;
     }
   });
 }
@@ -1617,7 +1913,7 @@ function renderQuotaPanel(panel) {
       <button class="btn btn-quiet btn-sm" id="btn-quota-refresh">${icon("refresh")}刷新</button>
     </div>
     <div class="desc">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。</div>
-    <div id="quota-updated" class="quota-updated" style="margin-top:14px"></div>
+    <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:14px"></div>
     <div id="quota-grid" class="quota-grid"><div class="quota-loading">正在读取额度…</div></div>
     <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>`;
   $("#btn-quota-refresh").addEventListener("click", () => loadQuotas(true));
@@ -1634,6 +1930,7 @@ async function loadQuotas(force = false) {
   }
   const btn = $("#btn-quota-refresh");
   if (btn) btn.disabled = true;
+  grid.setAttribute("aria-busy", "true");
   grid.innerHTML = `<div class="quota-loading">正在读取本机额度…</div>`;
   try {
     const cards = await inv("fetch_quotas");
@@ -1641,9 +1938,10 @@ async function loadQuotas(force = false) {
     state.quotasAt = Date.now();
     renderQuotaCards(state.quotas);
   } catch (e) {
-    grid.innerHTML = `<div class="quota-error">读取失败：${esc(String(e))}</div>`;
+    grid.innerHTML = `<div class="quota-error" role="alert" aria-atomic="true">读取失败：${esc(String(e))}</div>`;
   } finally {
-    if (btn) btn.disabled = false;
+    if (grid.isConnected) grid.removeAttribute("aria-busy");
+    if (btn && btn.isConnected) btn.disabled = false;
   }
 }
 
@@ -1727,58 +2025,66 @@ function renderReportPanel(panel) {
   panel.innerHTML = `
     <h2>每日研判</h2>
     <div class="desc">收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。</div>
-    <div class="settings-section" id="report-status"><div class="settings-status">读取状态…</div></div>
+    <div class="settings-section" id="report-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="btn-run-report">${icon("refresh")}立即生成</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports">${icon("external")}打开报告文件夹</button>
       <button class="btn btn-ghost btn-sm" id="btn-toggle-task">开启 / 关闭每日任务</button>
     </div>
-    <div class="settings-status" id="report-msg"></div>`;
+    <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
+  const statusBox = $("#report-status");
   const msg = $("#report-msg");
+  const toggleBtn = $("#btn-toggle-task");
+  const setMsg = (text, cls = "settings-status") => {
+    if (msg && msg.isConnected) {
+      msg.textContent = text;
+      msg.className = cls;
+    }
+  };
   const refresh = async () => {
     try {
       const st = await loadAppStatus(true);
-      $("#report-status").innerHTML = reportStatusHtml(st);
-      const t = $("#btn-toggle-task");
-      if (t) t.textContent = st.task_enabled ? "关闭每日任务" : "开启每日任务";
+      if (!statusBox || !statusBox.isConnected) return;
+      statusBox.innerHTML = reportStatusHtml(st);
+      if (toggleBtn && toggleBtn.isConnected) {
+        toggleBtn.textContent = st.task_enabled ? "关闭每日任务" : "开启每日任务";
+      }
     } catch (e) {
-      $("#report-status").innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
+      if (statusBox && statusBox.isConnected) {
+        statusBox.innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
+      }
     }
   };
   refresh();
   $("#btn-run-report")?.addEventListener("click", async () => {
     const btn = $("#btn-run-report");
+    if (!msg || !msg.isConnected) return;
     if (btn) btn.disabled = true;
-    msg.textContent = "正在生成报告（约 5-15 秒）…";
-    msg.className = "settings-status";
+    setMsg("正在生成报告（约 5-15 秒）…");
     try {
       const path = await inv("run_report_now");
-      msg.textContent = `已生成：${path}`;
-      msg.className = "settings-status ok";
+      setMsg(`已生成：${path}`, "settings-status ok");
       await refresh();
     } catch (e) {
-      msg.textContent = "生成失败：" + e;
-      msg.className = "settings-status err";
+      setMsg("生成失败：" + e, "settings-status err");
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn && btn.isConnected) btn.disabled = false;
     }
   });
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
-    msg.textContent = "打开失败：" + e;
-    msg.className = "settings-status err";
+    setMsg("打开失败：" + e, "settings-status err");
   }));
   $("#btn-toggle-task")?.addEventListener("click", async () => {
-    msg.textContent = "正在更新计划任务…";
-    msg.className = "settings-status";
+    setMsg("正在更新计划任务…");
     try {
       const st = await loadAppStatus(true);
+      // 面板已切走时不再触发系统级任务开关。
+      if (!statusBox || !statusBox.isConnected) return;
       const text = await inv("set_daily_task", { enabled: !st.task_enabled });
-      msg.textContent = text;
-      msg.className = "settings-status ok";
+      setMsg(text, "settings-status ok");
       await refresh();
     } catch (e) {
-      msg.textContent = "更新失败：" + e;
-      msg.className = "settings-status err";
+      setMsg("更新失败：" + e, "settings-status err");
     }
   });
 }
@@ -1787,23 +2093,33 @@ function renderDataPanel(panel) {
   panel.innerHTML = `
     <h2>数据与缓存</h2>
     <div class="desc">持仓、AI Key、报告与行情缓存都保存在本机；升级和卸载不会删除持仓与设置。</div>
-    <div class="settings-section" id="data-status"><div class="settings-status">读取状态…</div></div>
+    <div class="settings-section" id="data-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
     </div>
-    <div class="settings-status" id="data-msg"></div>`;
+    <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
+  const statusBox = $("#data-status");
   const msg = $("#data-msg");
+  const setMsg = (text, cls = "settings-status") => {
+    if (msg && msg.isConnected) {
+      msg.textContent = text;
+      msg.className = cls;
+    }
+  };
   const refresh = async () => {
     try {
       const st = await loadAppStatus(true);
-      $("#data-status").innerHTML = `<div class="report-status">
+      if (!statusBox || !statusBox.isConnected) return;
+      statusBox.innerHTML = `<div class="report-status">
         <div class="rs-kv"><span class="k">数据目录</span><span class="v" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">${esc(st.data_dir)}</span></div>
         <div class="rs-kv"><span class="k">行情缓存</span><span class="v">${fmtBytes(st.cache_size)}</span></div>
         <div class="rs-kv"><span class="k">研判报告</span><span class="v">${st.report_count} 份</span></div>
       </div>`;
     } catch (e) {
-      $("#data-status").innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
+      if (statusBox && statusBox.isConnected) {
+        statusBox.innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
+      }
     }
   };
   refresh();
@@ -1811,17 +2127,14 @@ function renderDataPanel(panel) {
     if (!(await confirm("清空全部行情缓存（含历史缓存）？下次打开会重新拉取行情，持仓与报告不受影响。"))) return;
     try {
       await inv("clear_data_cache");
-      msg.textContent = "行情缓存已清空。";
-      msg.className = "settings-status ok";
+      setMsg("行情缓存已清空。", "settings-status ok");
       await refresh();
     } catch (e) {
-      msg.textContent = "清空失败：" + e;
-      msg.className = "settings-status err";
+      setMsg("清空失败：" + e, "settings-status err");
     }
   });
   $("#btn-open-data")?.addEventListener("click", () => inv("open_folder", { kind: "data" }).catch((e) => {
-    msg.textContent = "打开失败：" + e;
-    msg.className = "settings-status err";
+    setMsg("打开失败：" + e, "settings-status err");
   }));
 }
 
@@ -1835,13 +2148,13 @@ function renderAboutPanel(panel) {
       <div class="about-line"><span>数据目录</span><span id="about-dir">—</span></div>
     </div>
     <div class="setting-row" style="margin-top:18px">
-      <div class="label"><b>软件更新</b><span>检查本机 updates 目录；安装时自动关闭并重启</span></div>
+      <div class="label"><b>软件更新</b><span>检查本机 updates 目录（清单需 Ed25519 签名）；安装时自动关闭并重启</span></div>
       <div class="setting-actions">
         <button class="btn btn-ghost btn-sm" id="btn-open-updates">打开更新目录</button>
         <button class="btn btn-ghost btn-sm" id="btn-check-update">检查更新</button>
       </div>
     </div>
-    <div class="settings-status" id="update-status"></div>
+    <div class="settings-status" id="update-status" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="update-actions"></div>
     <div class="about-note">框架推演不代表李大霄本人观点；分析仅供参考，不构成投资建议。PE 分位来自中证指数官网，股息率来自中证估值文件，两融/国债来自东方财富；汇金、社保、ETF 份额、北向资金无公开实时口径，界面会明确标注“需人工跟踪”，不做臆测。</div>`;
   (async () => {
@@ -2004,30 +2317,125 @@ async function openAiReview() {
 /* ---------- sheet ---------- */
 const overlayEl = $("#overlay");
 const sheetEl = $("#sheet");
+const appEl = $("#app");
+let lastFocused = null;
+// 用户主动关闭前的守卫（如持仓表单未保存确认）；null 表示直接关闭。
+let sheetCloseGuard = null;
+// 弹层代次：确认期间弹层被替换/强制关闭后，旧回调不得误关新弹层。
+let sheetSeq = 0;
+let sheetClosePending = false;
+
+function focusableIn(root) {
+  return [...root.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+  )].filter((el) => el.getClientRects().length > 0 && !el.hidden);
+}
+
+function focusFirstInSheet() {
+  const items = focusableIn(sheetEl);
+  const content = items.find((el) => !el.classList.contains("sheet-close"));
+  (content || items[0] || sheetEl).focus();
+}
 
 function openSheet(html, opts = {}) {
+  sheetSeq += 1;
+  sheetCloseGuard = null;
+  const wasOpen = overlayEl.classList.contains("open");
   if (state.sheetChart) { try { state.sheetChart.dispose(); } catch (e) {} state.sheetChart = null; }
+  if (!wasOpen) {
+    // 记录打开前的焦点元素，关闭时归还；嵌套弹层（详情 → 编辑）不覆盖首次记录。
+    lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    appEl?.setAttribute("inert", "");
+  }
   sheetEl.className = "sheet" + (opts.wide ? " sheet-wide" : "");
   sheetEl.innerHTML = html;
+  const titleEl = sheetEl.querySelector(".sheet-title");
+  if (titleEl) {
+    if (!titleEl.id) titleEl.id = "sheet-title";
+    sheetEl.setAttribute("aria-labelledby", titleEl.id);
+  } else {
+    sheetEl.removeAttribute("aria-labelledby");
+  }
   overlayEl.classList.add("open");
-  sheetEl.querySelector(".sheet-close")?.addEventListener("click", closeSheet);
+  sheetEl.querySelector(".sheet-close")?.addEventListener("click", () => requestCloseSheet());
+  // 等调用方本轮 DOM（如 renderImportShell）落地后再聚焦；无内容按钮（如 AI 弹层）时落到关闭按钮。
+  requestAnimationFrame(() => { if (overlayEl.classList.contains("open")) focusFirstInSheet(); });
 }
 
 function closeSheet() {
+  sheetSeq += 1;
+  sheetCloseGuard = null;
+  const wasOpen = overlayEl.classList.contains("open");
   // 弹层关闭即作废进行中的 OCR，旧请求返回后不再回填已销毁的 DOM。
   invalidateOcrRun();
   overlayEl.classList.remove("open");
   sheetEl.innerHTML = "";
   if (state.sheetChart) { try { state.sheetChart.dispose(); } catch (e) {} state.sheetChart = null; }
+  if (!wasOpen) return;
+  appEl?.removeAttribute("inert");
+  const target = lastFocused && lastFocused.isConnected ? lastFocused : null;
+  lastFocused = null;
+  // 保存/删除成功后调用方会紧接着重建页面，触发元素在这一帧内被移除；
+  // 延后到下一帧再归还焦点，元素已消失时自然回退到当前导航或刷新按钮。
+  requestAnimationFrame(() => {
+    if (overlayEl.classList.contains("open")) return;
+    const fallback = document.querySelector(".nav-item.active") || $("#btn-refresh");
+    (target && target.isConnected ? target : fallback)?.focus?.();
+  });
 }
 
-overlayEl.addEventListener("click", (e) => { if (e.target === overlayEl) closeSheet(); });
+overlayEl.addEventListener("click", (e) => { if (e.target === overlayEl) requestCloseSheet(); });
+
+// 用户主动关闭（Esc / 遮罩 / X / 取消）的统一入口：先过 guard，再强制关闭。
+async function requestCloseSheet() {
+  if (!overlayEl.classList.contains("open") || sheetClosePending) return;
+  const token = sheetSeq;
+  sheetClosePending = true;
+  try {
+    if (sheetCloseGuard) {
+      let ok = false;
+      try {
+        ok = Boolean(await sheetCloseGuard());
+      } catch (e) {
+        if (window.console) console.error(e);
+      }
+      if (!ok || token !== sheetSeq || !overlayEl.classList.contains("open")) return;
+    }
+    closeSheet();
+  } finally {
+    sheetClosePending = false;
+  }
+}
+
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && overlayEl.classList.contains("open")) closeSheet();
+  if (!overlayEl.classList.contains("open")) return;
+
+  // Esc 由捕获阶段的统一监听处理（先过 guard）；这里只保留 Tab 焦点循环。
+  if (e.key !== "Tab") return;
+
+  const items = focusableIn(sheetEl);
+  if (!items.length) {
+    e.preventDefault();
+    sheetEl.focus();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+
+  if (e.shiftKey) {
+    if (active === first || active === sheetEl || !sheetEl.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || active === sheetEl || !sheetEl.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
 });
 
 function sheetHead(title) {
-  return `<div class="sheet-head"><span class="sheet-title">${esc(title)}</span>
+  return `<div class="sheet-head"><span class="sheet-title" id="sheet-title">${esc(title)}</span>
     <button class="sheet-close" aria-label="关闭">${icon("x")}</button></div>`;
 }
 
@@ -2036,11 +2444,21 @@ let storedTheme = "dark";
 try { storedTheme = localStorage.getItem("cm-theme") || "dark"; } catch (e) {}
 try {
   densityName = localStorage.getItem("cm-density") === "compact" ? "compact" : "comfortable";
-  motionName = localStorage.getItem("cm-motion") === "reduced" ? "reduced" : "full";
 } catch (e) {}
+// 用户保存过偏好就以保存值为准；否则首次启动跟随系统“减少动态效果”。
+let storedMotion = null;
+try { storedMotion = localStorage.getItem("cm-motion"); } catch (e) {}
+if (storedMotion === "reduced" || storedMotion === "full") {
+  motionName = storedMotion;
+} else if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  motionName = "reduced";
+}
 applyDisplayPrefs();
 applyTheme(storedTheme, false);
-$("#btn-theme").addEventListener("click", () => applyTheme(themeName === "dark" ? "light" : "dark"));
+$("#btn-theme").addEventListener("click", async () => {
+  if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
+  applyTheme(themeName === "dark" ? "light" : "dark");
+});
 setStatus();
 loadMarket();
 loadHoldings();
@@ -2060,11 +2478,57 @@ loadAppStatus().catch(() => {});
   }
 })();
 
-/* ---------- F11 全屏 ---------- */
-window.addEventListener("keydown", async (e) => {
-  if (e.key === "F11") {
-    e.preventDefault();
-    try { await inv("toggle_fullscreen"); } catch (err) { /* 忽略 */ }
+/* ---------- 全屏快捷键（Enter 进入 / Esc 退出） ---------- */
+let fullscreenKeyBusy = false;
+
+function isInteractiveOrEditable(el) {
+  return el instanceof Element && !!el.closest(
+    "input, textarea, select, button, a[href], summary, [contenteditable='true'], [role='button'], [role='tab'], [role='link'], [tabindex]"
+  );
+}
+
+// 捕获阶段注册：优先级为「弹层 > 全屏 > 默认」。
+// 弹层内 Esc 只走 requestCloseSheet（可触发未保存确认），绝不退出全屏；
+// sheet 的冒泡 Esc 分支已移除，避免绕过 guard。
+document.addEventListener("keydown", async (e) => {
+  if (e.key === "Escape") {
+    if (overlayEl.classList.contains("open")) {
+      e.preventDefault();
+      e.stopPropagation();
+      await requestCloseSheet();
+      return;
+    }
+
+    if (fullscreenKeyBusy) return;
+    fullscreenKeyBusy = true;
+    try {
+      const active = await inv("is_fullscreen");
+      if (active && !overlayEl.classList.contains("open")) {
+        await inv("exit_fullscreen");
+      }
+    } catch (err) {
+      // 忽略快捷键失败
+    } finally {
+      fullscreenKeyBusy = false;
+    }
+    return;
   }
-});
+
+  if (e.key !== "Enter") return;
+  if (overlayEl.classList.contains("open")) return;
+  if (fullscreenKeyBusy) return;
+
+  fullscreenKeyBusy = true;
+  try {
+    const active = await inv("is_fullscreen");
+    if (active) return;
+    if (overlayEl.classList.contains("open")) return;
+    if (isInteractiveOrEditable(document.activeElement)) return;
+    await inv("toggle_fullscreen");
+  } catch (err) {
+    // 忽略快捷键失败
+  } finally {
+    fullscreenKeyBusy = false;
+  }
+}, true);
 

@@ -3735,13 +3735,14 @@ dependencies = [
 
 [[package]]
 name = "shisui"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "calamine",
  "encoding_rs",
  "image",
  "ort",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

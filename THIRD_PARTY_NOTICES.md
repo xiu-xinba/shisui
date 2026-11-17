@@ -6,8 +6,8 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 组件 | PaddleOCR PP-OCRv4 检测/识别模型、字典与分类模型 |
-| 随包文件 | `assets/ocr/ch_PP-OCRv4_det_infer.onnx`、`assets/ocr/ch_PP-OCRv4_rec_infer.onnx`、`assets/ocr/ch_ppocr_mobile_v2.0_cls_infer.onnx`、`assets/ocr/ppocr_keys_v1.txt` |
+| 组件 | PaddleOCR PP-OCRv4 检测/识别模型与字典 |
+| 随包文件 | `assets/ocr/ch_PP-OCRv4_det_infer.onnx`、`assets/ocr/ch_PP-OCRv4_rec_infer.onnx`、`assets/ocr/ppocr_keys_v1.txt` |
 | 许可证 | Apache License 2.0 |
 | 版权归属 | Copyright (c) 2020 PaddlePaddle Authors / Baidu |
 | 上游项目 | https://github.com/PaddlePaddle/PaddleOCR |
@@ -58,6 +58,7 @@ cargo tree --offline
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 |
 | ureq | 2.12.1 | MIT OR Apache-2.0 |
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |

@@ -27,8 +27,10 @@ powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
 安装 1.2.0 及以后，可在软件内「设置 → 关于 → 检查更新」一键升级，不再走安装向导：
 
 - 构建后运行 `powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 -Notes "更新说明"`，会把安装包和 `latest.json` 写入 `%APPDATA%\ashare-quant\updates`
-- 软件检查版本、校验安装包 SHA-256，静默调用安装器，完成后自动重启
+- 软件检查版本、验证 `latest.json` 的 Ed25519 签名、校验安装包 SHA-256，静默调用安装器，完成后自动重启
 - 首次升级到带更新器的版本仍需手动安装一次
+
+更新清单必须由离线 Ed25519 私钥签名；应用内置公钥，验签失败会拒绝显示或安装。密钥生成、发布签名与威胁模型见 [installer/UPDATE_SIGNING.md](installer/UPDATE_SIGNING.md)。
 
 也可以直接运行新安装包原位升级：
 

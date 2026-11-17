@@ -10,9 +10,10 @@
   --surface-3: #303036;
   /* 文字 */
   --label: #F6EFE8;
-  --label-2: rgba(246, 236, 226, 0.58);
-  --label-3: rgba(246, 236, 226, 0.34);
-  --label-4: rgba(246, 236, 226, 0.16);
+  --label-2: #B9B1AA;
+  --label-3: #A39A92;
+  --label-4: rgba(246, 236, 226, 0.24);
+  color-scheme: dark;
   /* 线 / 轨道 / 控件 */
   --hairline: rgba(255, 255, 255, 0.10);
   --track-bg: rgba(255, 255, 255, 0.12);
@@ -36,7 +37,7 @@
   --primary: #EE6A43;
   --primary-hover: #FF7C52;
   --primary-glow: rgba(238, 106, 67, 0.32);
-  --primary-gradient: linear-gradient(135deg, #E86B44 0%, #C9502E 100%);
+  --primary-gradient: linear-gradient(135deg, #B84725 0%, #A13F20 100%);
   --glow-a: rgba(238, 106, 67, 0.11);
   --glow-b: rgba(255, 168, 56, 0.06);
   --sans: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
@@ -50,9 +51,10 @@
   --surface-2: #EFE7DE;
   --surface-3: #E4D9CE;
   --label: #241C17;
-  --label-2: rgba(70, 52, 42, 0.64);
-  --label-3: rgba(70, 52, 42, 0.42);
-  --label-4: rgba(70, 52, 42, 0.18);
+  --label-2: #5A493F;
+  --label-3: #6A584D;
+  --label-4: rgba(70, 52, 42, 0.22);
+  color-scheme: light;
   --hairline: rgba(120, 92, 72, 0.15);
   --track-bg: rgba(70, 52, 42, 0.14);
   --knob: #FFFFFF;
@@ -61,13 +63,13 @@
   --card-shadow: 0 0 0 0.5px rgba(120, 92, 72, 0.08), 0 1px 3px rgba(70, 45, 30, 0.05);
   --overlay: rgba(40, 25, 15, 0.30);
   --sheet-shadow: 0 24px 60px rgba(70, 45, 30, 0.25);
-  --red: #E8402F;
-  --green: #2FB35B;
-  --orange: #E8890C;
-  --blue: #0A84FF;
-  --teal: #2FA8D8;
-  --primary: #EE6A43;
-  --primary-hover: #FF7C52;
+  --red: #A0281E;
+  --green: #155F34;
+  --orange: #844800;
+  --blue: #0056A3;
+  --teal: #0B607A;
+  --primary: #9E3D20;
+  --primary-hover: #A94424;
   --primary-glow: rgba(238, 106, 67, 0.25);
   --glow-a: rgba(238, 106, 67, 0.12);
   --glow-b: rgba(255, 181, 71, 0.10);
@@ -85,8 +87,17 @@ body {
   line-height: 1.55;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
-  user-select: none;
   transition: background-color 0.25s ease, color 0.25s ease;
+}
+button,
+#topbar,
+#sidebar,
+#workspace-top,
+.nav-item,
+.side-action,
+.icon-btn,
+.sheet-close {
+  user-select: none;
 }
 body::before {
   content: "";
@@ -452,9 +463,9 @@ button, input { font-family: inherit; color: inherit; }
 }
 .cell:hover { background: var(--surface-2); }
 .cell:focus {
-  outline: none;
   background: var(--surface-2);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 30%, transparent);
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 .cell.num { font-variant-numeric: tabular-nums; }
 .cell::placeholder { color: var(--label-3); }
@@ -673,6 +684,7 @@ details.raw pre {
   cursor: pointer;
 }
 .sheet-close:hover { background: var(--surface-3); color: var(--label); }
+.sheet-close:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .sheet-close .ic { width: 15px; height: 15px; }
 
 .form-row { margin-bottom: 16px; }
@@ -693,8 +705,8 @@ details.raw pre {
   transition: box-shadow .15s ease;
 }
 .form-row input:focus {
-  outline: none;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 30%, transparent);
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 .form-row input::placeholder { color: var(--label-3); }
 .form-hint { font-size: 11.5px; color: var(--label-3); margin-top: 6px; line-height: 1.6; }

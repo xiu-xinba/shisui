@@ -134,25 +134,25 @@
 
       <nav class="side-nav" aria-label="主导航">
         <div class="nav-label">工作台</div>
-        <button class="nav-item active" data-nav="overview" title="总览">
-          <svg class="ic"><use href="#i-overview"/></svg><span>总览</span>
+        <button class="nav-item active" data-nav="overview" title="总览" aria-current="page">
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-overview"/></svg><span>总览</span>
         </button>
         <button class="nav-item" data-nav="holdings" title="持仓">
-          <svg class="ic"><use href="#i-holdings"/></svg><span>持仓</span>
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-holdings"/></svg><span>持仓</span>
         </button>
         <button class="nav-item" data-nav="research" title="研判">
-          <svg class="ic"><use href="#i-research"/></svg><span>研判</span>
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-research"/></svg><span>研判</span>
         </button>
         <div class="nav-label nav-label-gap">AI</div>
         <button class="nav-item" data-nav="settings" data-section="quota" title="AI 额度">
-          <svg class="ic"><use href="#i-sparkle"/></svg><span>AI 额度</span>
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-sparkle"/></svg><span>AI 额度</span>
         </button>
       </nav>
 
       <div class="side-bottom">
         <button id="btn-theme" class="side-action" title="切换深浅色"></button>
         <button class="side-action" data-nav="settings" data-section="appearance" title="设置">
-          <svg class="ic"><use href="#i-gear"/></svg><span>设置</span>
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>设置</span>
         </button>
         <div class="side-version" id="side-version">v—</div>
       </div>
@@ -168,7 +168,7 @@
         <span class="spacer"></span>
         <span id="status-date" class="date-chip">数据加载中…</span>
         <button id="btn-refresh" class="btn btn-quiet" title="刷新行情数据">
-          <svg class="ic"><use href="#i-refresh"/></svg><span>刷新</span>
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-refresh"/></svg><span>刷新</span>
         </button>
       </header>
 
@@ -180,19 +180,20 @@
       </main>
 
       <footer id="workspace-foot">
-        <span id="status-src">数据加载中…</span>
+        <span id="status-src" role="status" aria-live="polite" aria-atomic="true">数据加载中…</span>
         <span class="spacer"></span>
         <span class="hint">分析仅供参考，不构成投资建议</span>
-        <span class="hint">F11 全屏</span>
+        <span class="hint">Enter 全屏 / Esc 退出</span>
       </footer>
     </div>
   </div>
 
   <div id="overlay" class="overlay">
-    <div class="sheet" id="sheet" role="dialog" aria-modal="true"></div>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true" tabindex="-1"></div>
   </div>
 
   <script src="vendor/echarts.min.js"></script>
+  <script src="holdings-model.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

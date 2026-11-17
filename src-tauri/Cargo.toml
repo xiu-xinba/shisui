@@ -1,6 +1,6 @@
 [package]
 name = "shisui"
-version = "1.2.2"
+version = "1.2.3"
 description = "拾穗（持仓参谋）—— A股 ETF 量化分析桌面软件"
 edition = "2021"
 
@@ -13,6 +13,7 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+ring = "0.17"
 anyhow = "1"
 ureq = { version = "2.10", features = ["json"] }
 encoding_rs = "0.8"

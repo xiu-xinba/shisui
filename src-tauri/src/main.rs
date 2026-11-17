@@ -106,12 +106,43 @@ fn dev_ocr_test() -> Option<String> {
     std::env::var("OCR_TEST_IMAGE").ok()
 }
 
-/// F11 切换真全屏（沉浸模式，无标题栏）
+/// Enter 进入全屏前的入口：进全屏前先落盘窗口化几何，避免全屏中退出丢失位置。
 #[tauri::command]
 fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
     let current = window.is_fullscreen().map_err(|e| e.to_string())?;
-    window.set_fullscreen(!current).map_err(|e| e.to_string())?;
+    if !current {
+        if let Err(e) = core::window_state::save(&window) {
+            eprintln!("save window state before fullscreen failed: {e}");
+        }
+    }
+    window
+        .set_fullscreen(!current)
+        .map_err(|e| e.to_string())?;
     Ok(!current)
+}
+
+#[tauri::command]
+fn is_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn exit_fullscreen(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.is_fullscreen().map_err(|e| e.to_string())? {
+        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 原生标题栏颜色跟随应用主题（浅色/深色）。
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
+    let t = if theme == "light" {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    };
+    window.set_theme(Some(t)).map_err(|e| e.to_string())
 }
 
 const PREVIEW_PREFIX: &str = "preview_";
@@ -585,6 +616,41 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            use tauri::Manager;
+            if let Some(win) = app.get_webview_window("main") {
+                if let Err(e) = core::window_state::restore(&win) {
+                    eprintln!("restore window state failed: {e}");
+                }
+                // restore 失败也必须 show，避免留下不可见窗口。
+                if let Err(e) = win.show() {
+                    eprintln!("show window failed: {e}");
+                }
+                // 无状态文件时把默认几何记为“还原尺寸”，避免首次最大化关闭时用屏幕尺寸写盘。
+                core::window_state::remember_normal(&win);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            match event {
+                // 窗口化下的移动/缩放持续更新“还原尺寸”；最大化/全屏时内部会跳过。
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    use tauri::Manager;
+                    if let Some(win) = window.get_webview_window(window.label()) {
+                        core::window_state::remember_normal(&win);
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    use tauri::Manager;
+                    if let Some(win) = window.get_webview_window(window.label()) {
+                        if let Err(e) = core::window_state::save(&win) {
+                            eprintln!("save window state failed: {e}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             fetch_market,
             load_holdings,
@@ -594,6 +660,9 @@ fn main() {
             pick_image,
             dev_ocr_test,
             toggle_fullscreen,
+            is_fullscreen,
+            exit_fullscreen,
+            set_window_theme,
             clear_data_cache,
             get_ai_config,
             save_ai_config,

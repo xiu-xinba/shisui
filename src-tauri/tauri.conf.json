@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Shisui",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "identifier": "com.shisui.desk",
   "build": {
     "frontendDist": "../src"
@@ -17,8 +17,10 @@
         "minWidth": 980,
         "minHeight": 640,
         "center": true,
-        "maximized": true,
-        "fullscreen": true
+        "maximized": false,
+        "fullscreen": false,
+        "visible": false,
+        "theme": "Dark"
       }
     ],
     "security": {

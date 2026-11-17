@@ -9,6 +9,7 @@ $distDir = Join-Path $root "dist"
 $stageDir = Join-Path $distDir "Shisui.staging"
 $payloadDir = Join-Path $distDir "Shisui"
 $srcTauri = Join-Path $root "src-tauri"
+$updatePubKey = Join-Path $srcTauri "update_signing_pub.hex"
 $targetExe = Join-Path $srcTauri "target\release\shisui.exe"
 $ocrSource = Join-Path $root "assets\ocr"
 $noticesSource = Join-Path $root "THIRD_PARTY_NOTICES.md"
@@ -69,6 +70,15 @@ try {
     Write-Output "VIProductVersion: $version4"
 
     & (Join-Path $installerDir "check_versions.ps1")
+
+    if (-not (Test-Path -LiteralPath $updatePubKey -PathType Leaf)) {
+        throw "缺少更新签名公钥：$updatePubKey。请先运行 installer/init_update_signing.ps1 生成密钥。"
+    }
+    $updatePubKeyText = (Get-Content -LiteralPath $updatePubKey -Raw -Encoding UTF8).Trim()
+    if ($updatePubKeyText -notmatch '^[0-9a-f]{64}$') {
+        throw "更新签名公钥格式无效（应为 64 位小写十六进制）：$updatePubKey。请先运行 installer/init_update_signing.ps1。"
+    }
+    Write-Output "Update signing public key: OK"
 
     Write-Output "== cargo build --release --offline =="
     Push-Location $srcTauri

@@ -1,30 +1,121 @@
-param(
-    [string]$Notes = ""
+﻿param(
+    [string]$Notes = "",
+    [string]$KeyPath = (Join-Path $env:USERPROFILE ".shisui\update-signing-key.pem"),
+    [string]$DistDir = "",
+    [string]$UpdatesDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root "dist"
-$setup = Get-ChildItem $dist -Filter "Shisui-Setup-*.exe" |
+$dist = if ([string]::IsNullOrWhiteSpace($DistDir)) { Join-Path $root "dist" } else { $DistDir }
+$updates = if ([string]::IsNullOrWhiteSpace($UpdatesDir)) { Join-Path $env:APPDATA "ashare-quant\updates" } else { $UpdatesDir }
+
+if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
+    throw "找不到更新签名私钥：$KeyPath"
+}
+$openssl = Get-Command openssl.exe -ErrorAction SilentlyContinue
+if (-not $openssl) {
+    throw "未找到 openssl.exe。请先安装 OpenSSL，并把其所在目录加入 PATH。"
+}
+if (-not (Test-Path -LiteralPath $dist -PathType Container)) {
+    throw "发布目录不存在：$dist"
+}
+
+$setup = Get-ChildItem -LiteralPath $dist -Filter "Shisui-Setup-*.exe" -File |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
 if (-not $setup) { throw "dist 下没有 Shisui-Setup-*.exe" }
 
 $version = $setup.BaseName -replace "^Shisui-Setup-", ""
-$updates = Join-Path $env:APPDATA "ashare-quant\updates"
-New-Item -ItemType Directory -Force -Path $updates | Out-Null
-$updatesSetup = Join-Path $updates $setup.Name
-Copy-Item $setup.FullName $updatesSetup -Force
-& icacls.exe $updatesSetup /setintegritylevel Medium | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "设置更新包完整性标签失败：$updatesSetup" }
-$hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
-$manifest = [ordered]@{
-    version = $version
-    file = $setup.Name
-    sha256 = $hash
-    notes = $Notes
+if ($version -notmatch '^[0-9]+(\.[0-9]+){0,3}$') {
+    throw "安装包版本号无效：$($setup.Name)"
 }
-$json = $manifest | ConvertTo-Json
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-[IO.File]::WriteAllText((Join-Path $updates "latest.json"), $json, $utf8)
-Write-Output "published v$version -> $updates"
+if ($setup.Name -ne "Shisui-Setup-$version.exe") {
+    throw "安装包文件名不符合约定：$($setup.Name)"
+}
+
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("shisui-publish-" + [guid]::NewGuid().ToString("N"))
+$payloadPath = $null
+$signaturePath = $null
+$pubDerPath = $null
+$pubPemPath = $null
+try {
+    New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+    $payloadPath = Join-Path $tempRoot "payload.bin"
+    $signaturePath = Join-Path $tempRoot "signature.bin"
+    $pubDerPath = Join-Path $tempRoot "update-signing-key.pub.der"
+    $pubPemPath = Join-Path $tempRoot "update-signing-key.pub.pem"
+
+    $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $nl = [char]10
+    $payload = "shisui-update-v1" + $nl + $version + $nl + $setup.Name + $nl + $hash + $nl + $Notes
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($payloadPath, $payload, $utf8)
+
+    & $openssl.Source pkeyutl -sign -inkey $KeyPath -rawin -in $payloadPath -out $signaturePath 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "生成更新清单签名失败（openssl exit $LASTEXITCODE）" }
+
+    & $openssl.Source pkey -in $KeyPath -pubout -outform DER -out $pubDerPath 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "导出签名公钥失败（openssl exit $LASTEXITCODE）" }
+    & $openssl.Source pkey -in $KeyPath -pubout -out $pubPemPath 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "导出签名公钥 PEM 失败（openssl exit $LASTEXITCODE）" }
+
+    $der = [IO.File]::ReadAllBytes($pubDerPath)
+    if ($der.Length -eq 32) {
+        $raw = $der
+    } elseif ($der.Length -eq 44) {
+        $raw = $der[($der.Length - 32)..($der.Length - 1)]
+    } else {
+        throw "签名公钥 DER 长度异常：$($der.Length)"
+    }
+    $pubHex = -join ($raw | ForEach-Object { $_.ToString("x2") })
+    if ($pubHex -notmatch '^[0-9a-f]{64}$') {
+        throw "签名公钥不是 64 位小写十六进制"
+    }
+
+    $builtinPath = Join-Path $root "src-tauri\update_signing_pub.hex"
+    if (-not (Test-Path -LiteralPath $builtinPath -PathType Leaf)) {
+        throw "找不到内置更新公钥：$builtinPath"
+    }
+    $builtin = (Get-Content -LiteralPath $builtinPath -Raw).Trim()
+    if ($builtin -notmatch '^[0-9a-f]{64}$') {
+        throw "内置更新公钥格式无效：$builtinPath"
+    }
+    if ($pubHex -ne $builtin) {
+        throw "签名私钥与内置公钥不匹配，拒绝发布"
+    }
+
+    & $openssl.Source pkeyutl -verify -pubin -inkey $pubPemPath -rawin -in $payloadPath -sigfile $signaturePath 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "发布前签名自检失败" }
+
+    $signatureBytes = [IO.File]::ReadAllBytes($signaturePath)
+    if ($signatureBytes.Length -ne 64) {
+        throw "签名长度异常：$($signatureBytes.Length) 字节"
+    }
+    $signatureHex = -join ($signatureBytes | ForEach-Object { $_.ToString("x2") })
+    if ($signatureHex -notmatch '^[0-9a-f]{128}$') {
+        throw "签名不是 128 位小写十六进制"
+    }
+
+    New-Item -ItemType Directory -Force -Path $updates | Out-Null
+    $updatesSetup = Join-Path $updates $setup.Name
+    Copy-Item -LiteralPath $setup.FullName -Destination $updatesSetup -Force
+    & icacls.exe $updatesSetup /setintegritylevel Medium | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "设置更新包完整性标签失败：$updatesSetup" }
+
+    $manifest = [ordered]@{
+        version = $version
+        file = $setup.Name
+        sha256 = $hash
+        notes = $Notes
+        signature = $signatureHex
+    }
+    $json = $manifest | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $updates "latest.json"), $json, $utf8)
+    Write-Output "published v$version -> $updates"
+}
+finally {
+    if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

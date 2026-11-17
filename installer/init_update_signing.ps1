@@ -1,0 +1,68 @@
+﻿param(
+    [switch]$Force
+)
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$keyDir = Join-Path $env:USERPROFILE ".shisui"
+$keyPath = Join-Path $keyDir "update-signing-key.pem"
+$pubDer = Join-Path $keyDir "update-signing-key.pub.der"
+$pubHexPath = Join-Path $root "src-tauri\update_signing_pub.hex"
+
+if ((Test-Path -LiteralPath $keyPath) -and -not $Force) {
+    throw "私钥已存在，拒绝覆盖：$keyPath。如确需轮换，请显式使用 -Force。"
+}
+
+$openssl = Get-Command openssl.exe -ErrorAction SilentlyContinue
+if (-not $openssl) {
+    throw "未找到 openssl.exe。请先安装 OpenSSL，并把其所在目录加入 PATH（例如 Git for Windows 的 usr\bin）。"
+}
+
+New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $pubHexPath) | Out-Null
+
+& $openssl.Source genpkey -algorithm ED25519 -out $keyPath
+if ($LASTEXITCODE -ne 0) {
+    throw "生成 Ed25519 私钥失败（openssl exit $LASTEXITCODE）"
+}
+
+& $openssl.Source pkey -in $keyPath -pubout -outform DER -out $pubDer
+if ($LASTEXITCODE -ne 0) {
+    throw "导出 Ed25519 公钥失败（openssl exit $LASTEXITCODE）"
+}
+
+$der = [IO.File]::ReadAllBytes($pubDer)
+if ($der.Length -eq 32) {
+    $raw = $der
+} elseif ($der.Length -eq 44) {
+    $raw = $der[($der.Length - 32)..($der.Length - 1)]
+} else {
+    throw "Ed25519 SPKI DER 长度异常：$($der.Length) 字节（预期 44 或 32）"
+}
+
+$hex = -join ($raw | ForEach-Object { $_.ToString("x2") })
+if ($hex -notmatch '^[0-9a-f]{64}$') {
+    throw "生成的公钥不是 64 位小写十六进制"
+}
+
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText($pubHexPath, $hex + [Environment]::NewLine, $utf8)
+
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $fingerprint = -join ($sha.ComputeHash($raw) | ForEach-Object { $_.ToString("x2") })
+} finally {
+    $sha.Dispose()
+}
+
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls.exe $keyPath /inheritance:r /grant:r "$($me):(F)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "收紧私钥 ACL 失败：$keyPath"
+}
+
+Write-Output "PRIVATE_KEY=$keyPath"
+Write-Output "PUBLIC_KEY_HEX=$hex"
+Write-Output "PUBLIC_KEY_SHA256=$fingerprint"
+Write-Output "PUBLIC_KEY_FILE=$pubHexPath"
