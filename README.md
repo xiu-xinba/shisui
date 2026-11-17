@@ -1,124 +1,211 @@
-# 拾穗（持仓参谋）· 桌面版（Tauri 2）
+# 拾穗（Shisui / 持仓参谋）
 
-A股 ETF 量化分析桌面软件：Rust 核心 + Web 前端（系统 WebView2 渲染）。
+A股 ETF 本地量化研判桌面软件，使用 **Rust + Tauri 2 + WebView2** 构建。项目面向个人持仓跟踪与研判辅助：市场估值、情绪量能、结构分化、杠杆资金、历史顶底与持仓信号集中在一个本地工作台里。
 
-> ⚠️ 分析仅供参考，不构成投资建议。所有信号基于历史数据的公开规则，不保证未来有效。
+> ⚠️ **免责声明**
+>
+> 本软件只做分析与信息整理，**不提供交易功能，不接入券商下单接口**。所有信号基于公开历史数据与固定规则，不保证未来有效；输出内容不构成投资建议。
 
-## 安装（推荐）
+## 核心特性
+
+- **总览**：市场温度、沪深300、两市成交额、持仓市值、今日结论、持仓信号、PE 锚、结构分化与风险提示。
+- **持仓**：
+  - 本地持仓管理，信号详情与净值/MA20/MA60 走势。
+  - 支持券商导出的持仓文件导入（同花顺伪 `.xls` 制表符文本优先）。
+  - 截图 OCR 导入作为备用路径，识别结果先预览、可修改、再合并。
+  - 持仓表支持搜索、排序、来源/截至时间展示。
+- **研判**：李大霄框架六维分栏——估值锚、情绪量能、结构分化、杠杆资金、历史顶底、条件清单。
+- **AI 解读**：可配置 OpenAI 兼容 API；Key 只保存在本机。
+- **每日研判**：无界面 CLI 报告模式，可注册工作日 16:10 计划任务。
+- **桌面体验**：深浅色主题、密度/动效偏好、窗口位置记忆、系统托盘、单实例、关闭行为设置。
+- **一键更新**：本机更新目录 + Ed25519 签名清单 + SHA-256 校验 + 静默安装/重启。
+
+## 运行环境
+
+- Windows 10 / 11。
+- WebView2 Runtime；Windows 11 通常自带，Windows 10 可能需要手动安装。
+- OCR 功能需要 Microsoft Visual C++ 2015-2022 Redistributable；安装器会检查并提示。
+- 开发环境需要 Rust / Cargo、Node.js（前端测试）与 NSIS（打包）。
+
+## 安装
+
+发布产物是 NSIS 安装包：
 
 ```text
-dist/Shisui-Setup-*.exe   # NSIS 安装包；版本由 src-tauri/Cargo.toml 决定（按用户安装，无需管理员）
+dist/Shisui-Setup-<version>.exe
 ```
 
-默认安装到 `%LOCALAPPDATA%\Programs\Shisui`，主程序 `Shisui.exe`；界面与快捷方式显示「拾穗 / 持仓参谋」。
-安装时可勾选「每日自动研判」（工作日 16:10 计划任务）。卸载不会删除 `%APPDATA%\ashare-quant` 下的持仓、设置与报告。
+- 按用户安装，无需管理员。
+- 默认安装目录：`%LOCALAPPDATA%\Programs\Shisui`。
+- 安装时可勾选「每日自动研判」计划任务。
+- 升级不会删除 `%APPDATA%\ashare-quant` 下的持仓、设置与报告。
+- 安装器会自动识别旧安装位置，包括旧名「持仓参谋 / CangMou」。
 
-第三方组件与许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；发布脚本会把它一并放入安装目录。
+本仓库不把安装包提交到 Git；正式安装包由发布脚本生成。GitHub Releases 中的版本说明记录每个版本的变化，二进制是否附带以对应 Release 页面为准。
 
-可复现发布（读取 Cargo 版本、构建、校验 OCR 资产、生成安装包）：
+## 软件内更新
+
+从 1.2.0 起，可以在「设置 → 关于 → 检查更新」升级：
+
+1. 应用读取本机更新目录中的 `latest.json`。
+2. 验证 Ed25519 签名与安装包 SHA-256。
+3. 启动独立更新助手，关闭主程序、静默安装、校验版本并自动重启。
+
+更新目录默认是：
+
+```text
+%APPDATA%\ashare-quant\updates
+```
+
+发布更新使用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
+powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 -Notes "更新说明"
 ```
-发布前可单独检查版本一致性：`installer/check_versions.ps1`。
 
-## 更新
+更新签名机制、私钥位置与威胁模型见 [installer/UPDATE_SIGNING.md](installer/UPDATE_SIGNING.md)。签名私钥不在仓库内。
 
-安装 1.2.0 及以后，可在软件内「设置 → 关于 → 检查更新」一键升级，不再走安装向导：
+## 本地数据与隐私
 
-- 构建后运行 `powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 -Notes "更新说明"`，会把安装包和 `latest.json` 写入 `%APPDATA%\ashare-quant\updates`
-- 软件检查版本、验证 `latest.json` 的 Ed25519 签名、校验安装包 SHA-256，静默调用安装器，完成后自动重启
-- 首次升级到带更新器的版本仍需手动安装一次
+数据保存在本机：
 
-更新清单必须由离线 Ed25519 私钥签名；应用内置公钥，验签失败会拒绝显示或安装。密钥生成、发布签名与威胁模型见 [installer/UPDATE_SIGNING.md](installer/UPDATE_SIGNING.md)。
+```text
+%APPDATA%\ashare-quant\
+├─ holdings.json        # 持仓
+├─ ai_config.json       # AI 配置与 Key
+├─ app_prefs.json       # 关闭行为等偏好
+├─ window_state.json    # 窗口几何
+├─ reports\             # 每日研判报告
+├─ cache\               # 行情缓存
+└─ updates\             # 更新包与签名清单
+```
 
-也可以直接运行新安装包原位升级：
+- 卸载软件不会删除上述用户数据。
+- 不做模拟登录、抓取券商客户端、读取内存或交易接口。
+- 券商持仓文件只读取用户主动选择的文件，不保存账号信息。
+- AI Key 只保存在本机 `ai_config.json`，不会提交到仓库。
 
-- 自动读取旧版安装位置（包括旧名 `CangMou` / 「持仓参谋」及自定义目录）
-- 检测到程序在运行会先关闭，再覆盖文件
-- 清理旧品牌快捷方式、旧品牌计划任务与卸载注册项，避免出现两份安装；保留现有「Shisui Daily Report」计划任务及其启用/禁用状态
-- 持仓、设置、报告都在 `%APPDATA%\ashare-quant`，升级不删除
+## 快捷键
 
-若旧版是未安装的便携文件夹，请把新安装包安装到任意目录；数据仍会读取原目录。
+| 按键 | 行为 |
+| --- | --- |
+| `Enter` | 普通窗口且焦点不在输入/交互控件时进入全屏 |
+| `Esc` | 关闭弹层；无弹层时退出全屏；不会进入全屏 |
+| 点 X | 首次询问「退出程序 / 最小化到托盘」，之后可修改 |
 
-## 运行
+关闭行为可在「设置 → 关于」修改为：
 
-开发模式：
+- 每次询问
+- 退出程序
+- 最小化到托盘
+
+## 开发
+
+### 目录结构
+
+```text
+ashare-quant-tauri/
+├─ src-tauri/
+│  ├─ src/main.rs               # Tauri 命令与窗口/托盘/更新启动逻辑
+│  ├─ src/core/
+│  │  ├─ data.rs                # 行情、估值、两融、股息等数据链路
+│  │  ├─ signals.rs             # ETF 信号规则引擎
+│  │  ├─ report.rs              # 每日研判报告
+│  │  ├─ quota.rs               # AI 套餐额度聚合
+│  │  ├─ store.rs               # 持仓存取
+│  │  ├─ holdings_import.rs     # 券商持仓文件导入
+│  │  ├─ ocr.rs                 # PP-OCRv4 OCR 管线
+│  │  ├─ update.rs              # 更新清单验签与安装
+│  │  ├─ window_state.rs        # 窗口几何持久化
+│  │  └─ app_prefs.rs           # 关闭行为等偏好
+│  ├─ icons/
+│  └─ tauri.conf.json
+├─ src/                         # 前端：无构建步骤，原生 HTML/CSS/JS + 本地 ECharts
+├─ tests/                       # Node.js 持仓模型测试
+├─ assets/ocr/                  # OCR 模型与 onnxruntime.dll
+├─ installer/                   # NSIS、构建、发布、签名脚本
+├─ scripts/test.ps1             # 本地一键测试
+└─ .github/workflows/ci.yml     # GitHub Actions 检查
+```
+
+### 开发模式
 
 ```bash
 cd src-tauri
 cargo run
 ```
 
-发布版（便携文件夹）：
+### 发布版构建
 
-```bash
-cargo build --release
-# 产物 target/release/shisui.exe + assets/ocr/（模型与运行时）
+```powershell
+powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
 ```
 
-运行要求：Windows 10/11。Windows 11 通常自带 WebView2 Runtime；Windows 10 可能需要手动安装，安装器会检查并提示下载（https://developer.microsoft.com/microsoft-edge/webview2/）。OCR 需要 Microsoft Visual C++ 2015-2022 Redistributable，安装器会检查，缺失时提示安装。
+脚本会：
 
-AI 连通性自检（可选）：
+1. 读取 `src-tauri/Cargo.toml` 版本。
+2. 检查 `Cargo.toml` / `tauri.conf.json` / `setup.nsi` 版本一致。
+3. 构建 release。
+4. 组装 payload、校验 OCR 资产哈希。
+5. 调用 NSIS 生成 `dist/Shisui-Setup-<version>.exe`。
+
+### CLI 自检
 
 ```bash
-Shisui.exe --ai-test
-# 结果写入 %APPDATA%\ashare-quant\reports\ai_test.txt（不包含 Key）
+Shisui.exe --report      # 生成当日研判报告
+Shisui.exe --ai-test     # AI 连通性自检，结果不含 Key
+Shisui.exe --quota-test  # 额度自检
 ```
 
-额度自检（可选）：
+## 测试
 
-```bash
-Shisui.exe --quota-test
-# 结果写入 %APPDATA%\ashare-quant\reports\quota_test.json
-```
-
-## 开发与测试
-
-本地完整检查（不启动 GUI，不读取真实持仓、AI Key 或报告）：
+本地完整检查：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 ```
 
-本机 `node` 不在 PATH 时，用 `-NodePath` 指定可执行文件：
+如果本机 `node` 不在 PATH：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Users\31948\.dsh\tools\node-shim\node.cmd"
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Program Files\nodejs\node.exe"
 ```
 
-脚本依次执行：版本一致性检查（`installer/check_versions.ps1`）、Rust 单测（`cargo test --offline`）、`node --check` 检查 `src/app.js` 与 `src/holdings-model.js`、持仓模型测试（`node --test tests/holdings-model.test.js`）。任一步失败立即退出并返回 1，全部通过时输出 `TEST_OK`。
+检查内容包括：
 
-GitHub Actions（`.github/workflows/ci.yml`）在 push 到 `main`、提交 PR 和手动触发时运行同类检查（版本一致性、`cargo test --locked`、两个前端语法检查、前端测试）；工作流只做验证，不打包、不安装、不上传产物。
+- 版本一致性检查。
+- Rust 单元测试。
+- `node --check src/app.js`。
+- `node --check src/holdings-model.js`。
+- 持仓模型 Node 测试。
 
-## 功能
+GitHub Actions 在 push / PR / 手动触发时执行同类检查；当前只做验证，不打包、不安装、不上传产物。
 
-- **总览**：一页看清市场温度、沪深300、成交额与持仓市值；今日结论、持仓信号、PE 锚、结构与风险
-- **持仓**：紧凑持仓列表；点击行查看信号详情与走势；支持券商持仓文件导入与截图 OCR 导入；AI 解读
-- **研判**：结论常驻 + 六个分栏（估值锚 / 情绪量能 / 结构分化 / 杠杆资金 / 历史顶底 / 条件清单）
-- **设置**：外观（深浅色 / 密度 / 动效）、AI 模型（保存 / 测试连接）、AI 额度、每日研判（状态 / 立即生成 / 打开报告 / 开关计划任务）、数据与缓存、关于
-- **AI 解读**：设置中填 OpenAI 兼容 API（已适配 OpenCode Zen 网关的 `User-Agent` + `x-opencode-session` 头）；Key 仅存本机 `ai_config.json`
-- **每日研判**：`Shisui.exe --report` 生成 Markdown 报告到 `%APPDATA%\ashare-quant\reports`；安装时可注册工作日 16:10 计划任务
+## 数据源说明
 
-## 架构
+- K 线主源：新浪。
+- 涨跌家数：东方财富 push2ex；不可达时切乐咕 HTML。
+- PE 分位：中证指数官网日频序列，约 10 年分位。
+- 股息率：中证估值文件，近期约 20 个交易日口径。
+- 股债性价比：1/PE − 10Y 国债收益率。
+- 两融：东方财富。
+- 汇金、社保、ETF 份额、北向资金等无公开实时口径，界面明确标注「需人工跟踪」，不做臆测。
 
-```
-ashare-quant-tauri/
-  src-tauri/src/main.rs        # Tauri 命令（fetch_market / compute_signals / run_ocr ...）
-  src-tauri/src/core/          # Rust 核心（复用自 egui 版，UI 无关）
-    data.rs                    # 新浪K线/快照 + 东财涨跌分布 + 乐咕兜底
-    signals.rs                 # 规则信号引擎（9 个单测）
-    report.rs                  # 无界面每日研判报告（Markdown）
-    quota.rs                   # AI 套餐额度聚合（OpenCode Go / Codex / Copilot / Claude）
-    store.rs                   # 持仓存取
-    holdings_import.rs         # 券商持仓文件导入
-    ocr.rs                     # PP-OCRv4 管线（det+rec，ONNX Runtime）
-  src/                         # 前端（无构建步骤，纯 HTML/CSS/JS + 本地化 ECharts）
-  assets/ocr/                  # OCR 模型 + onnxruntime.dll（运行时读取 exe 同级目录）
-```
+## 版本记录
 
-数据链路说明：东财 push2/push2his 在部分网络环境下不可达（代理 fake-IP），K线主源为新浪，
-涨跌家数主源为东财 push2ex（不可达时自动切乐咕 HTML）。估值以中证指数官网 PE 日频序列为主
-（约 15 年，10 年分位），点位分位兜底；股息率取中证估值文件（仅近约 20 个交易日）；
-股债性价比用 1/PE − 10Y 国债（东财）；两融余额与融资净买入来自东财。
-汇金/社保/ETF 份额/北向资金无公开实时口径，界面明确标注「需人工跟踪」，不做臆测。
+每个版本的变化见 [CHANGELOG.md](CHANGELOG.md)。近期版本：
+
+- **v1.2.6**：券商持仓文件导入、图表 tooltip/图例完善、首次启动跟随系统主题。
+- **v1.2.5**：系统托盘、单实例、X 关闭行为设置。
+- **v1.2.4**：一键更新可靠性修复与更新弹层。
+- **v1.2.3**：前端可访问性、弹层焦点、行情错误提示、窗口记忆、Ed25519 更新验签等系列修复。
+
+## 第三方组件
+
+OCR 模型与运行时、ECharts、Rust crate 等第三方组件及许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。该文件会随安装包一起放入安装目录。
+
+## 项目状态
+
+- 当前为私有项目。
+- 软件内更新链路已在真实原位升级场景验证。
+- 前端与核心逻辑有自动化测试，但 GUI 交互仍建议在正常桌面环境人工验收。
