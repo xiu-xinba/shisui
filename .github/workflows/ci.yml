@@ -55,6 +55,14 @@ jobs:
         shell: pwsh
         run: node --check src/holdings-model.js
 
-      - name: Frontend tests
+      - name: Frontend syntax (research-model.js)
+        shell: pwsh
+        run: node --check src/research-model.js
+
+      - name: Holdings model tests
         shell: pwsh
         run: node --test tests/holdings-model.test.js
+
+      - name: Research model tests
+        shell: pwsh
+        run: node --test tests/research-model.test.js

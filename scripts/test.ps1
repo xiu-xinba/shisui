@@ -23,7 +23,10 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoDir = Join-Path $repoRoot "src-tauri"
-$nodeTestFile = Join-Path $repoRoot "tests\holdings-model.test.js"
+$nodeTestFiles = @(
+    (Join-Path $repoRoot "tests\holdings-model.test.js"),
+    (Join-Path $repoRoot "tests\research-model.test.js")
+)
 
 function Stop-WithError([string]$Message) {
     Write-Host ""
@@ -73,8 +76,10 @@ function Resolve-NodeExe {
 if (-not (Test-Path -LiteralPath $cargoDir -PathType Container)) {
     Stop-WithError "找不到 src-tauri 目录：$cargoDir（脚本应位于 scripts\ 下）"
 }
-if (-not (Test-Path -LiteralPath $nodeTestFile -PathType Leaf)) {
-    Stop-WithError "找不到前端测试文件：$nodeTestFile"
+foreach ($testFile in $nodeTestFiles) {
+    if (-not (Test-Path -LiteralPath $testFile -PathType Leaf)) {
+        Stop-WithError "找不到前端测试文件：$testFile"
+    }
 }
 
 $nodeExe = Resolve-NodeExe
@@ -114,9 +119,15 @@ try {
     & $nodeExe --check (Join-Path $repoRoot "src\holdings-model.js")
     Assert-LastExit "node --check src/holdings-model.js"
 
-    Write-Step "持仓模型测试（node --test tests/holdings-model.test.js）"
-    & $nodeExe --test $nodeTestFile
-    Assert-LastExit "node --test tests/holdings-model.test.js"
+    Write-Step "前端语法检查（node --check src/research-model.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\research-model.js")
+    Assert-LastExit "node --check src/research-model.js"
+
+    foreach ($testFile in $nodeTestFiles) {
+        Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"
+        & $nodeExe --test $testFile
+        Assert-LastExit "node --test $($testFile | Split-Path -Leaf)"
+    }
 
     Write-Host ""
     Write-Host "TEST_OK" -ForegroundColor Green
