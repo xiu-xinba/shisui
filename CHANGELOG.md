@@ -2,6 +2,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本的 patch 递增习惯：没有重大内容更新时只递增最后一位。
 
+## [Unreleased]
+
+### Added
+
+- 新增 `research-model.js` 前端领域模型，并补充研判分档、条件计数、组合统计与仓位参考的 Node 测试。
+- 本地测试与 CI 增加 Rust clippy 检查，当前以 `-D warnings` 作为门禁。
+
 ## [1.2.7] - 2026-11-18
 
 ### Added
