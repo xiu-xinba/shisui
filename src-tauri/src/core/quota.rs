@@ -3,12 +3,14 @@
 //! 确实指向 OpenCode 时才发给 OpenCode，其他服务商的 Key 不会被误发。
 use serde::Serialize;
 use serde_json::Value;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::store;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct QuotaWindow {
@@ -115,12 +117,31 @@ fn http_get(url: &str, headers: &[(&str, String)]) -> Result<(u16, String), Stri
         req = req.set(k, v.as_str());
     }
     match req.call() {
-        Ok(resp) => Ok((resp.status(), resp.into_string().unwrap_or_default())),
+        Ok(resp) => {
+            let status = resp.status();
+            let raw = read_body_limited(resp.into_reader(), MAX_RESPONSE_BYTES)?;
+            Ok((status, String::from_utf8_lossy(&raw).into_owned()))
+        }
         Err(ureq::Error::Status(code, resp)) => {
-            Ok((code, resp.into_string().unwrap_or_default()))
+            let status = resp.status();
+            let raw = read_body_limited(resp.into_reader(), MAX_RESPONSE_BYTES)?;
+            Ok((code, String::from_utf8_lossy(&raw).into_owned()))
         }
         Err(e) => Err(format!("{e}")),
     }
+}
+
+/// 限制响应体大小：超限返回明确错误，不得静默截断。
+fn read_body_limited<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    if raw.len() as u64 > limit {
+        return Err("响应过大，已中止".to_string());
+    }
+    Ok(raw)
 }
 
 fn json(body: &str) -> Result<Value, String> {
@@ -140,29 +161,11 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// 解析 `2026-11-15T08:54:14.000Z` 一类 ISO 时间（按 UTC）。
+/// 解析 ISO 8601 / RFC 3339 时间；解析失败返回 None。
 fn parse_iso_epoch(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec)
+    chrono::DateTime::parse_from_rfc3339(s.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
 }
 
 fn reset_label(ts: i64) -> String {
@@ -641,6 +644,15 @@ fn claude_card() -> QuotaCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_iso_epoch_accepts_z_and_offsets() {
+        let z = parse_iso_epoch("2026-11-15T08:54:14.000Z");
+        let offset = parse_iso_epoch("2026-11-15T16:54:14+08:00");
+        assert_eq!(z, Some(1_794_732_854));
+        assert_eq!(offset, z);
+        assert_eq!(parse_iso_epoch("not-a-date"), None);
+    }
 
     /// 真 OpenCode 配置：HTTPS、host 精确匹配（大小写不敏感），允许端口/路径/结尾斜杠。
     #[test]

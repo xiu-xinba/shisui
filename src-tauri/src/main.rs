@@ -350,44 +350,52 @@ fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, Stri
 }
 
 #[tauri::command]
-fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("图片", &["png", "jpg", "jpeg", "bmp"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("图片", &["png", "jpg", "jpeg", "bmp"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
 
-    let source = picked
-        .into_path()
-        .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
-    let preview_dir = core::store::data_dir().join("ocr_preview");
-    let dest = copy_preview_image(&source, &preview_dir)?;
-    dest.to_str()
-        .map(|path| Some(path.to_string()))
-        .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
+        let source = picked
+            .into_path()
+            .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
+        let preview_dir = core::store::data_dir().join("ocr_preview");
+        let dest = copy_preview_image(&source, &preview_dir)?;
+        dest.to_str()
+            .map(|path| Some(path.to_string()))
+            .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
+    })
+    .await
+    .map_err(|e| format!("文件对话框线程异常退出：{e}"))?
 }
 
 /// 选择持仓文件（不复制原文件；只读取用户主动选择的路径）。
 #[tauri::command]
-fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("持仓文件", &["xls", "xlsx", "csv", "tsv", "txt"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("持仓文件", &["xls", "xlsx", "csv", "tsv", "txt"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
 
-    let source = picked
-        .into_path()
-        .map_err(|e| format!("读取所选持仓文件路径失败：{e}"))?;
-    Ok(source.to_str().map(|s| s.to_string()))
+        let source = picked
+            .into_path()
+            .map_err(|e| format!("读取所选持仓文件路径失败：{e}"))?;
+        Ok(source.to_str().map(|s| s.to_string()))
+    })
+    .await
+    .map_err(|e| format!("文件对话框线程异常退出：{e}"))?
 }
 
 /// 解析用户选择的持仓文件，返回预览行与来源/截至日期。

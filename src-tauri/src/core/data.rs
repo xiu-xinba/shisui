@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const MAX_TEXT_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 本次行情抓取是否用到了旧日期缓存（用于前端提示，不静默伪装成当日数据）。
 static STALE_CACHE_USED: AtomicBool = AtomicBool::new(false);
@@ -103,6 +104,19 @@ pub struct MarketSnapshot {
     pub stale: bool,
 }
 
+/// 限制响应体大小：超限返回明确错误，不得静默截断。
+fn read_body_limited<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| anyhow!("读取响应失败：{e}"))?;
+    if raw.len() as u64 > limit {
+        return Err(anyhow!("响应过大，已中止"));
+    }
+    Ok(raw)
+}
+
 // ---------- HTTP ----------
 fn http_text(url: &str, referer: Option<&str>) -> Result<String> {
     let mut req = ureq::get(url)
@@ -112,7 +126,9 @@ fn http_text(url: &str, referer: Option<&str>) -> Result<String> {
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
-    resp.into_string().map_err(|e| anyhow!("{url}: {e}"))
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn http_text_gbk(url: &str, referer: Option<&str>) -> Result<String> {
@@ -123,9 +139,7 @@ fn http_text_gbk(url: &str, referer: Option<&str>) -> Result<String> {
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
-    let mut raw = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut raw)
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
     let (text, _, _) = encoding_rs::GBK.decode(&raw);
     Ok(text.into_owned())
@@ -319,22 +333,8 @@ pub fn breadth_legu() -> Result<Breadth> {
 
 // ---------- 指标计算 ----------
 fn today_yyyymmdd() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    let days = secs / 86400;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}")
+    // 本地日期；与旧 UTC 版本相比，当日缓存改在北京时间零点翻新。
+    chrono::Local::now().format("%Y%m%d").to_string()
 }
 
 fn cache_dir() -> std::path::PathBuf {
@@ -485,9 +485,7 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
         .timeout(Duration::from_secs(20))
         .call()
         .map_err(|e| anyhow!("{url}: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut bytes)
+    let bytes = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
     let mut wb = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("xls 解析失败: {e}"))?;
