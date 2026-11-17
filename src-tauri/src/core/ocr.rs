@@ -420,11 +420,16 @@ fn parse_row(texts: &[String]) -> Option<Holding> {
     if code.is_empty() {
         return None;
     }
-    // 成本价：第一个带小数且合理的数；份额：第一个 ≥ 10 的整数
+    // 成本价：第一个带小数且合理的数，允许摊薄成本为负；份额：第一个 ≥ 10 的整数
     let cost = numbers
         .iter()
         .cloned()
-        .find(|v| v.fract().abs() > 1e-9 && *v > 0.0 && *v < 10_000.0)
+        .find(|v| {
+            v.is_finite()
+                && v.fract().abs() > 1e-9
+                && v.abs() > 1e-9
+                && v.abs() < 10_000.0
+        })
         .unwrap_or(0.0);
     let shares = numbers
         .iter()
@@ -465,6 +470,30 @@ mod tests {
         "ch_PP-OCRv4_rec_infer.onnx",
         "ppocr_keys_v1.txt",
     ];
+
+    #[test]
+    fn ocr_row_parses_negative_cost() {
+        let texts = vec![
+            "510300".to_string(),
+            "沪深300ETF".to_string(),
+            "1000".to_string(),
+            "-1.250".to_string(),
+        ];
+        let holding = parse_row(&texts).expect("OCR 行应可解析");
+        assert_eq!(holding.code, "510300");
+        assert_eq!(holding.shares, 1000.0);
+        assert_eq!(holding.cost, -1.25);
+    }
+
+    #[test]
+    fn ocr_row_parses_single_line_with_multiple_cells() {
+        let texts = vec!["510300 沪深300ETF 1000 3.900".to_string()];
+        let holding = parse_row(&texts).expect("OCR 行应可解析");
+        assert_eq!(holding.code, "510300");
+        assert_eq!(holding.name, "沪深300ETF");
+        assert_eq!(holding.shares, 1000.0);
+        assert_eq!(holding.cost, 3.9);
+    }
 
     /// 连续两次走缓存入口都必须成功；修复前第二次会因 “only one environment is allowed per process” 失败。
     #[test]
