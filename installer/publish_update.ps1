@@ -21,17 +21,48 @@ if (-not (Test-Path -LiteralPath $dist -PathType Container)) {
     throw "发布目录不存在：$dist"
 }
 
-$setup = Get-ChildItem -LiteralPath $dist -Filter "Shisui-Setup-*.exe" -File |
-    Sort-Object LastWriteTime -Descending |
-    Select-Object -First 1
-if (-not $setup) { throw "dist 下没有 Shisui-Setup-*.exe" }
+# 以 Cargo.toml 为唯一版本来源，避免 dist 残留多个安装包时发错版本。
+$cargoToml = Join-Path $root "src-tauri\Cargo.toml"
+if (-not (Test-Path -LiteralPath $cargoToml -PathType Leaf)) {
+    throw "找不到 Cargo.toml：$cargoToml"
+}
+$cargoText = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
+$cargoMatch = [regex]::Match($cargoText, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
+if (-not $cargoMatch.Success) {
+    throw "无法从 src-tauri/Cargo.toml 读取 [package] version"
+}
+$expectedVersion = $cargoMatch.Groups[1].Value
+$expectedSetupName = "Shisui-Setup-$expectedVersion.exe"
+$expectedSetupPath = Join-Path $dist $expectedSetupName
+
+$candidates = @(Get-ChildItem -LiteralPath $dist -Filter "Shisui-Setup-*.exe" -File)
+if ($candidates.Count -gt 1) {
+    $listed = $candidates |
+        Sort-Object Name |
+        ForEach-Object { "  $($_.Name)（修改时间 $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))）" }
+    throw (@(
+        "dist 下存在多个 Shisui-Setup-*.exe，拒绝静默选择："
+        $listed
+        "请先清理旧版本安装包，或用 -DistDir 指向只包含目标安装包的目录。"
+    ) -join [Environment]::NewLine)
+}
+if (-not (Test-Path -LiteralPath $expectedSetupPath -PathType Leaf)) {
+    $available = if ($candidates.Count -gt 0) {
+        ($candidates | ForEach-Object { $_.Name }) -join ", "
+    } else {
+        "无"
+    }
+    throw (@(
+        "未找到当前版本安装包：$expectedSetupName"
+        "dist 中的候选包：$available"
+        "请先运行 installer/build_release.ps1，或用 -DistDir 指向正确目录。"
+    ) -join [Environment]::NewLine)
+}
+$setup = Get-Item -LiteralPath $expectedSetupPath
 
 $version = $setup.BaseName -replace "^Shisui-Setup-", ""
-if ($version -notmatch '^[0-9]+(\.[0-9]+){0,3}$') {
-    throw "安装包版本号无效：$($setup.Name)"
-}
-if ($setup.Name -ne "Shisui-Setup-$version.exe") {
-    throw "安装包文件名不符合约定：$($setup.Name)"
+if ($version -ne $expectedVersion -or $setup.Name -ne $expectedSetupName) {
+    throw "安装包版本与 Cargo.toml 不一致：Cargo=$expectedVersion，安装包=$($setup.Name)"
 }
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("shisui-publish-" + [guid]::NewGuid().ToString("N"))
