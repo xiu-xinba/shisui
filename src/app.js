@@ -69,6 +69,8 @@ const state = {
   updateError: null,
   closePref: null,
   closeChoiceOpen: false,
+  holdingsSearch: "",
+  holdingsSort: { key: "default", dir: "asc" },
   researchTab: "valuation",
   sheetChart: null,
 };
@@ -685,6 +687,104 @@ function normHolding(x) {
   };
 }
 
+function holdingsItems(sigByCode) {
+  return state.rows.map((row, index) => ({
+    row,
+    index,
+    signal: sigByCode[String(row.code).trim()]?.signal || null,
+    signalError: sigByCode[String(row.code).trim()]?.error || "",
+  }));
+}
+
+function filteredHoldingsItems(items) {
+  const query = state.holdingsSearch.trim().toLowerCase();
+  if (!query) return items;
+  return items.filter(({ row }) =>
+    `${row.name || ""} ${row.code || ""}`.toLowerCase().includes(query)
+  );
+}
+
+function sortedHoldingsItems(items) {
+  const { key, dir } = state.holdingsSort;
+  if (key === "default") return items;
+  const factor = dir === "desc" ? -1 : 1;
+  const value = (item) => {
+    const { row, signal } = item;
+    switch (key) {
+      case "name": return row.name || row.code || "";
+      case "code": return row.code || "";
+      case "price": return signal?.metrics?.last_close ?? -Infinity;
+      case "cost": return Number.isFinite(row.cost) ? row.cost : -Infinity;
+      case "pnl":
+        return signal && row.cost > 0
+          ? signal.metrics.last_close / row.cost - 1
+          : -Infinity;
+      case "ret20": return signal?.metrics?.ret20 ?? -Infinity;
+      case "signal": return signal?.score ?? -Infinity;
+      default: return 0;
+    }
+  };
+  return [...items].sort((a, b) => {
+    const av = value(a);
+    const bv = value(b);
+    if (typeof av === "string" || typeof bv === "string") {
+      return factor * String(av).localeCompare(String(bv), "zh-CN");
+    }
+    if (av === bv) return 0;
+    return factor * (av > bv ? 1 : -1);
+  });
+}
+
+function holdingsRowHtml(item) {
+  const { row, index, signal, signalError } = item;
+  const cost = Number(row.cost);
+  const pnl = signal && cost > 0 ? signal.metrics.last_close / cost - 1 : null;
+  const pnlText = signal ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
+  const pnlTitle = signal && cost <= 0 ? "摊薄成本不大于 0，浮动盈亏不适用" : "";
+  const meta = [row.source, row.as_of].filter(Boolean).join(" · ");
+  const name = row.name || signal?.name || "未命名";
+  const priceText = signal ? signal.metrics.last_close.toFixed(3) : "—";
+  const costText = Number.isFinite(cost) && cost !== 0 ? cost.toFixed(3) : "—";
+  const signalHtml = signal
+    ? `<span class="verdict ${verdictClass(signal.verdict)}">${esc(signal.verdict)}</span>`
+    : signalError
+      ? `<span class="verdict hold" title="${esc(signalError)}">数据错误</span>`
+      : "—";
+  return `<div class="hold-row" data-hold-index="${index}" tabindex="0" role="button"
+      aria-label="${esc(name)}，代码 ${esc(row.code || "—")}，现价 ${esc(priceText)}，成本 ${esc(costText)}，浮盈 ${esc(pnlText)}">
+    <span class="hold-id">
+      <span class="hold-name">${esc(name)}</span>
+      <span class="hold-code">${esc(row.code || "—")}</span>
+      ${meta ? `<span class="hold-meta">${esc(meta)}</span>` : ""}
+    </span>
+    <span class="hold-num">${esc(priceText)}</span>
+    <span class="hold-num">${esc(costText)}</span>
+    <span class="hold-num hold-pnl ${pnl === null ? "" : pnl >= 0 ? "pos" : "neg"}" title="${esc(pnlTitle)}">${esc(pnlText)}</span>
+    <span class="hold-num ${signal ? pctClass(signal.metrics.ret20) : ""}">${signal ? fmtPct(signal.metrics.ret20) : "—"}</span>
+    <span style="text-align:right">${signalHtml}</span>
+    <svg class="ic hold-chev"><use href="#i-chevron"/></svg>
+  </div>`;
+}
+
+function renderHoldingsRows(sigByCode) {
+  const box = $("#hold-rows");
+  if (!box) return;
+  const items = sortedHoldingsItems(filteredHoldingsItems(holdingsItems(sigByCode)));
+  box.innerHTML = items.length
+    ? items.map(holdingsRowHtml).join("")
+    : `<div class="hold-empty" style="padding:26px 18px">
+        <div class="t1">没有匹配的持仓</div>
+        <div class="t2">换个名称或代码关键词试试。</div>
+      </div>`;
+  box.querySelectorAll("[data-hold-index]").forEach((row) => {
+    const open = () => openHoldingDetail(Number(row.dataset.holdIndex));
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+    });
+  });
+}
+
 function renderHoldings() {
   const pane = $("#tab-holdings");
   if (!pane) return;
@@ -721,24 +821,21 @@ function renderHoldings() {
   const staleNote = staleSignals.length
     ? `${staleSignals.length} 只信号的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
     : "";
-  const rowsHtml = state.rows.map((r, i) => {
-    const v = sigByCode[String(r.code).trim()];
-    const s = v?.signal;
-    const sigError = v?.error || "";
-    const pnl = s && Number(r.cost) > 0 ? s.metrics.last_close / Number(r.cost) - 1 : null;
-    return `<div class="hold-row" data-hold-index="${i}" tabindex="0" role="button">
-      <span class="hold-id">
-        <span class="hold-name">${esc(r.name || s?.name || "未命名")}</span>
-        <span class="hold-code">${esc(r.code || "—")}</span>
-      </span>
-      <span class="hold-num">${s ? s.metrics.last_close.toFixed(3) : "—"}</span>
-      <span class="hold-num">${Number(r.cost) > 0 ? Number(r.cost).toFixed(3) : "—"}</span>
-      <span class="hold-num hold-pnl ${pnl === null ? "" : pnl >= 0 ? "pos" : "neg"}">${pnl === null ? "—" : fmtPct(pnl)}</span>
-      <span class="hold-num ${s ? pctClass(s.metrics.ret20) : ""}">${s ? fmtPct(s.metrics.ret20) : "—"}</span>
-      <span style="text-align:right">${s ? `<span class="verdict ${verdictClass(s.verdict)}">${esc(s.verdict)}</span>` : sigError ? `<span class="verdict hold" title="${esc(sigError)}">数据错误</span>` : "—"}</span>
-      <svg class="ic hold-chev"><use href="#i-chevron"/></svg>
-    </div>`;
-  }).join("");
+
+  const sortLabel = (key, text) => {
+    const active = state.holdingsSort.key === key;
+    const dirText = active ? (state.holdingsSort.dir === "asc" ? "，当前升序" : "，当前降序") : "";
+    return `<span class="hold-sort ${active ? "active" : ""}" role="button" tabindex="0"
+        data-sort="${key}" aria-label="按${text}排序${dirText}">${text}</span>`;
+  };
+  const sortSpans = [
+    sortLabel("name", "名称 / 代码"),
+    sortLabel("price", "现价"),
+    sortLabel("cost", "成本"),
+    sortLabel("pnl", "浮盈"),
+    sortLabel("ret20", "20 日"),
+    sortLabel("signal", "信号"),
+  ];
 
   pane.innerHTML = `
     <div class="page-head" style="display:flex;align-items:flex-start;gap:16px">
@@ -772,8 +869,15 @@ function renderHoldings() {
 
     <div class="hold-card">
       ${state.rows.length ? `
-        <div class="hold-head"><span>名称 / 代码</span><span>现价</span><span>成本</span><span>浮盈</span><span>20 日</span><span>信号</span><span></span></div>
-        <div id="hold-rows">${rowsHtml}</div>
+        <div class="hold-toolbar">
+          <input id="holdings-search" type="search" placeholder="搜索名称或代码"
+            value="${esc(state.holdingsSearch)}" aria-label="搜索名称或代码" spellcheck="false">
+        </div>
+        <div class="hold-head">
+          ${sortSpans.join("")}
+          <span></span>
+        </div>
+        <div id="hold-rows"></div>
       ` : `<div class="hold-empty">
         <div class="t1">还没有持仓</div>
         <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
@@ -786,13 +890,31 @@ function renderHoldings() {
   $("#btn-empty-add")?.addEventListener("click", () => openHoldingForm(null));
   $("#btn-import")?.addEventListener("click", openImportSheet);
   $("#btn-ai")?.addEventListener("click", openAiReview);
-  pane.querySelectorAll("[data-hold-index]").forEach((row) => {
-    const open = () => openHoldingDetail(Number(row.dataset.holdIndex));
-    row.addEventListener("click", open);
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+  if (state.rows.length) {
+    renderHoldingsRows(sigByCode);
+    $("#holdings-search")?.addEventListener("input", (e) => {
+      state.holdingsSearch = e.target.value ?? "";
+      renderHoldingsRows(sigByCode);
     });
-  });
+    pane.querySelectorAll("[data-sort]").forEach((el) => {
+      const applySort = () => {
+        const key = el.dataset.sort;
+        if (state.holdingsSort.key === key) {
+          state.holdingsSort.dir = state.holdingsSort.dir === "asc" ? "desc" : "asc";
+        } else {
+          state.holdingsSort = { key, dir: "asc" };
+        }
+        renderHoldings();
+        requestAnimationFrame(() => {
+          document.querySelector(`[data-sort="${key}"]`)?.focus();
+        });
+      };
+      el.addEventListener("click", applySort);
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); applySort(); }
+      });
+    });
+  }
 }
 
 async function computeSignals() {
