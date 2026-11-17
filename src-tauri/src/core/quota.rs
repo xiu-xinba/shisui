@@ -102,7 +102,7 @@ fn window(label: &str, used: f64, reset: Option<i64>, detail: Option<String>) ->
         label: label.to_string(),
         used_pct: used,
         remaining_pct: (100.0 - used).max(0.0),
-        reset_text: reset.map(|ts| reset_label(ts)),
+        reset_text: reset.map(reset_label),
         detail,
     }
 }

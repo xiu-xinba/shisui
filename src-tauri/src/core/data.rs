@@ -105,7 +105,7 @@ pub struct MarketSnapshot {
 }
 
 /// 限制响应体大小：超限返回明确错误，不得静默截断。
-fn read_body_limited<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>> {
+fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     reader
         .take(limit + 1)
@@ -381,7 +381,7 @@ pub fn cached_json<T: Serialize + serde::de::DeserializeOwned>(
                     let name = ent.file_name().to_string_lossy().to_string();
                     if name.starts_with(&prefix) && name.ends_with(".json") {
                         let stem = name.trim_end_matches(".json").to_string();
-                        let date = stem.rsplitn(2, '_').next().unwrap_or_default().to_string();
+                        let date = stem.rsplit('_').next().unwrap_or_default().to_string();
                         let better = best.as_ref().map(|b| date > b.0).unwrap_or(true);
                         if better {
                             best = Some((date, ent.path()));

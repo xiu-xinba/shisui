@@ -102,6 +102,15 @@ try {
     # 该脚本失败时直接 throw，由 $ErrorActionPreference = "Stop" 终止。
     & (Join-Path $repoRoot "installer\check_versions.ps1")
 
+    Write-Step "Rust lint（cargo clippy --offline --all-targets -- -D warnings）"
+    Push-Location $cargoDir
+    try {
+        & $cargoCmd.Source clippy --offline --all-targets -- -D warnings
+        Assert-LastExit "cargo clippy" "如果错误与 MSVC/link.exe 相关，请在 Developer PowerShell 中运行，或先执行 vcvars64.bat。"
+    } finally {
+        Pop-Location
+    }
+
     Write-Step "Rust 单测（cargo test --offline）"
     Push-Location $cargoDir
     try {

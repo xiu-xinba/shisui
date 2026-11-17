@@ -43,6 +43,10 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/check_versions.ps1
 
+      - name: Rust lint
+        shell: pwsh
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
       - name: Rust tests
         shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
