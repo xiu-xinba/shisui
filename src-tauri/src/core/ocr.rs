@@ -436,6 +436,7 @@ fn parse_row(texts: &[String]) -> Option<Holding> {
         name: name_parts.join(" "),
         cost,
         shares,
+        ..Default::default()
     })
 }
 

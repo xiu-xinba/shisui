@@ -4028,6 +4028,7 @@ version = "1.2.5"
 dependencies = [
  "anyhow",
  "calamine",
+ "chrono",
  "encoding_rs",
  "image",
  "ort",

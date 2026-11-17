@@ -23,6 +23,10 @@ pub struct Holding {
     pub cost: f64,
     #[serde(default)]
     pub shares: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -224,6 +228,7 @@ mod tests {
             name: name.into(),
             cost,
             shares,
+            ..Default::default()
         }
     }
 
@@ -244,6 +249,7 @@ mod tests {
             name: "沪深300ETF".into(),
             cost: 3.9,
             shares: 1000.0,
+            ..Default::default()
         }];
         let text = serde_json::to_string(&items).unwrap();
         let back: Vec<Holding> = serde_json::from_str(&text).unwrap();

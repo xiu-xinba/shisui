@@ -195,6 +195,24 @@ test("mergeOcr treats a repeated new code as an update", () => {
   assert.equal(res.rows[0].name, "第二次");
 });
 
+test("mergeOcr preserves source and as_of from imported rows", () => {
+  const rows = [{ code: "510300", name: "旧", cost: 1, shares: 1 }];
+  const preview = [
+    {
+      code: "510300",
+      name: "新",
+      cost: 2,
+      shares: 2,
+      source: "table.xls",
+      as_of: "2026-11-18",
+    },
+  ];
+  const res = HM.mergeOcr(rows, preview);
+  assert.equal(res.updated, 1);
+  assert.equal(res.rows[0].source, "table.xls");
+  assert.equal(res.rows[0].as_of, "2026-11-18");
+});
+
 test("isDraftDirty ignores whitespace-only differences", () => {
   const original = { code: "510300", name: "沪深300", cost: "3.900", shares: "1000" };
   const draft = { code: " 510300 ", name: "沪深300 ", cost: " 3.900", shares: "1000 " };

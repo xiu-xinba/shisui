@@ -1,5 +1,6 @@
 pub mod app_prefs;
 pub mod data;
+pub mod holdings_import;
 pub mod ocr;
 pub mod quota;
 pub mod report;

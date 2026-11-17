@@ -335,6 +335,31 @@ fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
         .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
 }
 
+/// 选择持仓文件（不复制原文件；只读取用户主动选择的路径）。
+#[tauri::command]
+fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("持仓文件", &["xls", "xlsx", "csv", "tsv", "txt"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+
+    let source = picked
+        .into_path()
+        .map_err(|e| format!("读取所选持仓文件路径失败：{e}"))?;
+    Ok(source.to_str().map(|s| s.to_string()))
+}
+
+/// 解析用户选择的持仓文件，返回预览行与来源/截至日期。
+#[tauri::command]
+fn parse_holdings_file(path: String) -> Result<core::holdings_import::ParsedHoldings, String> {
+    core::holdings_import::parse_holdings_file(Path::new(&path)).map_err(|e| format!("{e:#}"))
+}
+
 // ---------- AI 解读（OpenAI 兼容 API） ----------
 
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
@@ -781,6 +806,8 @@ fn main() {
             compute_signals,
             run_ocr,
             pick_image,
+            pick_holdings_file,
+            parse_holdings_file,
             dev_ocr_test,
             toggle_fullscreen,
             is_fullscreen,

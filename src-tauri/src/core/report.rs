@@ -751,6 +751,7 @@ mod tests {
             name: code.to_string(),
             cost,
             shares,
+            ..Default::default()
         }
     }
 

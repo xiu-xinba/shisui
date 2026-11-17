@@ -46,7 +46,16 @@ const state = {
   holdingsError: null,
   signals: [],
   signalsError: null,
-  ocr: { path: null, preview: [], lines: [], runId: 0, busy: false },
+  ocr: {
+    kind: null,
+    path: null,
+    preview: [],
+    lines: [],
+    runId: 0,
+    busy: false,
+    source: null,
+    as_of: null,
+  },
   charts: [],
   idxPeriod: 245,
   idxChart: null,
@@ -667,10 +676,13 @@ async function loadHoldings() {
 
 function normHolding(x) {
   return {
-    code: String(x.code ?? ""),
-    name: String(x.name ?? ""),
+    ...x,
+    code: String(x.code ?? "").trim(),
+    name: String(x.name ?? "").trim(),
     cost: Number(x.cost ?? 0),
     shares: Number(x.shares ?? 0),
+    source: x.source ?? null,
+    as_of: x.as_of ?? null,
   };
 }
 
@@ -740,7 +752,7 @@ function renderHoldings() {
       </div>
       <span class="spacer"></span>
       <div class="page-actions" style="margin-top:4px">
-        <button class="btn btn-ghost btn-sm" id="btn-import">${icon("upload")}导入截图</button>
+        <button class="btn btn-ghost btn-sm" id="btn-import">${icon("upload")}导入</button>
         <button class="btn btn-ghost btn-sm" id="btn-add">${icon("plus")}添加持仓</button>
         <button class="btn btn-primary btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
       </div>
@@ -765,7 +777,7 @@ function renderHoldings() {
         <div id="hold-rows">${rowsHtml}</div>
       ` : `<div class="hold-empty">
         <div class="t1">还没有持仓</div>
-        <div class="t2">添加 ETF 代码与成本，或从券商截图导入。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
+        <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
         <button class="btn btn-primary btn-sm" id="btn-empty-add">${icon("plus")}添加第一只持仓</button>
       </div>`}
     </div>
@@ -967,6 +979,7 @@ function openHoldingDetail(index) {
 
   openSheet(`${sheetHead(name)}
     <div class="detail-code">${esc(r.code)}${s ? ` · ${esc(s.verdict)}` : ""}</div>
+    ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 截至 ${esc(r.as_of)}` : ""}</div>` : ""}
     <div class="metrics">${metrics.map(([k, val, cls]) => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${val}</div></div>`).join("")}</div>
     ${s ? `
       <div class="detail-code" style="margin-top:10px">信号行情截至 ${esc(lastDate || "—")}</div>
@@ -1039,7 +1052,7 @@ window.addEventListener("resize", resizeCharts);
 
 /* ---------- 导入（sheet） ---------- */
 function openImportSheet() {
-  openSheet(`${sheetHead("导入持仓截图")}
+  openSheet(`${sheetHead("导入持仓")}
     <div class="import-sheet" id="import-root"></div>`, { wide: true });
   renderImportShell("#import-root");
 }
@@ -1049,33 +1062,35 @@ function renderImportShell(root = "#import-root") {
   if (!box) return;
   box.innerHTML = `
     <div class="page-head">
-      <div class="sub">选择券商 App 或网页持仓表截图，PP-OCRv4 本地识别；先预览修改，确认后再入库。</div>
+      <div class="sub">优先导入券商导出的持仓文件（制表符文本 / CSV）；没有文件时再用持仓截图 OCR。结果会先进入预览，确认后再入库。</div>
     </div>
     <div class="toolbar">
-      <button id="btn-pick" class="btn btn-primary btn-sm">${icon("photo")}选择持仓截图</button>
+      <button id="btn-pick-file" class="btn btn-primary btn-sm">${icon("database")}选择持仓文件</button>
+      <button id="btn-pick" class="btn btn-ghost btn-sm">${icon("photo")}选择持仓截图</button>
       <span id="ocr-spin" class="spinner"></span>
-      <span id="ocr-status" class="hint" role="status" aria-live="polite" aria-atomic="true">PP-OCRv4 · 本地识别，离线可用</span>
+      <span id="ocr-status" class="hint" role="status" aria-live="polite" aria-atomic="true">文件导入优先 · OCR 备用</span>
     </div>
     <div id="import-error" role="alert" aria-atomic="true"></div>
     <div id="import-preview"></div>
     <div id="import-image"></div>
     <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="import-raw"></div>`;
+  $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   $("#import-preview").innerHTML = emptyImportHtml();
   // 弹层被重新渲染时，若上一次识别仍在进行，恢复“进行中”外观，避免按钮看似可用却无响应。
   if (state.ocr.busy) {
     setPickDisabled(true);
     setOcrSpin(true);
-    setOcrStatus("识别中（PP-OCRv4）…");
+    setOcrStatus(state.ocr.kind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
   }
 }
 
 function emptyImportHtml() {
   return `<div class="empty-import">
-    <svg class="ic ic-lg"><use href="#i-photo"/></svg>
-    <div class="t1">还没有导入截图</div>
-    <div class="t2">支持券商 App 或网页持仓表的截图；识别结果会先进入预览，修改确认后再入库。</div>
+    <svg class="ic ic-lg"><use href="#i-database"/></svg>
+    <div class="t1">还没有导入持仓</div>
+    <div class="t2">优先选择券商导出的持仓文件；文件里应包含「代码 / 名称 / 成本价 / 股票余额」等列。也可以用截图识别。</div>
   </div>`;
 }
 
@@ -1097,8 +1112,10 @@ function setOcrSpin(on) {
 }
 
 function setPickDisabled(disabled) {
-  const btn = $("#btn-pick");
-  if (btn && btn.isConnected) btn.disabled = disabled;
+  ["#btn-pick-file", "#btn-pick"].forEach((selector) => {
+    const btn = $(selector);
+    if (btn && btn.isConnected) btn.disabled = disabled;
+  });
 }
 
 /** 弹层关闭时作废进行中的识别，避免旧请求回填已销毁的 DOM。 */
@@ -1128,10 +1145,58 @@ async function pickAndRecognize() {
   await runOcr(path);
 }
 
+async function pickAndParseHoldingsFile() {
+  if (state.ocr.busy) return;
+  state.ocr.busy = true;
+  setPickDisabled(true);
+  setOcrSpin(false);
+  setOcrStatus("正在选择持仓文件…");
+  const runId = ++ocrRunSeq;
+  state.ocr.runId = runId;
+  let path = null;
+  try {
+    path = await inv("pick_holdings_file");
+    if (!path) {
+      setOcrStatus("文件导入优先 · OCR 备用");
+      return;
+    }
+    state.ocr.path = path;
+    const res = await inv("parse_holdings_file", { path });
+    if (!isCurrentOcrRun(runId, path)) return;
+    state.ocr.kind = "file";
+    state.ocr.path = path;
+    state.ocr.preview = res.rows.map(normHolding);
+    state.ocr.lines = [];
+    state.ocr.source = res.source;
+    state.ocr.as_of = res.as_of;
+    setOcrSpin(false);
+    setOcrStatus(`解析完成：${res.rows.length} 行${res.skipped ? ` · 跳过 ${res.skipped} 行` : ""}`);
+    const errBox = $("#import-error");
+    if (errBox) errBox.innerHTML = "";
+    const prev = $("#import-preview");
+    if (prev) prev.innerHTML = "";
+    renderImportResult();
+  } catch (e) {
+    if (!isCurrentOcrRun(runId, path)) return;
+    showImportError(e);
+    setOcrSpin(false);
+    setOcrStatus("文件解析失败");
+  } finally {
+    if (state.ocr.runId === runId) {
+      state.ocr.busy = false;
+      setPickDisabled(false);
+      setOcrSpin(false);
+    }
+  }
+}
+
 async function runOcr(path) {
   const runId = ++ocrRunSeq;
   state.ocr.runId = runId;
   state.ocr.path = path;
+  state.ocr.kind = "ocr";
+  state.ocr.source = null;
+  state.ocr.as_of = null;
   setOcrSpin(true);
   setOcrStatus("识别中（PP-OCRv4）…");
   const errBox = $("#import-error");
@@ -1168,6 +1233,7 @@ function showImportError(msg) {
 function renderImportResult() {
   const prev = $("#import-preview");
   if (!prev) return;
+  const isFile = state.ocr.kind === "file";
   const rowsHtml = state.ocr.preview.map((row, i) => `
     <div class="row-grid">
       <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}">
@@ -1176,17 +1242,20 @@ function renderImportResult() {
       <input class="cell num" data-i="${i}" data-k="shares" value="${row.shares || ""}">
       <button class="icon-btn sm" data-del="${i}" title="删除此行">${icon("trash")}</button>
     </div>`).join("");
+  const sourceText = isFile && state.ocr.source ? `来源 ${state.ocr.source}` : "";
+  const asOfText = isFile && state.ocr.as_of ? `截至 ${state.ocr.as_of}` : "";
+  const metaText = [sourceText, asOfText].filter(Boolean).join(" · ");
   prev.innerHTML = `
     <div class="rs-card" style="margin-top:14px">
       <div class="card-head">
-        <span class="card-title">识别结果</span>
-        <span class="card-sub">可直接修改再入库</span>
+        <span class="card-title">${isFile ? "文件导入结果" : "识别结果"}</span>
+        <span class="card-sub">${metaText || "可直接修改再入库"}</span>
         <span class="spacer"></span>
         <button id="btn-merge" class="btn btn-primary btn-sm">${icon("check")}合并到持仓</button>
         <button id="btn-clear-ocr" class="btn btn-ghost btn-sm">清空</button>
       </div>
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span></span></div>
-      <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未从截图中解析出持仓行：请确认截图包含「代码 / 名称 / 成本 / 份额」表格。</div>`}</div>
+      <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
     </div>`;
 
   prev.querySelectorAll("input[data-i]").forEach((inp) => {
@@ -1205,9 +1274,12 @@ function renderImportResult() {
   $("#btn-merge")?.addEventListener("click", mergePreview);
   $("#btn-clear-ocr")?.addEventListener("click", () => {
     // 只清结果，保留 runId / busy（清空不打断进行中的识别）。
+    state.ocr.kind = null;
     state.ocr.path = null;
     state.ocr.preview = [];
     state.ocr.lines = [];
+    state.ocr.source = null;
+    state.ocr.as_of = null;
     const pv = $("#import-preview");
     if (pv) pv.innerHTML = emptyImportHtml();
     const imgBox = $("#import-image");
@@ -1216,18 +1288,23 @@ function renderImportResult() {
     if (notice) notice.innerHTML = "";
     const raw = $("#import-raw");
     if (raw) raw.innerHTML = "";
-    setOcrStatus("PP-OCRv4 · 本地识别，离线可用");
+    setOcrStatus("文件导入优先 · OCR 备用");
   });
 
   const img = $("#import-image");
-  try {
-    const src = window.__TAURI__.core.convertFileSrc(state.ocr.path);
-    img.innerHTML = `<div class="rs-card" style="margin-top:14px"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}"></div>`;
-  } catch (e) {
+  const raw = $("#import-raw");
+  if (!isFile) {
+    try {
+      const src = window.__TAURI__.core.convertFileSrc(state.ocr.path);
+      img.innerHTML = `<div class="rs-card" style="margin-top:14px"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}"></div>`;
+    } catch (e) {
+      img.innerHTML = "";
+    }
+    raw.innerHTML = `<details class="raw"><summary>识别文本（调试）</summary><pre>${state.ocr.lines.map((l) => `[${Math.round(l.bbox[0])},${Math.round(l.bbox[1])}] ${l.score.toFixed(2)} ${esc(l.text)}`).join("\n")}</pre></details>`;
+  } else {
     img.innerHTML = "";
+    raw.innerHTML = "";
   }
-
-  $("#import-raw").innerHTML = `<details class="raw"><summary>识别文本（调试）</summary><pre>${state.ocr.lines.map((l) => `[${Math.round(l.bbox[0])},${Math.round(l.bbox[1])}] ${l.score.toFixed(2)} ${esc(l.text)}`).join("\n")}</pre></details>`;
 }
 
 async function mergePreview() {
