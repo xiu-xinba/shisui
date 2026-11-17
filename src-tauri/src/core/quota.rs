@@ -123,7 +123,6 @@ fn http_get(url: &str, headers: &[(&str, String)]) -> Result<(u16, String), Stri
             Ok((status, String::from_utf8_lossy(&raw).into_owned()))
         }
         Err(ureq::Error::Status(code, resp)) => {
-            let status = resp.status();
             let raw = read_body_limited(resp.into_reader(), MAX_RESPONSE_BYTES)?;
             Ok((code, String::from_utf8_lossy(&raw).into_owned()))
         }
@@ -132,7 +131,7 @@ fn http_get(url: &str, headers: &[(&str, String)]) -> Result<(u16, String), Stri
 }
 
 /// 限制响应体大小：超限返回明确错误，不得静默截断。
-fn read_body_limited<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>, String> {
+fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     reader
         .take(limit + 1)

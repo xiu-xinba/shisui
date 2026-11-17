@@ -2,7 +2,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本的 patch 递增习惯：没有重大内容更新时只递增最后一位。
 
-## [Unreleased]
+## [1.2.7] - 2026-11-18
 
 ### Added
 
