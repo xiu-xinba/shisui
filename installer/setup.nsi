@@ -6,10 +6,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.3"
+  !define PRODUCT_VERSION "1.2.4"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.3.0"
+  !define PRODUCT_VERSION4 "1.2.4.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -207,9 +207,10 @@ Function CloseRunningApps
   Goto close_done
 
   close_silent:
-    ; 静默升级没有交互窗口，直接结束两类进程；不存在时 taskkill 的失败可忽略
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
-    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+    ; 静默更新由独立 PowerShell 助手启动安装器。这里只能结束主程序本身，
+    ; 不能使用 /T：/T 会连更新助手和正在运行的安装器一起结束，导致更新中断。
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F'
     Sleep 1500
 
   close_done:

@@ -3,7 +3,7 @@
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::store;
@@ -19,6 +19,16 @@ pub struct UpdateInfo {
     pub file: Option<String>,
     pub source: String,
     pub error: Option<String>,
+    /// 上一次安装尝试的落盘结果；用于安装器失败后重新打开时提示，不参与版本判断。
+    pub last_result: Option<UpdateResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UpdateResult {
+    pub status: String,
+    pub version: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +49,55 @@ pub fn updates_dir() -> PathBuf {
 
 fn manifest_path() -> PathBuf {
     updates_dir().join("latest.json")
+}
+
+fn result_path() -> PathBuf {
+    updates_dir().join("update_result.json")
+}
+
+fn log_path() -> PathBuf {
+    updates_dir().join("update.log")
+}
+
+fn read_result() -> Option<UpdateResult> {
+    let text = std::fs::read_to_string(result_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_result(result: &UpdateResult) -> Result<(), String> {
+    let dir = updates_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
+    let data = serde_json::to_vec_pretty(result)
+        .map_err(|e| format!("序列化更新状态失败：{e}"))?;
+    let path = result_path();
+    let tmp = dir.join("update_result.json.tmp");
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&data)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入更新状态失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入更新状态失败：{e}"));
+    }
+    Ok(())
+}
+
+fn base_info(current: &str, source: String) -> UpdateInfo {
+    UpdateInfo {
+        available: false,
+        current: current.to_string(),
+        latest: None,
+        notes: None,
+        file: None,
+        source,
+        error: None,
+        last_result: read_result(),
+    }
 }
 
 fn version_parts(v: &str) -> Vec<u64> {
@@ -67,18 +126,6 @@ fn version_gt(a: &str, b: &str) -> bool {
         }
     }
     false
-}
-
-fn base_info(current: &str, source: String) -> UpdateInfo {
-    UpdateInfo {
-        available: false,
-        current: current.to_string(),
-        latest: None,
-        notes: None,
-        file: None,
-        source,
-        error: None,
-    }
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -203,6 +250,7 @@ pub fn check() -> UpdateInfo {
         file: Some(m.file.clone()),
         source,
         error: None,
+        last_result: read_result(),
     };
     if !newer {
         info.notes = Some(format!("已是最新版本 v{current}"));
@@ -241,7 +289,111 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-/// 校验并启动静默安装；先起一个等待脚本，安装完成后自动重新打开软件。
+/// 去掉 Windows canonicalize 产生的 `\\?\` 前缀，交给 PowerShell 使用普通路径。
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    }
+}
+
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn helper_script(
+    installer: &str,
+    exe: &str,
+    app_pid: u32,
+    version: &str,
+    result: &str,
+    log: &str,
+) -> String {
+    let template = r#"# 拾穗更新助手：等待主程序退出，静默安装，校验版本，然后重启。
+$ErrorActionPreference = "Stop"
+$installer = __INSTALLER__
+$exe = __EXE__
+$appPid = __APP_PID__
+$targetVersion = __VERSION__
+$resultPath = __RESULT__
+$logPath = __LOG__
+
+function Write-Result([string]$status, [string]$message) {
+    $obj = [ordered]@{
+        status = $status
+        version = $targetVersion
+        message = $message
+    }
+    $json = $obj | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($resultPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-Log([string]$message) {
+    try {
+        Add-Content -LiteralPath $logPath -Value ("[{0}] {1}" -f (Get-Date -Format o), $message) -Encoding UTF8
+    } catch {}
+}
+
+try {
+    Write-Log "helper start appPid=$appPid target=$targetVersion"
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($true) {
+        $proc = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+        if (-not $proc) { break }
+        if ($proc.ProcessName -ne "Shisui") { break }
+        if ((Get-Date) -gt $deadline) {
+            Write-Log "app still running; stopping only app pid"
+            Stop-Process -Id $appPid -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 500
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+
+    Write-Log "launching installer"
+    $p = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru
+    Write-Log "installer exit=$($p.ExitCode)"
+    if ($p.ExitCode -ne 0) {
+        throw "安装程序退出码 $($p.ExitCode)"
+    }
+
+    $installed = (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.FileVersion
+    Write-Log "installed version=$installed"
+    if ($installed -notlike "$targetVersion*") {
+        throw "安装后版本为 $installed，未达到 $targetVersion"
+    }
+
+    Write-Result "success" "更新完成"
+    Write-Log "restarting app"
+    Start-Process -FilePath $exe
+} catch {
+    $message = $_.Exception.Message
+    Write-Log "ERROR: $message"
+    try { Write-Result "failed" $message } catch {}
+    try {
+        Start-Process -FilePath $exe
+    } catch {
+        Write-Log "restart failed: $($_.Exception.Message)"
+    }
+    exit 1
+}
+"#;
+
+    template
+        .replace("__INSTALLER__", &ps_quote(installer))
+        .replace("__EXE__", &ps_quote(exe))
+        .replace("__APP_PID__", &app_pid.to_string())
+        .replace("__VERSION__", &ps_quote(version))
+        .replace("__RESULT__", &ps_quote(result))
+        .replace("__LOG__", &ps_quote(log))
+}
+
+/// 校验并启动独立更新助手。助手由 PowerShell 运行，不随主程序进程树被 taskkill /T 结束；
+/// 主程序在命令返回后主动退出，助手等待退出、静默安装、校验版本并重启。
 pub fn install() -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let text = std::fs::read_to_string(manifest_path())
@@ -279,28 +431,64 @@ pub fn install() -> Result<String, String> {
     }
     let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
 
-    let helper = std::env::temp_dir().join(format!("shisui_update_{}.cmd", std::process::id()));
-    let script = format!(
-        "@echo off\r\ntimeout /t 1 /nobreak >nul\r\nstart \"\" /wait \"{}\" /S\r\nstart \"\" \"{}\"\r\n",
-        canonical.display(),
-        exe.display()
-    );
-    std::fs::write(&helper, script).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    #[cfg(not(windows))]
+    {
+        return Err("仅支持 Windows".to_string());
+    }
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .arg("/C")
+
+        let helper = dir.join(format!("update_{}.ps1", std::process::id()));
+        let script = helper_script(
+            &display_path(&path),
+            &display_path(&exe),
+            std::process::id(),
+            &m.version,
+            &display_path(&result_path()),
+            &display_path(&log_path()),
+        );
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        if let Err(e) = std::fs::write(&helper, bytes) {
+            let _ = write_result(&UpdateResult {
+                status: "failed".into(),
+                version: m.version.clone(),
+                message: format!("写入更新脚本失败：{e}"),
+            });
+            return Err(format!("写入更新脚本失败：{e}"));
+        }
+
+        let _ = write_result(&UpdateResult {
+            status: "running".into(),
+            version: m.version.clone(),
+            message: "正在启动更新助手".into(),
+        });
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
             .arg(&helper)
             .creation_flags(0x08000000)
             .spawn()
-            .map_err(|e| format!("启动更新程序失败：{e}"))?;
-        Ok("更新程序已启动，软件将自动重启".to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("仅支持 Windows".to_string())
+            .map_err(|e| {
+                let _ = write_result(&UpdateResult {
+                    status: "failed".into(),
+                    version: m.version.clone(),
+                    message: format!("启动更新助手失败：{e}"),
+                });
+                format!("启动更新助手失败：{e}")
+            })?;
+
+        Ok("更新助手已启动，软件将自动关闭并重启".to_string())
     }
 }
 
@@ -344,6 +532,103 @@ mod tests {
         assert!(!valid_version("1.2.3-beta"));
         assert!(!valid_version(" 1.2.3"));
         assert!(!valid_version("1.2.3 "));
+    }
+
+    #[test]
+    fn version_comparison_is_numeric() {
+        assert!(version_gt("1.2.10", "1.2.9"));
+        assert!(version_gt("v1.3.0", "1.2.99"));
+        assert!(!version_gt("1.2.3", "1.2.3"));
+        assert!(!version_gt("1.2.3", "1.2.3.0"));
+        assert!(!version_gt("1.2.3", "1.2.4"));
+    }
+
+    #[test]
+    fn display_path_strips_windows_verbatim_prefix() {
+        assert_eq!(display_path(Path::new(r"\\?\C:\Shisui\Shisui.exe")), r"C:\Shisui\Shisui.exe");
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\Shisui.exe")),
+            r"\\server\share\Shisui.exe"
+        );
+        assert_eq!(display_path(Path::new(r"C:\Shisui\Shisui.exe")), r"C:\Shisui\Shisui.exe");
+    }
+
+    #[test]
+    fn powershell_paths_are_single_quoted() {
+        assert_eq!(ps_quote(r"C:\A B\Shisui.exe"), r"'C:\A B\Shisui.exe'");
+        assert_eq!(ps_quote(r"C:\O'Brien\Shisui.exe"), r"'C:\O''Brien\Shisui.exe'");
+    }
+
+    #[test]
+    fn helper_script_has_expected_install_and_version_check_commands() {
+        let script = helper_script(
+            r"C:\updates\Shisui-Setup-1.2.4.exe",
+            r"E:\Shisui\Shisui.exe",
+            4321,
+            "1.2.4",
+            r"C:\updates\update_result.json",
+            r"C:\updates\update.log",
+        );
+        assert!(script.contains(r"$installer = 'C:\updates\Shisui-Setup-1.2.4.exe'"));
+        assert!(script.contains(r"$exe = 'E:\Shisui\Shisui.exe'"));
+        assert!(script.contains("$appPid = 4321"));
+        assert!(script.contains(r"$targetVersion = '1.2.4'"));
+        assert!(script.contains(r#"Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru"#));
+        assert!(script.contains(r#"if ($installed -notlike "$targetVersion*")"#));
+        assert!(!script.contains("\\\\?\\"));
+        assert!(!script.contains("taskkill"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_script_parses_in_windows_powershell() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&dir).expect("create test temp");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("helper-{}-{nanos}.ps1", std::process::id()));
+        let script = helper_script(
+            r"C:\updates\Shisui-Setup-1.2.4.exe",
+            r"E:\Shisui\Shisui.exe",
+            4321,
+            "1.2.4",
+            r"C:\updates\update_result.json",
+            r"C:\updates\update.log",
+        );
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        std::fs::write(&path, bytes).expect("write helper script");
+        let ps = format!(
+            "$null = [scriptblock]::Create((Get-Content -LiteralPath '{}' -Raw -Encoding UTF8))",
+            path.to_string_lossy().replace('\'', "''")
+        );
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .output()
+            .expect("run powershell parser");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            output.status.success(),
+            "PowerShell 解析更新助手失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn update_result_serializes_roundtrip() {        let result = UpdateResult {
+            status: "failed".into(),
+            version: "1.2.4".into(),
+            message: "安装程序退出码 1".into(),
+        };
+        let text = serde_json::to_string(&result).expect("serialize");
+        let back: UpdateResult = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back.status, "failed");
+        assert_eq!(back.version, "1.2.4");
+        assert_eq!(back.message, "安装程序退出码 1");
     }
 
     #[test]

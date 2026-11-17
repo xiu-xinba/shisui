@@ -492,8 +492,18 @@ fn check_update() -> core::update::UpdateInfo {
 }
 
 #[tauri::command]
-fn install_update() -> Result<String, String> {
-    core::update::install()
+fn install_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<String, String> {
+    let message = core::update::install()?;
+    // 先记住窗口几何，再让主程序主动退出；更新助手会等待本进程结束后再启动安装器。
+    let _ = core::window_state::save(&window);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        app.exit(0);
+    });
+    Ok(message)
 }
 
 #[tauri::command]

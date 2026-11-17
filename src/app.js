@@ -55,6 +55,10 @@ const state = {
   appStatus: null,
   settingsSection: "appearance",
   aiDirty: false,
+  updateInfo: null,
+  updateChecking: false,
+  updateInstalling: false,
+  updateError: null,
   researchTab: "valuation",
   sheetChart: null,
 };
@@ -234,6 +238,7 @@ document.addEventListener("keydown", (e) => {
 
 /* ---------- 顶栏 / 状态 ---------- */
 $("#btn-refresh").addEventListener("click", refreshMarket);
+$("#btn-update-badge")?.addEventListener("click", () => openUpdateSheet());
 
 function setStatus() {
   const date = $("#status-date");
@@ -2138,6 +2143,277 @@ function renderDataPanel(panel) {
   }));
 }
 
+let updateSheetRun = 0;
+
+function relevantUpdateResult(info) {
+  const last = info?.last_result;
+  if (!last) return null;
+  if (info?.available && info.latest && last.version && last.version !== info.latest) return null;
+  if (!info?.available && info?.current && last.version === info.current && last.status !== "success") return null;
+  return last;
+}
+
+function lastUpdateWarning(info) {
+  const last = relevantUpdateResult(info);
+  if (!last) return "";
+  if (last.status === "failed") {
+    return `<div class="update-result err" role="alert">上次更新未完成：${esc(last.message || "安装程序未完成")}</div>`;
+  }
+  if (last.status === "running") {
+    return `<div class="update-result warn" role="status">上次更新未完成：更新助手没有返回结果，可重试。</div>`;
+  }
+  if (last.status === "success" && info.available) {
+    return `<div class="update-result warn" role="status">上次更新记录显示已完成，但当前仍是 v${esc(info.current)}，请重试。</div>`;
+  }
+  return "";
+}
+
+function syncUpdateBadge() {
+  const btn = $("#btn-update-badge");
+  const text = $("#update-badge-text");
+  if (!btn || !text) return;
+  const info = state.updateInfo;
+  const last = relevantUpdateResult(info);
+  const failed = Boolean(last && (last.status === "failed" || last.status === "running"));
+  if (state.updateInstalling) {
+    text.textContent = "正在更新";
+    btn.classList.add("show");
+    btn.classList.remove("warn");
+    btn.setAttribute("aria-label", "正在安装软件更新");
+    return;
+  }
+  if (info?.available) {
+    text.textContent = `更新 v${info.latest}`;
+    btn.classList.add("show");
+    btn.classList.toggle("warn", failed);
+    btn.setAttribute("aria-label", `发现新版本 v${info.latest}，打开更新`);
+    return;
+  }
+  if (failed) {
+    text.textContent = "更新未完成";
+    btn.classList.add("show", "warn");
+    btn.setAttribute("aria-label", "上次更新未完成，打开更新");
+    return;
+  }
+  btn.classList.remove("show", "warn");
+  btn.setAttribute("aria-label", "打开软件更新");
+}
+
+function syncAboutUpdate() {
+  const status = $("#update-status");
+  if (!status) return;
+  const info = state.updateInfo;
+  const last = relevantUpdateResult(info);
+  status.className = "settings-status";
+  if (state.updateInstalling) {
+    status.textContent = "正在安装更新，软件即将关闭并自动重启…";
+    return;
+  }
+  if (state.updateChecking) {
+    status.textContent = "正在检查更新…";
+    return;
+  }
+  if (state.updateError) {
+    status.textContent = "更新失败：" + state.updateError;
+    status.className = "settings-status err";
+    return;
+  }
+  if (last && (last.status === "failed" || last.status === "running")) {
+    status.textContent = last.status === "failed"
+      ? `上次更新未完成：${last.message || "安装程序未完成"}`
+      : "上次更新未完成：更新助手没有返回结果。";
+    status.className = "settings-status err";
+    return;
+  }
+  if (info?.error) {
+    status.textContent = info.error;
+    status.className = "settings-status err";
+    return;
+  }
+  if (info?.available) {
+    status.textContent = `发现新版本 v${info.latest}，点「检查更新」查看说明并安装。`;
+    status.className = "settings-status ok";
+    return;
+  }
+  if (info) {
+    status.textContent = info.notes || `当前已是最新版本 v${info.current}`;
+    return;
+  }
+  status.textContent = "";
+}
+
+async function checkForUpdates({ silent = false } = {}) {
+  if (state.updateChecking) return state.updateInfo;
+  state.updateChecking = true;
+  state.updateError = null;
+  syncUpdateBadge();
+  syncAboutUpdate();
+  try {
+    const info = await inv("check_update");
+    state.updateInfo = info;
+    return info;
+  } catch (e) {
+    state.updateError = String(e);
+    if (!silent) throw e;
+    return state.updateInfo;
+  } finally {
+    state.updateChecking = false;
+    syncUpdateBadge();
+    syncAboutUpdate();
+  }
+}
+
+function bindUpdateSheetActions(token) {
+  $("#update-later")?.addEventListener("click", () => requestCloseSheet());
+  $("#update-close")?.addEventListener("click", () => requestCloseSheet());
+  $("#update-install")?.addEventListener("click", () => startUpdateInstall(token));
+  $("#update-recheck")?.addEventListener("click", () => {
+    if (token === updateSheetRun) runUpdateSheetCheck(token);
+  });
+  $("#update-open-dir")?.addEventListener("click", () => {
+    inv("open_folder", { kind: "updates" }).catch((e) => {
+      const status = $("#update-sheet-status");
+      if (status) {
+        status.textContent = "打开更新目录失败：" + e;
+        status.className = "settings-status err";
+      }
+    });
+  });
+}
+
+function renderUpdateSheet(info, token, checkError = "") {
+  const body = $("#update-sheet-body");
+  if (!body || token !== updateSheetRun) return;
+  const current = info?.current || "—";
+  const warning = lastUpdateWarning(info);
+  const source = info?.source
+    ? `<div class="update-source">更新源：${esc(info.source)}</div>`
+    : "";
+  const error = checkError || info?.error || "";
+  const errorHtml = error ? `<div class="update-result err" role="alert">${esc(error)}</div>` : "";
+  if (info?.available) {
+    body.innerHTML = `
+      <div class="update-version-row">
+        <span class="from">当前 v${esc(current)}</span>
+        <span class="arrow">→</span>
+        <span class="to">v${esc(info.latest)}</span>
+        <span class="spacer"></span>
+        <span class="from">本机更新包</span>
+      </div>
+      ${errorHtml}
+      <div class="update-notes">${esc(info.notes || "此版本没有附加说明。")}</div>
+      ${warning}
+      <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true">更新包已校验；安装会关闭软件并自动重启。</div>
+      ${source}
+      <div class="sheet-actions">
+        <button class="btn btn-ghost" id="update-later">稍后</button>
+        <span class="spacer"></span>
+        <button class="btn btn-primary" id="update-install">安装 v${esc(info.latest)}</button>
+      </div>`;
+    bindUpdateSheetActions(token);
+    return;
+  }
+  body.innerHTML = `
+    <div class="update-result ${error ? "err" : ""}" ${error ? 'role="alert"' : ""}>${esc(error || info?.notes || `当前已是最新版本 v${current}`)}</div>
+    ${warning}
+    ${source}
+    <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="update-open-dir">打开更新目录</button>
+      <button class="btn btn-ghost" id="update-recheck">重新检查</button>
+      <span class="spacer"></span>
+      <button class="btn btn-primary" id="update-close">关闭</button>
+    </div>`;
+  bindUpdateSheetActions(token);
+}
+
+async function runUpdateSheetCheck(token) {
+  const body = $("#update-sheet-body");
+  if (!body || token !== updateSheetRun) return;
+  state.updateChecking = true;
+  state.updateError = null;
+  body.innerHTML = `<div class="update-progress">
+    <span class="spinner on" aria-hidden="true"></span>
+    <div><b>正在检查更新</b><div class="hint">读取本机更新清单并校验签名与 SHA-256…</div></div>
+  </div>`;
+  syncUpdateBadge();
+  syncAboutUpdate();
+  try {
+    const info = await inv("check_update");
+    state.updateInfo = info;
+    if (token === updateSheetRun && $("#update-sheet-body")) {
+      renderUpdateSheet(info, token);
+    }
+  } catch (e) {
+    state.updateError = String(e);
+    if (token === updateSheetRun && $("#update-sheet-body")) {
+      renderUpdateSheet(state.updateInfo, token, "检查更新失败：" + e);
+    }
+  } finally {
+    state.updateChecking = false;
+    syncUpdateBadge();
+    syncAboutUpdate();
+  }
+}
+
+function openUpdateSheet() {
+  if (state.updateInstalling) return;
+  const token = ++updateSheetRun;
+  openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`);
+  sheetCloseGuard = async () => !state.updateInstalling;
+  runUpdateSheetCheck(token);
+}
+
+async function startUpdateInstall(token) {
+  const info = state.updateInfo;
+  if (!info?.available || state.updateInstalling || token !== updateSheetRun) return;
+  let ok = false;
+  try {
+    ok = await confirm(`将关闭软件并安装 v${info.latest}，完成后自动重启。继续？`);
+  } catch (e) {
+    ok = false;
+  }
+  if (!ok || token !== updateSheetRun) return;
+  state.updateInstalling = true;
+  state.updateError = null;
+  syncUpdateBadge();
+  syncAboutUpdate();
+  const body = $("#update-sheet-body");
+  if (body) {
+    body.innerHTML = `<div class="update-progress">
+      <span class="spinner on" aria-hidden="true"></span>
+      <div><b>正在安装更新</b><div class="hint">更新助手已准备好，软件即将关闭；安装完成后会自动重新打开。</div></div>
+    </div>
+    <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true">正在校验并启动更新助手…</div>`;
+  }
+  try {
+    const msg = await inv("install_update");
+    const status = $("#update-sheet-status");
+    if (status) {
+      status.textContent = msg;
+      status.className = "settings-status ok";
+    }
+    // 正常情况下主程序在 800ms 后退出；若没有退出，解锁弹层，避免界面永久卡住。
+    setTimeout(() => {
+      if (!state.updateInstalling) return;
+      state.updateInstalling = false;
+      const s = $("#update-sheet-status");
+      if (s) {
+        s.textContent = "更新助手已启动；若软件没有自动关闭，请手动退出后重新打开。";
+        s.className = "settings-status err";
+      }
+      syncUpdateBadge();
+      syncAboutUpdate();
+    }, 15000);
+  } catch (e) {
+    state.updateInstalling = false;
+    state.updateError = String(e);
+    renderUpdateSheet(state.updateInfo, token, "更新失败：" + e);
+    syncUpdateBadge();
+    syncAboutUpdate();
+  }
+}
+
 function renderAboutPanel(panel) {
   panel.innerHTML = `
     <h2>关于拾穗</h2>
@@ -2155,7 +2431,6 @@ function renderAboutPanel(panel) {
       </div>
     </div>
     <div class="settings-status" id="update-status" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div id="update-actions"></div>
     <div class="about-note">框架推演不代表李大霄本人观点；分析仅供参考，不构成投资建议。PE 分位来自中证指数官网，股息率来自中证估值文件，两融/国债来自东方财富；汇金、社保、ETF 份额、北向资金无公开实时口径，界面会明确标注“需人工跟踪”，不做臆测。</div>`;
   (async () => {
     try {
@@ -2166,7 +2441,6 @@ function renderAboutPanel(panel) {
   })();
 
   const updateStatus = $("#update-status");
-  const updateActions = $("#update-actions");
   $("#btn-open-updates")?.addEventListener("click", () => {
     inv("open_folder", { kind: "updates" }).catch((e) => {
       if (updateStatus) {
@@ -2175,45 +2449,8 @@ function renderAboutPanel(panel) {
       }
     });
   });
-  $("#btn-check-update")?.addEventListener("click", async () => {
-    if (!updateStatus) return;
-    updateStatus.textContent = "正在检查更新…";
-    updateStatus.className = "settings-status";
-    if (updateActions) updateActions.innerHTML = "";
-    try {
-      const info = await inv("check_update");
-      if (info.available) {
-        updateStatus.textContent = `发现新版本 v${info.latest}${info.notes ? ` · ${info.notes}` : ""}`;
-        updateStatus.className = "settings-status ok";
-        if (updateActions) {
-          updateActions.innerHTML = `<button class="btn btn-primary btn-sm" id="btn-install-update">安装 v${esc(info.latest)}</button>`;
-          $("#btn-install-update")?.addEventListener("click", async () => {
-            if (!(await confirm(`将关闭软件并静默安装 v${info.latest}，完成后自动重启。继续？`))) return;
-            updateStatus.textContent = "正在启动更新程序…";
-            updateStatus.className = "settings-status";
-            updateActions.innerHTML = "";
-            try {
-              const msg = await inv("install_update");
-              updateStatus.textContent = msg;
-              updateStatus.className = "settings-status ok";
-            } catch (e) {
-              updateStatus.textContent = "更新失败：" + e;
-              updateStatus.className = "settings-status err";
-            }
-          });
-        }
-      } else {
-        updateStatus.textContent = info.error || info.notes || `已是最新版本 v${info.current}`;
-        updateStatus.className = "settings-status" + (info.error ? " err" : "");
-        if (updateActions) {
-          updateActions.innerHTML = `<div class="rs-note">更新源：${esc(info.source)}</div>`;
-        }
-      }
-    } catch (e) {
-      updateStatus.textContent = "检查更新失败：" + e;
-      updateStatus.className = "settings-status err";
-    }
-  });
+  $("#btn-check-update")?.addEventListener("click", () => openUpdateSheet());
+  syncAboutUpdate();
 }
 
 /* ---------- AI 解读 ---------- */
@@ -2462,7 +2699,7 @@ $("#btn-theme").addEventListener("click", async () => {
 setStatus();
 loadMarket();
 loadHoldings();
-loadAppStatus().catch(() => {});
+loadAppStatus().then(() => checkForUpdates({ silent: true })).catch(() => {});
 
 (async () => {
   try {
