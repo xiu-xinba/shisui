@@ -676,16 +676,41 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
     STALE_CACHE_USED.store(false, Ordering::SeqCst);
     let mut notes: Vec<&str> = Vec::new();
 
-    // 1) 沪深300 长历史（点位分位用）
-    let hs300 = sina_kline("sh000300", 2500).context("沪深300 历史拉取失败")?;
-    notes.push("新浪K线");
+    // 硬失败项并行执行：任一失败仍然按原来的 context 返回 Err。
+    let (hs300_result, quotes_result, breadth_result, sh_index_result) =
+        std::thread::scope(|s| {
+            let hs300 =
+                s.spawn(|| sina_kline("sh000300", 2500).context("沪深300 历史拉取失败"));
+            let quotes = s.spawn(|| {
+                sina_quotes(&[
+                    "s_sh000001", "s_sz399001", "s_sh000300",
+                    "s_sh000016", "s_sh000905", "s_sz399673",
+                ])
+                .context("新浪快照拉取失败")
+            });
+            let breadth = s.spawn(|| -> Result<(Breadth, &'static str)> {
+                match breadth_em() {
+                    Ok(b) => Ok((b, "东财")),
+                    Err(_) => Ok((breadth_legu().context("涨跌家数双源均失败")?, "乐咕")),
+                }
+            });
+            let sh_index =
+                s.spawn(|| sina_kline("sh000001", 130).context("上证指数历史拉取失败"));
+            (
+                hs300.join().unwrap(),
+                quotes.join().unwrap(),
+                breadth.join().unwrap(),
+                sh_index.join().unwrap(),
+            )
+        });
 
-    // 2) 快照：上证/深证（成交额）+ 宽基指数（结构分化用）
-    let quotes = sina_quotes(&[
-        "s_sh000001", "s_sz399001", "s_sh000300",
-        "s_sh000016", "s_sh000905", "s_sz399673",
-    ])
-    .context("新浪快照拉取失败")?;
+    let hs300 = hs300_result?;
+    notes.push("新浪K线");
+    let quotes = quotes_result?;
+    let (breadth, breadth_note) = breadth_result?;
+    notes.push(breadth_note);
+    let sh_index = sh_index_result?;
+
     let amount_yi = turnover_yi(&quotes);
     let mut last_pct = 0.0f64;
     for q in &quotes {
@@ -708,6 +733,64 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
         }
     }
 
+    // 软失败项并行执行：单项失败维持现状（跳过 / None / 空表）。
+    // 沪深300 长历史已在硬失败组获取，估值第一项复用它，避免重复拉同一缓存 key。
+    let (
+        valuation_fetches,
+        pe_fetches,
+        bond_result,
+        margin_result,
+        dividend_result,
+        etf_result,
+        spread_a_result,
+        spread_b_result,
+    ) = std::thread::scope(|s| {
+        let mut valuation_handles = Vec::with_capacity(VALUATION_SYMBOLS.len() - 1);
+        for (symbol, _) in &VALUATION_SYMBOLS[1..] {
+            valuation_handles.push(s.spawn(move || sina_kline(symbol, 2500)));
+        }
+
+        let pe_handles: Vec<_> = [
+            ("000300", "沪深300"),
+            ("000905", "中证500"),
+            ("000016", "上证50"),
+        ]
+        .iter()
+        .map(|(code, _)| s.spawn(move || csindex_pe_series(code)))
+        .collect();
+
+        let bond_handle = s.spawn(bond10_series);
+        let margin_handle = s.spawn(margin_info);
+        let dividend_handle = s.spawn(|| csindex_indicator("000300"));
+        let etf_handle = s.spawn(|| sina_kline("sh510300", 60));
+
+        let spread_a = s.spawn(|| sina_kline("sh000016", 30));
+        let spread_b = s.spawn(|| sina_kline("sz399673", 30));
+
+        let valuations: Vec<Result<Vec<IndexPoint>>> = valuation_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let pe_rows: Vec<Result<Vec<(String, f64)>>> =
+            pe_handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let bond = bond_handle.join().unwrap();
+        let margin = margin_handle.join().unwrap();
+        let dividend = dividend_handle.join().unwrap();
+        let etf = etf_handle.join().unwrap();
+        let spread_a = spread_a.join().unwrap();
+        let spread_b = spread_b.join().unwrap();
+        (
+            valuations,
+            pe_rows,
+            bond,
+            margin,
+            dividend,
+            etf,
+            spread_a,
+            spread_b,
+        )
+    });
+
     // 20 日结构分化：上证50 相对 创业板50 的收益差
     let ret20 = |points: &[IndexPoint]| -> Option<f64> {
         if points.len() >= 21 {
@@ -716,7 +799,7 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
             None
         }
     };
-    let spread20 = match (sina_kline("sh000016", 30), sina_kline("sz399673", 30)) {
+    let spread20 = match (spread_a_result, spread_b_result) {
         (Ok(a), Ok(b)) => match (ret20(&a), ret20(&b)) {
             (Some(ra), Some(rb)) => Some(ra - rb),
             _ => None,
@@ -724,48 +807,45 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
         _ => None,
     };
 
-    // 3) 涨跌家数：东财优先，乐咕兜底
-    let (breadth, breadth_note) = match breadth_em() {
-        Ok(b) => (b, "东财"),
-        Err(_) => (breadth_legu().context("涨跌家数双源均失败")?, "乐咕"),
-    };
-    notes.push(breadth_note);
-
-    // 4) 量能分位：上证指数成交量 120 日分位
-    let sh_index = sina_kline("sh000001", 130).context("上证指数历史拉取失败")?;
+    // 量能分位：上证指数成交量 120 日分位
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
     let vol_pct = percentile_last(&vols[vols.len().saturating_sub(120)..]);
 
     // 5) 估值（10 年点位分位）
     let mut valuations = Vec::new();
-    for (symbol, name) in VALUATION_SYMBOLS {
-        match sina_kline(symbol, 2500) {
-            Ok(points) => {
-                let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
-                let (hist, min, max) = histogram(&closes, 20);
-                let as_of = points
-                    .last()
-                    .map(|p| normalize_date(&p.date))
-                    .unwrap_or_default();
-                valuations.push(ValuationRow {
-                    name: name.to_string(),
-                    value: *closes.last().unwrap_or(&0.0),
-                    pct: percentile_last(&closes),
-                    as_of,
-                    hist,
-                    min,
-                    max,
-                });
-            }
-            Err(_) => {}
-        }
+    for (index, (_symbol, name)) in VALUATION_SYMBOLS.iter().enumerate() {
+        let points_result = if index == 0 {
+            Ok(hs300.clone())
+        } else {
+            valuation_fetches[index - 1]
+                .as_ref()
+                .cloned()
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let Ok(points) = points_result else { continue };
+        let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
+        let (hist, min, max) = histogram(&closes, 20);
+        let as_of = points
+            .last()
+            .map(|p| normalize_date(&p.date))
+            .unwrap_or_default();
+        valuations.push(ValuationRow {
+            name: name.to_string(),
+            value: *closes.last().unwrap_or(&0.0),
+            pct: percentile_last(&closes),
+            as_of,
+            hist,
+            min,
+            max,
+        });
     }
 
     // 6.5) 估值锚增强：PE 分位 / 股债性价比 / 两融杠杆
     let mut pe_rows = Vec::new();
     let mut hs_pe_series: Vec<(String, f64)> = Vec::new();
-    for (code, name) in [("000300", "沪深300"), ("000905", "中证500"), ("000016", "上证50")] {
-        if let Ok(series) = csindex_pe_series(code) {
+    let pe_names = ["沪深300", "中证500", "上证50"];
+    for (result, name) in pe_fetches.into_iter().zip(pe_names) {
+        if let Ok(series) = result {
             let vals: Vec<f64> = series.iter().rev().take(2500).map(|x| x.1).collect();
             if let (Some(last), false) = (vals.first(), vals.is_empty()) {
                 let le = vals.iter().filter(|v| *v <= last).count();
@@ -782,7 +862,7 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
         }
     }
 
-    let bond_series = bond10_series().ok();
+    let bond_series = bond_result.ok();
     let bond10 = bond_series.as_ref().and_then(|s| s.last().map(|x| x.1));
     let bond_as_of = bond_series
         .as_ref()
@@ -807,8 +887,8 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
         }
         _ => None,
     };
-    let margin = margin_info().ok();
-    let dividend = csindex_indicator("000300").ok().and_then(|rows| {
+    let margin = margin_result.ok();
+    let dividend = dividend_result.ok().and_then(|rows| {
         if rows.len() < 2 {
             return None;
         }
@@ -820,7 +900,7 @@ pub fn fetch_market() -> Result<MarketSnapshot> {
             date: normalize_date(&last.0),
         })
     });
-    let etf_vol_pct = sina_kline("sh510300", 60).ok().map(|pts| {
+    let etf_vol_pct = etf_result.ok().map(|pts| {
         let vols: Vec<f64> = pts.iter().map(|p| p.volume).collect();
         let last = *vols.last().unwrap_or(&0.0);
         let le = vols.iter().filter(|v| **v <= last).count();

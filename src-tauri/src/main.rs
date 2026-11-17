@@ -49,34 +49,70 @@ fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
 #[tauri::command]
 async fn compute_signals(holdings: Vec<Holding>) -> Vec<SignalView> {
     tauri::async_runtime::spawn_blocking(move || {
-        holdings
+        // 只保留有效代码，且保留原输入下标；并行抓取后仍按输入顺序输出。
+        let valid: Vec<(usize, Holding)> = holdings
             .into_iter()
-            .filter(|h| !h.code.trim().is_empty())
-            .map(|h| {
-                let built = (|| -> Result<SignalView, String> {
-                    let symbol = core::store::sina_symbol(&h.code)
-                        .ok_or_else(|| "代码格式无效（需 6 位数字）".to_string())?;
-                    let points =
-                        core::data::sina_kline(&symbol, 250).map_err(|e| format!("{e:#}"))?;
-                    let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
-                    let dates: Vec<String> = points.iter().map(|p| p.date.clone()).collect();
-                    let sig = core::signals::etf_signal(&h.code, &h.name, &closes)?;
-                    Ok(SignalView {
-                        holding: h.clone(),
-                        signal: Some(sig),
-                        error: None,
-                        closes,
-                        dates,
+            .enumerate()
+            .filter(|(_, h)| !h.code.trim().is_empty())
+            .collect();
+        let mut built: Vec<Option<SignalView>> = (0..valid.len())
+            .map(|_| None)
+            .collect();
+
+        // 每批 8 个，限制并发；单只持仓错误仍隔离到 error 字段。
+        for batch in valid.chunks(8) {
+            let results: Vec<Result<SignalView, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(_, holding)| {
+                        let holding = holding.clone();
+                        s.spawn(move || -> Result<SignalView, String> {
+                            let symbol = core::store::sina_symbol(&holding.code)
+                                .ok_or_else(|| "代码格式无效（需 6 位数字）".to_string())?;
+                            let points = core::data::sina_kline(&symbol, 250)
+                                .map_err(|e| format!("{e:#}"))?;
+                            let closes: Vec<f64> =
+                                points.iter().map(|p| p.close).collect();
+                            let dates: Vec<String> =
+                                points.iter().map(|p| p.date.clone()).collect();
+                            let sig = core::signals::etf_signal(
+                                &holding.code,
+                                &holding.name,
+                                &closes,
+                            )?;
+                            Ok(SignalView {
+                                holding,
+                                signal: Some(sig),
+                                error: None,
+                                closes,
+                                dates,
+                            })
+                        })
                     })
-                })();
-                built.unwrap_or_else(|e| SignalView {
-                    holding: h.clone(),
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| {
+                        Err("信号计算线程异常退出".to_string())
+                    }))
+                    .collect()
+            });
+
+            for ((index, holding), result) in batch.iter().zip(results) {
+                let view = result.unwrap_or_else(|e| SignalView {
+                    holding: holding.clone(),
                     signal: None,
                     error: Some(e),
                     closes: vec![],
                     dates: vec![],
-                })
-            })
+                });
+                built[*index] = Some(view);
+            }
+        }
+
+        built
+            .into_iter()
+            .flatten()
             .collect()
     })
     .await

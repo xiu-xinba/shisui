@@ -34,7 +34,20 @@ pub struct QuotaCard {
 }
 
 pub fn fetch_quotas() -> Vec<QuotaCard> {
-    vec![opencode_card(), codex_card(), copilot_card(), claude_card()]
+    // 四张卡片并行请求；输出顺序保持 opencode / codex / copilot / claude。
+    let (opencode, codex, copilot, claude) = std::thread::scope(|s| {
+        let opencode = s.spawn(opencode_card);
+        let codex = s.spawn(codex_card);
+        let copilot = s.spawn(copilot_card);
+        let claude = s.spawn(claude_card);
+        (
+            opencode.join().unwrap(),
+            codex.join().unwrap(),
+            copilot.join().unwrap(),
+            claude.join().unwrap(),
+        )
+    });
+    vec![opencode, codex, copilot, claude]
 }
 
 fn base(id: &str, name: &str, plan: &str, source: &str) -> QuotaCard {
