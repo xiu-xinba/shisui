@@ -56,7 +56,6 @@ const state = {
     source: null,
     as_of: null,
   },
-  charts: [],
   idxPeriod: 245,
   idxChart: null,
   quotas: null,
@@ -1063,7 +1062,6 @@ function initHoldingChart(divId, v) {
 }
 
 function resizeCharts() {
-  state.charts.forEach((c) => { try { c.resize(); } catch (e) {} });
   try { if (state.idxChart) state.idxChart.resize(); } catch (e) {}
   try { if (state.sheetChart) state.sheetChart.resize(); } catch (e) {}
 }
