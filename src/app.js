@@ -1373,6 +1373,9 @@ function renderImportResult() {
   const prev = $("#import-preview");
   if (!prev) return;
   const isFile = state.ocr.kind === "file";
+  const existingCodes = new Set(state.rows.map((row) => String(row.code ?? "").trim()));
+  const newCount = state.ocr.preview.filter((row) => !existingCodes.has(String(row.code ?? "").trim())).length;
+  const updateCount = state.ocr.preview.length - newCount;
   const rowsHtml = state.ocr.preview.map((row, i) => `
     <div class="row-grid">
       <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}">
@@ -1383,7 +1386,12 @@ function renderImportResult() {
     </div>`).join("");
   const sourceText = isFile && state.ocr.source ? `来源 ${state.ocr.source}` : "";
   const asOfText = isFile && state.ocr.as_of ? `截至 ${state.ocr.as_of}` : "";
-  const metaText = [sourceText, asOfText].filter(Boolean).join(" · ");
+  const metaText = [
+    sourceText,
+    asOfText,
+    `新增 ${newCount}`,
+    `更新 ${updateCount}`,
+  ].filter(Boolean).join(" · ");
   prev.innerHTML = `
     <div class="rs-card" style="margin-top:14px">
       <div class="card-head">
