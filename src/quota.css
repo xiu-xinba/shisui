@@ -1,5 +1,4 @@
 /* AI 额度页 */
-.quota-head { display: flex; align-items: flex-start; gap: 16px; }
 .quota-updated {
   margin: -4px auto 14px;
   font-size: 11.5px;

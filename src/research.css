@@ -37,5 +37,3 @@
   .bt-row span:nth-child(4),
   .bt-row span:nth-child(5) { display: none; }
 }
-
-.dim2 { color: var(--label-3); font-size: 11.5px; }
