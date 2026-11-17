@@ -88,7 +88,17 @@
       const row = checked.row;
       const existing = next.findIndex((x) => codeOf(x) === row.code);
       if (existing >= 0) {
-        next[existing] = { ...next[existing], ...row };
+        const { code, name, cost, shares, source, as_of, ...rest } = row;
+        next[existing] = {
+          ...next[existing],
+          ...rest,
+          code,
+          name,
+          cost,
+          shares,
+          ...(source != null ? { source } : {}),
+          ...(as_of != null ? { as_of } : {}),
+        };
         updated += 1;
       } else {
         next.push(row);
