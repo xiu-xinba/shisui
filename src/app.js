@@ -59,6 +59,8 @@ const state = {
   updateChecking: false,
   updateInstalling: false,
   updateError: null,
+  closePref: null,
+  closeChoiceOpen: false,
   researchTab: "valuation",
   sheetChart: null,
 };
@@ -2414,6 +2416,91 @@ async function startUpdateInstall(token) {
   }
 }
 
+async function loadClosePref() {
+  try {
+    state.closePref = await inv("get_close_pref");
+  } catch (e) {
+    state.closePref = null;
+  }
+  syncClosePrefControls();
+}
+
+function syncClosePrefControls() {
+  const current = state.closePref || "ask";
+  document.querySelectorAll("[data-close-pref]").forEach((btn) => {
+    const active = btn.dataset.closePref === current;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+async function saveClosePref(value) {
+  const status = $("#close-pref-status");
+  try {
+    const saved = await inv("save_close_pref", { action: value });
+    state.closePref = saved ?? null;
+    syncClosePrefControls();
+    if (status) {
+      status.textContent =
+        value === "ask"
+          ? "已改为每次询问。"
+          : value === "exit"
+            ? "已改为退出程序。"
+            : "已改为最小化到托盘。";
+      status.className = "settings-status ok";
+    }
+  } catch (e) {
+    if (status) {
+      status.textContent = "保存关闭行为失败：" + e;
+      status.className = "settings-status err";
+    }
+  }
+}
+
+function openCloseChoiceSheet() {
+  if (state.closeChoiceOpen) return;
+  state.closeChoiceOpen = true;
+  openSheet(`${sheetHead("关闭拾穗")}
+    <div class="sub">请选择以后点 X 的默认行为；选择会被记住，可随时在「设置 → 关于」里修改。</div>
+    <div class="sheet-actions" style="margin-top:18px;flex-wrap:wrap">
+      <button class="btn btn-primary" id="close-choice-exit">退出程序</button>
+      <button class="btn btn-ghost" id="close-choice-tray">最小化到托盘</button>
+      <button class="btn btn-ghost" id="close-choice-cancel">取消</button>
+    </div>
+    <div class="settings-status" id="close-choice-status" role="status" aria-live="polite" aria-atomic="true"></div>`);
+  $("#close-choice-exit")?.addEventListener("click", () => chooseCloseBehavior("exit"));
+  $("#close-choice-tray")?.addEventListener("click", () => chooseCloseBehavior("tray"));
+  $("#close-choice-cancel")?.addEventListener("click", () => {
+    state.closeChoiceOpen = false;
+    closeSheet();
+  });
+  sheetCloseGuard = async () => {
+    // 弹层本身可以取消；选择完成后由 chooseCloseBehavior 复位并执行。
+    state.closeChoiceOpen = false;
+    return true;
+  };
+}
+
+async function chooseCloseBehavior(value) {
+  const status = $("#close-choice-status");
+  try {
+    await inv("save_close_pref", { action: value });
+    state.closePref = value;
+    if (value === "exit") {
+      await inv("exit_app");
+    } else if (value === "tray") {
+      await inv("hide_to_tray");
+    }
+    state.closeChoiceOpen = false;
+    closeSheet();
+  } catch (e) {
+    if (status) {
+      status.textContent = "保存关闭行为失败：" + e;
+      status.className = "settings-status err";
+    }
+  }
+}
+
 function renderAboutPanel(panel) {
   panel.innerHTML = `
     <h2>关于拾穗</h2>
@@ -2423,6 +2510,15 @@ function renderAboutPanel(panel) {
       <div class="about-line"><span>研判框架</span><span>《李大霄投资战略（第三版）》</span></div>
       <div class="about-line"><span>数据目录</span><span id="about-dir">—</span></div>
     </div>
+    <div class="setting-row" style="margin-top:18px">
+      <div class="label"><b>关闭行为</b><span>点 X 后退出程序或最小化到托盘；选择会被记住</span></div>
+      <div class="setting-actions">
+        <button class="btn btn-ghost btn-sm" data-close-pref="ask" aria-pressed="false">每次询问</button>
+        <button class="btn btn-ghost btn-sm" data-close-pref="exit" aria-pressed="false">退出程序</button>
+        <button class="btn btn-ghost btn-sm" data-close-pref="tray" aria-pressed="false">最小化到托盘</button>
+      </div>
+    </div>
+    <div class="settings-status" id="close-pref-status" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="setting-row" style="margin-top:18px">
       <div class="label"><b>软件更新</b><span>检查本机 updates 目录（清单需 Ed25519 签名）；安装时自动关闭并重启</span></div>
       <div class="setting-actions">
@@ -2450,7 +2546,11 @@ function renderAboutPanel(panel) {
     });
   });
   $("#btn-check-update")?.addEventListener("click", () => openUpdateSheet());
+  panel.querySelectorAll("[data-close-pref]").forEach((btn) => {
+    btn.addEventListener("click", () => saveClosePref(btn.dataset.closePref));
+  });
   syncAboutUpdate();
+  syncClosePrefControls();
 }
 
 /* ---------- AI 解读 ---------- */
@@ -2700,6 +2800,8 @@ setStatus();
 loadMarket();
 loadHoldings();
 loadAppStatus().then(() => checkForUpdates({ silent: true })).catch(() => {});
+loadClosePref().catch(() => {});
+window.__TAURI__?.event?.listen?.("close-choice-requested", () => openCloseChoiceSheet());
 
 (async () => {
   try {

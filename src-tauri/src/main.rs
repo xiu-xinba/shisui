@@ -145,6 +145,96 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), S
     window.set_theme(Some(t)).map_err(|e| e.to_string())
 }
 
+/// 把主窗口带回前台；第二实例启动和托盘点击都走这里。
+fn show_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+/// 创建系统托盘：左键打开主窗口，右键菜单提供「打开 / 退出」。
+fn create_tray(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let open_item = MenuItem::with_id(app, "tray-open", "打开拾穗", true, None::<&str>)
+        .map_err(|e| format!("创建托盘菜单失败：{e}"))?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", "退出程序", true, None::<&str>)
+        .map_err(|e| format!("创建托盘菜单失败：{e}"))?;
+    let menu = Menu::with_items(app, &[&open_item, &quit_item])
+        .map_err(|e| format!("创建托盘菜单失败：{e}"))?;
+
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("拾穗 · 持仓参谋")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-open" => show_main_window(app),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    let icon = match app.default_window_icon().cloned() {
+        Some(icon) => icon,
+        None => tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))
+            .map_err(|e| format!("读取托盘图标失败：{e}"))?,
+    };
+    builder = builder.icon(icon);
+
+    builder
+        .build(app)
+        .map_err(|e| format!("创建托盘图标失败：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_close_pref() -> Option<core::app_prefs::CloseAction> {
+    core::app_prefs::close_action()
+}
+
+#[tauri::command]
+fn save_close_pref(
+    action: String,
+) -> Result<Option<core::app_prefs::CloseAction>, String> {
+    let parsed = core::app_prefs::CloseAction::parse(&action)?;
+    core::app_prefs::set_close_action(parsed)?;
+    Ok(parsed)
+}
+
+/// 点 X 后选择「缩小到托盘」时调用；先把窗口几何落盘再隐藏。
+#[tauri::command]
+fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
+    if let Err(e) = core::window_state::save(&window) {
+        eprintln!("save window state before tray hide failed: {e}");
+    }
+    window
+        .hide()
+        .map_err(|e| format!("缩小到托盘失败：{e}"))
+}
+
+/// 用户在首次关闭弹层里明确选择「退出程序」时调用。
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    if let Err(e) = core::window_state::save(&window) {
+        eprintln!("save window state before exit failed: {e}");
+    }
+    app.exit(0);
+    Ok(())
+}
+
 const PREVIEW_PREFIX: &str = "preview_";
 const PREVIEW_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -625,6 +715,9 @@ fn main() {
         return;
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
@@ -639,6 +732,9 @@ fn main() {
                 // 无状态文件时把默认几何记为“还原尺寸”，避免首次最大化关闭时用屏幕尺寸写盘。
                 core::window_state::remember_normal(&win);
             }
+            if let Err(e) = create_tray(app.handle()) {
+                eprintln!("create tray failed: {e}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -650,11 +746,28 @@ fn main() {
                         core::window_state::remember_normal(&win);
                     }
                 }
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    use tauri::Manager;
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    use tauri::{Emitter, Manager};
                     if let Some(win) = window.get_webview_window(window.label()) {
                         if let Err(e) = core::window_state::save(&win) {
-                            eprintln!("save window state failed: {e}");
+                            eprintln!("save window state on close failed: {e}");
+                        }
+                        match core::app_prefs::close_action() {
+                            Some(core::app_prefs::CloseAction::Tray) => {
+                                api.prevent_close();
+                                if let Err(e) = win.hide() {
+                                    eprintln!("hide window to tray failed: {e}");
+                                }
+                            }
+                            Some(core::app_prefs::CloseAction::Exit) => {
+                                // 允许默认关闭；app.exit 由 Tauri 结束进程。
+                            }
+                            None => {
+                                api.prevent_close();
+                                if let Err(e) = win.emit("close-choice-requested", ()) {
+                                    eprintln!("emit close choice failed: {e}");
+                                }
+                            }
                         }
                     }
                 }
@@ -682,6 +795,10 @@ fn main() {
             run_report_now,
             set_daily_task,
             open_folder,
+            get_close_pref,
+            save_close_pref,
+            hide_to_tray,
+            exit_app,
             check_update,
             install_update
         ])

@@ -551,6 +551,11 @@ body {
 .settings-status { margin-top: 12px; font-size: 11.5px; line-height: 1.65; color: var(--label-3); white-space: pre-wrap; }
 .settings-status.ok { color: var(--teal); }
 .settings-status.err { color: var(--red); }
+.settings-panel [data-close-pref].active {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+}
 .settings-panel .quota-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .settings-panel .quota-card { background: var(--bg); }
 .settings-panel .quota-foot { margin-top: 14px; }

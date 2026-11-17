@@ -1,3 +1,4 @@
+pub mod app_prefs;
 pub mod data;
 pub mod ocr;
 pub mod quota;
