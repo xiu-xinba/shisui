@@ -1019,6 +1019,25 @@ function initHoldingChart(divId, v) {
     animationEasing: "cubicOut",
     grid: { left: 4, right: 10, top: 30, bottom: 2, containLabel: true },
     legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      backgroundColor: C.tooltipBg,
+      borderWidth: 0,
+      padding: [8, 12],
+      textStyle: { color: C.tooltipFg, fontSize: 12 },
+      extraCssText: "border-radius:10px;box-shadow:0 4px 14px rgba(0,0,0,0.5);",
+      axisPointer: { type: "line", lineStyle: { color: C.label4, type: "dashed" } },
+      formatter: (params) => {
+        const list = Array.isArray(params) ? params : [params];
+        const head = list[0]?.axisValue ?? "";
+        const rows = list
+          .filter((p) => p.value !== "-" && p.value != null)
+          .map((p) => `${p.marker}${esc(p.seriesName)} ${Number(p.value).toFixed(3)}`)
+          .join("<br>");
+        return `${esc(head)}<br>${rows}`;
+      },
+    },
     xAxis: {
       type: "category", data: dates, boundaryGap: false,
       axisLine: { show: false }, axisTick: { show: false },
@@ -1695,9 +1714,11 @@ function renderIndexChart() {
     animation: animate,
     animationDuration: animate ? 550 : 0,
     animationEasing: "cubicOut",
-    grid: { left: 4, right: 12, top: 10, bottom: 2, containLabel: true },
+    grid: { left: 4, right: 12, top: 30, bottom: 2, containLabel: true },
+    legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
     tooltip: {
       trigger: "axis",
+      confine: true,
       backgroundColor: C.tooltipBg,
       borderWidth: 0,
       padding: [8, 12],
@@ -1705,8 +1726,13 @@ function renderIndexChart() {
       extraCssText: "border-radius:10px;box-shadow:0 4px 14px rgba(0,0,0,0.5);",
       axisPointer: { type: "line", lineStyle: { color: C.label4, type: "dashed" } },
       formatter: (params) => {
-        const p = params[0];
-        return `${p.axisValue} · <b style="font-variant-numeric:tabular-nums">${Number(p.value).toFixed(2)}</b>`;
+        const list = Array.isArray(params) ? params : [params];
+        const head = list[0]?.axisValue ?? "";
+        const rows = list
+          .filter((p) => p.value !== "-" && p.value != null)
+          .map((p) => `${p.marker}${esc(p.seriesName)} ${Number(p.value).toFixed(3)}`)
+          .join("<br>");
+        return `${esc(head)}<br>${rows}`;
       },
     },
     xAxis: {
@@ -2681,7 +2707,15 @@ function fallbackReview() {
 
 async function openAiReview() {
   if (!state.signals.some((v) => v.signal)) {
-    alert("暂无持仓信号可解读，请先添加持仓。");
+    openSheet(`${sheetHead("AI 解读")}
+      <div class="rs-note">暂无持仓信号可解读，请先添加持仓。</div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" id="ai-add-holding">${icon("plus")}添加持仓</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" id="ai-close-empty">关闭</button>
+      </div>`);
+    $("#ai-add-holding")?.addEventListener("click", () => openHoldingForm(null));
+    $("#ai-close-empty")?.addEventListener("click", () => requestCloseSheet());
     return;
   }
   openSheet(`${sheetHead("AI 解读")}
