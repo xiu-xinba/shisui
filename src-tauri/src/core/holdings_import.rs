@@ -22,6 +22,9 @@ const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub struct ParsedHoldings {
     pub rows: Vec<Holding>,
     pub skipped: usize,
+    /// 文件内容里是否找到明确的数据日期（决定合并时是否清除旧 as_of）。
+    #[serde(default)]
+    pub as_of_known: bool,
     /// 可读的跳过原因（最多 5 条 + 汇总），供导入预览展示。
     #[serde(default)]
     pub skipped_detail: Vec<String>,
@@ -39,9 +42,9 @@ const DELIMITERS: [char; 3] = ['\t', ',', ';'];
 enum ColumnKind {
     Code,
     Name,
-    /// 成本单价：摊薄成本价 / 成本价 / 买入均价 等。
+    /// 成本单价：成本价 / 买入成本价 / 摊薄成本价 / 买入均价 等。
     CostPrice,
-    /// 成本总额：成本金额 / 买入成本 等。
+    /// 成本总额：仅「成本金额」这类明确金额列。
     CostAmount,
     /// 只写了「成本」等无法区分单价/金额的列名。
     AmbiguousCost,
@@ -77,6 +80,7 @@ pub fn parse_holdings_file(path: &Path) -> Result<ParsedHoldings, String> {
     Ok(ParsedHoldings {
         rows: parsed.rows,
         skipped: parsed.skipped,
+        as_of_known: as_of.is_some(),
         skipped_detail: parsed.skipped_detail,
         source: parsed.source,
         as_of,
@@ -130,14 +134,16 @@ fn column_kind(header: &str) -> Option<ColumnKind> {
     if key.contains("证券名称") || key.contains("股票名称") || key == "名称" {
         return Some(ColumnKind::Name);
     }
-    if key.contains("成本金额") || key.contains("买入成本") {
+    // 明确金额列（先于单价判断，避免「成本金额」被「成本」泛称吞掉）。
+    if key.contains("成本金额") {
         return Some(ColumnKind::CostAmount);
     }
+    // 明确单价列：「买入成本价」「摊薄成本价」都以「成本价」结尾，必须是单价。
     if key.contains("成本价") || key.contains("摊薄成本") || key.contains("买入均价") {
         return Some(ColumnKind::CostPrice);
     }
-    // 「持仓成本」可能指单价也可能指金额；只出现时视为歧义列。
-    if key.contains("成本") {
+    // 泛称（「买入成本」「持仓成本」「成本」）：无法可靠区分单价/金额，报歧义而不是猜。
+    if key.contains("买入成本") || key.contains("持仓成本") || key.contains("成本") {
         return Some(ColumnKind::AmbiguousCost);
     }
     if key.contains("股票余额")
@@ -213,7 +219,8 @@ fn modified_timestamp(path: &Path) -> Result<String, String> {
 }
 
 /// 从文件内容里提取「明确标注」的数据日期，例如：
-/// `数据日期：2026-11-18` / `截至 2026-11-18` / `日期 20261118`。
+/// `数据日期：2026-11-18` / `截至 2026-11-18` / `数据日期：20261118导出`。
+/// 候选必须通过真实日历校验（parse_ymd）；所有切片都在字符边界上，多字节字符不会 panic。
 /// 找不到明确标注时返回 None，调用方必须显示「数据日期未知」。
 fn content_date(text: &str) -> Option<String> {
     let mut best: Option<String> = None;
@@ -225,33 +232,28 @@ fn content_date(text: &str) -> Option<String> {
         let bytes = trimmed.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            // 切片必须落在字符边界：只在 ASCII 字节处尝试匹配日期。
             if !bytes[i].is_ascii() {
                 i += 1;
                 continue;
             }
-            if i + 10 <= bytes.len() {
+            // ISO 形态（YYYY-MM-DD，可带空格/时间后缀）：切片必须落在字符边界。
+            if i + 10 <= bytes.len() && trimmed.is_char_boundary(i + 10) {
                 let window = &trimmed[i..i + 10];
-                if is_iso_date(window) {
-                    let m: u32 = window[5..7].parse().unwrap_or(0);
-                    let d: u32 = window[8..10].parse().unwrap_or(0);
-                    if (1..=12).contains(&m) && (1..=31).contains(&d) {
-                        best = Some(window.to_string());
-                        break;
-                    }
+                if let Some(d) = crate::core::valuation::parse_ymd(window) {
+                    best = Some(d.format("%Y-%m-%d").to_string());
+                    break;
                 }
             }
-            if i + 8 <= bytes.len() {
+            // 8 位纯数字形态（前后不得再是数字，避免从长数字串里截段）。
+            if i + 8 <= bytes.len()
+                && trimmed.is_char_boundary(i + 8)
+                && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit())
+            {
                 let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
                 let after_ok = i + 8 >= bytes.len() || !bytes[i + 8].is_ascii_digit();
-                if before_ok && after_ok && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit()) {
-                    let y = &trimmed[i..i + 4];
-                    let m = &trimmed[i + 4..i + 6];
-                    let d = &trimmed[i + 6..i + 8];
-                    let mv: u32 = m.parse().unwrap_or(0);
-                    let dv: u32 = d.parse().unwrap_or(0);
-                    if (1..=12).contains(&mv) && (1..=31).contains(&dv) {
-                        best = Some(format!("{y}-{m}-{d}"));
+                if before_ok && after_ok {
+                    if let Some(d) = crate::core::valuation::parse_ymd(&trimmed[i..i + 8]) {
+                        best = Some(d.format("%Y-%m-%d").to_string());
                         break;
                     }
                 }
@@ -263,16 +265,6 @@ fn content_date(text: &str) -> Option<String> {
         }
     }
     best
-}
-
-fn is_iso_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
 }
 
 /// 引号感知切分：`"` 包裹的字段里可以出现分隔符，`""` 表示字面引号。
@@ -449,6 +441,15 @@ fn parse_holdings_text(
 
     for (line_no, line) in lines.iter().skip(header_index + 1) {
         let row_no = line_no + 1;
+        // 引号未闭合（引号数为奇数）：该行不是合法分隔记录，按坏行剔除并说明。
+        if line.matches('"').count() % 2 == 1 {
+            push_skip(
+                &mut skipped,
+                &mut skip_detail,
+                format!("第 {row_no} 行：引号未闭合，无法按分隔符解析"),
+            );
+            continue;
+        }
         let cells = split_delimited(line, delimiter);
         if cells.len() != header_cols {
             let got = cells.len();
@@ -559,6 +560,7 @@ fn parse_holdings_text(
     Ok(ParsedHoldings {
         rows: parsed,
         skipped,
+        as_of_known: as_of.is_some(),
         skipped_detail: skip_detail,
         source: source.to_string(),
         as_of,
@@ -631,6 +633,69 @@ mod tests {
         assert_eq!(parsed.rows.len(), 2);
         assert_eq!(parsed.rows[0].cost, 3.9);
         assert!((parsed.rows[1].cost - 5.3).abs() < 1e-9);
+    }
+
+    /// A1 反例：`买入成本价` 是单价（此前被「买入成本」泛称抢先判成金额）。
+    #[test]
+    fn buy_cost_price_is_unit_price() {
+        let text = "证券代码	证券名称	股票余额	买入成本价
+510300	ETF	\"1,000\"	3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].shares, 1000.0, "份额 1,000 → 1000");
+        assert_eq!(parsed.rows[0].cost, 3.9, "买入成本价=3.900 → 单价 3.9");
+    }
+
+    /// A1 反例：金额列放在单价列之前，结果不受列序影响（仍取单价）。
+    #[test]
+    fn amount_column_before_price_column_still_prefers_price() {
+        let text = "证券代码	证券名称	成本金额	股票余额	成本价
+510300	ETF	3900	1000	3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].cost, 3.9, "单价优先，与列序无关");
+    }
+
+    /// A1 反例：裸「买入成本」是泛称 → 歧义报错，不静默猜。
+    #[test]
+    fn bare_buy_cost_header_is_ambiguous() {
+        let text = "证券代码	证券名称	股票余额	买入成本
+510300	ETF	1000	3.900";
+        let err = parse_holdings_text(text, "table.xls", None).unwrap_err();
+        assert!(err.contains("买入成本"), "错误应指向该列：{err}");
+        assert!(err.contains("无法区分") || err.contains("歧义"), "{err}");
+    }
+
+    /// A1 反例：引号未闭合的行 → 坏行剔除并说明，不入库。
+    #[test]
+    fn unclosed_quote_row_is_skipped_with_reason() {
+        let text = "证券代码	证券名称	股票余额	成本价
+510300,沪深300ETF,\"1,000,3.900
+510500	ETF	800	6.300";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1, "只有 510500 正常入库");
+        assert_eq!(parsed.rows[0].code, "510500");
+        assert!(parsed
+            .skipped_detail
+            .iter()
+            .any(|d| d.contains("引号未闭合")), "{:?}", parsed.skipped_detail);
+    }
+
+    /// B1：`数据日期：20261118导出` 能识别有效日期，不中止导入。
+    #[test]
+    fn content_date_recovers_date_with_trailing_text() {
+        assert_eq!(
+            content_date("数据日期：20261118导出
+证券代码	证券名称"),
+            Some("2026-11-18".to_string())
+        );
+        assert_eq!(
+            content_date("截至2026-11-18中"),
+            Some("2026-11-18".to_string())
+        );
+        // 真日历校验：非法日期不产出
+        assert_eq!(content_date("日期：2026-02-31"), None);
+        assert_eq!(content_date("日期：2026-13-01"), None);
     }
 
     /// 表头只写「成本」：含义不明，必须报错提示映射，不能静默猜。
