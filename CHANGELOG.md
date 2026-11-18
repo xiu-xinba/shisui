@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+## [1.2.10] - 2026-11-18
+
+### Added
+
+- 第三方许可证资料随包提供（C1）：`licenses\` 目录收录 Apache-2.0 / MIT / BSD-3-Clause / MPL-2.0 / Zlib / ONNX Runtime LICENSE 与 ThirdPartyNotices / ECharts NOTICE 完整正文；构建时把进入产物的每个 Rust crate 的 LICENSE/COPYRIGHT/NOTICE 原文从 registry checkout 复制为 `licenses\crates\<crate>-<version>\`，并生成 `CARGO-DEPENDENCIES.txt` 全量清单；任何 crate 缺源码目录即构建失败。
+- 安装器主程序组件设为不可取消（C2），避免其他组件指向未安装的程序。
+- 升级且安装目录变化时迁移「Shisui Daily Report」计划任务（C3）：只改程序路径与参数，保留 XML 里的启用/禁用状态与时间设置，不重新创建、不产生重复任务；迁移脚本 `installer/task_migrate.ps1` 独立可语法检查。
+- 发布脚本校验安装器与 payload 主程序的 FileVersion 与 Cargo 版本一致（C5），旧包改名或版本元数据损坏会被拒绝。
+- 更新助手对安装包做受控暂存（C6）：先复制为临时目录随机副本，哈希直接从副本字节计算，不一致拒绝执行；安装期间以只读共享持有副本句柄，拒绝写入；威胁模型如实声明同用户主动攻击者不在覆盖范围。
+- 安装后版本比对改为规范化四段数字比较（C5）：`1.2.8.0` 通过，`1.2.80.0` / `1.2.7.0` / `1.2.8.1` 拒绝；比对片段与行为测试共用同一份文本。
+- 构建脚本支持 `-DistDir` 与 `-FailStage`（prereq/cargo/nsis）测试钩子，并输出安装器/payload 版本与许可证统计。
+
+### Changed
+
+- 构建失败不再删除任何历史安装包（C4）：失败路径只清理 `*.building.exe` 与本次 staging；递归删除前校验目标路径必须位于 dist 目录内。
+- README / 随包说明 / 安装器欢迎页统一隐私与功能说明（C7）：区分本机保存与主动触发的外发（AI 解读、AI 额度、更新），明确缓存刷新与全部清空的区别、数据日期与失败提示行为。
+- `UPDATE_SIGNING.md` 补充：校验与执行之间时间窗的分析与缓解、清单 Ed25519 验签与 Authenticode 代码签名的区别、生产公钥不变与测试链隔离说明。
+
 ## [1.2.9] - 2026-11-18
 
 ### Changed

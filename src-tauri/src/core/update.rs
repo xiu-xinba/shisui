@@ -289,17 +289,47 @@ fn ps_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// 安装后版本比对片段（规范化四段数字比较，禁止字符串前缀匹配）。
+/// 单独抽出为常量：助手脚本与行为测试共用同一份文本，避免“等价实现自证正确”。
+const PS_VERSION_CHECK: &str = r#"
+# 规范化四段数字比较：1.2.8 应等于 1.2.8.0；1.2.80.0 / 1.2.7.0 / 1.2.8.1 都不相等。
+function Get-VersionParts([string]$v) {
+    $parts = @()
+    foreach ($p in ($v.Trim() -split '\.')) {
+        $digits = ''
+        foreach ($ch in $p.ToCharArray()) {
+            if ($ch -ge '0' -and $ch -le '9') { $digits += $ch } else { break }
+        }
+        if ($digits -eq '') { $digits = '0' }
+        $parts += [int]$digits
+    }
+    while ($parts.Count -lt 4) { $parts += 0 }
+    return ,$parts
+}
+$installedParts = Get-VersionParts $installed
+$targetParts = Get-VersionParts $targetVersion
+$versionOk = $true
+for ($i = 0; $i -lt 4; $i++) {
+    if ($installedParts[$i] -ne $targetParts[$i]) { $versionOk = $false; break }
+}
+if (-not $versionOk) {
+    throw "安装后版本为 $installed，与目标 $targetVersion 不一致"
+}
+"#;
+
 fn helper_script(
     installer: &str,
     exe: &str,
     app_pid: u32,
     version: &str,
+    sha256: &str,
     result: &str,
     log: &str,
 ) -> String {
-    let template = r#"# 拾穗更新助手：等待主程序退出，静默安装，校验版本，然后重启。
+    let template = r#"# 拾穗更新助手：等待主程序退出，校验安装包副本，静默安装，校验版本，然后重启。
 $ErrorActionPreference = "Stop"
 $installer = __INSTALLER__
+$expectedSha = __SHA256__
 $exe = __EXE__
 $appPid = __APP_PID__
 $targetVersion = __VERSION__
@@ -338,8 +368,37 @@ try {
         Start-Sleep -Milliseconds 200
     }
 
-    Write-Log "launching installer"
-    $p = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru
+    # ---- 受控暂存（C6）：主程序已对 $installer 做过 SHA-256 校验，但到执行之间
+    # 存在可写窗口。这里把安装包复制成临时目录里的暂存副本，哈希直接从副本字节
+    # 计算；不一致就拒绝执行（执行前文件被替换 → 拒绝替换物，而不是运行它）。
+    # 局限（如实声明）：同一用户账户下的主动攻击者可以改写本脚本或终止本进程，
+    # 该威胁模型不在本方案覆盖范围内；见 UPDATE_SIGNING.md。
+    Write-Log "staging installer copy"
+    $bytes = [IO.File]::ReadAllBytes($installer)
+    $staging = Join-Path ([IO.Path]::GetTempPath()) ("Shisui-Setup-" + [guid]::NewGuid().ToString("N") + ".exe")
+    $fs = [IO.File]::Open($staging, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush()
+        $fs.Seek(0, [IO.SeekOrigin]::Begin) | Out-Null
+        $sha = Get-FileHash -InputStream $fs -Algorithm SHA256
+        if ($sha.Hash.ToLowerInvariant() -ne $expectedSha) {
+            throw "安装包校验失败（暂存副本 SHA-256 与更新清单不一致），已拒绝执行"
+        }
+    } finally {
+        $fs.Dispose()
+    }
+
+    # 重新以只读方式打开暂存副本并保持到安装结束：共享模式拒绝写入，
+    # Windows 加载器仍可读取执行。删除/改名窗口对同用户攻击者仍存在，见上。
+    $guard = [IO.File]::Open($staging, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    try {
+        Write-Log "launching installer (staged)"
+        $p = Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru
+    } finally {
+        $guard.Dispose()
+    }
+    Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
     Write-Log "installer exit=$($p.ExitCode)"
     if ($p.ExitCode -ne 0) {
         throw "安装程序退出码 $($p.ExitCode)"
@@ -347,9 +406,7 @@ try {
 
     $installed = (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.FileVersion
     Write-Log "installed version=$installed"
-    if ($installed -notlike "$targetVersion*") {
-        throw "安装后版本为 $installed，未达到 $targetVersion"
-    }
+__VERSION_CHECK__
 
     Write-Result "success" "更新完成"
     Write-Log "restarting app"
@@ -369,11 +426,13 @@ try {
 
     template
         .replace("__INSTALLER__", &ps_quote(installer))
+        .replace("__SHA256__", &ps_quote(sha256))
         .replace("__EXE__", &ps_quote(exe))
         .replace("__APP_PID__", &app_pid.to_string())
         .replace("__VERSION__", &ps_quote(version))
         .replace("__RESULT__", &ps_quote(result))
         .replace("__LOG__", &ps_quote(log))
+        .replace("__VERSION_CHECK__", PS_VERSION_CHECK.trim())
 }
 
 /// 更新安装进行中标记：防止重复启动更新助手（成功后进程随即退出，无需复位）。
@@ -445,6 +504,7 @@ fn install_inner() -> Result<String, String> {
             &display_path(&exe),
             std::process::id(),
             &m.version,
+            m.sha256.trim(),
             &display_path(&result_path()),
             &display_path(&log_path()),
         );
@@ -565,15 +625,25 @@ mod tests {
             r"E:\Shisui\Shisui.exe",
             4321,
             "1.2.4",
+            "ab32hash",
             r"C:\updates\update_result.json",
             r"C:\updates\update.log",
         );
         assert!(script.contains(r"$installer = 'C:\updates\Shisui-Setup-1.2.4.exe'"));
+        assert!(script.contains(r"$expectedSha = 'ab32hash'"));
         assert!(script.contains(r"$exe = 'E:\Shisui\Shisui.exe'"));
         assert!(script.contains("$appPid = 4321"));
         assert!(script.contains(r"$targetVersion = '1.2.4'"));
-        assert!(script.contains(r#"Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru"#));
-        assert!(script.contains(r#"if ($installed -notlike "$targetVersion*")"#));
+        // C6：暂存副本 + 副本哈希校验 + 独占读句柄。
+        assert!(script.contains("Shisui-Setup-"));
+        assert!(script.contains("Get-FileHash -InputStream $fs"));
+        assert!(script.contains("暂存副本 SHA-256 与更新清单不一致"));
+        assert!(script.contains("[IO.FileShare]::Read -bor [IO.FileShare]::Delete"));
+        assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru"#));
+        // C5：禁止字符串前缀比较。
+        assert!(script.contains("function Get-VersionParts"));
+        assert!(script.contains("安装后版本为 $installed，与目标 $targetVersion 不一致"));
+        assert!(!script.contains("-notlike"));
         assert!(!script.contains("\\\\?\\"));
         assert!(!script.contains("taskkill"));
     }
@@ -595,6 +665,7 @@ mod tests {
             r"E:\Shisui\Shisui.exe",
             4321,
             "1.2.4",
+            "ab32hash",
             r"C:\updates\update_result.json",
             r"C:\updates\update.log",
         );
@@ -615,6 +686,63 @@ mod tests {
             "PowerShell 解析更新助手失败：{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// C5 版本反例矩阵：直接运行助手脚本里的比对片段（同一份 const），
+    /// 1.2.8.0 通过；1.2.80.0 / 1.2.7.0 / 1.2.8.1 / 1.2.9 拒绝；三段 1.2.8 视为通过。
+    #[cfg(windows)]
+    #[test]
+    fn installed_version_check_matches_normalized_semantics() {
+        let cases: &[(&str, bool)] = &[
+            ("1.2.8.0", true),
+            ("1.2.8", true),
+            ("1.2.80.0", false),
+            ("1.2.7.0", false),
+            ("1.2.8.1", false),
+            ("1.2.9", false),
+        ];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&dir).expect("create test temp");
+        for (installed, should_pass) in cases {
+            let script = format!(
+                "$targetVersion = '1.2.8'\n$installed = '{}'\n{}\nexit 0\n",
+                installed,
+                PS_VERSION_CHECK.trim()
+            );
+            let path = dir.join(format!(
+                "vercheck-{}-{}-{nanos}.ps1",
+                installed.replace('.', "_"),
+                std::process::id(),
+                nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(script.as_bytes());
+            std::fs::write(&path, bytes).expect("write version check script");
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run powershell version check");
+            let _ = std::fs::remove_file(&path);
+            let passed = output.status.success();
+            assert_eq!(
+                passed, *should_pass,
+                "installed={installed} 应{}：stderr={}",
+                if *should_pass { "通过" } else { "拒绝" },
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

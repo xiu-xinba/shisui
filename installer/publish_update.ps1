@@ -65,6 +65,30 @@ if ($version -ne $expectedVersion -or $setup.Name -ne $expectedSetupName) {
     throw "安装包版本与 Cargo.toml 不一致：Cargo=$expectedVersion，安装包=$($setup.Name)"
 }
 
+# C5：不能只信任安装包文件名——旧包改名或损坏的版本元数据都会在这里被拦截。
+# 校验安装器自身的 FileVersion 与 payload 里主程序的 FileVersion 是否等于本次构建版本。
+$installerVersion = $setup.VersionInfo.FileVersion
+if ([string]::IsNullOrWhiteSpace($installerVersion)) {
+    throw "安装包缺少版本元数据（FileVersion），拒绝发布"
+}
+$installerVersionNorm = $installerVersion.Trim()
+if ($installerVersionNorm -ne $expectedVersion -and $installerVersionNorm -ne "$expectedVersion.0") {
+    throw "安装包内嵌版本与 Cargo.toml 不一致：Cargo=$expectedVersion，安装包 FileVersion=$installerVersionNorm"
+}
+$payloadExe = Join-Path $dist "Shisui\Shisui.exe"
+if (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) {
+    throw "找不到 payload 主程序：$payloadExe（请先运行 installer/build_release.ps1）"
+}
+$payloadVersion = (Get-Item -LiteralPath $payloadExe).VersionInfo.FileVersion
+if ([string]::IsNullOrWhiteSpace($payloadVersion)) {
+    throw "payload 主程序缺少版本元数据（FileVersion），拒绝发布"
+}
+$payloadVersionNorm = $payloadVersion.Trim()
+if ($payloadVersionNorm -ne $expectedVersion -and $payloadVersionNorm -ne "$expectedVersion.0") {
+    throw "payload 主程序版本与 Cargo.toml 不一致：Cargo=$expectedVersion，Shisui.exe FileVersion=$payloadVersionNorm"
+}
+Write-Output "version check: installer=$installerVersionNorm payload=$payloadVersionNorm expected=$expectedVersion"
+
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("shisui-publish-" + [guid]::NewGuid().ToString("N"))
 $payloadPath = $null
 $signaturePath = $null
