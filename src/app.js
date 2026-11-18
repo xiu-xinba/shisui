@@ -588,13 +588,18 @@ function normHolding(x) {
   };
 }
 
-/* ---------- 持仓提交队列（A5：防止导入与编辑/删除互相覆盖） ----------
-   新增、编辑、删除、导入统一走 commitHoldings：每个操作在执行时才读取
-   state.rows 的最新值（而不是点击时的旧快照），并串行落盘，队列内前一个
-   操作的结果对后一个可见。保存失败时内存与磁盘都保持原样，弹层里的
-   输入不被清空；保存期间关闭弹层/删除预览行/重渲染都不能中断队列。 */
-let holdingsQueueBusy = false;
-const holdingsQueue = [];
+/* ---------- 持仓提交队列（A2/A5：防止导入与编辑/删除互相覆盖） ----------
+   队列机制在 holdings-model.js 的 createCommitQueue（生产函数，Node 测试共用）：
+   操作出队时才读最新 rows；save_holdings 成功后才 setRows + bumpHoldingsRev。
+   保存失败：磁盘与内存不变，弹层输入保留。 */
+const commitQueue = HM.createCommitQueue({
+  invoke: (cmd, args) => inv(cmd, args),
+  getRows: () => state.rows,
+  setRows: (rows) => {
+    state.rows = rows;
+    bumpHoldingsRev();
+  },
+});
 
 function bumpHoldingsRev() {
   state.holdingsRev += 1;
@@ -606,40 +611,15 @@ function bumpHoldingsRev() {
  * 返回 Promise，resolve 为落盘后的持仓数组；失败时 reject（错误消息可展示给用户）。
  */
 function commitHoldings(op, { save = true, recompute = true } = {}) {
-  return new Promise((resolve, reject) => {
-    holdingsQueue.push({ op, resolve, reject, save, recompute });
-    drainHoldingsQueue();
+  return commitQueue.commit(op, {
+    save,
+    recompute,
+    onChanged: () => {
+      if (recompute) computeSignals();
+    },
   });
 }
 
-async function drainHoldingsQueue() {
-  if (holdingsQueueBusy) return;
-  holdingsQueueBusy = true;
-  try {
-    while (holdingsQueue.length) {
-      const item = holdingsQueue.shift();
-      try {
-        const res = await item.op(state.rows);
-        if (!res || res.error || !Array.isArray(res.rows)) {
-          item.reject(new Error(res?.error || "持仓提交失败"));
-          continue;
-        }
-        if (item.save) {
-          await inv("save_holdings", { holdings: res.rows });
-        }
-        // 落盘成功后才更新内存与版本号；失败时 state.rows 保持原样。
-        state.rows = res.rows;
-        bumpHoldingsRev();
-        item.resolve(res.rows);
-        if (item.recompute) computeSignals();
-      } catch (e) {
-        item.reject(e);
-      }
-    }
-  } finally {
-    holdingsQueueBusy = false;
-  }
-}
 
 function holdingsItems(sigByCode) {
   return state.rows.map((row, index) => ({
@@ -1064,6 +1044,14 @@ function openHoldingForm(index) {
       cost: $("#hf-cost")?.value ?? "",
       shares: $("#hf-shares")?.value ?? "",
     };
+    // A2：编辑按原证券标识定位——排队期间行序可能变化，不能用旧下标修改别的行。
+    const targetCode = editing ? String(state.rows[index]?.code ?? "").trim() : null;
+    const locateTarget = (rowsNow) => {
+      if (!editing) return null;
+      const idx = rowsNow.findIndex((x) => String(x.code ?? "").trim() === targetCode);
+      if (idx < 0) return -1;
+      return idx;
+    };
     const res = HM.upsert(state.rows, row, editing ? index : null);
     if (res.error) {
       showError(res.error, res.field);
@@ -1074,9 +1062,18 @@ function openHoldingForm(index) {
     showError("");
     setBusy(true, "保存中…");
     try {
-      // 提交队列执行时才读取最新 state.rows 并重跑 upsert：
-      // 若点击后持仓又变了（如导入先落盘），这里基于最新数据合并，不丢更新。
-      const rows = await commitHoldings(() => HM.upsert(state.rows, row, editing ? index : null));
+      // 提交队列执行时才读取最新 state.rows：按原证券标识找目标行；
+      // 目标已不存在或代码已变更时提示复核，不用旧下标修改别的行。
+      const rows = await commitHoldings((rowsNow) => {
+        const idx = locateTarget(rowsNow);
+        if (idx === -1) {
+          return {
+            rows: null,
+            error: "原持仓已不存在或代码已变更，请关闭表单后复核目标行（未写入任何数据）",
+          };
+        }
+        return HM.upsert(rowsNow, row, editing ? idx : null);
+      });
       if (!rows.some((x) => String(x.code).trim() === String(row.code).trim())) {
         throw new Error("保存结果未包含本次修改，请重试");
       }
@@ -1254,8 +1251,11 @@ async function loadEtfVerify(code, container) {
       rows.push(`<div class="rs-kv"><span class="k">管理费 / 托管费（每年）</span><span class="v">${esc(b.management_fee)} / ${esc(b.custody_fee)}</span></div>`);
       rows.push(`<div class="rs-kv"><span class="k">成立来分红</span><span class="v">${esc(b.dividend_note)}</span></div>`);
       const p = m.metrics.premium;
-      if (p.status === "available") {
-        rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v"><span class="${p.value >= 0 ? "pos" : "neg"}">${(p.value * 100).toFixed(2)}%</span> · 截至 ${esc(p.as_of)}</span></div>`);
+      if (p.status === "available" || (p.status === "stale" && p.value != null)) {
+        // B3：净值滞后（stale）时数值仍是历史事实，但必须标「历史参考」，
+        // 不得当作当日折溢价呈现。
+        const lagTag = p.status === "stale" ? " · 历史参考（净值滞后）" : "";
+        rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v"><span class="${p.value >= 0 ? "pos" : "neg"}">${(p.value * 100).toFixed(2)}%</span>${lagTag} · 截至 ${esc(p.as_of)}</span></div>`);
         rows.push(`<div class="rs-note">${esc(p.detail)}（收盘 ${p.close.toFixed(3)} / 净值 ${p.nav.toFixed(4)}）</div>`);
       } else {
         rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v">—（${esc(RM.statusLabel(p.status))} · ${esc(p.reason)}）</span></div>`);
@@ -1263,8 +1263,12 @@ async function loadEtfVerify(code, container) {
       }
       const t = m.metrics.tracking;
       if (t.status === "available") {
-        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}%</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
         rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">${(t.error_annualized * 100).toFixed(2)}%</span></div>`);
+      } else if (t.status === "insufficient_sample" && t.difference != null) {
+        // B3：样本不足/断档时误差不计算；偏离本身如实呈现但标注仅作参考。
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · 仅作参考</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
       } else {
         rows.push(`<div class="rs-kv"><span class="k">跟踪偏离/误差</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
       }
@@ -1376,9 +1380,26 @@ window.addEventListener("resize", resizeCharts);
 
 /* ---------- 导入（sheet） ---------- */
 function openImportSheet() {
+  // A2：提交期间阻止重开导入工作面（避免与挂起的合并产生数据歧义）。
+  if (importCommitPending) {
+    if (window.console) console.warn("导入提交进行中，暂不能重新打开导入工作面");
+    return;
+  }
   // D4：导入是专门的大工作面（宽屏并排「预览 + 原图/识别文本」），不受普通 680px 弹层限制。
   openSheet(`${sheetHead("导入持仓")}
     <div class="import-sheet" id="import-root"></div>`, { wide: true, max: true });
+  // A2：提交期间禁止关闭工作面（关闭会销毁 DOM，但队列仍会写盘——为避免
+  // 「界面已关但还在写」的歧义，直接拦截关闭并提示）。
+  sheetCloseGuard = async () => {
+    if (importCommitPending) {
+      const notice = $("#import-notice");
+      if (notice) {
+        notice.innerHTML = `<div class="error">正在提交导入内容，请等待完成后再关闭。</div>`;
+      }
+      return false;
+    }
+    return true;
+  };
   renderImportShell("#import-root");
 }
 
@@ -1498,7 +1519,13 @@ async function pickAndParseHoldingsFile() {
     state.ocr.lines = [];
     state.ocr.source = res.source;
     state.ocr.as_of = res.as_of || null;
+    state.ocr.as_of_known = res.as_of_known === true;
     state.ocr.file_modified = res.file_modified || null;
+    // B1：每行带上「数据日期已知与否」标记——未知时合并会连同新来源清除旧日期。
+    state.ocr.preview = state.ocr.preview.map((r) => ({
+      ...r,
+      as_of_known: state.ocr.as_of_known,
+    }));
     setOcrSpin(false);
     setOcrStatus(`解析完成：${res.rows.length} 行${res.skipped ? ` · 跳过 ${res.skipped} 行` : ""}`);
     const errBox = $("#import-error");
@@ -1653,6 +1680,7 @@ function renderImportResult() {
     state.ocr.lines = [];
     state.ocr.source = null;
     state.ocr.as_of = null;
+    state.ocr.as_of_known = false;
     state.ocr.file_modified = null;
     const pv = $("#import-preview");
     if (pv) pv.innerHTML = emptyImportHtml();
@@ -1681,35 +1709,67 @@ function renderImportResult() {
   }
 }
 
+let importCommitPending = false;
+
+/** A2：提交期间禁用导入工作面内可能导致数据歧义的控件。 */
+function setImportControlsDisabled(disabled) {
+  ["#btn-merge", "#btn-clear-ocr", "#btn-pick-file", "#btn-pick"].forEach((sel) => {
+    const el = $(sel);
+    if (el && el.isConnected) el.disabled = disabled;
+  });
+  document
+    .querySelectorAll("#ocr-rows input[data-i]")
+    .forEach((inp) => {
+      inp.disabled = disabled;
+    });
+  document.querySelectorAll("#ocr-rows button[data-del]").forEach((b) => {
+    b.disabled = disabled;
+  });
+}
+
 async function mergePreview() {
   const notice = $("#import-notice");
-  const res = HM.mergeOcr(state.rows, state.ocr.preview);
-  if (res.added + res.updated === 0) {
+  const btn = $("#btn-merge");
+  if (btn && btn.disabled) return;
+  // A2：点击合并即冻结当次预览与来源/日期——队列执行期间改预览不影响本次提交。
+  const frozenPreview = state.ocr.preview.map((r) => ({ ...r }));
+  const frozen = {
+    kind: state.ocr.kind,
+    source: state.ocr.source,
+    as_of: state.ocr.as_of,
+    as_of_known: state.ocr.as_of_known,
+  };
+  const probe = HM.mergeOcr(state.rows, frozenPreview);
+  if (probe.added + probe.updated === 0) {
     if (notice) {
-      notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${res.skipped ? `；已跳过 ${res.skipped} 行` : ""}。</div>`;
+      notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${probe.skipped ? `；已跳过 ${probe.skipped} 行` : ""}。</div>`;
     }
     return;
   }
-  const btn = $("#btn-merge");
-  if (btn && btn.disabled) return;
-  const btnHtml = btn ? btn.innerHTML : "";
+  if (notice) notice.innerHTML = "";
+  importCommitPending = true;
+  setImportControlsDisabled(true);
   if (btn) {
     btn.disabled = true;
     btn.textContent = "合并中…";
   }
-  if (notice) notice.innerHTML = "";
   try {
-    // 提交队列执行时才基于最新 state.rows 合并：导入不会覆盖期间的其他修改。
-    await commitHoldings(() => HM.mergeOcr(state.rows, state.ocr.preview));
+    // 队列执行时才基于最新 state.rows 与「冻结的输入」合并：导入不会覆盖
+    // 期间的其他修改，期间改预览也不会泄入本次提交。
+    await commitHoldings((rowsNow) => HM.mergeOcr(rowsNow, frozenPreview));
     if (btn && btn.isConnected) closeSheet();
     renderHoldings();
   } catch (e) {
-    if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}</div>`;
+    if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}（已填内容保留，可重试）</div>`;
   } finally {
+    importCommitPending = false;
     if (btn && btn.isConnected) {
       btn.disabled = false;
-      btn.innerHTML = btnHtml;
+      btn.innerHTML = btnHtml || btn.textContent;
     }
+    setImportControlsDisabled(false);
+    // 重新仿真计数（冻结期被禁用的控件恢复后显示最新状态）
+    if (notice && notice.isConnected && $("#import-preview")) renderImportResult();
   }
 }
 
@@ -2106,10 +2166,11 @@ async function loadDiscipline() {
   body.querySelectorAll("[data-disc]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.disc;
-      const next = { ...d, [key]: btn.dataset.v === "true" };
       btn.disabled = true;
       try {
-        const saved = await inv("save_discipline", { prefs: next });
+        // B4：只送 field+value，后端按磁盘最新内容读改写——连续确认两项
+        // 互不覆盖；失败时明确报错，页面状态不变。
+        const saved = await inv("save_discipline", { field: key, value: btn.dataset.v === "true" });
         await loadDiscipline();
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
         const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
@@ -3127,38 +3188,12 @@ function renderAboutPanel(panel) {
 }
 
 /* ---------- AI 解读 ---------- */
-function buildAiPrompt() {
-  const m = state.market || {};
-  const review = m.review && m.review.rule_version ? m.review : null;
-  const holdings = state.signals.filter((v) => v.tech).map((v) => ({
-    code: v.holding.code,
-    name: v.tech.name,
-    tone: v.tech.tone,
-    metrics: v.tech.metrics,
-    observations: v.tech.observations,
-  }));
-  const market = review
-    ? {
-        rule_version: review.rule_version,
-        eval_date: review.eval_date,
-        pe: review.pe,
-        dividend_spread: review.dividend_spread,
-        earnings_spread: review.earnings_spread,
-        observations: review.market,
-        conflicts: review.conflicts,
-      }
-    : { note: "价值研判模块未运行，本快照无市场观察" };
-  const fw = "研判基准（李大霄《投资战略（第三版）》页 5-12/26-28/37-38/57-66/136-148/171-172/197-204/252-257；巴菲特 1986/1992/1996/2007/2013 股东信与《所有者手册》）：估值锚、情绪与量能（反向指标）、结构分化、供求与政策、杠杆水位、风向标；能力圈与长期持有。\n" +
-    "你的任务：只解释下面 JSON 里的结构化证据与缺口（状态/原因码/截至日期），指出证据之间是否一致或冲突；证据不足时明确说「证据不足」。\n" +
-    "禁止：新增规则或数据、输出加减仓建议、仓位百分比、买卖时点、预测点位；不要把技术观察当作估值证据。\n";
-  return fw + "结构化证据 JSON：\n" + JSON.stringify({ market, holdings }, null, 2);
-}
-
 function fallbackReview() {
   const model = RM.researchModel(state.market || {});
   const lines = [];
   lines.push(model.review ? model.review.summary : "价值研判模块未运行：本快照无市场观察。");
-  const techs = state.signals.filter((v) => v.tech);
+  const codes = new Set(state.rows.map((r) => String(r.code).trim()));
+  const techs = state.signals.filter((v) => v.tech && codes.has(String(v.holding.code).trim()));
   if (techs.length) {
     lines.push("持仓技术观察（事实，不含指令）：");
     techs.forEach((v) => {
@@ -3176,6 +3211,8 @@ let aiReviewSeq = 0;
 
 async function openAiReview() {
   const seq = ++aiReviewSeq;
+  // A3：点击 AI 即绑定持仓版本；配置等待与 ai_chat 返回后都重新校验。
+  const revAtOpen = state.holdingsRev;
   if (!state.signals.some((v) => v.tech)) {
     openSheet(`${sheetHead("AI 解读")}
       <div class="rs-note">暂无可解读的技术观察，请先添加持仓。</div>
@@ -3197,8 +3234,23 @@ async function openAiReview() {
   const gone = () => seq !== aiReviewSeq || !body || !body.isConnected;
 
   let cfg = { base_url: "", model: "", api_key: "" };
-  try { cfg = await inv("get_ai_config"); } catch (e) {}
-  if (gone()) return;
+  let cfgErr = null;
+  try { cfg = await inv("get_ai_config"); } catch (e) { cfgErr = String(e); }
+  // A3：配置等待期间换持仓 → 本次解读作废（旧结果不能发给 ai_chat）。
+  if (gone() || revAtOpen !== state.holdingsRev) return;
+
+  // B2：配置损坏/读取失败 ≠ 未配置——分开提示，模板解读入口都保留。
+  if (cfgErr) {
+    if (loading) loading.remove();
+    body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
+      <div class="ai-meta" style="color:var(--red)">AI 配置读取失败，当前为模板解读：${esc(cfgErr)}</div>
+      <div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="ai-go-settings">检查 AI 设置</button></div>`;
+    $("#ai-go-settings")?.addEventListener("click", () => {
+      closeSheet();
+      navigate("settings", { section: "ai" });
+    });
+    return;
+  }
 
   if (!cfg.base_url || !cfg.model || !cfg.api_key) {
     if (loading) loading.remove();
@@ -3213,18 +3265,22 @@ async function openAiReview() {
   }
 
   try {
+    // A3：发送前用当前版本重算请求体；发出去的内容只含当前版本持仓。
+    if (revAtOpen !== state.holdingsRev) return;
+    const built = RM.buildAiPrompt(state.market, state.signals, state.rows);
     const text = await inv("ai_chat", {
-      prompt: buildAiPrompt(),
+      prompt: built.prompt,
       base_url: cfg.base_url,
       api_key: cfg.api_key,
       model: cfg.model,
     });
-    if (gone()) return; // 旧请求：不覆盖新弹层，也不继续
+    // A3：ai_chat 返回时持仓版本已变 → 丢弃结果，不覆盖新弹层。
+    if (gone() || revAtOpen !== state.holdingsRev) return;
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(text)}</div>
       <div class="ai-meta">由 ${esc(cfg.model)} 生成 · 分析仅供参考，不构成投资建议。</div>`;
   } catch (e) {
-    if (gone()) return;
+    if (gone() || revAtOpen !== state.holdingsRev) return;
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
       <div class="ai-meta" style="color:var(--red)">AI 调用失败：${esc(e)}（已降级为模板解读）</div>
