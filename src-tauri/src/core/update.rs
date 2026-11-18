@@ -3,7 +3,7 @@
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::core::store;
@@ -65,26 +65,10 @@ fn read_result() -> Option<UpdateResult> {
 }
 
 fn write_result(result: &UpdateResult) -> Result<(), String> {
-    let dir = updates_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
     let data = serde_json::to_vec_pretty(result)
         .map_err(|e| format!("序列化更新状态失败：{e}"))?;
-    let path = result_path();
-    let tmp = dir.join("update_result.json.tmp");
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入更新状态失败：{e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入更新状态失败：{e}"));
-    }
-    Ok(())
+    store::write_atomic(&result_path(), &data)
+        .map_err(|e| format!("写入更新状态失败：{e:#}"))
 }
 
 fn base_info(current: &str, source: String) -> UpdateInfo {
@@ -392,9 +376,24 @@ try {
         .replace("__LOG__", &ps_quote(log))
 }
 
+/// 更新安装进行中标记：防止重复启动更新助手（成功后进程随即退出，无需复位）。
+static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 校验并启动独立更新助手。助手由 PowerShell 运行，不随主程序进程树被 taskkill /T 结束；
 /// 主程序在命令返回后主动退出，助手等待退出、静默安装、校验版本并重启。
 pub fn install() -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return Err("已有更新正在进行，请勿重复启动".to_string());
+    }
+    let result = install_inner();
+    if result.is_err() {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+fn install_inner() -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
     let text = std::fs::read_to_string(manifest_path())
         .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;

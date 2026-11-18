@@ -2,8 +2,7 @@
 //!
 //! 只记录“窗口化”状态：全屏时直接跳过保存，最大化时用最近一次窗口化几何
 //! （NORMAL_STATE）配 `maximized=true` 落盘，避免系统改写后的屏幕尺寸覆盖正常尺寸。
-//! 写盘用同目录临时文件 + rename 原子替换；失败只返回错误，由调用方记录。
-use std::io::Write;
+//! 写盘走 store::write_atomic（临时文件 + rename）；失败只返回错误，由调用方记录。
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,8 +43,8 @@ struct Rect {
     height: u32,
 }
 
-/// 两个矩形是否有正面积交集（纯函数，便于单测）。
-fn rects_intersect(a: Rect, b: Rect) -> bool {
+/// 交集尺寸（宽, 高）；任一边 ≤ 0（含边界相触）都视为无交集 (0, 0)。
+fn intersection_size(a: Rect, b: Rect) -> (i64, i64) {
     let (ax, ay, aw, ah) = (
         i64::from(a.x),
         i64::from(a.y),
@@ -58,7 +57,32 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
         i64::from(b.width),
         i64::from(b.height),
     );
-    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+    let x0 = ax.max(bx);
+    let y0 = ay.max(by);
+    let x1 = (ax + aw).min(bx + bw);
+    let y1 = (ay + ah).min(by + bh);
+    let iw = (x1 - x0).max(0);
+    let ih = (y1 - y0).max(0);
+    if iw == 0 || ih == 0 {
+        (0, 0)
+    } else {
+        (iw, ih)
+    }
+}
+
+/// 「可见」的最低标准：标题栏和常用操作区必须可达——可见宽度 ≥ 220px、
+/// 可见高度 ≥ 90px，或交集面积 ≥ 窗口面积的 1/4。
+/// 只比 1 像素交集更接近真实可操作性；窗口落在屏幕边缘只剩一条缝时按不可见处理。
+const MIN_VISIBLE_W: i64 = 220;
+const MIN_VISIBLE_H: i64 = 90;
+
+fn visible_enough(monitor: Rect, target: Rect) -> bool {
+    let (iw, ih) = intersection_size(monitor, target);
+    if iw <= 0 || ih <= 0 {
+        return false;
+    }
+    (iw >= MIN_VISIBLE_W && ih >= MIN_VISIBLE_H)
+        || iw * ih * 4 >= i64::from(target.width) * i64::from(target.height)
 }
 
 fn monitor_rect(monitor: &Monitor) -> Rect {
@@ -71,7 +95,8 @@ fn monitor_rect(monitor: &Monitor) -> Rect {
     }
 }
 
-/// 保存的左上角与尺寸是否与任一显示器工作区相交；不相交时改为居中，避免窗口落在屏幕外。
+/// 保存的几何是否与任一显示器工作区有「可操作」的可见区域；
+/// 不满足时改为居中，避免窗口落在屏幕外或只剩边缘一条缝无法拖回。
 fn position_visible(window: &WebviewWindow, state: &WindowState) -> bool {
     let Ok(monitors) = window.available_monitors() else {
         return false;
@@ -82,7 +107,7 @@ fn position_visible(window: &WebviewWindow, state: &WindowState) -> bool {
         width: state.width,
         height: state.height,
     };
-    monitors.iter().any(|m| rects_intersect(monitor_rect(m), target))
+    monitors.iter().any(|m| visible_enough(monitor_rect(m), target))
 }
 
 fn load_from(path: &Path) -> Option<WindowState> {
@@ -92,27 +117,10 @@ fn load_from(path: &Path) -> Option<WindowState> {
 }
 
 fn save_to(path: &Path, state: &WindowState) -> std::io::Result<()> {
-    let dir = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "窗口状态路径无效")
-    })?;
-    std::fs::create_dir_all(dir)?;
     let data = serde_json::to_vec_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    super::store::write_atomic(path, &data)
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
 /// 读取并应用保存的窗口几何。失败时保持配置文件里的默认几何（1280×820 居中）。
@@ -198,6 +206,23 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// 两个矩形是否有正面积交集（纯函数，仅供这些单测使用）。
+    fn rects_intersect(a: Rect, b: Rect) -> bool {
+        let (ax, ay, aw, ah) = (
+            i64::from(a.x),
+            i64::from(a.y),
+            i64::from(a.width),
+            i64::from(a.height),
+        );
+        let (bx, by, bw, bh) = (
+            i64::from(b.x),
+            i64::from(b.y),
+            i64::from(b.width),
+            i64::from(b.height),
+        );
+        ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+    }
 
     /// 独立临时目录：放在 target/test-tmp 下，避免碰真实 APPDATA，也不依赖系统临时目录权限。
     struct TempDir {
@@ -332,7 +357,7 @@ mod tests {
                 height: 820,
             }
         ));
-        // 仅左上重叠 1px
+        // 仅左上重叠 1px：有交集，但不足以视为可操作（见 visible_enough）。
         assert!(rects_intersect(
             screen,
             Rect {
@@ -342,5 +367,45 @@ mod tests {
                 height: 820,
             }
         ));
+    }
+
+    /// B6：可见性标准是「可操作」而不只是「有交集」。
+    #[test]
+    fn visible_enough_requires_reachable_title_bar() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let win = |x: i32, y: i32, w: u32, h: u32| Rect { x, y, width: w, height: h };
+
+        // 正常窗口
+        assert!(visible_enough(screen, win(100, 100, 1280, 820)));
+        // 仅左上 1px 相交：有交集但不可操作 → 应改居中
+        assert!(!visible_enough(screen, win(-1279, -819, 1280, 820)));
+        // 副屏断开：窗口整体落在主屏右侧外
+        assert!(!visible_enough(screen, win(3000, 100, 1280, 820)));
+        // 负坐标但主体可见（窗口左上在屏外一点）
+        assert!(visible_enough(screen, win(-200, -50, 1280, 820)));
+        // 只露出标题栏窄条（高 40px < 90px）且水平足够 → 高度不足，不可操作
+        assert!(!visible_enough(screen, win(100, 1000, 1280, 820)));
+        // 大部分可见（交集约占 60%）
+        assert!(visible_enough(screen, win(-400, -100, 1280, 820)));
+        // 工作区被任务栏占用（底部 40px 不算）：窗口压在任务栏上只露 1px
+        let with_taskbar = Rect { x: 0, y: 0, width: 1920, height: 1040 };
+        assert!(!visible_enough(
+            with_taskbar,
+            win(100, 1039, 1280, 820)
+        ));
+    }
+
+    /// 交集尺寸函数本身。
+    #[test]
+    fn intersection_size_matches_expected() {
+        let a = Rect { x: 0, y: 0, width: 100, height: 100 };
+        assert_eq!(intersection_size(a, Rect { x: 50, y: 50, width: 100, height: 100 }), (50, 50));
+        assert_eq!(intersection_size(a, Rect { x: 100, y: 0, width: 10, height: 10 }), (0, 0));
+        assert_eq!(intersection_size(a, Rect { x: -10, y: -10, width: 20, height: 20 }), (10, 10));
     }
 }

@@ -20,6 +20,32 @@ const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 // ---- 识别参数 ----
 const REC_HEIGHT: u32 = 48;
 const REC_MAX_WIDTH: u32 = 320;
+// ---- 解码 / 转换资源上限（B7） ----
+// 依据：8K 截图约 33MP；40MP 的解码缓冲 + to_rgb8 转换各约 120MB，
+// 加上检测缩放缓冲合计 < 300MB，是桌面 OCR 可接受的峰值；
+// 超限在解码前拒绝，避免一次性分配拖垮进程。
+const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+const MAX_IMAGE_SIDE: u32 = 20_000;
+
+/// 解码前的尺寸检查：单边、像素总量都受限；错误信息给出实际值与上限。
+fn check_image_dims(w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(anyhow!("图片尺寸无效：{w}x{h}"));
+    }
+    if w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+        return Err(anyhow!(
+            "图片单边过长：{w}x{h}，单边上限 {MAX_IMAGE_SIDE}px；请缩小截图后重试"
+        ));
+    }
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(anyhow!(
+            "图片像素过多：{w}x{h}（{pixels} 像素），上限 {MAX_IMAGE_PIXELS} 像素；请缩小截图后重试"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct OcrLine {
@@ -101,6 +127,24 @@ impl OcrEngine {
     }
 
     pub fn recognize(&mut self, image_path: &str) -> Result<Vec<OcrLine>> {
+        // 先看文件大小与图片尺寸，再真正解码：超限直接拒绝，不发生大额分配。
+        let meta = std::fs::metadata(image_path)
+            .with_context(|| format!("无法读取图片信息：{image_path}"))?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(anyhow!(
+                "图片文件过大（{} 字节），上限 {} 字节；请压缩或裁剪截图后重试",
+                meta.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let reader = image::ImageReader::open(image_path)
+            .with_context(|| format!("无法打开图片：{image_path}"))?
+            .with_guessed_format()
+            .with_context(|| format!("无法识别图片格式：{image_path}"))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .with_context(|| format!("无法读取图片尺寸：{image_path}"))?;
+        check_image_dims(w, h)?;
         let img = image::open(image_path)
             .with_context(|| format!("无法读取图片：{image_path}"))?
             .to_rgb8();
@@ -342,20 +386,50 @@ fn round32(v: u32) -> u32 {
     r.max(32)
 }
 
-/// 按阅读顺序排序：先按行（y 中心聚类），行内按 x。
+/// 按阅读顺序排序（B8）：先明确分行，再行内按 x。
+///
+/// 旧实现用「相邻两行中心差 ≤ 容差就算同一行」的两两比较器，不满足传递性
+/// （高度相同、中心 y 依次差 5px 的三个框会得出 A>B、B>C 又 A<C 的矛盾），
+/// sort_unstable 遇到这种输入的输出顺序未定义。这里改为：
+/// 1. 取所有行高的中位数作为容差（对个别异常行稳健）；
+/// 2. 按中心 y 从小到大扫一遍，相邻差 > 容差才断行，得到每行的固定行号；
+/// 3. 按（行号, x0）排序——全序、确定、可复现。
 fn sort_reading_order(lines: &mut [OcrLine]) {
-    lines.sort_by(|a, b| {
-        let ay = (a.bbox[1] + a.bbox[3]) / 2.0;
-        let by = (b.bbox[1] + b.bbox[3]) / 2.0;
-        let ah = a.bbox[3] - a.bbox[1];
-        let bh = b.bbox[3] - b.bbox[1];
-        let tol = (ah.min(bh) * 0.6).max(6.0);
-        if (ay - by).abs() <= tol {
-            a.bbox[0].partial_cmp(&b.bbox[0]).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+    let n = lines.len();
+    if n < 2 {
+        return;
+    }
+    let mut heights: Vec<f32> = lines
+        .iter()
+        .map(|l| (l.bbox[3] - l.bbox[1]).max(1.0))
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_h = heights[n / 2];
+    let tol = (median_h * 0.6).max(6.0);
+
+    let mut items: Vec<(usize, f32, f32, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (0usize, (l.bbox[1] + l.bbox[3]) * 0.5, l.bbox[0], i))
+        .collect();
+    items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut row = 0usize;
+    let mut prev_y: Option<f32> = None;
+    for it in items.iter_mut() {
+        if let Some(py) = prev_y {
+            if it.1 - py > tol {
+                row += 1;
+            }
         }
+        it.0 = row;
+        prev_y = Some(it.1);
+    }
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
     });
+    let sorted: Vec<OcrLine> = items.iter().map(|it| lines[it.3].clone()).collect();
+    lines.clone_from_slice(&sorted);
 }
 
 /// OCR 预览行：cost / shares 只在能确信识别时给出值；None 表示「未识别」，
@@ -572,28 +646,16 @@ mod tests {
         assert!(parse_row(&["ETF 1000 3.900".to_string()]).is_none());
     }
 
-    /// 真实 OCR 推理：合成一张含「510300」数字行的图片，跑完检测+识别全流程。
-    /// 跳过条件只是缺资源；有资源时必须真实推理（初始化测试不能替代本测试）。
-    #[test]
-    fn ocr_real_image_inference_recognizes_synthetic_digits() {
-        let assets = assets_dir();
-        if let Some(missing) = REQUIRED_ASSETS.iter().find(|n| !assets.join(n).exists()) {
-            eprintln!(
-                "跳过：缺少 {}（{}），跳过 OCR 真实推理测试",
-                missing,
-                assets.display()
-            );
-            return;
-        }
-
-        // 5x7 点阵数字字体，按 8 倍放大成 40x56 的块状数字。
+    /// 生成一张含「510300」块状数字的合成图（真实推理测试复用）。
+    /// 5x7 点阵数字字体，按 8 倍放大成 40x56 的块状数字。
+    fn synthetic_digits_image() -> RgbImage {
         const GLYPHS: [&[&str]; 4] = [
             // '5'
             &["11111", "10000", "10000", "11110", "00001", "00001", "11110"],
             // '1'
             &["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
             // '0'
-            &["01110", "10001",  "10011", "10101", "11001", "10001", "01110"],
+            &["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
             // '3'
             &["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
         ];
@@ -633,7 +695,24 @@ mod tests {
             }
             x += glyph_w + gap;
         }
+        img
+    }
 
+    /// 真实 OCR 推理：合成一张含「510300」数字行的图片，跑完检测+识别全流程。
+    /// 跳过条件只是缺资源；有资源时必须真实推理（初始化测试不能替代本测试）。
+    #[test]
+    fn ocr_real_image_inference_recognizes_synthetic_digits() {
+        let assets = assets_dir();
+        if let Some(missing) = REQUIRED_ASSETS.iter().find(|n| !assets.join(n).exists()) {
+            eprintln!(
+                "跳过：缺少 {}（{}），跳过 OCR 真实推理测试",
+                missing,
+                assets.display()
+            );
+            return;
+        }
+
+        let img = synthetic_digits_image();
         let lines = with_ocr_engine(|engine| engine.recognize_image(&img))
             .expect("合成数字图片应能完成检测+识别");
         eprintln!("OCR 输出 {} 行：{:?}", lines.len(), lines
@@ -659,6 +738,95 @@ mod tests {
             assert_eq!(row.cost, None, "单独识别出代码行不应伪造成本");
             assert_eq!(row.shares, None);
         }
+    }
+
+    #[test]
+    fn image_dims_checks_reject_oversized_and_empty() {
+        assert!(check_image_dims(1920, 1080).is_ok());
+        assert!(check_image_dims(8000, 4000).is_ok()); // 32MP < 40MP
+        let err = check_image_dims(0, 100).unwrap_err();
+        assert!(format!("{err:#}").contains("尺寸无效"));
+        let err = check_image_dims(30_000, 10).unwrap_err();
+        assert!(format!("{err:#}").contains("单边过长"));
+        let err = check_image_dims(20_000, 20_000).unwrap_err();
+        assert!(format!("{err:#}").contains("像素过多"));
+        // 边界：恰好 40MP 与单边 20000 可通过。
+        assert!(check_image_dims(20_000, 2_000).is_ok());
+    }
+
+    fn ocr_line_at(x0: f32, y0: f32, x1: f32, y1: f32, text: &str) -> OcrLine {
+        OcrLine {
+            text: text.to_string(),
+            score: 0.9,
+            bbox: [x0, y0, x1, y1],
+        }
+    }
+
+    /// B8 审查反例：高度均为 10，中心 y=5/10/15（相邻差 5 ≤ 容差）。
+    /// 旧比较器可得出 A>B、B>C、A<C 的矛盾；新实现先分行再按 x，结果确定。
+    #[test]
+    fn reading_order_is_total_for_staggered_rows() {
+        let mut lines = vec![
+            ocr_line_at(100.0, 0.0, 110.0, 10.0, "A"),
+            ocr_line_at(50.0, 5.0, 60.0, 15.0, "B"),
+            ocr_line_at(0.0, 10.0, 10.0, 20.0, "C"),
+        ];
+        sort_reading_order(&mut lines);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["C", "B", "A"]);
+    }
+
+    /// 多行错位文本：按行分组、行内按 x，跨行按行号。
+    #[test]
+    fn reading_order_groups_rows_and_sorts_by_x() {
+        let mut lines = vec![
+            ocr_line_at(60.0, 40.0, 70.0, 50.0, "B2"),
+            ocr_line_at(10.0, 42.0, 20.0, 52.0, "A2"),
+            ocr_line_at(50.0, 10.0, 60.0, 20.0, "B1"),
+            ocr_line_at(10.0, 12.0, 20.0, 22.0, "A1"),
+        ];
+        sort_reading_order(&mut lines);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["A1", "B1", "A2", "B2"]);
+    }
+
+    /// 只带巨大尺寸头的 BMP：解码前就拒绝，不发生大额像素分配。
+    #[test]
+    fn oversized_image_is_rejected_before_decode() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&dir).expect("test tmp");
+        let path = dir.join(format!("oversize-{}.bmp", std::process::id()));
+        let mut bmp = vec![0u8; 54];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[10] = 54;
+        bmp[14] = 40;
+        // 65_000 低于 image crate 的单边软上限（65535），能读到尺寸；
+        // 像素总量 65_000² 远超 40MP 上限，由我们的检查在解码前拒绝。
+        bmp[18..22].copy_from_slice(&65_000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&65_000i32.to_le_bytes());
+        bmp[26] = 1;
+        bmp[28] = 24;
+        std::fs::write(&path, &bmp).expect("写 BMP 头");
+        let err = with_ocr_engine(|engine| engine.recognize(path.to_string_lossy().as_ref()))
+            .expect_err("超大图片必须在解码前拒绝");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("单边过长") || msg.contains("像素过多"),
+            "错误应说明尺寸/像素超限：{msg}"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // 一次坏输入后，下一次正常识别仍可工作（锁不毒化、引擎可复用）。
+        let assets = assets_dir();
+        if REQUIRED_ASSETS.iter().any(|n| !assets.join(n).exists()) {
+            eprintln!("跳过：缺少 OCR 资产（{}），跳过恢复测试", assets.display());
+            return;
+        }
+        let img = synthetic_digits_image();
+        let lines = with_ocr_engine(|engine| engine.recognize_image(&img))
+            .expect("坏输入之后的正常识别必须仍可工作");
+        assert!(!lines.is_empty());
     }
 
     /// 连续两次走缓存入口都必须成功；修复前第二次会因 “only one environment is allowed per process” 失败。

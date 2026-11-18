@@ -52,10 +52,10 @@ struct Cond {
     detail: String,
 }
 
-/// 拉取最新行情（清空当日缓存，确保收盘后拿到当日数据），生成报告。
+/// 拉取最新行情（只清当日缓存，确保收盘后拿到当日数据；历史缓存保留作回退），生成报告。
 pub fn generate_daily_report() -> Result<PathBuf> {
-    data::clear_cache();
-    let snap = data::fetch_market().context("行情拉取失败")?;
+    data::clear_today_cache();
+    let snap = data::fetch_market(true).context("行情拉取失败")?;
 
     let mut results = Vec::new();
     for h in store::load_holdings().context("读取持仓失败")? {
@@ -71,6 +71,7 @@ pub fn generate_daily_report() -> Result<PathBuf> {
             continue;
         };
         let outcome = data::sina_kline(&symbol, 250)
+            .map(|c| c.value)
             .map_err(|e| format!("{e:#}"))
             .and_then(|points| {
                 let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
@@ -94,9 +95,29 @@ pub fn generate_daily_report() -> Result<PathBuf> {
     let dir = store::data_dir().join("reports");
     std::fs::create_dir_all(&dir).context("创建 reports 目录失败")?;
     let path = dir.join(format!("report_{}.md", snap.trade_date.replace('-', "")));
-    std::fs::write(&path, &md).with_context(|| format!("写入 {} 失败", path.display()))?;
-    let _ = std::fs::write(dir.join("latest.md"), &md);
+    store::write_atomic(&path, md.as_bytes())
+        .with_context(|| format!("写入 {} 失败", path.display()))?;
+    // latest.md 更新失败不能完全静默：失败原因落盘 latest_error.txt，
+    // 状态页（AppStatus.latest_write_error）会显示；成功时清除旧记录。
+    let latest_path = dir.join("latest.md");
+    if let Err(e) = store::write_atomic(&latest_path, md.as_bytes()) {
+        let _ = std::fs::write(dir.join("latest_error.txt"), format!("{e:#}"));
+    } else {
+        let _ = std::fs::remove_file(dir.join("latest_error.txt"));
+    }
     Ok(path)
+}
+
+/// 读取最近一次 latest.md 写入失败的原因（无则 None）。
+pub fn latest_write_error() -> Option<String> {
+    let text = std::fs::read_to_string(store::data_dir().join("reports").join("latest_error.txt"))
+        .ok()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {

@@ -311,7 +311,7 @@ function marketFailurePage(title) {
 }
 
 /* ---------- 行情加载 ---------- */
-async function loadMarket() {
+async function loadMarket(force = false) {
   if (state.marketLoading) return;
   state.marketLoading = true;
   const btn = $("#btn-refresh");
@@ -325,7 +325,9 @@ async function loadMarket() {
   }
 
   try {
-    state.market = await inv("fetch_market");
+    // force=true：只清「今日」缓存并重新抓取；历史日期缓存保留，
+    // 抓取失败时后端仍能回退到旧数据（刷新 ≠ 清空全部缓存）。
+    state.market = await inv("fetch_market", force ? { force: true } : undefined);
     state.marketError = null;
   } catch (e) {
     state.marketError = String(e);
@@ -346,8 +348,7 @@ async function refreshMarket() {
   if (top) top.disabled = true;
   document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
   try {
-    try { await inv("clear_data_cache"); } catch (e) {}
-    await Promise.all([loadMarket(), computeSignals()]);
+    await Promise.all([loadMarket(true), computeSignals()]);
   } finally {
     if (top && top.isConnected) top.disabled = false;
     document.querySelectorAll("[data-retry-market]").forEach((b) => {
@@ -2218,7 +2219,8 @@ function reportStatusHtml(st) {
     <div class="rs-kv"><span class="k">最近运行</span><span class="v">${st.last_run ? "成功" : "—"}</span></div>
   </div>
   <div class="rs-note">${st.latest_report ? esc(st.latest_report) : "还没有报告。"}</div>
-  ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}`;
+  ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}
+  ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
 }
 
 function renderReportPanel(panel) {
@@ -2796,7 +2798,11 @@ function fallbackReview() {
   return lines.join("\n");
 }
 
+/* ---------- AI 解读 ---------- */
+let aiReviewSeq = 0;
+
 async function openAiReview() {
+  const seq = ++aiReviewSeq;
   if (!state.signals.some((v) => v.signal)) {
     openSheet(`${sheetHead("AI 解读")}
       <div class="rs-note">暂无持仓信号可解读，请先添加持仓。</div>
@@ -2812,12 +2818,14 @@ async function openAiReview() {
   openSheet(`${sheetHead("AI 解读")}
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
     <div id="ai-body"></div>`, { wide: true });
+  // 打开时就捕获目标节点：后续等待期间弹层可能被替换/关闭，旧请求不得回填新 DOM。
+  const body = $("#ai-body");
+  const loading = $("#ai-loading");
+  const gone = () => seq !== aiReviewSeq || !body || !body.isConnected;
 
   let cfg = { base_url: "", model: "", api_key: "" };
   try { cfg = await inv("get_ai_config"); } catch (e) {}
-  const body = $("#ai-body");
-  const loading = $("#ai-loading");
-  if (!body) return;
+  if (gone()) return;
 
   if (!cfg.base_url || !cfg.model || !cfg.api_key) {
     if (loading) loading.remove();
@@ -2838,10 +2846,12 @@ async function openAiReview() {
       api_key: cfg.api_key,
       model: cfg.model,
     });
+    if (gone()) return; // 旧请求：不覆盖新弹层，也不继续
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(text)}</div>
       <div class="ai-meta">由 ${esc(cfg.model)} 生成 · 分析仅供参考，不构成投资建议。</div>`;
   } catch (e) {
+    if (gone()) return;
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
       <div class="ai-meta" style="color:var(--red)">AI 调用失败：${esc(e)}（已降级为模板解读）</div>
@@ -2904,9 +2914,10 @@ function openSheet(html, opts = {}) {
 function closeSheet() {
   sheetSeq += 1;
   sheetCloseGuard = null;
-  const wasOpen = overlayEl.classList.contains("open");
-  // 弹层关闭即作废进行中的 OCR，旧请求返回后不再回填已销毁的 DOM。
+  // 弹层关闭即作废进行中的 OCR 与 AI 解读请求：旧请求返回后不再回填。
   invalidateOcrRun();
+  aiReviewSeq += 1;
+  const wasOpen = overlayEl.classList.contains("open");
   overlayEl.classList.remove("open");
   sheetEl.innerHTML = "";
   if (state.sheetChart) { try { state.sheetChart.dispose(); } catch (e) {} state.sheetChart = null; }
@@ -2925,9 +2936,12 @@ function closeSheet() {
 
 overlayEl.addEventListener("click", (e) => { if (e.target === overlayEl) requestCloseSheet(); });
 
-// 用户主动关闭（Esc / 遮罩 / X / 取消）的统一入口：先过 guard，再强制关闭。
+// 用户主动关闭（Esc / 遮罩 / X / 取消 / 原生关闭转发）的统一入口：
+// 先过 guard（未保存会弹确认；取消则保持原状），再强制关闭。
+// 返回布尔值：true=弹层已关闭（或本来没开），false=被守卫拦截。
 async function requestCloseSheet() {
-  if (!overlayEl.classList.contains("open") || sheetClosePending) return;
+  if (!overlayEl.classList.contains("open")) return true;
+  if (sheetClosePending) return false;
   const token = sheetSeq;
   sheetClosePending = true;
   try {
@@ -2938,9 +2952,10 @@ async function requestCloseSheet() {
       } catch (e) {
         if (window.console) console.error(e);
       }
-      if (!ok || token !== sheetSeq || !overlayEl.classList.contains("open")) return;
+      if (!ok || token !== sheetSeq || !overlayEl.classList.contains("open")) return false;
     }
     closeSheet();
+    return true;
   } finally {
     sheetClosePending = false;
   }
@@ -3007,7 +3022,27 @@ loadMarket();
 loadHoldings();
 loadAppStatus().then(() => checkForUpdates({ silent: true })).catch(() => {});
 loadClosePref().catch(() => {});
-window.__TAURI__?.event?.listen?.("close-choice-requested", () => openCloseChoiceSheet());
+// 原生窗口 X 的统一关闭协议：后端拦截关闭并转发意图（exit / tray / ask）。
+// 弹层打开时先走草稿保护：未保存会弹确认，用户取消则窗口与草稿都保持原状；
+// 「记住退出方式」不等于允许静默丢弃草稿。
+window.__TAURI__?.event?.listen?.("app-close-requested", async (e) => {
+  const action = typeof e?.payload === "string" ? e.payload : "ask";
+  try {
+    if (overlayEl.classList.contains("open")) {
+      const closed = await requestCloseSheet();
+      if (!closed) return; // 用户取消：草稿与焦点保持原样
+    }
+    if (action === "tray") {
+      await inv("hide_to_tray");
+    } else if (action === "exit") {
+      await inv("exit_app");
+    } else {
+      openCloseChoiceSheet();
+    }
+  } catch (err) {
+    if (window.console) console.error("处理关闭请求失败", err);
+  }
+});
 
 (async () => {
   try {

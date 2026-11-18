@@ -178,6 +178,36 @@ pub fn sina_symbol(code: &str) -> Option<String> {
     Some(format!("{prefix}{code}"))
 }
 
+/// 通用原子写：同目录唯一临时文件（create_new）+ sync_all + rename 覆盖。
+/// 任一步失败都会清理临时文件，目标文件保持原样（不被半截数据破坏）。
+/// 供 ai_config / app_prefs / window_state / 报告 / 更新状态等小文件复用。
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("路径无效：{}", path.display()))?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建目录 {} 失败", dir.display()))?;
+    let (tmp, mut file) = create_temp_file(path)
+        .with_context(|| format!("创建临时文件失败（{}）", path.display()))?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("写入临时文件 {} 失败", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "替换 {} 失败（原文件未改动）：临时文件 {}",
+                path.display(),
+                tmp.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

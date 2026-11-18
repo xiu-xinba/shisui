@@ -30,10 +30,13 @@ struct OcrResponse {
 }
 
 #[tauri::command]
-async fn fetch_market() -> Result<MarketSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(|| core::data::fetch_market().map_err(|e| format!("{e:#}")))
-        .await
-        .map_err(|e| e.to_string())?
+async fn fetch_market(force: Option<bool>) -> Result<MarketSnapshot, String> {
+    let force = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        core::data::fetch_market(force).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -74,6 +77,7 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                             let symbol = core::store::sina_symbol(&holding.code)
                                 .ok_or_else(|| "代码格式无效（需 6 位数字）".to_string())?;
                             let points = core::data::sina_kline(&symbol, 250)
+                                .map(|c| c.value)
                                 .map_err(|e| format!("{e:#}"))?;
                             let closes: Vec<f64> =
                                 points.iter().map(|p| p.close).collect();
@@ -400,10 +404,16 @@ async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, Str
     .map_err(|e| format!("文件对话框线程异常退出：{e}"))?
 }
 
-/// 解析用户选择的持仓文件，返回预览行与来源/截至日期。
+/// 解析用户选择的持仓文件，返回预览行与来源/数据日期（文件解析移出主线程）。
 #[tauri::command]
-fn parse_holdings_file(path: String) -> Result<core::holdings_import::ParsedHoldings, String> {
-    core::holdings_import::parse_holdings_file(Path::new(&path)).map_err(|e| format!("{e:#}"))
+async fn parse_holdings_file(
+    path: String,
+) -> Result<core::holdings_import::ParsedHoldings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core::holdings_import::parse_holdings_file(Path::new(&path)).map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("文件解析线程异常退出：{e}"))?
 }
 
 // ---------- AI 解读（OpenAI 兼容 API） ----------
@@ -427,18 +437,37 @@ fn clear_data_cache() {
     core::data::clear_cache();
 }
 
-#[tauri::command]
-fn get_ai_config() -> AiConfig {
-    std::fs::read_to_string(ai_config_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<AiConfig>(&text).ok())
-        .unwrap_or_default()
+/// 读取 AI 配置：不存在视为未配置；存在但解析失败时报错并说明已回退为空，
+/// 不把「损坏」与「不存在」混为一谈（前端会显示可重新填写的提示）。
+fn load_ai_config_blocking() -> Result<AiConfig, String> {
+    let path = ai_config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<AiConfig>(&text).map_err(|e| {
+            format!(
+                "ai_config.json 已损坏（{e}）；当前按未配置处理，可重新填写后保存覆盖。"
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AiConfig::default()),
+        Err(e) => Err(format!("读取 ai_config.json 失败：{e}")),
+    }
 }
 
 #[tauri::command]
-fn save_ai_config(cfg: AiConfig) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(ai_config_path(), text).map_err(|e| format!("写入 ai_config.json 失败：{e}"))
+async fn get_ai_config() -> Result<AiConfig, String> {
+    tauri::async_runtime::spawn_blocking(load_ai_config_blocking)
+        .await
+        .map_err(|e| format!("读取 AI 配置线程异常退出：{e}"))?
+}
+
+#[tauri::command]
+async fn save_ai_config(cfg: AiConfig) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        core::store::write_atomic(&ai_config_path(), text.as_bytes())
+            .map_err(|e| format!("写入 ai_config.json 失败：{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("保存 AI 配置线程异常退出：{e}"))?
 }
 
 const AI_SYSTEM: &str = "你是遵循李大霄《投资战略（第三版）》框架的谨慎中文投资分析助手。只基于给定数据，用『余钱投资、理性投资、价值投资、长期投资』的视角，按六维框架做研判：估值锚（分位水平、股债比较）、情绪与量能（反向指标）、结构分化（核心资产 vs 高估品种）、供求与政策、杠杆水位、风向标（汇金/社保/ETF/外资）。强调：只买最低估最优质龙头，远离高估五类（小、新、差、题材、伪成长）。输出 250-450 字，结构：一句总览 / 机会 / 风险 / 注意点。必须注明：分析仅供参考，不构成投资建议；框架推演不代表李大霄本人观点。";
@@ -513,6 +542,8 @@ struct AppStatus {
     latest_report_date: Option<String>,
     last_run: Option<String>,
     last_error: Option<String>,
+    /// 最近一次 latest.md 写入失败原因（报告本体成功但 latest 快照写失败时非空）。
+    latest_write_error: Option<String>,
     task_enabled: bool,
 }
 
@@ -636,6 +667,7 @@ fn app_status() -> AppStatus {
         latest_report_date,
         last_run,
         last_error,
+        latest_write_error: core::report::latest_write_error(),
         task_enabled: schtasks_query(),
     }
 }
@@ -647,17 +679,22 @@ async fn get_app_status() -> Result<AppStatus, String> {
         .map_err(|e| e.to_string())
 }
 
+/// 检查更新（清单解析 + 安装包 SHA-256 哈希属于重操作，移出主线程）。
 #[tauri::command]
-fn check_update() -> core::update::UpdateInfo {
-    core::update::check()
+async fn check_update() -> Result<core::update::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(core::update::check)
+        .await
+        .map_err(|e| format!("检查更新线程异常退出：{e}"))
 }
 
 #[tauri::command]
-fn install_update(
+async fn install_update(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
 ) -> Result<String, String> {
-    let message = core::update::install()?;
+    let message = tauri::async_runtime::spawn_blocking(core::update::install)
+        .await
+        .map_err(|e| format!("启动更新线程异常退出：{e}"))??;
     // 先记住窗口几何，再让主程序主动退出；更新助手会等待本进程结束后再启动安装器。
     let _ = core::window_state::save(&window);
     std::thread::spawn(move || {
@@ -689,59 +726,77 @@ async fn run_report_now() -> Result<String, String> {
     }
 }
 
+/// 计划任务开关进行中标记：防止连续点击重复提交 schtasks（进程等待较慢）。
+static TASK_OP_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[tauri::command]
-fn set_daily_task(enabled: bool) -> Result<String, String> {
-    #[cfg(windows)]
+async fn set_daily_task(enabled: bool) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    // compare_exchange 抢占，失败即拒绝重复提交。
+    if TASK_OP_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
-        use std::os::windows::process::CommandExt;
-        if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let tr = format!("\"{}\" --report", exe.display());
-            let out = std::process::Command::new("schtasks")
-                .args([
-                    "/Create",
-                    "/F",
-                    "/TN",
-                    "Shisui Daily Report",
-                    "/TR",
-                    tr.as_str(),
-                    "/SC",
-                    "WEEKLY",
-                    "/D",
-                    "MON,TUE,WED,THU,FRI",
-                    "/ST",
-                    "16:10",
-                ])
-                .creation_flags(0x08000000)
-                .output()
-                .map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok("已开启每日自动研判（工作日 16:10）".to_string())
-            } else {
-                Err(format!(
-                    "开启失败：{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
-        } else {
-            let out = std::process::Command::new("schtasks")
-                .args(["/Delete", "/F", "/TN", "Shisui Daily Report"])
-                .creation_flags(0x08000000)
-                .output()
-                .map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok("已关闭每日自动研判".to_string())
-            } else {
-                Err(format!(
-                    "关闭失败：{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
-        }
+        return Err("正在更新计划任务，请稍候…".to_string());
     }
+    #[cfg(windows)]
+    let result = tauri::async_runtime::spawn_blocking(move || set_daily_task_blocking(enabled))
+        .await
+        .map_err(|e| format!("计划任务线程异常退出：{e}"));
     #[cfg(not(windows))]
-    {
-        Err("仅支持 Windows".to_string())
+    let result: Result<String, String> = Err("仅支持 Windows".to_string());
+    TASK_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
+    result?
+}
+
+/// schtasks 创建/删除计划任务（阻塞等待进程结束，必须放在 spawn_blocking 里跑）。
+#[cfg(windows)]
+fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let tr = format!("\"{}\" --report", exe.display());
+        let out = std::process::Command::new("schtasks")
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                "Shisui Daily Report",
+                "/TR",
+                tr.as_str(),
+                "/SC",
+                "WEEKLY",
+                "/D",
+                "MON,TUE,WED,THU,FRI",
+                "/ST",
+                "16:10",
+            ])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok("已开启每日自动研判（工作日 16:10）".to_string())
+        } else {
+            Err(format!(
+                "开启失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    } else {
+        let out = std::process::Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", "Shisui Daily Report"])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok("已关闭每日自动研判".to_string())
+        } else {
+            Err(format!(
+                "关闭失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
     }
 }
 
@@ -819,24 +874,27 @@ fn main() {
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     use tauri::{Emitter, Manager};
+                    // 统一交给前端处理：有未保存弹层时先走草稿保护（可取消），
+                    // 再执行退出 / 缩到托盘 / 询问。前端不可达时退回旧行为。
+                    api.prevent_close();
                     if let Some(win) = window.get_webview_window(window.label()) {
                         if let Err(e) = core::window_state::save(&win) {
                             eprintln!("save window state on close failed: {e}");
                         }
-                        match core::app_prefs::close_action() {
-                            Some(core::app_prefs::CloseAction::Tray) => {
-                                api.prevent_close();
-                                if let Err(e) = win.hide() {
-                                    eprintln!("hide window to tray failed: {e}");
+                        let action = match core::app_prefs::close_action() {
+                            Some(core::app_prefs::CloseAction::Exit) => "exit",
+                            Some(core::app_prefs::CloseAction::Tray) => "tray",
+                            None => "ask",
+                        };
+                        if let Err(e) = win.emit("app-close-requested", action) {
+                            eprintln!("emit app-close-requested failed: {e}");
+                            match action {
+                                "exit" => window.app_handle().exit(0),
+                                "tray" => {
+                                    let _ = win.hide();
                                 }
-                            }
-                            Some(core::app_prefs::CloseAction::Exit) => {
-                                // 允许默认关闭；app.exit 由 Tauri 结束进程。
-                            }
-                            None => {
-                                api.prevent_close();
-                                if let Err(e) = win.emit("close-choice-requested", ()) {
-                                    eprintln!("emit close choice failed: {e}");
+                                _ => {
+                                    let _ = win.show();
                                 }
                             }
                         }
@@ -890,7 +948,11 @@ fn record_report_success_in(
     path: &std::path::Path,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join("last_run.txt"), format!("OK {}", path.display()))?;
+    let run_path = dir.join("last_run.txt");
+    if let Err(e) = core::store::write_atomic(&run_path, format!("OK {}", path.display()).as_bytes())
+    {
+        return Err(std::io::Error::other(format!("{e:#}")));
+    }
     let _ = std::fs::remove_file(dir.join("last_error.txt"));
     Ok(())
 }
@@ -903,7 +965,8 @@ fn record_report_success(path: &std::path::Path) -> std::io::Result<()> {
 /// 即使 last_error.txt 写不进去，也要清掉旧的“成功”标记，避免状态页继续显示成功。
 fn record_report_failure_in(dir: &std::path::Path, message: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let written = std::fs::write(dir.join("last_error.txt"), message);
+    let written = core::store::write_atomic(&dir.join("last_error.txt"), message.as_bytes())
+        .map_err(|e| std::io::Error::other(format!("{e:#}")));
     let _ = std::fs::remove_file(dir.join("last_run.txt"));
     written
 }
@@ -948,7 +1011,7 @@ fn run_report_mode() {
 fn run_ai_test() {
     let dir = core::store::data_dir().join("reports");
     let _ = std::fs::create_dir_all(&dir);
-    let cfg = get_ai_config();
+    let cfg = load_ai_config_blocking().unwrap_or_default();
     let text = match ai_request(
         "这是连接测试，请只回复四个字：连接成功",
         &cfg.base_url,

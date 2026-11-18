@@ -1,9 +1,8 @@
 //! 应用偏好（%APPDATA%\ashare-quant\app_prefs.json）。
 //!
 //! 目前只保存「点 X 后退出还是缩小到托盘」的关闭行为；读取失败不阻塞启动，
-//! 下次点 X 会重新询问。写入使用同目录临时文件 + rename 原子替换。
+//! 下次点 X 会重新询问。写入走 store::write_atomic（临时文件 + rename）。
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,29 +46,13 @@ pub fn close_action() -> Option<CloseAction> {
 }
 
 pub fn set_close_action(action: Option<CloseAction>) -> Result<(), String> {
-    let dir = super::store::data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败：{e}"))?;
     let prefs = AppPrefs {
         close_action: action,
     };
     let data = serde_json::to_vec_pretty(&prefs)
         .map_err(|e| format!("序列化应用偏好失败：{e}"))?;
-    let path = prefs_path();
-    let tmp = dir.join("app_prefs.json.tmp");
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入应用偏好失败：{e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入应用偏好失败：{e}"));
-    }
-    Ok(())
+    super::store::write_atomic(&prefs_path(), &data)
+        .map_err(|e| format!("写入应用偏好失败：{e:#}"))
 }
 
 #[cfg(test)]
