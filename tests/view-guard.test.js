@@ -1,0 +1,87 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const VG = require("../src/view-guard.js");
+
+test("revisionGate accepts the latest request for an unchanged revision", () => {
+  const gate = VG.createRevisionGate();
+  const req = gate.next(7);
+  assert.equal(gate.accept(req, 7), true);
+});
+
+test("revisionGate rejects a result whose revision changed before it returned", () => {
+  const gate = VG.createRevisionGate();
+  const req = gate.next(1); // 请求A基于 510300 的持仓版本
+  assert.equal(gate.accept(req, 1), true);
+  // 持仓改为 510500 → 版本号递增
+  assert.equal(gate.accept(req, 2), false, "旧版本的结果不得提交");
+});
+
+test("revisionGate replays the A/B race: newer request wins regardless of return order", () => {
+  const gate = VG.createRevisionGate();
+  // A：持仓 v1（510300）
+  const a = gate.next(1);
+  // 持仓改为 v2（510500）后发起 B
+  const b = gate.next(2);
+  // B 先返回：基于 v2，接受
+  assert.equal(gate.accept(b, 2), true);
+  // A 后返回：代次已落后，无论成功失败都不得提交，也不得清空 B 的结果
+  assert.equal(gate.accept(a, 2), false);
+  assert.equal(gate.accept(a, 1), false);
+});
+
+test("revisionGate invalidate discards in-flight requests (view destroyed)", () => {
+  const gate = VG.createRevisionGate();
+  const req = gate.next(3);
+  gate.invalidate();
+  assert.equal(gate.accept(req, 3), false, "弹层关闭后旧请求不得回填");
+  const nextReq = gate.next(3);
+  assert.equal(gate.accept(nextReq, 3), true, "新请求不受影响");
+});
+
+test("revisionGate rejects null requests defensively", () => {
+  const gate = VG.createRevisionGate();
+  assert.equal(gate.accept(null, 1), false);
+});
+
+/* 与信号计算同语义的重放（执行 app.js 使用的生产模块，非等价实现）：
+   请求 A(510300, v1) 与 B(510500, v2) 乱序——B 先成功、A 后失败，
+   最终展示只能属于 v2。 */
+test("end-to-end replay: stale failure cannot clear the newer successful result", () => {
+  const gate = VG.createRevisionGate();
+  let signals = null;
+
+  // 请求 A：基于 v1（510300）
+  const reqA = gate.next(1);
+  assert.equal(gate.accept(reqA, 1), true); // 假设 A 在持仓变更前返回
+  signals = [{ holding: { code: "510300" } }];
+
+  // 持仓改为 v2（510500）→ B 发出并先成功返回
+  const reqB = gate.next(2);
+  assert.equal(gate.accept(reqB, 2), true);
+  signals = [{ holding: { code: "510500" } }];
+
+  // A 的失败结果晚到：守卫拒绝（既不覆盖也不清空 B）
+  const staleFailure = () => {
+    if (!gate.accept(reqA, 2)) return false;
+    signals = null; // 仅同版本失败才允许清空
+    return true;
+  };
+  assert.equal(staleFailure(), false);
+  assert.deepEqual(signals, [{ holding: { code: "510500" } }]);
+});
+
+test("stale failure cannot clear a newer successful result", () => {
+  const gate = VG.createRevisionGate();
+  let signals = [{ holding: { code: "510500" } }]; // B 已成功写入
+  const applyFailure = (req, currentRev) => {
+    if (!gate.accept(req, currentRev)) return false; // 旧请求失败：不清空
+    signals = null;
+    return true;
+  };
+  const a = gate.next(1); // A 的代次已落后于最新
+  gate.next(2); // B 发出
+  assert.equal(applyFailure(a, 2), false);
+  assert.deepEqual(signals, [{ holding: { code: "510500" } }]);
+});

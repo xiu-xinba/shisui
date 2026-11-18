@@ -277,7 +277,12 @@ try {
     Write-Output "== NSIS =="
     Push-Location $installerDir
     try {
-        & $makensis "/DPRODUCT_VERSION=$version" "/DPRODUCT_VERSION4=$version4" "/DPRODUCT_OUTFILE=..\dist\$tempSetupName" "setup.nsi"
+        # OUTFILE 与 payload 目录都用绝对路径传入：支持 -DistDir 隔离构建时，
+        # NSIS 仍读取本次构建的 payload（而不是仓库默认 dist）。
+        & $makensis "/DPRODUCT_VERSION=$version" "/DPRODUCT_VERSION4=$version4" `
+            "/DPRODUCT_OUTFILE=$tempSetupPath" `
+            "/DPRODUCT_PAYLOAD_DIR=$payloadDir" `
+            "setup.nsi"
         $nsisExit = $LASTEXITCODE
     } finally {
         Pop-Location

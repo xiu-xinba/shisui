@@ -492,9 +492,12 @@ details.raw pre {
 
 /* ---------- 全局涨跌语义色（D1/D6/F7）：pos=涨(红) neg=跌(绿) ----------
    此前 .pos/.neg 只在个别组件里有颜色规则，其余位置不生效。
-   现在全局生效；关键涨跌同时带 +/- 符号（fmtPct 保证），不只靠颜色。 */
-.pos { color: var(--up); }
-.neg { color: var(--down); }
+   现在全局生效，且用 !important 保证不被页面级组件的文本色覆盖
+   （实测 layout.css 的 .hold-num 因加载顺序曾压过本规则）；
+   页内确需覆盖的元素不携带这两个类（如 PE 百分比 chip 用内联色）。
+   关键涨跌同时带 +/- 符号（fmtPct 保证），不只靠颜色。 */
+.pos { color: var(--up) !important; }
+.neg { color: var(--down) !important; }
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 860px) {

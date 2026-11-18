@@ -36,11 +36,11 @@
 - **编辑精度**：表单显示原始数值（`String(Number(cost))`），只读展示才 `toFixed(3)`；`HM.normalizeRow` 把 null/"" 映射为 NaN（"未填写"≠"0"）。
 - **导入日期**：文件导入的 `as_of` 只来自文件内容明确标注；`file_modified` 单独展示为「文件修改于」。
 
-## 5. 弹层与草稿保护
+## 5. 弹层、面板与草稿保护
 
-- **sheet**（模态）：`openSheet/closeSheet/requestCloseSheet` 统一入口；`sheetCloseGuard` 由打开方注册（保存中拒绝关闭；有未保存修改弹确认；取消则保持原状）。焦点管理：打开记录 `lastFocused`，关闭归还；`inert` 隔离背景；Tab 循环在 sheet 内；Esc 走 `requestCloseSheet`（可取消），绝不绕过 guard。
-- **代次作废**：`closeSheet()` 递增 `sheetSeq` / `aiReviewSeq` 并 `invalidateOcrRun()`——旧 OCR/AI 请求返回后不得回填新 DOM，也不得对新弹层发起新调用（AI 打开时捕获目标节点，等待后校验 `isConnected` + 代次）。
-- **原生窗口 X**：Rust 拦截并转发 `app-close-requested`（exit/tray/ask）→ 前端先走 sheet 草稿保护（用户取消则窗口与草稿都保持），再执行退出/托盘/询问；「记住退出方式」不等于允许静默丢草稿。
+- **sheet**（模态）：`openSheet/closeSheet/requestCloseSheet` 统一入口；`sheetCloseGuard` 由打开方注册（保存中拒绝关闭；有未保存修改弹确认；取消则保持原状）。焦点管理：打开记录 `lastFocused`，关闭归还；`inert` 隔离背景；Tab 循环在 sheet 内；Esc 走 `requestCloseSheet`（可取消），绝不绕过 guard。`opts.max` 提供大工作面（导入，≤1080px 宽）。
+- **详情面板**（非模态，D4）：内容视口 ≥1280px 时持仓详情在列表右侧停靠（`#detail-panel`，`role="region"`），列表保持可见与可操作；窄窗口回落到模态 sheet。Esc 优先级：弹层 > 详情面板 > 全屏；关闭面板后焦点归还触发行。离开持仓页自动收起。
+- **代次作废**：`closeSheet()` 递增 `sheetSeq` / `aiReviewSeq` 并 `invalidateOcrRun()`——旧 OCR/AI 请求返回后不得回填新 DOM，也不得对新弹层发起新调用（AI 打开时捕获目标节点，等待后校验 `isConnected` + 代次）。信号计算的版本守卫语义由共享模块 `view-guard.js` 提供（Node 测试直接执行生产模块）。
 
 ## 6. 图表运行时色
 
@@ -62,6 +62,6 @@
 
 ## 9. 已知边界（如实记录）
 
-- 详情/导入目前仍使用模态 sheet（1.2.12 计划引入右侧非模态详情面板与大工作面导入，见 ROADMAP 于该版本 CHANGELOG）。
-- 窗口 <1000px 时持仓表隐藏部分列（详情页保留全部指标）；未实现列自定义。
-- 设计稿级视觉验收（多视口截图对比）尚未跑完，见 docs/acceptance 记录。
+- 详情面板在 <1280px 内容视口回落为模态 sheet；未做列自定义（<1000px 隐藏部分列，详情页保留全部指标）。
+- 详情面板未在真实 WebView2 中跑过多视口截图对比，见 docs/acceptance 记录。
+- 竞态守卫的 Node 测试执行生产 `view-guard.js`；app.js 侧 `computeSignals` 与守卫的接线尚无浏览器自动化验证。

@@ -6,10 +6,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.11"
+  !define PRODUCT_VERSION "1.2.12"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.11.0"
+  !define PRODUCT_VERSION4 "1.2.12.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -29,6 +29,10 @@ Var TaskExists
 ; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
 !ifndef PRODUCT_OUTFILE
   !define PRODUCT_OUTFILE "..\dist\Shisui-Setup-${PRODUCT_VERSION}.exe"
+!endif
+; 发布脚本可传入 payload 目录（支持 -DistDir 隔离构建）；默认与历史行为一致
+!ifndef PRODUCT_PAYLOAD_DIR
+  !define PRODUCT_PAYLOAD_DIR "..\dist\Shisui"
 !endif
 
 Name "${PRODUCT_NAME}"
@@ -237,13 +241,13 @@ Section "主程序（必需）" SecMain
   ; 只删除旧品牌任务；Shisui Daily Report 可能承载用户当前的启用/禁用选择，升级时保留
   nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
-  File "..\dist\Shisui\${PRODUCT_EXE}"
-  File "..\dist\Shisui\README.txt"
-  File "..\dist\Shisui\THIRD_PARTY_NOTICES.md"
-  File "..\dist\Shisui\daily_report.cmd"
-  File /r "..\dist\Shisui\assets"
+  File "${PRODUCT_PAYLOAD_DIR}\${PRODUCT_EXE}"
+  File "${PRODUCT_PAYLOAD_DIR}\README.txt"
+  File "${PRODUCT_PAYLOAD_DIR}\THIRD_PARTY_NOTICES.md"
+  File "${PRODUCT_PAYLOAD_DIR}\daily_report.cmd"
+  File /r "${PRODUCT_PAYLOAD_DIR}\assets"
   ; C1：随包第三方许可证资料（正文 + 每 crate 副本 + 清单），缺文件时构建脚本已校验。
-  File /r "..\dist\Shisui\licenses"
+  File /r "${PRODUCT_PAYLOAD_DIR}\licenses"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -322,7 +326,7 @@ FunctionEnd
 ; 不重新创建任务、不产生重复任务；用户禁用的任务保持禁用。
 Function MigrateDailyTask
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\task_migrate.ps1" "..\dist\Shisui\task_migrate.ps1"
+  File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\task_migrate.ps1" -TargetExe "$INSTDIR\${PRODUCT_EXE}"'
   Pop $0
   Pop $1

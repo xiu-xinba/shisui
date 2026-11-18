@@ -63,6 +63,10 @@ jobs:
         shell: pwsh
         run: node --check src/research-model.js
 
+      - name: Frontend syntax (view-guard.js)
+        shell: pwsh
+        run: node --check src/view-guard.js
+
       - name: Holdings model tests
         shell: pwsh
         run: node --test tests/holdings-model.test.js
@@ -70,3 +74,7 @@ jobs:
       - name: Research model tests
         shell: pwsh
         run: node --test tests/research-model.test.js
+
+      - name: View guard tests
+        shell: pwsh
+        run: node --test tests/view-guard.test.js

@@ -7,6 +7,8 @@ const HM = window.ShisuiHoldingsModel;
 if (!HM) throw new Error("holdings-model.js 未加载");
 const RM = window.ShisuiResearchModel;
 if (!RM) throw new Error("research-model.js 未加载");
+const VM = window.ShisuiViewGuard;
+if (!VM) throw new Error("view-guard.js 未加载");
 const fmtPct = RM.fmtPct;
 const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
 
@@ -53,7 +55,6 @@ const state = {
   signals: [],
   signalsError: null,
   signalsRev: -1,
-  signalReqSeq: 0,
   signalsLoading: false,
   ocr: {
     kind: null,
@@ -82,6 +83,7 @@ const state = {
   holdingsSearch: "",
   holdingsSort: { key: "default", dir: "asc" },
   researchTab: "valuation",
+  detailIndex: null,
   sheetChart: null,
 };
 let currentPage = "overview";
@@ -197,6 +199,8 @@ async function navigate(page, opts = {}) {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
 
   currentPage = page;
+  // 离开持仓页时收起非模态详情面板，避免后台残留内容。
+  if (page !== "holdings" && state.detailIndex != null) state.detailIndex = null;
   if (page !== "research" && state.idxChart) {
     try { state.idxChart.dispose(); } catch (e) {}
     state.idxChart = null;
@@ -775,6 +779,9 @@ function renderHoldings() {
     sortLabel("ret20", "20 日"),
     sortLabel("signal", "信号"),
   ];
+  // D4：宽屏（≥1280px 内容视口）且已有选中详情时，详情用右侧非模态面板；
+  // 窄窗口回落到模态 sheet。
+  const detailPanelOpen = state.detailIndex != null && isWideEnough();
 
   pane.innerHTML = `
     <div class="page-head" style="display:flex;align-items:flex-start;gap:16px">
@@ -810,24 +817,30 @@ function renderHoldings() {
       ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
     </div>
 
-    <div class="hold-card">
-      ${state.rows.length ? `
-        <div class="hold-toolbar">
-          <input id="holdings-search" type="search" placeholder="搜索名称或代码"
-            value="${esc(state.holdingsSearch)}" aria-label="搜索名称或代码" spellcheck="false">
+    <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
+      <div class="hold-list">
+        <div class="hold-card">
+          ${state.rows.length ? `
+            <div class="hold-toolbar">
+              <input id="holdings-search" type="search" placeholder="搜索名称或代码"
+                value="${esc(state.holdingsSearch)}" aria-label="搜索名称或代码" spellcheck="false">
+            </div>
+            <div class="hold-head">
+              ${sortSpans.join("")}
+              <span></span>
+            </div>
+            <div id="hold-rows"></div>
+          ` : `<div class="hold-empty">
+            <div class="t1">还没有持仓</div>
+            <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
+            <button class="btn btn-primary btn-sm" id="btn-empty-add">${icon("plus")}添加第一只持仓</button>
+          </div>`}
         </div>
-        <div class="hold-head">
-          ${sortSpans.join("")}
-          <span></span>
-        </div>
-        <div id="hold-rows"></div>
-      ` : `<div class="hold-empty">
-        <div class="t1">还没有持仓</div>
-        <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
-        <button class="btn btn-primary btn-sm" id="btn-empty-add">${icon("plus")}添加第一只持仓</button>
-      </div>`}
-    </div>
-    <div class="rs-note">信号按 MA20/60、20 日动量、RSI(14)、60 日回撤规则生成；红涨绿跌。持仓与设置只保存在本机。</div>`;
+        <div class="rs-note" style="margin-top:12px">信号按 MA20/60、20 日动量、RSI(14)、60 日回撤规则生成；红涨绿跌。持仓与设置只保存在本机。</div>
+      </div>
+      <aside id="detail-panel" class="detail-panel" role="region" aria-label="持仓详情"
+        tabindex="-1" ${detailPanelOpen ? "" : "hidden"}></aside>
+    </div>`;
 
   $("#btn-add")?.addEventListener("click", () => openHoldingForm(null));
   $("#btn-empty-add")?.addEventListener("click", () => openHoldingForm(null));
@@ -835,6 +848,7 @@ function renderHoldings() {
   $("#btn-ai")?.addEventListener("click", openAiReview);
   if (state.rows.length) {
     renderHoldingsRows(sigByCode);
+    renderDetailPanel();
     $("#holdings-search")?.addEventListener("input", (e) => {
       state.holdingsSearch = e.target.value ?? "";
       renderHoldingsRows(sigByCode);
@@ -860,27 +874,29 @@ function renderHoldings() {
   }
 }
 
-/* ---------- 信号计算（A4：请求绑定持仓版本，旧结果不得覆盖新数据） ---------- */
+/* ---------- 信号计算（A4：请求绑定持仓版本，旧结果不得覆盖新数据） ----------
+   守卫语义由共享模块 view-guard.js 提供（Node 测试直接执行生产模块）。 */
+const signalGate = VM.createRevisionGate();
+
 async function computeSignals() {
-  const rev = state.holdingsRev;
-  const seq = ++state.signalReqSeq;
+  const req = signalGate.next(state.holdingsRev);
   state.signalsLoading = true;
   try {
     const result = await inv("compute_signals", { holdings: state.rows });
     // 持仓版本已变或已有更新的请求：丢弃本结果，不覆盖新版本的成功结果。
-    if (seq !== state.signalReqSeq || rev !== state.holdingsRev) return;
+    if (!signalGate.accept(req, state.holdingsRev)) return;
     state.signals = result;
-    state.signalsRev = rev;
+    state.signalsRev = req.rev;
     state.signalsError = null;
   } catch (e) {
     // 旧请求失败：不清空新请求已经成功的结果。
-    if (seq !== state.signalReqSeq || rev !== state.holdingsRev) return;
+    if (!signalGate.accept(req, state.holdingsRev)) return;
     state.signals = [];
-    state.signalsRev = rev;
+    state.signalsRev = req.rev;
     state.signalsError = String(e);
     if (window.console) console.error(e);
   } finally {
-    if (seq === state.signalReqSeq) state.signalsLoading = false;
+    if (signalGate.accept(req, state.holdingsRev)) state.signalsLoading = false;
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
@@ -1045,16 +1061,78 @@ function openHoldingForm(index) {
   });
 }
 
+/* ---------- 持仓详情（D4）：宽屏用右侧非模态面板保留列表上下文，窄窗用模态 sheet。
+   两者的正文共用 holdingDetailBody，行为（Esc/编辑/图表）各自绑定。 ---------- */
+function isWideEnough() {
+  return window.innerWidth >= 1280;
+}
+
 function openHoldingDetail(index) {
   const r = state.rows[index];
   if (!r) return;
+  if (isWideEnough() && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
+    state.detailIndex = index;
+    renderHoldings();
+    requestAnimationFrame(() => $("#detail-panel")?.focus());
+    return;
+  }
+  openHoldingDetailSheet(index);
+}
+
+function closeDetailPanel() {
+  if (state.detailIndex == null) return;
+  const index = state.detailIndex;
+  state.detailIndex = null;
+  renderHoldings();
+  requestAnimationFrame(() => {
+    document.querySelector(`[data-hold-index="${index}"]`)?.focus?.();
+  });
+}
+
+function renderDetailPanel() {
+  const panel = $("#detail-panel");
+  if (!panel) return;
+  if (state.detailIndex == null || !isWideEnough()) {
+    panel.hidden = true;
+    panel.innerHTML = "";
+    return;
+  }
+  const index = state.detailIndex;
+  const r = state.rows[index];
+  if (!r) {
+    state.detailIndex = null;
+    panel.hidden = true;
+    panel.innerHTML = "";
+    return;
+  }
+  const { html, v } = holdingDetailBody(index);
+  panel.hidden = false;
+  panel.innerHTML = `
+    <div class="dp-head">
+      <span class="dp-title">${esc(r.name || r.code || "持仓详情")}</span>
+      <button class="sheet-close" id="dp-close" aria-label="关闭详情">${icon("x")}</button>
+    </div>
+    ${html}
+    <div class="sheet-actions">
+      <button class="btn btn-ghost btn-sm" id="dp-edit">${icon("edit")}编辑</button>
+      <span class="spacer"></span>
+      <button class="btn btn-quiet btn-sm" id="dp-close-btn">关闭</button>
+    </div>`;
+  $("#dp-close")?.addEventListener("click", closeDetailPanel);
+  $("#dp-close-btn")?.addEventListener("click", closeDetailPanel);
+  $("#dp-edit")?.addEventListener("click", () => openHoldingForm(index));
+  if (v?.signal) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+}
+
+function holdingDetailBody(index) {
+  const r = state.rows[index];
+  if (!r) return { html: "", v: null };
   const v = state.signals.find((x) => x.holding.code.trim() === String(r.code).trim());
   const s = v?.signal;
   const signalError = v?.error || state.signalsError || "";
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
   const marketDate = state.market?.trade_date || "";
   const staleSignal = Boolean(lastDate && marketDate && lastDate < marketDate);
-  const name = s?.name || r.name || r.code || "持仓详情";
   const holdingMetrics = [
     ["份额", fmtShares(r.shares), ""],
     ["成本", Number(r.cost) > 0 ? Number(r.cost).toFixed(3) : "—", ""],
@@ -1069,7 +1147,7 @@ function openHoldingDetail(index) {
     ["信号分", `${s.score > 0 ? "+" : ""}${s.score}`, s.score > 0 ? "pos" : s.score < 0 ? "neg" : ""],
   ] : holdingMetrics;
 
-  openSheet(`${sheetHead(name)}
+  const html = `
     <div class="detail-code">${esc(r.code)}${s ? ` · ${esc(s.verdict)}` : ""}</div>
     ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 数据截至 ${esc(r.as_of)}` : " · 数据日期未知"}</div>` : ""}
     <div class="metrics">${metrics.map(([k, val, cls]) => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${val}</div></div>`).join("")}</div>
@@ -1078,7 +1156,17 @@ function openHoldingDetail(index) {
       ${staleSignal ? `<div class="error" style="margin-top:6px">信号行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
       <ul class="reasons">${s.reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>
       <div class="chart" id="holding-chart" style="height:240px"></div>
-    ` : `<div class="error">${esc(signalError || "行情暂不可用，无法生成信号。")}</div>`}
+    ` : `<div class="error">${esc(signalError || "行情暂不可用，无法生成信号。")}</div>`}`;
+  return { html, v };
+}
+
+function openHoldingDetailSheet(index) {
+  const r = state.rows[index];
+  if (!r) return;
+  const { html, v } = holdingDetailBody(index);
+  const name = v?.signal?.name || r.name || r.code || "持仓详情";
+  openSheet(`${sheetHead(name)}
+    ${html}
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="hd-edit">${icon("edit")}编辑</button>
       <span class="spacer"></span>
@@ -1087,7 +1175,7 @@ function openHoldingDetail(index) {
 
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
   $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
-  if (s) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  if (v?.signal) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
 }
 
 function initHoldingChart(divId, v) {
@@ -1162,8 +1250,9 @@ window.addEventListener("resize", resizeCharts);
 
 /* ---------- 导入（sheet） ---------- */
 function openImportSheet() {
+  // D4：导入是专门的大工作面（宽屏并排「预览 + 原图/识别文本」），不受普通 680px 弹层限制。
   openSheet(`${sheetHead("导入持仓")}
-    <div class="import-sheet" id="import-root"></div>`, { wide: true });
+    <div class="import-sheet" id="import-root"></div>`, { wide: true, max: true });
   renderImportShell("#import-root");
 }
 
@@ -1181,10 +1270,14 @@ function renderImportShell(root = "#import-root") {
       <span id="ocr-status" class="hint" role="status" aria-live="polite" aria-atomic="true">文件导入优先 · OCR 备用</span>
     </div>
     <div id="import-error" role="alert" aria-atomic="true"></div>
-    <div id="import-preview"></div>
-    <div id="import-image"></div>
-    <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div id="import-raw"></div>`;
+    <div class="import-work" id="import-work">
+      <div id="import-preview"></div>
+      <div class="import-side">
+        <div id="import-image"></div>
+        <div id="import-raw"></div>
+      </div>
+    </div>
+    <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>`;
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   $("#import-preview").innerHTML = emptyImportHtml();
@@ -1374,6 +1467,8 @@ function renderImportResult() {
     </div>`;
   }).join("");
   const sourceText = isFile && state.ocr.source ? `来源 ${state.ocr.source}` : "";
+  // OCR 模式下预览与「原图/识别文本」并排；文件模式单列（无原图）。
+  $(".import-work")?.classList.toggle("two-col", !isFile);
   // 数据日期未知时如实显示；文件修改时间单独命名，不冒充数据日期（A7）。
   const asOfText = isFile ? (state.ocr.as_of ? `数据截至 ${state.ocr.as_of}` : "数据截至 未知") : "";
   const modifiedText = isFile && state.ocr.file_modified ? `文件修改于 ${state.ocr.file_modified}` : "";
@@ -1389,7 +1484,7 @@ function renderImportResult() {
     pendingCount ? `待确认 ${pendingCount} 行` : "",
   ].filter(Boolean).join(" · ");
   prev.innerHTML = `
-    <div class="rs-card" style="margin-top:14px">
+    <div class="rs-card">
       <div class="card-head">
         <span class="card-title">${isFile ? "文件导入结果" : "识别结果"}</span>
         <span class="card-sub">${metaText || "可直接修改再入库"}</span>
@@ -1449,7 +1544,7 @@ function renderImportResult() {
   if (!isFile) {
     try {
       const src = window.__TAURI__.core.convertFileSrc(state.ocr.path);
-      img.innerHTML = `<div class="rs-card" style="margin-top:14px"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}"></div>`;
+      img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}"></div>`;
     } catch (e) {
       img.innerHTML = "";
     }
@@ -2938,7 +3033,7 @@ function openSheet(html, opts = {}) {
     lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     appEl?.setAttribute("inert", "");
   }
-  sheetEl.className = "sheet" + (opts.wide ? " sheet-wide" : "");
+  sheetEl.className = "sheet" + (opts.wide ? " sheet-wide" : "") + (opts.max ? " sheet-max" : "");
   sheetEl.innerHTML = html;
   const titleEl = sheetEl.querySelector(".sheet-title");
   if (titleEl) {
@@ -3109,15 +3204,22 @@ function isInteractiveOrEditable(el) {
   );
 }
 
-// 捕获阶段注册：优先级为「弹层 > 全屏 > 默认」。
+// 捕获阶段注册：优先级为「弹层 > 详情面板 > 全屏 > 默认」。
 // 弹层内 Esc 只走 requestCloseSheet（可触发未保存确认），绝不退出全屏；
-// sheet 的冒泡 Esc 分支已移除，避免绕过 guard。
+// 详情面板打开时 Esc 先收起面板并归还焦点，仍不退出全屏。
 document.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") {
     if (overlayEl.classList.contains("open")) {
       e.preventDefault();
       e.stopPropagation();
       await requestCloseSheet();
+      return;
+    }
+
+    if (state.detailIndex != null && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeDetailPanel();
       return;
     }
 
