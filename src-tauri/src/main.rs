@@ -242,6 +242,70 @@ fn create_tray(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 组合审阅（1.2.14）：映射绑定、同指数暴露、覆盖与研究优先状态。
+/// 报价用当日缓存 K 线；估值证据有效性由后端 PE 评估决定，不由前端传入。
+#[tauri::command]
+async fn get_portfolio_review(
+    holdings: Vec<Holding>,
+) -> Result<core::portfolio::PortfolioReview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut quotes: Vec<(String, f64)> = Vec::new();
+        for h in &holdings {
+            let code = h.code.trim();
+            if code.is_empty() || quotes.iter().any(|(k, _)| k == code) {
+                continue;
+            }
+            if let Some(symbol) = core::store::sina_symbol(code) {
+                if let Ok(c) = core::data::sina_kline(&symbol, 1) {
+                    if let Some(p) = c.value.last().map(|p| p.close).filter(|p| *p > 0.0) {
+                        quotes.push((code.to_string(), p));
+                    }
+                }
+            }
+        }
+        // 估值证据有效性：三大宽基 PE 评估任一 available（缓存序列，成本低）。
+        let valuation_valid = ["000300", "000905", "000016"]
+            .iter()
+            .any(|code| {
+                core::data::csindex_pe_series(code)
+                    .ok()
+                    .map(|c| {
+                        let eval = chrono::Local::now().date_naive();
+                        core::valuation::pe_assess(code, "", &c.value, eval)
+                    })
+                    .map(|a| a.status == core::valuation::Status::Available)
+                    .unwrap_or(false)
+            });
+        let discipline = core::app_prefs::discipline();
+        core::portfolio::review(&core::portfolio::PortfolioInput {
+            holdings: &holdings,
+            quotes: &quotes,
+            valuation_valid,
+            discipline_open_items: discipline.open_items().into_iter().map(str::to_string).collect(),
+            risk_note: String::new(),
+        })
+    })
+    .await
+    .map_err(|e| format!("组合审阅线程异常退出：{e}"))
+}
+
+#[tauri::command]
+fn get_discipline() -> core::app_prefs::DisciplinePrefs {
+    core::app_prefs::discipline()
+}
+
+#[tauri::command]
+async fn save_discipline(
+    prefs: core::app_prefs::DisciplinePrefs,
+) -> Result<core::app_prefs::DisciplinePrefs, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core::app_prefs::set_discipline(&prefs)?;
+        Ok(core::app_prefs::discipline())
+    })
+    .await
+    .map_err(|e| format!("保存资金纪律线程异常退出：{e}"))?
+}
+
 #[tauri::command]
 fn get_close_pref() -> Option<core::app_prefs::CloseAction> {
     core::app_prefs::close_action()
@@ -926,6 +990,9 @@ fn main() {
             run_report_now,
             set_daily_task,
             open_folder,
+            get_portfolio_review,
+            get_discipline,
+            save_discipline,
             get_close_pref,
             save_close_pref,
             hide_to_tray,

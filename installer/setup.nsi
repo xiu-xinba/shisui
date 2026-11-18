@@ -6,10 +6,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.13"
+  !define PRODUCT_VERSION "1.2.14"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.13.0"
+  !define PRODUCT_VERSION4 "1.2.14.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"

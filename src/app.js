@@ -743,6 +743,49 @@ function renderHoldingsRows(sigByCode) {
   });
 }
 
+/* ---------- 组合审阅（1.2.14）：映射绑定 / 同指数暴露 / 研究优先 ---------- */
+let pfReviewSeq = 0;
+
+async function loadPortfolioReview() {
+  const seq = ++pfReviewSeq;
+  const body = $("#pf-review-body");
+  if (!body) return;
+  try {
+    const review = await inv("get_portfolio_review", { holdings: state.rows });
+    if (seq !== pfReviewSeq || !body.isConnected) return;
+    renderPortfolioReview(review);
+  } catch (e) {
+    if (seq !== pfReviewSeq || !body.isConnected) return;
+    body.innerHTML = `<div class="rs-note err">组合审阅读取失败：${esc(String(e))}</div>`;
+  }
+}
+
+function renderPortfolioReview(rv) {
+  const body = $("#pf-review-body");
+  const sub = $("#pf-review-sub");
+  if (!body) return;
+  if (sub) {
+    sub.textContent = `规则 ${rv.rule_version} · 有报价覆盖 ${fmtWan(rv.quoted_market_value)}${rv.unquoted_count ? ` · ${rv.unquoted_count} 只无报价（部分覆盖）` : ""}`;
+  }
+  const exposures = (rv.index_exposures || []);
+  const exposureHtml = exposures.length
+    ? exposures.map((e) => {
+        const w = e.weight != null ? ` · 占有报价市值 ${(e.weight * 100).toFixed(1)}%` : "";
+        return `<div class="rs-kv"><span class="k">${esc(e.index_name)}（${esc(e.index_code)}）</span><span class="v">${fmtWan(e.market_value)}${w}</span></div>
+          <div class="rs-note">经由：${e.funds.map((f) => esc(f)).join("、")}</div>`;
+      }).join("")
+    : `<div class="rs-note">暂无已核验的同指数暴露（${rv.unverified_count} 只持仓待核验/未登记/品类不适用；映射核验后方可聚合）。</div>`;
+  const pr = rv.research_priority;
+  const prHtml = pr.status === "ready"
+    ? `<div class="rs-note" style="color:var(--teal)">研究优先状态：就绪（标的已核验、估值证据有效、关键风险有覆盖、资金纪律已确认）。</div>`
+    : `<div class="rs-note" style="color:var(--orange)">研究优先状态：未达成。复核项：</div>
+       <ul class="reasons">${pr.open_items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  body.innerHTML = `
+    ${exposureHtml}
+    ${prHtml}
+    <div class="rs-note">映射核验要求：以基金公开文件（合同/招募说明书「跟踪标的」）复核后登记；未核验前不套用指数估值，行情照常展示。覆盖分母 = 有有效报价的已记录持仓市值，不外推家庭配置。</div>`;
+}
+
 function renderHoldings() {
   const pane = $("#tab-holdings");
   if (!pane) return;
@@ -838,6 +881,11 @@ function renderHoldings() {
       ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
     </div>
 
+    <div class="rs-card" id="pf-review" aria-live="polite">
+      <div class="rs-card-head"><span class="rs-card-title">组合审阅</span><span class="rs-card-sub" id="pf-review-sub">读取中…</span></div>
+      <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
+    </div>
+
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
         <div class="hold-card">
@@ -870,6 +918,7 @@ function renderHoldings() {
   if (state.rows.length) {
     renderHoldingsRows(sigByCode);
     renderDetailPanel();
+    loadPortfolioReview();
     $("#holdings-search")?.addEventListener("input", (e) => {
       state.holdingsSearch = e.target.value ?? "";
       renderHoldingsRows(sigByCode);
@@ -1942,7 +1991,74 @@ function rsChecklist(model) {
         <li>长期持有 ≠ 永不卖出：价值远超价格时卖出</li>
       </ol>
     </section>
+    <section class="rs-card" id="discipline-card">
+      <div class="rs-card-head">
+        <span class="rs-card-title">资金纪律确认</span>
+        <span class="rs-card-sub">本地逐项确认 · 不读取银行账户或推断现金</span>
+      </div>
+      <div id="discipline-body"><div class="rs-note">读取确认状态…</div></div>
+      <div class="rs-note">四项全部确认是「研究优先状态」的必要条件之一；短期涨跌变化不能单独切换该状态。确认保存在本机 app_prefs.json。</div>
+    </section>
   </div>`;
+  loadDiscipline();
+}
+
+/* ---------- 资金纪律确认（1.2.14） ---------- */
+let disciplineSeq = 0;
+
+async function loadDiscipline() {
+  const body = $("#discipline-body");
+  if (!body) return;
+  const seq = ++disciplineSeq;
+  let d = null;
+  try {
+    d = await inv("get_discipline");
+  } catch (e) {
+    if (body.isConnected && seq === disciplineSeq) {
+      body.innerHTML = `<div class="rs-note err">读取确认状态失败：${esc(String(e))}</div>`;
+    }
+    return;
+  }
+  if (seq !== disciplineSeq || !body.isConnected) return;
+  const items = [
+    ["surplus_confirmed", "余钱", "30–50 年不用、能承受波动，两条同时满足"],
+    ["no_leverage", "不杠杆", "融资融券/杠杆产品均不使用"],
+    ["understandable", "能理解标的", "知道买的是什么、跟什么指数"],
+    ["risk_budget", "风险预算", "已设定可承受回撤与仓位上限"],
+  ];
+  body.innerHTML = items.map(([k, label, desc]) => {
+    const v = d[k];
+    const cls = v === true ? "ok" : v === false ? "no" : "na";
+    const text = v === true ? "已确认" : v === false ? "明确否" : "未确认";
+    return `<div class="check-item ${cls}">
+      <span class="ck-ico">${v === true ? icon("check") : v === false ? icon("x") : "?"}</span>
+      <span class="ck-t">${esc(label)}<span class="hold-meta"> · ${esc(desc)}</span></span>
+      <span class="ck-d">${text}</span>
+      <button class="btn btn-ghost btn-sm" data-disc="${k}" data-v="${v === true ? "false" : "true"}" aria-label="切换${esc(label)}确认状态，当前${text}">
+        ${v === true ? "撤销" : "确认"}
+      </button>
+    </div>`;
+  }).join("");
+  body.querySelectorAll("[data-disc]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const key = btn.dataset.disc;
+      const next = { ...d, [key]: btn.dataset.v === "true" };
+      btn.disabled = true;
+      try {
+        const saved = await inv("save_discipline", { prefs: next });
+        await loadDiscipline();
+        // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
+        const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
+        if (allOk && currentPage === "holdings") loadPortfolioReview();
+      } catch (e) {
+        if (body.isConnected) {
+          body.insertAdjacentHTML("beforeend", `<div class="rs-note err">保存失败：${esc(String(e))}</div>`);
+        }
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
+    });
+  });
 }
 
 function rsHistory() {

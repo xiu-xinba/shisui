@@ -551,6 +551,62 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             "- 组合汇总只陈述市值/成本/浮盈与技术语气分布；加减仓与仓位比例不在本工具输出范围内。"
         );
         let _ = writeln!(out);
+
+        // ---------- 组合覆盖与研究优先（1.2.14） ----------
+        let quotes: Vec<(String, f64)> = results
+            .iter()
+            .filter_map(|r| {
+                let v = r.tech.as_ref()?;
+                let p = v.metrics.last_close;
+                (p > 0.0).then(|| (r.holding.code.trim().to_string(), p))
+            })
+            .collect();
+        let pf = crate::core::portfolio::review(&crate::core::portfolio::PortfolioInput {
+            holdings: &results
+                .iter()
+                .map(|r| r.holding.clone())
+                .collect::<Vec<Holding>>(),
+            quotes: &quotes,
+            valuation_valid: review.pe.iter().any(|p| p.status == Status::Available),
+            discipline_open_items: crate::core::app_prefs::discipline().open_items().into_iter().map(str::to_string).collect(),
+            risk_note: String::new(),
+        });
+        let _ = writeln!(out, "### 组合覆盖与研究优先（规则版本 {}）", pf.rule_version);
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- 有报价持仓总市值（覆盖分母）：{}；无报价 {} 只（部分覆盖）",
+            money(pf.quoted_market_value),
+            pf.unquoted_count
+        );
+        if pf.index_exposures.is_empty() {
+            let _ = writeln!(
+                out,
+                "- 同指数暴露：无已核验映射（{} 只待核验/未登记/品类不适用）；未核验不套用指数估值",
+                pf.unverified_count
+            );
+        } else {
+            for e in &pf.index_exposures {
+                let weight = e
+                    .weight
+                    .map(|w| format!("，占有报价市值 {:.1}%", w * 100.0))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- {}（{}）：{}{}；经由 {}",
+                    e.index_name,
+                    e.index_code,
+                    money(e.market_value),
+                    weight,
+                    e.funds.join("、")
+                );
+            }
+        }
+        let _ = writeln!(out, "- 研究优先状态：{}", pf.research_priority.status);
+        for item in &pf.research_priority.open_items {
+            let _ = writeln!(out, "  - 复核项：{item}");
+        }
+        let _ = writeln!(out);
     }
 
     // ---------- 行动清单 ----------

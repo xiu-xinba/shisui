@@ -1,7 +1,9 @@
 pub mod app_prefs;
 pub mod data;
+pub mod etf_registry;
 pub mod holdings_import;
 pub mod ocr;
+pub mod portfolio;
 pub mod quota;
 pub mod report;
 pub mod signals;
