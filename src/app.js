@@ -1192,6 +1192,8 @@ function renderDetailPanel() {
   $("#dp-close-btn")?.addEventListener("click", closeDetailPanel);
   $("#dp-edit")?.addEventListener("click", () => openHoldingForm(index));
   if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  const verifyBox = document.getElementById("etf-verify");
+  if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
 function holdingDetailBody(index) {
@@ -1225,8 +1227,61 @@ function holdingDetailBody(index) {
       ${staleSignal ? `<div class="error" style="margin-top:6px">技术观察行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
       <ul class="reasons">${s.observations.map((o) => `<li>${esc(o.label)}<span class="hold-meta">（${esc(o.basis)}）</span></li>`).join("")}</ul>
       <div class="chart" id="holding-chart" style="height:240px"></div>
+      <div class="rs-card" id="etf-verify" style="margin-top:14px">
+        <div class="rs-card-head"><span class="rs-card-title">ETF 核验</span><span class="rs-card-sub" id="etf-verify-sub">读取中…</span></div>
+        <div id="etf-verify-body"><div class="rs-note">正在读取映射绑定、费率、折溢价与跟踪指标…</div></div>
+      </div>
     ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}`;
   return { html, v };
+}
+
+/** ETF 核验块异步填充（1.2.15）：映射/费率 + 同日折溢价 + 60 日跟踪偏离与误差。 */
+async function loadEtfVerify(code, container) {
+  const sub = container.querySelector("#etf-verify-sub");
+  const body = container.querySelector("#etf-verify-body");
+  if (!body) return;
+  try {
+    const m = await inv("get_etf_metrics", { fundCode: code });
+    if (!body.isConnected) return;
+    const b = m.binding;
+    if (sub) {
+      sub.textContent = `${b.status === "verified" ? "已核验" : b.status === "not_applicable" ? "品类不适用" : b.status === "pending" ? "待核验" : "未登记"} · 规则 ${m.metrics.rule_version}`;
+    }
+    const rows = [];
+    if (b.status === "verified") {
+      rows.push(`<div class="rs-kv"><span class="k">绑定指数</span><span class="v">${esc(b.index_name)}（${esc(b.index_code)}）</span></div>`);
+      rows.push(`<div class="rs-kv"><span class="k">核验来源</span><span class="v"><a href="${esc(b.source_url)}" target="_blank" rel="noreferrer">基金档案·基本概况</a> · 复核于 ${esc(b.verified_at)}</span></div>`);
+      rows.push(`<div class="rs-kv"><span class="k">管理费 / 托管费（每年）</span><span class="v">${esc(b.management_fee)} / ${esc(b.custody_fee)}</span></div>`);
+      rows.push(`<div class="rs-kv"><span class="k">成立来分红</span><span class="v">${esc(b.dividend_note)}</span></div>`);
+      const p = m.metrics.premium;
+      if (p.status === "available") {
+        rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v"><span class="${p.value >= 0 ? "pos" : "neg"}">${(p.value * 100).toFixed(2)}%</span> · 截至 ${esc(p.as_of)}</span></div>`);
+        rows.push(`<div class="rs-note">${esc(p.detail)}（收盘 ${p.close.toFixed(3)} / 净值 ${p.nav.toFixed(4)}）</div>`);
+      } else {
+        rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v">—（${esc(RM.statusLabel(p.status))} · ${esc(p.reason)}）</span></div>`);
+        rows.push(`<div class="rs-note">${esc(p.detail)}</div>`);
+      }
+      const t = m.metrics.tracking;
+      if (t.status === "available") {
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}%</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">${(t.error_annualized * 100).toFixed(2)}%</span></div>`);
+      } else {
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离/误差</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
+      }
+      rows.push(`<div class="rs-note">${esc(t.detail)}</div>`);
+      rows.push(`<div class="rs-note">净值截至 ${esc(m.metrics.nav_as_of || "—")}（${m.metrics.nav_latest != null ? m.metrics.nav_latest.toFixed(4) : "—"}）；口径：价格为价格指数（不含成份股分红），净值为未复权单位净值。折溢价与跟踪指标只在日期可对齐时计算。</div>`);
+    } else {
+      rows.push(`<div class="rs-note">${esc(b.verification_note || "未登记：不按名称或涨跌猜指数。")}</div>`);
+      const p = m.metrics.premium;
+      rows.push(`<div class="rs-kv"><span class="k">折溢价/跟踪指标</span><span class="v">—（${esc(RM.statusLabel(p.status))} · ${esc(p.reason)}）</span></div>`);
+      rows.push(`<div class="rs-note">${esc(p.detail)}</div>`);
+    }
+    body.innerHTML = rows.join("");
+  } catch (e) {
+    if (body.isConnected) {
+      body.innerHTML = `<div class="rs-note err">ETF 核验读取失败：${esc(String(e))}</div>`;
+    }
+  }
 }
 
 function openHoldingDetailSheet(index) {
@@ -1245,6 +1300,8 @@ function openHoldingDetailSheet(index) {
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
   $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
   if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  const verifyBox = document.getElementById("etf-verify");
+  if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
 function initHoldingChart(divId, v) {
@@ -1698,6 +1755,7 @@ function renderResearch() {
   const tab = RESEARCH_TABS.some(([k]) => k === state.researchTab) ? state.researchTab : "valuation";
   state.researchTab = tab;
 
+  try {
   pane.innerHTML = `
     <div class="page-head">
       <div class="page-title-row">
@@ -1731,7 +1789,14 @@ function renderResearch() {
     </div>
     <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
     <div class="sample-note">数据：${esc(state.market.source_note)} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。框架推演不代表作者本人观点；分析仅供参考，不构成投资建议。</div>`;
+  } catch (err) {
+    pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页渲染失败（请把此信息反馈给开发者）</div></div>
+      <div class="rs-card error" style="white-space:pre-wrap">${esc(String(err && err.stack || err))}</div>`;
+    if (window.console) console.error(err);
+    return;
+  }
 
+  if (tab === "checklist") loadDiscipline();
   const tabs = [...pane.querySelectorAll("[data-rtab]")];
   const activateTab = (key, focus) => {
     if (state.researchTab === key) {
@@ -1866,7 +1931,7 @@ function rsValuation(model) {
     </div>
     <section class="rs-card">
       <div class="rs-card-head"><span class="rs-card-title">宽基点位分位</span><span class="rs-card-sub">仅价格背景，不作估值证据</span></div>
-      ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${fmtPctOrNull(v.pct)}</span></div>`).join("")}
+      ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${RM.fmtPctOrNull(v.pct)}</span></div>`).join("")}
       <div class="rs-note">点位截至：${pointAsOfLine || "—"}</div>
       <div class="rs-note">点位的 10 年分位受历史区间影响很大；本书坚持用 PE / 股息率等估值指标，而不是点位预测。</div>
     </section>
@@ -2000,7 +2065,6 @@ function rsChecklist(model) {
       <div class="rs-note">四项全部确认是「研究优先状态」的必要条件之一；短期涨跌变化不能单独切换该状态。确认保存在本机 app_prefs.json。</div>
     </section>
   </div>`;
-  loadDiscipline();
 }
 
 /* ---------- 资金纪律确认（1.2.14） ---------- */
@@ -2034,7 +2098,7 @@ async function loadDiscipline() {
       <span class="ck-ico">${v === true ? icon("check") : v === false ? icon("x") : "?"}</span>
       <span class="ck-t">${esc(label)}<span class="hold-meta"> · ${esc(desc)}</span></span>
       <span class="ck-d">${text}</span>
-      <button class="btn btn-ghost btn-sm" data-disc="${k}" data-v="${v === true ? "false" : "true"}" aria-label="切换${esc(label)}确认状态，当前${text}">
+      <button class="btn btn-ghost btn-sm" style="white-space:nowrap" data-disc="${k}" data-v="${v === true ? "false" : "true"}" aria-label="切换${esc(label)}确认状态，当前${text}">
         ${v === true ? "撤销" : "确认"}
       </button>
     </div>`;

@@ -123,6 +123,12 @@ pub struct MarketSnapshot {
     pub review: crate::core::valuation::MarketReview,
 }
 
+/// 受限读取并转 UTF-8 字符串（基金档案 JS 接口用）。
+pub fn read_body_limited_str<R: Read>(reader: R, limit: u64) -> Result<String> {
+    let raw = read_body_limited(reader, limit)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 /// 限制响应体大小：超限返回明确错误，不得静默截断。
 fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
     let mut raw = Vec::new();

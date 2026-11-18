@@ -289,6 +289,85 @@ async fn get_portfolio_review(
     .map_err(|e| format!("组合审阅线程异常退出：{e}"))
 }
 
+/// ETF 核验指标（1.2.15）：映射绑定/费率 + 折溢价（同日）+ 跟踪偏离与误差。
+/// 净值序列来自东方财富基金档案接口（当日缓存）；价格/指数来自新浪 K 线缓存。
+#[tauri::command]
+async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetricsWithBinding, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let binding = core::etf_registry::binding(&fund_code);
+        let not_available = |detail: String| core::etf_metrics::EtfMetricsWithBinding {
+            binding: binding.clone(),
+            metrics: core::etf_metrics::not_applicable_metrics(&detail),
+        };
+        if !binding.valuation_applicable || binding.index_code.is_none() {
+            let detail = if binding.status == "unknown" {
+                "未登记的基金代码：不按名称或涨跌猜指数，无法计算折溢价/跟踪指标。".to_string()
+            } else {
+                format!("品类（{}）不适用估值类指标；行情照常展示。", binding.asset_class_label)
+            };
+            return Ok(not_available(detail));
+        }
+        let index_code = binding.index_code.clone().unwrap();
+        let Some(index_symbol) = core::store::index_symbol(&index_code) else {
+            return Ok(not_available(format!("指数代码 {index_code} 无法映射行情符号，跟踪指标不可用。")));
+        };
+        let Some(fund_symbol) = core::store::sina_symbol(&fund_code) else {
+            return Ok(not_available("基金代码无效（需 6 位数字）。".to_string()));
+        };
+
+        // 净值序列（当日缓存）
+        let nav_url = format!("http://fund.eastmoney.com/pingzhongdata/{}.js", fund_code.trim());
+        let resp = ureq::get(&nav_url)
+            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+            .set("Referer", "https://fund.eastmoney.com/")
+            .timeout(std::time::Duration::from_secs(15))
+            .call()
+            .map_err(|e| format!("净值序列拉取失败：{e}"))?;
+        let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+            .map_err(|e| format!("{e:#}"))?;
+        let nav_series = core::etf_metrics::parse_nav_series(&raw)?;
+
+        // ETF 自身收盘价（当日缓存）
+        let etf_kline = core::data::sina_kline(&fund_symbol, 60).map_err(|e| format!("{e:#}"))?;
+        // 指数序列（当日缓存，长窗口保证 60 个共同日）
+        let index_kline = core::data::sina_kline(&index_symbol, 120).map_err(|e| format!("{e:#}"))?;
+
+        let close_series = core::etf_metrics::normalize_close_series(
+            &etf_kline
+                .value
+                .iter()
+                .map(|p| (p.date.clone(), p.close))
+                .collect::<Vec<_>>(),
+        );
+        let index_series = core::etf_metrics::normalize_close_series(
+            &index_kline
+                .value
+                .iter()
+                .map(|p| (p.date.clone(), p.close))
+                .collect::<Vec<_>>(),
+        );
+        let premium = core::etf_metrics::premium_assess(&close_series, &nav_series);
+        let tracking = core::etf_metrics::tracking_assess(&nav_series, &index_series);
+        let nav_as_of = nav_series
+            .last()
+            .map(|(d, _, _)| d.format("%Y-%m-%d").to_string());
+        let nav_latest = nav_series.last().map(|(_, y, _)| *y);
+        Ok(core::etf_metrics::EtfMetricsWithBinding {
+            binding,
+            metrics: core::etf_metrics::EtfMetrics {
+                rule_version: core::etf_metrics::METRICS_RULE_VERSION,
+                fund_code: fund_code.trim().to_string(),
+                nav_as_of,
+                nav_latest,
+                premium,
+                tracking,
+            },
+        })
+    })
+    .await
+    .map_err(|e| format!("ETF 核验指标线程异常退出：{e}"))?
+}
+
 #[tauri::command]
 fn get_discipline() -> core::app_prefs::DisciplinePrefs {
     core::app_prefs::discipline()
@@ -991,6 +1070,7 @@ fn main() {
             set_daily_task,
             open_folder,
             get_portfolio_review,
+            get_etf_metrics,
             get_discipline,
             save_discipline,
             get_close_pref,

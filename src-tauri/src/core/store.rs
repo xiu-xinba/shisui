@@ -164,6 +164,22 @@ fn create_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     ))
 }
 
+/// 指数代码 → 新浪行情符号：000xxx（上证/中证指数系）为沪市，399xxx（深证指数系）为深市。
+/// 与证券代码的「首位数字」规则不同——指数以代码段划分（如 000300 是沪市沪深300 指数）。
+pub fn index_symbol(code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if code.starts_with("000") {
+        return Some(format!("sh{code}"));
+    }
+    if code.starts_with("399") {
+        return Some(format!("sz{code}"));
+    }
+    None
+}
+
 /// ETF/股票代码 → 新浪行情符号：5/6 开头为沪市，1/0/3 开头为深市。
 pub fn sina_symbol(code: &str) -> Option<String> {
     let code = code.trim();
@@ -260,6 +276,18 @@ mod tests {
             shares,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn index_symbol_mapping() {
+        assert_eq!(index_symbol("000300").as_deref(), Some("sh000300"));
+        assert_eq!(index_symbol("000905").as_deref(), Some("sh000905"));
+        assert_eq!(index_symbol("000688").as_deref(), Some("sh000688"));
+        assert_eq!(index_symbol("399006").as_deref(), Some("sz399006"));
+        assert_eq!(index_symbol("399975").as_deref(), Some("sz399975"));
+        assert!(index_symbol("510300").is_none(), "证券代码不是指数代码");
+        assert!(index_symbol("abc").is_none());
+        assert!(index_symbol("").is_none());
     }
 
     #[test]
