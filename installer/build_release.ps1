@@ -198,7 +198,7 @@ try {
     $echartsText = Get-Content -LiteralPath $echartsPath -Raw -Encoding UTF8
     $echartsMatch = [regex]::Match($echartsText, 'version:"(\d+\.\d+\.\d+)"')
     if (-not $echartsMatch.Success) {
-        throw "无法从 src/vendor/echarts.min.js 提取 ECharts 版本（应为 version:\"x.y.z\"）"
+        throw '无法从 src/vendor/echarts.min.js 提取 ECharts 版本（应为 version:"x.y.z"）'
     }
     $echartsVersion = $echartsMatch.Groups[1].Value
     $noticesText = Get-Content -LiteralPath $noticesSource -Raw -Encoding UTF8
@@ -243,9 +243,9 @@ try {
         foreach ($dep in $node.deps) {
             foreach ($dk in $dep.dep_kinds) {
                 if (-not $dk.kind) {
-                    if (-not $shippedIds.Contains($dep.id)) {
-                        [void]$shippedIds.Add($dep.id)
-                        [void]$queue.Enqueue($dep.id)
+                    if (-not $shippedIds.Contains($dep.pkg)) {
+                        [void]$shippedIds.Add($dep.pkg)
+                        [void]$queue.Enqueue($dep.pkg)
                     }
                     break
                 }
