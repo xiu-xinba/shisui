@@ -83,7 +83,8 @@ const state = {
   holdingsSearch: "",
   holdingsSort: { key: "default", dir: "asc" },
   researchTab: "valuation",
-  detailIndex: null,
+  detailCode: null,
+  panelChart: null,
   sheetChart: null,
 };
 let currentPage = "overview";
@@ -198,8 +199,9 @@ async function navigate(page, opts = {}) {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
 
   currentPage = page;
-  // 离开持仓页时收起非模态详情面板，避免后台残留内容。
-  if (page !== "holdings" && state.detailIndex != null) state.detailIndex = null;
+  // 离开持仓页时收起非模态详情面板，避免后台残留内容（含侧栏图实例）。
+  if (page !== "holdings" && state.detailCode != null) state.detailCode = null;
+  if (page !== "holdings") disposePanelChart();
   if (page !== "research" && state.idxChart) {
     try { state.idxChart.dispose(); } catch (e) {}
     state.idxChart = null;
@@ -688,7 +690,7 @@ function holdingsRowHtml(item) {
     : techError
       ? `<span class="verdict hold" title="${esc(techError)}">证据不足</span>`
       : "—";
-  return `<div class="hold-row" data-hold-index="${index}" tabindex="0" role="button"
+  return `<div class="hold-row" data-hold-index="${index}" data-hold-code="${esc(row.code || "")}" tabindex="0" role="button"
       aria-label="${esc(name)}，代码 ${esc(row.code || "—")}，现价 ${esc(priceText)}，成本 ${esc(costText)}，浮盈 ${esc(pnlText)}，技术语气 ${tech ? RM.toneLabel(tech.tone) : "证据不足"}">
     <span class="hold-id">
       <span class="hold-name">${esc(name)}</span>
@@ -715,7 +717,9 @@ function renderHoldingsRows(sigByCode) {
         <div class="t2">换个名称或代码关键词试试。</div>
       </div>`;
   box.querySelectorAll("[data-hold-index]").forEach((row) => {
-    const open = () => openHoldingDetail(Number(row.dataset.holdIndex));
+    // 第四组：详情上下文按代码（证券标识）定位，不按显示顺序的下标——
+    // 排序/搜索/增删后，同一持仓的详情面板与焦点都能维持在同一行上。
+    const open = () => openHoldingDetailByCode(String(row.dataset.holdCode || ""));
     row.addEventListener("click", open);
     row.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
@@ -824,7 +828,7 @@ function renderHoldings() {
   ];
   // D4：宽屏（≥1280px 内容视口）且已有选中详情时，详情用右侧非模态面板；
   // 窄窗口回落到模态 sheet。
-  const detailPanelOpen = state.detailIndex != null && isWideEnough();
+  const detailPanelOpen = state.detailCode != null && isWideEnough();
   const cov = stats.coverage;
 
   pane.innerHTML = `
@@ -840,7 +844,7 @@ function renderHoldings() {
       <div class="page-actions" style="margin-top:4px">
         <button class="btn btn-ghost btn-sm" id="btn-import">${icon("upload")}导入</button>
         <button class="btn btn-ghost btn-sm" id="btn-add">${icon("plus")}添加持仓</button>
-        <button class="btn btn-primary btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
+        <button class="btn btn-ghost btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
       </div>
     </div>
 
@@ -968,10 +972,10 @@ function openHoldingForm(index) {
   const deleteCode = editing ? String(r.code ?? "").trim() : null;
   openSheet(`${sheetHead(editing ? "编辑持仓" : "添加持仓")}
     <div id="hf-error" class="error" role="alert" hidden style="margin-bottom:10px"></div>
-    <div class="form-row"><label>ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" aria-describedby="hf-error" value="${esc(r.code)}"></div>
-    <div class="form-row"><label>名称</label><input id="hf-name" placeholder="沪深300ETF" aria-describedby="hf-error" value="${esc(r.name)}"></div>
-    <div class="form-row"><label>成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" aria-describedby="hf-error" value="${esc(costInput)}"></div>
-    <div class="form-row"><label>份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" aria-describedby="hf-error" value="${r.shares ? esc(String(Number(r.shares))) : ""}"></div>
+    <div class="form-row"><label for="hf-code">ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" aria-describedby="hf-error" value="${esc(r.code)}"></div>
+    <div class="form-row"><label for="hf-name">名称</label><input id="hf-name" placeholder="沪深300ETF" aria-describedby="hf-error" value="${esc(r.name)}"></div>
+    <div class="form-row"><label for="hf-cost">成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" aria-describedby="hf-error" value="${esc(costInput)}"></div>
+    <div class="form-row"><label for="hf-shares">份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" aria-describedby="hf-error" value="${r.shares ? esc(String(Number(r.shares))) : ""}"></div>
     <div class="settings-status">代码需为 6 位数字；保存后自动刷新信号。</div>
     <div class="sheet-actions">
       ${editing ? `<button class="btn btn-ghost" id="hf-delete">${icon("trash")}删除</button>` : ""}
@@ -1129,16 +1133,31 @@ function openHoldingForm(index) {
 }
 
 /* ---------- 持仓详情（D4）：宽屏用右侧非模态面板保留列表上下文，窄窗用模态 sheet。
-   两者的正文共用 holdingDetailBody，行为（Esc/编辑/图表）各自绑定。 ---------- */
+   两者的正文共用 holdingDetailBody，行为（Esc/编辑/图表）各自绑定。
+   第四组：详情上下文用证券代码（detailCode）而不是显示顺序下标——排序/搜索/
+   增删后，同一持仓仍能定位；找不到（已删除）时如实收起。 ---------- */
 function isWideEnough() {
   return window.innerWidth >= 1280;
+}
+
+function holdingIndexByCode(code) {
+  const c = String(code || "").trim();
+  if (!c) return -1;
+  return state.rows.findIndex((r) => String(r.code).trim() === c);
 }
 
 function openHoldingDetail(index) {
   const r = state.rows[index];
   if (!r) return;
+  openHoldingDetailByCode(String(r.code).trim());
+}
+
+function openHoldingDetailByCode(code) {
+  const index = holdingIndexByCode(code);
+  const r = index >= 0 ? state.rows[index] : null;
+  if (!r) return;
   if (isWideEnough() && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
-    state.detailIndex = index;
+    state.detailCode = String(r.code).trim();
     renderHoldings();
     requestAnimationFrame(() => $("#detail-panel")?.focus());
     return;
@@ -1147,29 +1166,35 @@ function openHoldingDetail(index) {
 }
 
 function closeDetailPanel() {
-  if (state.detailIndex == null) return;
-  const index = state.detailIndex;
-  state.detailIndex = null;
+  if (state.detailCode == null) return;
+  const code = state.detailCode;
+  state.detailCode = null;
   renderHoldings();
   requestAnimationFrame(() => {
-    document.querySelector(`[data-hold-index="${index}"]`)?.focus?.();
+    document.querySelector(`[data-hold-code="${CSS.escape(code)}"]`)?.focus?.();
   });
+}
+
+function disposePanelChart() {
+  if (state.panelChart) { try { state.panelChart.dispose(); } catch (e) {} state.panelChart = null; }
 }
 
 function renderDetailPanel() {
   const panel = $("#detail-panel");
   if (!panel) return;
-  if (state.detailIndex == null || !isWideEnough()) {
+  if (state.detailCode == null || !isWideEnough()) {
     panel.hidden = true;
     panel.innerHTML = "";
+    disposePanelChart();
     return;
   }
-  const index = state.detailIndex;
-  const r = state.rows[index];
+  const index = holdingIndexByCode(state.detailCode);
+  const r = index >= 0 ? state.rows[index] : null;
   if (!r) {
-    state.detailIndex = null;
+    state.detailCode = null;
     panel.hidden = true;
     panel.innerHTML = "";
+    disposePanelChart();
     return;
   }
   const { html, v } = holdingDetailBody(index);
@@ -1188,7 +1213,7 @@ function renderDetailPanel() {
   $("#dp-close")?.addEventListener("click", closeDetailPanel);
   $("#dp-close-btn")?.addEventListener("click", closeDetailPanel);
   $("#dp-edit")?.addEventListener("click", () => openHoldingForm(index));
-  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v, "panel"));
   const verifyBox = document.getElementById("etf-verify");
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
@@ -1308,10 +1333,17 @@ function openHoldingDetailSheet(index) {
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
-function initHoldingChart(divId, v) {
+/**
+ * 持仓走势图（第四组：侧栏面板与模态 sheet 各自管理实例）。
+ * owner="panel" → state.panelChart；owner="sheet" → state.sheetChart。
+ * 模态弹层开合只销毁 sheetChart，不波及侧栏面板的图；同一 owner 重建时
+ * 只替换自己的旧实例。
+ */
+function initHoldingChart(divId, v, owner = "sheet") {
   const div = document.getElementById(divId);
   if (!div || !window.echarts || !v?.closes || v.closes.length < 2) return;
-  if (state.sheetChart) { try { state.sheetChart.dispose(); } catch (e) {} state.sheetChart = null; }
+  const refKey = owner === "panel" ? "panelChart" : "sheetChart";
+  if (state[refKey]) { try { state[refKey].dispose(); } catch (e) {} state[refKey] = null; }
   const tail = Math.max(0, v.closes.length - 250);
   const closes = v.closes.slice(tail);
   const dates = v.dates.slice(tail).map((d) => d.slice(5));
@@ -1360,7 +1392,8 @@ function initHoldingChart(divId, v) {
     },
     series: [
       {
-        name: "净值", type: "line", data: closes, showSymbol: false,
+        // C3：数据是 ETF 收盘价序列，图例不得写成「净值」。
+        name: "收盘价", type: "line", data: closes, showSymbol: false,
         lineStyle: { width: 2, color: C.blue }, itemStyle: { color: C.blue },
         areaStyle: { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: C.areaTop }, { offset: 1, color: C.areaBottom }] } },
       },
@@ -1368,13 +1401,14 @@ function initHoldingChart(divId, v) {
       { name: "MA60", type: "line", data: ma(60), showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
     ],
   });
-  state.sheetChart = chart;
+  state[refKey] = chart;
   requestAnimationFrame(() => { try { chart.resize(); } catch (e) {} });
 }
 
 function resizeCharts() {
   try { if (state.idxChart) state.idxChart.resize(); } catch (e) {}
   try { if (state.sheetChart) state.sheetChart.resize(); } catch (e) {}
+  try { if (state.panelChart) state.panelChart.resize(); } catch (e) {}
 }
 window.addEventListener("resize", resizeCharts);
 
@@ -2031,9 +2065,10 @@ function rsSentiment(model) {
 
 function rsStructure(model) {
   const m = model.m;
-  // 涨跌条以 ±3% 为满幅基准（pct 是小数：0.03 → 1% 宽度），并如实封顶。
+  // 第四组：涨跌条从中线起算——涨向右、跌向左；±3%（pct=0.03）为半轨满幅
+  // （即 50% 轨宽），超出如实封顶在半轨。
   const rows = (m.indices || []).map((i) => {
-    const w = Math.min(100, Math.abs(i.pct) * 10000 / 3);
+    const w = Math.min(50, Math.abs(i.pct) / 0.03 * 50);
     return `<div class="struct-row">
       <span class="sr-name">${esc(i.name)}</span>
       <span class="sr-price num">${i.price.toFixed(2)}</span>
@@ -2435,10 +2470,10 @@ function renderAiPanel(panel) {
   state.aiDirty = false;
   panel.innerHTML = `
     <h2>AI 模型</h2>
-    <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>，不会上传到拾穗服务器。</div>
-    <div class="form-row"><label>API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
-    <div class="form-row"><label>模型</label><input id="ai-model" placeholder="deepseek-v4.1-flash" disabled></div>
-    <div class="form-row"><label>API Key</label><input id="ai-key" type="password" placeholder="sk-…" disabled></div>
+    <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>；只有你点击「测试连接 / AI 解读」时，才会把对应内容发送到你配置的接口。</div>
+    <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
+    <div class="form-row"><label for="ai-model">模型</label><input id="ai-model" placeholder="deepseek-v4.1-flash" disabled></div>
+    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="sk-…" disabled></div>
     <div class="settings-status" id="ai-status" role="status" aria-live="polite" aria-atomic="true">读取本机配置中…</div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="ai-save" disabled>${icon("check")}保存</button>
@@ -3508,7 +3543,7 @@ document.addEventListener("keydown", async (e) => {
       return;
     }
 
-    if (state.detailIndex != null && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
+    if (state.detailCode != null && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
       e.preventDefault();
       e.stopPropagation();
       closeDetailPanel();

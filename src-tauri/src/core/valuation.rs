@@ -408,7 +408,7 @@ pub fn pe_assess(
             .filter(|d| *d <= eval)
             .max();
         let newest_conflicted = max_raw
-            .map(|m| san.conflict_dates.iter().any(|c| *c == m))
+            .map(|m| san.conflict_dates.contains(&m))
             .unwrap_or(false);
         let list: Vec<String> = san
             .conflict_dates

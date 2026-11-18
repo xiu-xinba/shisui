@@ -3,7 +3,7 @@
 //! 目前只保存「点 X 后退出还是缩小到托盘」的关闭行为；读取失败不阻塞启动，
 //! 下次点 X 会重新询问。写入走 store::write_atomic（临时文件 + rename）。
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -74,7 +74,7 @@ fn prefs_path() -> PathBuf {
 }
 
 /// B4：路径可注入的读取/写入，测试可在临时目录验证多字段并发语义。
-fn load_from(path: &PathBuf) -> AppPrefs {
+fn load_from(path: &Path) -> AppPrefs {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => AppPrefs::default(),
@@ -85,7 +85,7 @@ fn load() -> AppPrefs {
     load_from(&prefs_path())
 }
 
-fn save_to(path: &PathBuf, prefs: &AppPrefs) -> Result<(), String> {
+fn save_to(path: &Path, prefs: &AppPrefs) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(prefs)
         .map_err(|e| format!("序列化应用偏好失败：{e}"))?;
     super::store::write_atomic(path, &data)
@@ -106,7 +106,7 @@ pub fn discipline() -> DisciplinePrefs {
 /// 一个纪律字段后整体原子落盘。前端不再拿旧整份快照回写，避免两次
 /// 确认互相覆盖；与 close_action 共用文件时也不丢对方字段。
 fn set_discipline_field_in(
-    path: &PathBuf,
+    path: &Path,
     field: &str,
     value: bool,
 ) -> Result<DisciplinePrefs, String> {
@@ -133,7 +133,7 @@ pub fn set_discipline_field(field: &str, value: bool) -> Result<DisciplinePrefs,
     set_discipline_field_in(&prefs_path(), field, value)
 }
 
-fn set_close_action_in(path: &PathBuf, action: Option<CloseAction>) -> Result<(), String> {
+fn set_close_action_in(path: &Path, action: Option<CloseAction>) -> Result<(), String> {
     let mut all = load_from(path);
     all.close_action = action;
     save_to(path, &all)

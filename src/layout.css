@@ -258,8 +258,9 @@ body {
 .ov-tempbar.warm i { background: var(--orange); }
 .ov-tempbar.hot i { background: var(--red); }
 
-.ov-main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
-.ov-lower { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+/* 第四组：总览摘要卡按内容收高——网格行内各卡不等高拉伸，矮卡不出现大片空白。 */
+.ov-main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
+.ov-lower { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
 
 /* D2：组合概览 / 市场快照 的键值行（指标—值—口径说明 同行可见） */
 .ov-kv {
@@ -430,8 +431,10 @@ body {
 .hold-meta {
   display: block;
   margin-top: 2px;
-  font-size: 10px;
-  color: var(--label-4);
+  /* 第四组：来源日期等次级说明需 ≥4.5:1 对比——用 label-3（不用 label-4），
+     字号不低于 11px。 */
+  font-size: 11px;
+  color: var(--label-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
