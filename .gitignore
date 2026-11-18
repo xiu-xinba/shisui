@@ -26,3 +26,6 @@ Thumbs.db
 # Update signing keys (never commit)
 update-signing-key.pem
 *.update-key.pem
+
+# Repo-root scratch (GUI 隔离测试环境等)
+/target/
