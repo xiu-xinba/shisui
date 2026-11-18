@@ -2053,7 +2053,7 @@ function rsChecklist(model) {
         <li>分批：在悲观中逆向布局，不追高</li>
         <li>不杠杆、不投机、少交易</li>
         <li>远离高估五类：小、新、差、题材、伪成长</li>
-        <li>长期持有 ≠ 永不卖出：价值远超价格时卖出</li>
+        <li>长期持有 ≠ 永不卖出：若价格明显高于有依据的估值区间，复核持有假设</li>
       </ol>
     </section>
     <section class="rs-card" id="discipline-card">

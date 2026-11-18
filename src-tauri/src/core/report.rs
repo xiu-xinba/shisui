@@ -616,7 +616,7 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     let _ = writeln!(out, "2. 好股：只买最低估、最优质、最有竞争力的蓝筹龙头，远离高估五类（小、新、差、题材、伪成长）。");
     let _ = writeln!(out, "3. 分批：低位逆向、不追高；底部区域分批，不一次打光。");
     let _ = writeln!(out, "4. 不杠杆、不投机、少交易；用耐心替代交易。");
-    let _ = writeln!(out, "5. 长期持有不等于永不卖出：价格远超价值时卖出。");
+    let _ = writeln!(out, "5. 长期持有 ≠ 永不卖出：若价格明显高于有依据的估值区间，复核持有假设。");
     let _ = writeln!(out, "6. 独立思考、独立决策、独立承担。");
     let _ = writeln!(out);
 
@@ -734,7 +734,7 @@ mod tests {
         let div: Vec<(String, f64)> = mk(600, 3.0).into_iter().map(|(d, _)| (d, 3.0)).collect();
         let review = valuation::build_review(&ReviewInput {
             eval,
-            pe_series: vec![("000300", "沪深300", &pe)],
+            pe_series: vec![("000300", "沪深300", Some(&pe[..]))],
             dividend_rows: &div,
             bond: &bond,
             temperature: 50.0,

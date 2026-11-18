@@ -171,15 +171,22 @@ fn empty_spread(reason: &'static str) -> SpreadAssess {
 /// 支持 `20261118`、`2026-11-18`、`2026-11-18 00:00:00`。
 pub fn parse_ymd(raw: &str) -> Option<NaiveDate> {
     let s = raw.trim();
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-    let date = if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') {
-        NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()?
-    } else if digits.len() == 8 {
-        NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()?
-    } else {
+    // YYYY-MM-DD 形态（可带空格或时间后缀）：尾随垃圾拒绝，切片必须落在字符边界。
+    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.is_char_boundary(10) {
+        let head = &s[..10];
+        if let Ok(d) = NaiveDate::parse_from_str(head, "%Y-%m-%d") {
+            let rest = &s[10..];
+            let allowed = rest.is_empty() || rest.starts_with(' ') || rest.starts_with('T');
+            return if allowed { Some(d) } else { None };
+        }
         return None;
-    };
-    Some(date)
+    }
+    // 连续 8 位数字形态（其余字符忽略，例如「20261118导出」）；chrono 校验真实日历。
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 8 {
+        return NaiveDate::parse_from_str(&digits, "%Y%m%d").ok();
+    }
+    None
 }
 
 fn ymd(d: NaiveDate) -> String {
@@ -219,18 +226,36 @@ pub fn percentile_rank(samples: &[f64], x: f64) -> f64 {
     (below + 0.5 * equal) / samples.len() as f64
 }
 
-/// 过滤无效行：日期可解析、日期 ≤ 评估日、数值在合理域内且有限。
-/// 返回 (有效序列升序, 剔除统计)。
+/// 序列清洗结果：有效升序行、剔除统计与同日冲突日期。
+struct Sanitized {
+    rows: Vec<(NaiveDate, f64)>,
+    dropped_date: usize,
+    dropped_value: usize,
+    /// 同日出现两个不同值（冲突）：这些日期整体剔除，不按输入顺序/最大值挑选。
+    conflict_dates: Vec<NaiveDate>,
+}
+
+impl Sanitized {
+    fn dropped_dates(&self) -> usize {
+        self.dropped_date
+    }
+}
+
+/// 过滤无效行：日期可解析（真日历）、日期 ≤ 评估日、数值有限且在 [lo,hi]
+/// （lo_inclusive=true 时 lo 可取，用于股息率真零；false 时 lo 排除，用于 PE）。
+/// 同日完全重复 → 去重；同日冲突值 → 整个日期剔除并记录（A5：不按顺序/最大值/随机选）。
 fn sanitize_series(
     raw: &[(String, f64)],
     eval: NaiveDate,
-    lo_excl: f64,
-    hi_incl: f64,
-) -> (Vec<(NaiveDate, f64)>, usize, usize) {
+    lo: f64,
+    hi: f64,
+    lo_inclusive: bool,
+) -> Sanitized {
     let mut bad_date = 0usize;
     let mut bad_value = 0usize;
     let mut future = 0usize;
     let mut seen: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let mut conflict: std::collections::BTreeSet<NaiveDate> = std::collections::BTreeSet::new();
     for (d, v) in raw {
         let Some(date) = parse_ymd(d) else {
             bad_date += 1;
@@ -240,15 +265,34 @@ fn sanitize_series(
             future += 1;
             continue;
         }
-        if !v.is_finite() || *v <= lo_excl || *v > hi_incl {
+        let in_range = if lo_inclusive {
+            v.is_finite() && *v >= lo && *v <= hi
+        } else {
+            v.is_finite() && *v > lo && *v <= hi
+        };
+        if !in_range {
             bad_value += 1;
             continue;
         }
-        // 同日重复：后写覆盖（同源序列里重复行通常是数据瑕疵，以最后出现为准并计数）。
-        seen.insert(date, *v);
+        match seen.get(&date) {
+            Some(prev) if *prev == *v => {} // 完全重复：去重，无需记录
+            Some(_) => {
+                conflict.insert(date); // 冲突：剔除该日期，两条值都不采用
+            }
+            None => {
+                seen.insert(date, *v);
+            }
+        }
     }
-    let out: Vec<(NaiveDate, f64)> = seen.into_iter().collect();
-    (out, bad_date + future, bad_value)
+    for d in &conflict {
+        seen.remove(d);
+    }
+    Sanitized {
+        rows: seen.into_iter().collect(),
+        dropped_date: bad_date + future,
+        dropped_value: bad_value,
+        conflict_dates: conflict.into_iter().collect(),
+    }
 }
 
 // ---------- PE 分位 ----------
@@ -262,39 +306,48 @@ fn sanitize_series(
 pub fn pe_assess(
     index_code: &str,
     name: &str,
-    raw: &[(String, f64)],
+    raw: Option<&[(String, f64)]>,
     eval: NaiveDate,
 ) -> PeAssess {
-    let (all, dropped_date, dropped_value) = sanitize_series(raw, eval, 0.0, PE_MAX);
-    let window_start = shift_years(eval, PE_WINDOW_YEARS);
-    let windowed: Vec<&(NaiveDate, f64)> = all
-        .iter()
-        .filter(|(d, _)| *d >= window_start)
-        .collect();
-    let as_of = all.last().map(|(d, _)| ymd(*d));
-    let base = PeAssess {
+    let mut base = PeAssess {
         index_code: index_code.into(),
         name: name.into(),
         status: Status::Missing,
         pe: None,
         pct: None,
         band: None,
-        sample: windowed.len(),
-        window_start: Some(ymd(window_start)),
+        sample: 0,
+        window_start: Some(ymd(shift_years(eval, PE_WINDOW_YEARS))),
         window_end: Some(ymd(eval)),
-        as_of: as_of.clone(),
-        reason: "OK".to_string(),
-        detail: String::new(),
+        as_of: None,
+        reason: "PE_FETCH_FAILED".to_string(),
+        detail: "供应商单项拉取失败，该指数估值缺失（不能用价格分位补估值）。".to_string(),
     };
+    let Some(raw) = raw else {
+        return base;
+    };
+    let san = sanitize_series(raw, eval, 0.0, PE_MAX, false);
+    let all = &san.rows;
+    let window_start = shift_years(eval, PE_WINDOW_YEARS);
+    let windowed: Vec<&(NaiveDate, f64)> = all
+        .iter()
+        .filter(|(d, _)| *d >= window_start)
+        .collect();
+    let as_of = all.last().map(|(d, _)| ymd(*d));
+    base.sample = windowed.len();
+    base.as_of = as_of.clone();
     if all.is_empty() {
         return PeAssess {
-            reason: if dropped_value + dropped_date > 0 {
+            reason: if san.dropped_value + san.dropped_dates() > 0 {
                 "PE_SERIES_EMPTY_AFTER_FILTER".to_string()
             } else {
                 "PE_SERIES_EMPTY".to_string()
             },
             detail: format!(
-                "序列为空（无效日期 {dropped_date} 行、无效数值 {dropped_value} 行被过滤）；估值未知。"
+                "序列为空（无效日期 {} 行、无效数值 {} 行、同日冲突 {} 个日期被剔除）；估值未知。",
+                san.dropped_dates(),
+                san.dropped_value,
+                san.conflict_dates.len()
             ),
             ..base
         };
@@ -346,6 +399,37 @@ pub fn pe_assess(
     if status == Status::Stale {
         out.detail = format!("序列截至 {}，超过 {} 天未更新：只展示数值，不出分档（旧缓存不生成有效估值）。", out.as_of.clone().unwrap_or_default(), STALE_AFTER_DAYS);
     }
+    // A5：同日冲突值——整个日期剔除，不按顺序/最大值/随机挑选；
+    // 最新评估日被冲突污染时，本期不出分档（此前可靠值仅作历史参考）。
+    if !san.conflict_dates.is_empty() {
+        let max_raw = raw
+            .iter()
+            .filter_map(|(d, _)| parse_ymd(d))
+            .filter(|d| *d <= eval)
+            .max();
+        let newest_conflicted = max_raw
+            .map(|m| san.conflict_dates.iter().any(|c| *c == m))
+            .unwrap_or(false);
+        let list: Vec<String> = san
+            .conflict_dates
+            .iter()
+            .map(|d| ymd(*d))
+            .collect();
+        out.detail = format!(
+            "{} 同日冲突值 {} 个（{}）：这些日期已剔除，不按顺序/最大值挑选{}。",
+            out.detail,
+            san.conflict_dates.len(),
+            list.join("、"),
+            if newest_conflicted { "；最新日期被冲突污染，本期不出分档（估值未知）" } else { "" }
+        );
+        if newest_conflicted {
+            out.status = Status::Missing;
+            out.reason = "PE_VALUE_CONFLICT".to_string();
+            out.pe = None;
+            out.pct = None;
+            out.band = None;
+        }
+    }
     out
 }
 
@@ -381,8 +465,11 @@ fn spread_assess(
     reason_empty: &'static str,
     value_label: &str,
 ) -> SpreadAssess {
-    let (a, drop_a_date, drop_a_value) = sanitize_series(raw_a, eval, 0.0, value_max);
-    let (b, drop_b_date, drop_b_value) = sanitize_series(raw_b, eval, 0.0, YIELD_MAX);
+    // a 列（PE/股息率）允许真零：0 是有效事实而非域外（lo_inclusive=true）。
+    let sa = sanitize_series(raw_a, eval, 0.0, value_max, true);
+    let sb = sanitize_series(raw_b, eval, 0.0, YIELD_MAX, false);
+    let (a, drop_a_date, drop_a_value) = (&sa.rows, sa.dropped_dates(), sa.dropped_value);
+    let (b, drop_b_date, drop_b_value) = (&sb.rows, sb.dropped_dates(), sb.dropped_value);
     if a.is_empty() || b.is_empty() {
         // 「空序列」与「域外数值被过滤」分别说明，原因可辨（真零/单位误填 ≠ 缺失）。
         let mut parts: Vec<String> = Vec::new();
@@ -409,7 +496,7 @@ fn spread_assess(
             ..empty_spread(reason_empty)
         };
     }
-    let pairs = common_dates(&a, &b);
+    let pairs = common_dates(a, b);
     if pairs.is_empty() {
         return SpreadAssess {
             reason: "NO_COMMON_DATE".to_string(),
@@ -419,7 +506,18 @@ fn spread_assess(
     }
     let history: Vec<f64> = pairs.iter().map(|(_, x, y)| combine(*x, *y)).collect();
     let (last_d, value) = (pairs.last().unwrap().0, *history.last().unwrap());
-    let status = if (eval - last_d).num_days() > STALE_AFTER_DAYS {
+    // A5：最近共同日期被冲突污染 → 本期价差不可用（此前值仅历史参考）。
+    let latest_conflicted = sa
+        .conflict_dates
+        .iter()
+        .any(|d| pairs.last().map(|(pd, _, _)| pd == d).unwrap_or(false))
+        || sb
+            .conflict_dates
+            .iter()
+            .any(|d| pairs.last().map(|(pd, _, _)| pd == d).unwrap_or(false));
+    let status = if latest_conflicted {
+        Status::Missing
+    } else if (eval - last_d).num_days() > STALE_AFTER_DAYS {
         Status::Stale
     } else {
         Status::Available
@@ -441,16 +539,25 @@ fn spread_assess(
     };
     SpreadAssess {
         status,
-        value: Some(value),
+        value: if latest_conflicted { None } else { Some(value) },
         as_of: Some(ymd(last_d)),
         history_len: history.len(),
-        pct,
-        reason: "OK".to_string(),
+        pct: if latest_conflicted { None } else { pct },
+        reason: if latest_conflicted {
+            "SPREAD_DATE_CONFLICT".to_string()
+        } else {
+            "OK".to_string()
+        },
         detail: format!(
-            "取最近共同日期 {} 的 {}；两列均为同标的、同币种、同口径且同日有效数据。{}",
+            "取最近共同日期 {} 的 {}；两列均为同标的、同币种、同口径且同日有效数据。{}{}",
             ymd(last_d),
             value_label,
-            pct_note
+            pct_note,
+            if latest_conflicted {
+                " 最新共同日期存在冲突值，本期价差不可用（此前值仅历史参考）。"
+            } else {
+                ""
+            }
         ),
     }
 }
@@ -492,7 +599,7 @@ pub fn earnings_spread(
 // ---------- 汇总 ----------
 
 /// 单个 PE 序列的评估输入条目（指数代码、展示名、序列）。
-pub type PeSeriesRef<'a> = (&'a str, &'a str, &'a [(String, f64)]);
+pub type PeSeriesRef<'a> = (&'a str, &'a str, Option<&'a [(String, f64)]>);
 
 /// 评估输入：数据层已抓好的原始序列 + 快照事实字段。
 pub struct ReviewInput<'a> {
@@ -521,14 +628,14 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     let mut pe: Vec<PeAssess> = input
         .pe_series
         .iter()
-        .map(|(code, name, series)| pe_assess(code, name, series, input.eval))
+        .map(|(code, name, series)| pe_assess(code, name, series.as_deref(), input.eval))
         .collect();
 
     let dividend_spread = dividend_spread(input.dividend_rows, input.bond, input.eval);
     // 盈利收益率差以沪深300 PE 为准（同标的）；无沪深300序列时该观察缺失。
     let earnings_spread = match input.pe_series.iter().find(|(code, _, _)| *code == "000300") {
-        Some((_, _, series)) => earnings_spread(series, input.bond, input.eval),
-        None => empty_spread("PE_SERIES_EMPTY"),
+        Some((_, _, Some(series))) => earnings_spread(series, input.bond, input.eval),
+        _ => empty_spread("PE_SERIES_EMPTY"),
     };
 
     // 价格背景：沪深300 点位分位只作参考，并入第一条 PE 观察的口径说明。
@@ -772,7 +879,7 @@ mod tests {
     fn pe_percentile_low_mid_high_bands() {
         // 升序：当前=最高 → 分位≈1 → 高位
         let up = series_asc(600, 10.0, EVAL);
-        let a = pe_assess("000300", "沪深300", &up, EVAL);
+        let a = pe_assess("000300", "沪深300", Some(&up), EVAL);
         assert_eq!(a.status, Status::Available);
         assert_eq!(a.band.as_deref(), Some("历史高位"));
         assert_eq!(a.sample, 600);
@@ -780,7 +887,7 @@ mod tests {
 
         // 降序：当前=最低 → 分位≈0.5/600 → 低位
         let down = series_desc(600, 20.0, EVAL);
-        let b = pe_assess("000905", "中证500", &down, EVAL);
+        let b = pe_assess("000905", "中证500", Some(&down), EVAL);
         assert_eq!(b.band.as_deref(), Some("历史低位"));
         assert!(b.pct.unwrap() <= 0.30);
 
@@ -788,7 +895,7 @@ mod tests {
         let mut mid = series_asc(600, 10.0, EVAL);
         let last = mid.len() - 1;
         mid[last].1 = 13.0; // 低于该值的约 300/600 → 分位≈0.5
-        let c = pe_assess("000016", "上证50", &mid, EVAL);
+        let c = pe_assess("000016", "上证50", Some(&mid), EVAL);
         assert_eq!(c.band.as_deref(), Some("历史中段"));
         assert!(c.pct.unwrap() > 0.30 && c.pct.unwrap() < 0.70);
     }
@@ -804,7 +911,7 @@ mod tests {
                 10.0 + (i as f64 % 500.0) * 0.02,
             ));
         }
-        let a = pe_assess("000300", "沪深300", &long, EVAL);
+        let a = pe_assess("000300", "沪深300", Some(&long), EVAL);
         assert_eq!(a.status, Status::Available);
         assert_eq!(a.window_start.as_deref(), Some("2021-11-18"));
         // 合成序列逐自然日：窗口内天数 = 2021-11-18..=2026-11-18 = 1827。
@@ -812,7 +919,7 @@ mod tests {
 
         // 样本不足（499 天）→ 未知
         let short = series_asc(499, 10.0, EVAL);
-        let b = pe_assess("000905", "中证500", &short, EVAL);
+        let b = pe_assess("000905", "中证500", Some(&short), EVAL);
         assert_eq!(b.status, Status::InsufficientSample);
         assert_eq!(b.reason, "PE_SAMPLE_INSUFFICIENT");
         assert!(b.pct.is_none() && b.band.is_none());
@@ -823,7 +930,7 @@ mod tests {
         // 序列截至评估日前 17 天 → 过期；数值保留、分档不出。
         let mut old = series_asc(600, 10.0, EVAL);
         old.truncate(600 - 17);
-        let a = pe_assess("000300", "沪深300", &old, EVAL);
+        let a = pe_assess("000300", "沪深300", Some(&old), EVAL);
         assert_eq!(a.status, Status::Stale);
         assert_eq!(a.as_of.as_deref(), Some("2026-11-01"));
         assert!(a.pe.is_some() && a.pct.is_some(), "数值保留用于透明展示");
@@ -837,7 +944,7 @@ mod tests {
         raw.push((ymd(EVAL - Duration::days(3)), 0.0)); // 零 PE
         raw.push((ymd(EVAL - Duration::days(4)), -3.0)); // 负 PE
         raw.push((ymd(EVAL - Duration::days(5)), f64::NAN)); // 非有限
-        let a = pe_assess("000300", "沪深300", &raw, EVAL);
+        let a = pe_assess("000300", "沪深300", Some(&raw), EVAL);
         assert_eq!(a.status, Status::Available);
         assert_eq!(a.as_of.as_deref(), Some("2026-11-18"));
         assert!((a.pe.unwrap() - 15.99).abs() < 1e-9);
@@ -921,7 +1028,7 @@ mod tests {
         let up_pe = series_asc(600, 10.0, EVAL);
         let review = build_review(&ReviewInput {
             eval: EVAL,
-            pe_series: vec![("000300", "沪深300", &up_pe)],
+            pe_series: vec![("000300", "沪深300", Some(&up_pe[..]))],
             dividend_rows: &div,
             bond: &bond,
             temperature: 20.0,
@@ -945,7 +1052,7 @@ mod tests {
         let down_pe = series_desc(600, 20.0, EVAL);
         let review2 = build_review(&ReviewInput {
             eval: EVAL,
-            pe_series: vec![("000300", "沪深300", &down_pe)],
+            pe_series: vec![("000300", "沪深300", Some(&down_pe[..]))],
             dividend_rows: &div,
             bond: &bond,
             temperature: 80.0,
@@ -964,7 +1071,7 @@ mod tests {
     fn review_pe_missing_keeps_valuation_unknown_and_no_directives() {
         let review = build_review(&ReviewInput {
             eval: EVAL,
-            pe_series: vec![("000300", "沪深300", &[])],
+            pe_series: vec![("000300", "沪深300", None)],
             dividend_rows: &[],
             bond: &[],
             temperature: 50.0,
@@ -1001,23 +1108,107 @@ mod tests {
         );
     }
 
-    /// 最低验收反例：真零与缺失分开（域外 0 值有独立原因说明，不静默参与）。
+    /// A5 反例：同一日期出现 3 和 100 两个冲突值 → 无论顺序如何结果一致，
+    /// 且都不得输出「可用的历史高位/低位」。
     #[test]
-    fn true_zero_is_a_fact_not_missing() {
-        let div = vec![(ymd(EVAL - Duration::days(1)), 0.0f64)];
-        let bond = vec![(ymd(EVAL - Duration::days(1)), 2.5f64)];
+    fn pe_conflict_values_are_order_independent_and_never_band() {
+        // 600 个正常日（升序，当前=最高），最后一天给出两个冲突值 3 和 100。
+        let eval = EVAL;
+        let mut base = series_asc(600, 10.0, eval);
+        base.pop();
+        let last_day = ymd(eval);
+        // 顺序 1：…3, 100
+        let mut a = base.clone();
+        a.push((last_day.clone(), 3.0));
+        a.push((last_day.clone(), 100.0));
+        let ra = pe_assess("000300", "沪深300", Some(&a), eval);
+        // 顺序 2：…100, 3
+        let mut b = base.clone();
+        b.push((last_day.clone(), 100.0));
+        b.push((last_day.clone(), 3.0));
+        let rb = pe_assess("000300", "沪深300", Some(&b), eval);
+        // 顺序无关：两者状态/原因/分档一致
+        assert_eq!(ra.status, rb.status);
+        assert_eq!(ra.reason, rb.reason);
+        assert_eq!(ra.band, rb.band);
+        assert_eq!(ra.pe, rb.pe);
+        // 最新日期被冲突污染 → 不出可用分档
+        assert_eq!(ra.status, Status::Missing);
+        assert_eq!(ra.reason, "PE_VALUE_CONFLICT");
+        assert!(ra.band.is_none() && ra.pct.is_none());
+        assert!(ra.detail.contains("冲突"));
+        // 正常序列对照：冲突消除后仍能输出可用分档（这里用不带冲突的序列）
+        let clean = series_asc(600, 10.0, eval);
+        let rc = pe_assess("000300", "沪深300", Some(&clean), eval);
+        assert_eq!(rc.status, Status::Available);
+        assert!(rc.band.is_some());
+    }
+
+    /// A5：中间日期冲突单独剔除，不影响其余样本的可用分位。
+    #[test]
+    fn mid_series_conflict_dates_are_dropped_but_series_stays_usable() {
+        let eval = EVAL;
+        let mut raw = series_asc(600, 10.0, eval);
+        // 中间某日给两个冲突值（该日被剔除），首尾不动
+        let mid_day = ymd(eval - chrono::Duration::days(300));
+        raw.push((mid_day.clone(), 99.0));
+        let t = pe_assess("000300", "沪深300", Some(&raw), eval);
+        assert_eq!(t.status, Status::Available);
+        assert!(t.detail.contains("冲突"));
+        assert!(t.band.is_some());
+    }
+
+    /// A5 反例：parse_ymd 拒绝尾随垃圾/非法日历日期；多字节输入不 panic。
+    #[test]
+    fn parse_ymd_strict_calendar_and_no_panic() {
+        assert_eq!(parse_ymd("2026-11-18garbage"), None);
+        assert_eq!(parse_ymd("2026-02-31"), None);
+        assert_eq!(parse_ymd("2026-13-01"), None);
+        // 多字节尾巴：不得 panic，也不得误判
+        assert_eq!(parse_ymd("2026-1-1中"), None);
+        assert_eq!(parse_ymd("2026-11-18中"), None);
+        // 合法形态保持
+        assert_eq!(parse_ymd("2026-11-18"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("2026-11-18 00:00:00"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("20261118导出"), Some(date(2026, 11, 18)));
+    }
+
+    /// A5：股息率差与盈利收益率差的任务书数值反例。
+    #[test]
+    fn spreads_match_task_book_example() {
+        let d = ymd(EVAL - Duration::days(1));
+        let pe = vec![(d.clone(), 10.0f64)];
+        let div = vec![(d.clone(), 3.0f64)];
+        let bond = vec![(d.clone(), 2.5f64)];
         let ds = dividend_spread(&div, &bond, EVAL);
-        assert_eq!(ds.reason, "DIV_SERIES_EMPTY");
-        assert!(
-            ds.detail.contains("域外数值"),
-            "域外 0 值要有原因：{}",
-            ds.detail
-        );
+        assert!((ds.value.unwrap() - 0.5).abs() < 1e-9, "股息率差 +0.5");
+        let es = earnings_spread(&pe, &bond, EVAL);
+        assert!((es.value.unwrap() - 7.5).abs() < 1e-9, "盈利收益率差 +7.5");
+    }
+
+    /// A5：真零是有效事实（股息率 0% → 价差 −2.5 个百分点），与缺失分开；
+    /// 域外负值有独立过滤原因；空序列又是另一分支。
+    #[test]
+    fn true_zero_is_a_fact_and_distinguished_from_missing() {
+        let bond = vec![(ymd(EVAL - Duration::days(1)), 2.5f64)];
+
+        // 真零：股息率 0% 是有效值 → 价差 −2.5（不静默过滤、不当缺失）。
+        let div0 = vec![(ymd(EVAL - Duration::days(1)), 0.0f64)];
+        let ds0 = dividend_spread(&div0, &bond, EVAL);
+        assert_eq!(ds0.status, Status::Available);
+        assert_eq!(ds0.reason, "OK");
+        let v = ds0.value.expect("真零必须产出价差");
+        assert!((v - (-2.5)).abs() < 1e-9, "0−2.5 = −2.5，实际 {v}");
+
+        // 域外负值：过滤并给出独立原因（不是缺失、不是真零参与）。
+        let divneg = vec![(ymd(EVAL - Duration::days(1)), -1.0f64)];
+        let dsneg = dividend_spread(&divneg, &bond, EVAL);
+        assert_eq!(dsneg.reason, "DIV_SERIES_EMPTY");
+        assert!(dsneg.detail.contains("域外数值"), "{}", dsneg.detail);
+
+        // 空序列：无域外说明，与上面两种可区分。
         let ds2 = dividend_spread(&[], &bond, EVAL);
-        assert!(
-            !ds2.detail.contains("域外数值"),
-            "空序列与域外数值应可区分：{}",
-            ds2.detail
-        );
+        assert_eq!(ds2.reason, "DIV_SERIES_EMPTY");
+        assert!(!ds2.detail.contains("域外数值"), "{}", ds2.detail);
     }
 }
