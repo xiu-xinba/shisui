@@ -4,6 +4,76 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const RM = require("../src/research-model.js");
 
+/** 合成 review（与 Rust valuation::build_review 输出同形）。 */
+function reviewFixture(overrides = {}) {
+  return {
+    rule_version: "shisui-market-review/1",
+    eval_date: "2026-11-18",
+    pe: [
+      {
+        index_code: "000300",
+        name: "沪深300",
+        status: "available",
+        pe: 12.5,
+        pct: 0.47,
+        band: "历史中段",
+        sample: 1180,
+        window_start: "2021-11-18",
+        window_end: "2026-11-18",
+        as_of: "2026-11-17",
+        reason: "OK",
+        detail: "窗口 2021-11-18…2026-11-18，有效样本 1180。",
+      },
+    ],
+    dividend_spread: {
+      status: "available",
+      value: 0.5,
+      as_of: "2026-11-17",
+      history_len: 20,
+      pct: null,
+      reason: "OK",
+      detail: "取最近共同日期 2026-11-17 的股息率 − 国债；历史不足，只给数值。",
+    },
+    earnings_spread: {
+      status: "available",
+      value: 7.5,
+      as_of: "2026-11-17",
+      history_len: 600,
+      pct: 0.42,
+      reason: "OK",
+      detail: "取最近共同日期 2026-11-17 的盈利收益率 − 国债。",
+    },
+    market: [
+      {
+        key: "sentiment:temperature",
+        label: "市场温度 50.0：情绪与量能常态",
+        status: "available",
+        value: "50.0",
+        as_of: null,
+        band: null,
+        detail: "温度公式（实验参数）。",
+        source: "exp:shisui",
+        reason: "OK",
+      },
+      {
+        key: "structure:spread20",
+        label: "结构分化：数据不可用",
+        status: "missing",
+        value: null,
+        as_of: null,
+        band: null,
+        detail: "序列不足。",
+        source: "exp:shisui",
+        reason: "SPREAD20_UNAVAILABLE",
+      },
+    ],
+    conflicts: [],
+    badge: "情绪与量能常态",
+    summary: "市场观察：沪深300 PE 分位 47%（历史中段，样本 1180）；……本工具只陈述证据与缺口，不提供任何交易建议。",
+    ...overrides,
+  };
+}
+
 function marketFixture(overrides = {}) {
   return {
     trade_date: "2026-11-18",
@@ -11,17 +81,14 @@ function marketFixture(overrides = {}) {
     vol_pct: 0.5,
     last_pct: 0.01,
     spread20: 0.01,
-    valuations: [
-      { name: "沪深300", value: 3900, pct: 0.4, as_of: "2026-11-17" },
-      { name: "中证500", value: 5600, pct: 0.4, as_of: "2026-11-17" },
-      { name: "创业板50", value: 2100, pct: 0.4, as_of: "2026-11-17" },
-    ],
-    pe_rows: [
-      { name: "沪深300", pe: 12.5, pct: 0.4, as_of: "2026-11-17" },
-      { name: "中证500", pe: 24.0, pct: 0.4, as_of: "2026-11-17" },
-      { name: "上证50", pe: 10.0, pct: 0.4, as_of: "2026-11-17" },
-    ],
-    idx_points: Array.from({ length: 80 }, (_, i) => ({ date: `2026-01-${String(i + 1).padStart(2, "0")}`, close: 3000 + i })),
+    adv: 1500,
+    dec: 1500,
+    amount_yi: 8000,
+    idx_points: Array.from({ length: 80 }, (_, i) => ({
+      date: `2026-01-${String(i + 1).padStart(2, "0")}`,
+      close: 3000 + i,
+    })),
+    review: reviewFixture(),
     ...overrides,
   };
 }
@@ -32,111 +99,72 @@ test("fmtPct keeps the signed percentage display used across pages", () => {
   assert.equal(RM.fmtPct(0), "+0.00%");
 });
 
-test("researchModel marks overheating when two top conditions pass", () => {
-  const model = RM.researchModel(marketFixture({
-    temperature: 80,
-    vol_pct: 0.2,
-    last_pct: 0.01,
-    pe_rows: [
-      { name: "沪深300", pe: 18, pct: 0.8, as_of: "2026-11-17" },
-      { name: "中证500", pe: 35, pct: 0.75, as_of: "2026-11-17" },
-      { name: "上证50", pe: 12, pct: 0.8, as_of: "2026-11-17" },
-    ],
-  }));
-  assert.deepEqual(model.bottomConds.map((c) => c.ok), [false, false, true, false, null, null, null]);
-  assert.equal(model.bOk, 1);
-  assert.equal(model.tOk, 2);
-  assert.equal(model.badge, "过热预警");
-  assert.equal(model.badgeTone, "red");
+test("statusLabel/toneLabel/toneClass map backend enums to display text", () => {
+  assert.equal(RM.statusLabel("available"), "可用");
+  assert.equal(RM.statusLabel("stale"), "过期");
+  assert.equal(RM.statusLabel("insufficient_sample"), "样本不足");
+  assert.equal(RM.toneLabel("strong"), "偏强");
+  assert.equal(RM.toneLabel("weak"), "偏弱");
+  assert.equal(RM.toneLabel("neutral"), "中性");
+  assert.equal(RM.toneClass("strong"), "up"); // A股语义：偏强=红
+  assert.equal(RM.toneClass("weak"), "down");
+  assert.equal(RM.toneClass("neutral"), "hold");
 });
 
-test("researchModel marks cooldown and counts bottom conditions including manual items", () => {
-  const model = RM.researchModel(marketFixture({
-    temperature: 20,
-    vol_pct: 0.2,
-    spread20: 0.01,
-    pe_rows: [
-      { name: "沪深300", pe: 9, pct: 0.2, as_of: "2026-11-17" },
-      { name: "中证500", pe: 18, pct: 0.2, as_of: "2026-11-17" },
-      { name: "上证50", pe: 8, pct: 0.2, as_of: "2026-11-17" },
-    ],
-  }));
-  assert.equal(model.bOk, 3);
-  assert.equal(model.tOk, 0);
-  assert.equal(model.badge, "冷却 · 观察区");
-  assert.equal(model.badgeTone, "teal");
-  assert.equal(model.bottomConds.filter((c) => c.ok === null).length, 3);
+/** JS 只展示不复算：researchModel 的徽标/摘要/观察必须原样来自 review。 */
+test("researchModel passes review through unchanged and marks missing module", () => {
+  const m = marketFixture();
+  const model = RM.researchModel(m);
+  assert.equal(model.badge, m.review.badge, "徽标必须来自后端");
+  assert.equal(model.summary, m.review.summary, "摘要必须来自后端");
+  assert.equal(model.peRows, m.review.pe, "PE 行必须来自后端");
+  assert.equal(model.ruleVersion, m.review.rule_version);
+  assert.deepEqual(model.conflicts, m.review.conflicts);
+
+  // review 缺失 → 明确「模块未运行」，不得自造结论
+  const m2 = marketFixture();
+  delete m2.review;
+  const model2 = RM.researchModel(m2);
+  assert.equal(model2.review, null);
+  assert.equal(model2.badge, "证据模块未运行");
+  assert.ok(model2.summary.includes("价值研判模块未运行"));
+  assert.deepEqual(model2.peRows, []);
 });
 
-test("researchModel picks structural market from spread", () => {
-  const model = RM.researchModel(marketFixture({ spread20: 0.03 }));
-  assert.equal(model.bOk, 1);
-  assert.equal(model.tOk, 0);
-  assert.equal(model.badge, "结构市 · 核心资产占优");
-  assert.equal(model.badgeTone, "blue");
+test("peSentence shows band with sample for available and unknown for others", () => {
+  const p = reviewFixture().pe[0];
+  const s = RM.peSentence(p);
+  assert.ok(s.includes("47%"), s);
+  assert.ok(s.includes("历史中段"), s);
+  assert.ok(s.includes("样本 1180"), s);
+
+  const stale = { ...p, status: "stale", pct: 0.47, band: null, as_of: "2026-11-01" };
+  assert.ok(RM.peSentence(stale).includes("不出分档"));
+  const insuf = { ...p, status: "insufficient_sample", pct: null, sample: 320 };
+  assert.ok(RM.peSentence(insuf).includes("未知"));
 });
 
-test("researchModel falls back to neutral and tolerates missing valuation data", () => {
-  const market = marketFixture();
-  market.valuations = [];
-  delete market.pe_rows;
-  const model = RM.researchModel(market);
-  assert.equal(model.hsPe, null);
-  assert.equal(model.hs300p, null);
-  assert.equal(model.topConds[0].ok, null);
-  assert.equal(model.bOk, 0);
-  assert.equal(model.tOk, 0);
-  assert.equal(model.badge, "中性 · 结构市");
-  assert.equal(model.badgeTone, "hold");
-  // 估值未知时不得断言「整体估值中性」。
-  assert.ok(model.verdict.includes("无法确认估值水平"));
-  assert.ok(!model.verdict.includes("整体估值中性"));
+test("spreadSentence labels common date and no-percentile when history short", () => {
+  const ds = reviewFixture().dividend_spread;
+  const s = RM.spreadSentence("dividend", ds);
+  assert.ok(s.includes("+0.50"), s);
+  assert.ok(s.includes("2026-11-17"), "必须标注共同日期");
+  assert.ok(s.includes("只给数值不给分位"), "历史不足必须如实说明");
+
+  const missing = { status: "missing", value: null, as_of: null, history_len: 0, pct: null, reason: "NO_COMMON_DATE" };
+  assert.ok(RM.spreadSentence("earnings", missing).includes("NO_COMMON_DATE"));
 });
 
-/// A8 反例：无 PE 但点位分位 10%（温度 20、量能 20%）→ 冷却档，
-/// 估值条件必须是未知，点位只作参考；结论文案不得断言「估值也处于历史低位」。
-test("researchModel keeps valuation unknown when only point percentile exists", () => {
-  const market = marketFixture({
-    temperature: 20,
-    vol_pct: 0.2,
-  });
-  market.valuations = [{ name: "沪深300", value: 3000, pct: 0.1, as_of: "2026-11-17" }];
-  delete market.pe_rows;
-  const model = RM.researchModel(market);
-  assert.equal(model.bottomConds[0].ok, null);
-  assert.ok(model.bottomConds[0].detail.includes("仅参考"));
-  assert.equal(model.topConds[0].ok, null);
-  assert.equal(model.bOk, 2); // 温度 + 量能
-  assert.equal(model.tOk, 0);
-  assert.equal(model.badge, "冷却 · 观察区");
-  assert.ok(model.verdict.includes("估值数据暂不可用"));
-  assert.ok(!model.verdict.includes("估值也处于历史低位"));
-});
-
-/// A8：点位分位高（95%）但无 PE 时，不得凭点位判定「顶部估值高位」。
-test("researchModel does not derive top valuation from point percentile alone", () => {
-  const market = marketFixture({
-    temperature: 80,
-    vol_pct: 0.2,
-  });
-  market.valuations = [{ name: "沪深300", value: 5000, pct: 0.95, as_of: "2026-11-17" }];
-  delete market.pe_rows;
-  const model = RM.researchModel(market);
-  assert.equal(model.topConds[0].ok, null);
-  assert.ok(model.topConds[0].detail.includes("仅参考"));
-  assert.equal(model.tOk, 1); // 只有情绪过热 1 条，不足以触发过热预警
-  assert.equal(model.badge, "中性 · 结构市");
-});
-
-test("portfolioStats only counts PnL when both price and cost exist", () => {
+test("portfolioStats counts arithmetic and tech coverage without scores", () => {
   const rows = [
     { code: "510300", shares: 100, cost: 3 },
     { code: "510500", shares: 10, cost: 0 },
     { code: "510800", shares: 10, cost: 2 },
   ];
   const signals = [
-    { holding: { code: "510300" }, signal: { metrics: { last_close: 4 }, score: 2 } },
-    { holding: { code: "510500" }, signal: { metrics: { last_close: 2 }, score: -1 } },
+    { holding: { code: "510300" }, tech: { tone: "strong", metrics: { last_close: 4 } } },
+    { holding: { code: "510500" }, tech: { tone: "weak", metrics: { last_close: 2 } } },
+    { holding: { code: "510900" }, tech: null, error: "行情失败" },
   ];
   const stats = RM.portfolioStats(rows, signals);
   assert.equal(stats.mv, 420);
@@ -146,14 +174,40 @@ test("portfolioStats only counts PnL when both price and cost exist", () => {
   assert.equal(stats.missingCost, 1);
   assert.equal(stats.missingPrice, 1);
   assert.equal(stats.pnlPct, 100 / 300);
-  assert.equal(stats.avg, 1);
+  // 覆盖率：无评分、无均分
+  assert.equal(stats.coverage.observed, 2);
+  assert.equal(stats.coverage.strong, 1);
+  assert.equal(stats.coverage.weak, 1);
+  assert.equal(stats.coverage.neutral, 0);
+  assert.ok(!("avg" in stats) && !("scoreN" in stats), "不得再输出评分/均分");
 });
 
-test("positionReference returns every documented branch", () => {
-  assert.equal(RM.positionReference(null, 50), "暂无可计算信号，维持现有仓位结构");
-  assert.match(RM.positionReference(3, 50), /小幅上调风险仓位/);
-  assert.match(RM.positionReference(-3, 50), /小幅下调风险仓位/);
-  assert.match(RM.positionReference(0, 50), /维持现有仓位结构/);
-  assert.match(RM.positionReference(3, 80), /避免追高/);
-  assert.match(RM.positionReference(3, 20), /留足现金/);
+/** 最低验收：任何输出都不得出现加减仓/仓位比例。 */
+test("no directional verdicts anywhere in the display layer", () => {
+  const model = RM.researchModel(marketFixture({
+    review: reviewFixture({
+      conflicts: ["情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留。"],
+      badge: "交易偏热",
+    }),
+  }));
+  const texts = [
+    model.summary,
+    model.badge,
+    ...model.marketObs.map((o) => o.label),
+    ...model.conflicts,
+    RM.reviewSummary(model.review),
+    RM.peSentence(model.peRows[0]),
+    RM.spreadSentence("dividend", model.spreads.dividend),
+    RM.spreadSentence("earnings", model.spreads.earnings),
+  ].join("\n");
+  assert.ok(!texts.includes("加仓"), "不得出现加仓");
+  assert.ok(!texts.includes("减仓"), "不得出现减仓");
+  assert.ok(!texts.includes("仓位"), "不得出现仓位建议");
+});
+
+test("reviewSummary degrades gracefully when module missing", () => {
+  assert.ok(RM.reviewSummary(null).includes("模块未运行"));
+  assert.ok(RM.reviewSummary({}).includes("模块未运行"));
+  const ok = RM.reviewSummary(reviewFixture());
+  assert.ok(ok.includes("市场观察") || ok.length > 0);
 });

@@ -11,13 +11,13 @@ use serde::Serialize;
 
 use core::data::MarketSnapshot;
 use core::ocr::{OcrLine, OcrPreviewRow};
-use core::signals::EtfSignal;
+use core::signals::TechView;
 use core::store::Holding;
 
 #[derive(Serialize)]
 struct SignalView {
     holding: Holding,
-    signal: Option<EtfSignal>,
+    tech: Option<TechView>,
     error: Option<String>,
     closes: Vec<f64>,
     dates: Vec<String>,
@@ -68,8 +68,8 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                             if holding.code.trim().is_empty() {
                                 return Ok(SignalView {
                                     holding,
-                                    signal: None,
-                                    error: Some("代码为空，未计算信号".to_string()),
+                                    tech: None,
+                                    error: Some("代码为空，未计算技术观察".to_string()),
                                     closes: vec![],
                                     dates: vec![],
                                 });
@@ -83,14 +83,14 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                                 points.iter().map(|p| p.close).collect();
                             let dates: Vec<String> =
                                 points.iter().map(|p| p.date.clone()).collect();
-                            let sig = core::signals::etf_signal(
+                            let tech = core::signals::technical_observations(
                                 &holding.code,
                                 &holding.name,
                                 &closes,
                             )?;
                             Ok(SignalView {
                                 holding,
-                                signal: Some(sig),
+                                tech: Some(tech),
                                 error: None,
                                 closes,
                                 dates,
@@ -110,7 +110,7 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                 let index = start * 8 + offset;
                 let view = result.unwrap_or_else(|e| SignalView {
                     holding: holding.clone(),
-                    signal: None,
+                    tech: None,
                     error: Some(e),
                     closes: vec![],
                     dates: vec![],
@@ -470,7 +470,7 @@ async fn save_ai_config(cfg: AiConfig) -> Result<(), String> {
     .map_err(|e| format!("保存 AI 配置线程异常退出：{e}"))?
 }
 
-const AI_SYSTEM: &str = "你是遵循李大霄《投资战略（第三版）》框架的谨慎中文投资分析助手。只基于给定数据，用『余钱投资、理性投资、价值投资、长期投资』的视角，按六维框架做研判：估值锚（分位水平、股债比较）、情绪与量能（反向指标）、结构分化（核心资产 vs 高估品种）、供求与政策、杠杆水位、风向标（汇金/社保/ETF/外资）。强调：只买最低估最优质龙头，远离高估五类（小、新、差、题材、伪成长）。输出 250-450 字，结构：一句总览 / 机会 / 风险 / 注意点。必须注明：分析仅供参考，不构成投资建议；框架推演不代表李大霄本人观点。";
+const AI_SYSTEM: &str = "你是谨慎的中文投资分析助手，基准框架为李大霄《投资战略（第三版）》（估值锚、情绪与量能反向指标、结构分化、供求与政策、杠杆水位、风向标）与巴菲特股东信（能力圈、经营质量、合理价格、长期持有）。你只收到一批结构化证据 JSON（含规则版本、状态、原因码、截至日期与缺口）。任务：逐条解释这些证据的含义与局限，指出证据之间一致或冲突之处；证据不足或状态非 available 时必须明确说「证据不足/数据过期/样本不足」。严格禁止：新增规则或数据、给出加减仓建议、仓位百分比、买卖时点、预测点位、把技术观察当作估值证据。输出 250-450 字，结构：一句总览 / 证据要点 / 缺口与冲突 / 注意点。必须注明：分析仅供参考，不构成投资建议；框架推演不代表李大霄本人或巴菲特观点。";
 
 const AI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 

@@ -120,7 +120,6 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 }
 const pctClass = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "");
-const verdictClass = (v) => (v === "加仓" ? "up" : v === "减仓" ? "down" : "hold");
 const fmtWan = (v) => `${(v / 10000).toFixed(2)}万`;
 const fmtShares = (v) => {
   const n = Number(v);
@@ -378,33 +377,26 @@ function renderOverview() {
   const m = state.market;
   const model = RM.researchModel(state.market);
   const stats = RM.portfolioStats(state.rows, state.signals);
-  const failedSignals = state.signals.filter((v) => !v.signal);
+  const failedSignals = state.signals.filter((v) => !v.tech);
   const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
   const signalFailure = state.signalsError
-    ? `信号计算失败：${state.signalsError}`
+    ? `技术观察计算失败：${state.signalsError}`
     : failedSignals.length
-      ? `${failedSignals.length} 只持仓未能计算信号${firstSignalError ? `（${firstSignalError}）` : ""}`
+      ? `${failedSignals.length} 只持仓未能生成技术观察${firstSignalError ? `（${firstSignalError}）` : ""}`
       : "";
   const signalStatus = state.signalsLoading
-    ? "正在计算持仓信号…"
+    ? "正在计算技术观察…"
     : signalsStale()
-      ? "持仓已变化，信号待更新。"
+      ? "持仓已变化，技术观察待更新。"
       : "";
   const temp = m.temperature;
   const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
-  const peRows = [model.hsPe, model.zzPe, model.sz50Pe].filter(Boolean);
-  const peAsOfs = [...new Set(peRows.map((r) => r.as_of).filter(Boolean))];
-  const peAsOfSub = peRows.length === 0
-    ? "近 10 年"
-    : peAsOfs.length === 0
-      ? "近 10 年 · 截至 —"
-      : peAsOfs.length === 1
-        ? `近 10 年 · 截至 ${esc(peAsOfs[0])}`
-        : "近 10 年 · 各指数截至日见研判";
+  const peRows = model.peRows;
   const risks = m.risks || [];
   const marketDate = m.trade_date || "";
+  const cov = stats.coverage;
 
-  // 关注列表：数据失败 > 行情过期 > 强信号，封顶展示，其余进「查看全部」。
+  // 关注列表：数据失败 > 行情过期 > 技术语气偏离（偏强/偏弱），封顶展示。
   const focusItems = [];
   for (const v of failedSignals) {
     focusItems.push({
@@ -415,28 +407,28 @@ function renderOverview() {
       tone: "err",
     });
   }
-  const staleRows = state.signals.filter((v) => v.signal && Array.isArray(v.dates) &&
+  const staleRows = state.signals.filter((v) => v.tech && Array.isArray(v.dates) &&
     v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
   for (const v of staleRows) {
-    const s = v.signal;
+    const s = v.tech;
     focusItems.push({
       code: v.holding.code,
       name: s.name || v.holding.code,
-      right: `<span class="verdict ${verdictClass(s.verdict)}">${esc(s.verdict)}</span>`,
+      right: `<span class="verdict ${RM.toneClass(s.tone)}">${RM.toneLabel(s.tone)}</span>`,
       note: `行情截至 ${v.dates[v.dates.length - 1]}，早于市场日期 ${marketDate}`,
       tone: "warn",
     });
   }
-  const strongSignals = state.signals
-    .filter((v) => v.signal && Math.abs(v.signal.score) >= 2)
+  const notableTech = state.signals
+    .filter((v) => v.tech && v.tech.tone !== "neutral")
     .slice(0, OVERVIEW_FOCUS_LIMIT);
-  for (const v of strongSignals) {
-    const s = v.signal;
+  for (const v of notableTech) {
+    const s = v.tech;
     focusItems.push({
       code: v.holding.code,
       name: s.name || v.holding.code,
-      right: `<span class="verdict ${verdictClass(s.verdict)}">${esc(s.verdict)}</span>`,
-      note: `信号 ${s.score > 0 ? "+" : ""}${s.score}`,
+      right: `<span class="verdict ${RM.toneClass(s.tone)}">${RM.toneLabel(s.tone)}</span>`,
+      note: "技术语气偏离中性（观察，非指令）",
       tone: "",
     });
   }
@@ -452,7 +444,7 @@ function renderOverview() {
         <h1>总览</h1>
         <span class="page-badge">${esc(m.trade_date)} · ${esc(m.band)}</span>
       </div>
-      <div class="sub">先看自己的组合，再看需要处理的持仓，最后是市场与研判依据；细节进入「持仓」「研判」。</div>
+      <div class="sub">先看自己的组合，再看需要处理的持仓，最后是市场证据；细节进入「持仓」「研判」。</div>
     </div>
 
     ${marketErrorBanner()}
@@ -462,12 +454,12 @@ function renderOverview() {
         <div class="ov-card-head">
           <span class="ov-card-title">组合概览</span>
           <span class="ov-card-sub">${state.rows.length} 只持仓${signalFailure ? ` · ${esc(signalFailure)}` : ""}</span>
-          <span class="ov-meta">${signalStatus || (stats.avg === null ? "" : `${stats.avg > 0 ? "+" : ""}${stats.avg} 均分`)}</span>
+          <span class="ov-meta">${signalStatus}</span>
         </div>
         <div class="ov-kv"><span>持仓市值</span><b class="num">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</b><span class="ov-kv-sub">仅统计有行情的持仓</span></div>
         <div class="ov-kv"><span>可计算浮盈</span><b class="num">${pnlHtml}</b><span class="ov-kv-sub">${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 无行情 ${stats.missingPrice}</span></div>
-        <div class="ov-kv"><span>信号覆盖</span><b class="num">${stats.scoreN} / ${state.rows.length}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</b><span class="ov-kv-sub">${stats.avg === null ? "暂无可计算信号" : `均分 ${stats.avg > 0 ? "+" : ""}${stats.avg}`}</span></div>
-        <div class="ov-risk">仓位参考：${esc(RM.positionReference(stats.avg, temp))}</div>
+        <div class="ov-kv"><span>技术观察</span><b class="num">${cov.observed} / ${state.rows.length}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</b><span class="ov-kv-sub">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}</span></div>
+        <div class="ov-risk">技术观察只描述事实；加减仓与仓位比例不在本工具输出范围内。</div>
         <div class="ov-actions">
           <button class="btn btn-quiet btn-sm" data-nav="holdings">${state.rows.length ? "管理持仓" : "添加持仓"} ${icon("chevron")}</button>
         </div>
@@ -476,7 +468,7 @@ function renderOverview() {
       <section class="ov-card" aria-label="需要关注的持仓">
         <div class="ov-card-head">
           <span class="ov-card-title">需要关注的持仓</span>
-          <span class="ov-card-sub">数据失败 · 行情过期 · 强信号</span>
+          <span class="ov-card-sub">数据失败 · 行情过期 · 语气偏离</span>
         </div>
         <div class="ov-focus-list">
           ${focusShown.length ? focusShown.map((f) => `
@@ -484,7 +476,7 @@ function renderOverview() {
               <span class="ov-focus-name">${esc(f.name)}<br><span class="ov-signal-code">${esc(f.code)}</span></span>
               <span class="ov-focus-right">${f.right}${f.note ? `<span class="ov-focus-note">${esc(f.note)}</span>` : ""}</span>
             </div>`).join("")
-          : `<div class="ov-empty">${state.rows.length ? "没有需要处理的持仓：数据完整、行情未过期、也没有 ±2 分以上的强信号。" : "还没有持仓。添加持仓后，这里会列出需要关注的事项。"}</div>`}
+          : `<div class="ov-empty">${state.rows.length ? "没有需要处理的持仓：数据完整、行情未过期、技术语气都在中性区间。" : "还没有持仓。添加持仓后，这里会列出需要关注的事项。"}</div>`}
           ${focusHidden > 0 ? `<div class="ov-empty">另有 ${focusHidden} 条，进入「持仓」查看全部。</div>` : ""}
         </div>
         <div class="ov-actions">
@@ -510,25 +502,19 @@ function renderOverview() {
           : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
       </section>
 
-      <section class="ov-card ov-conclusion" aria-label="研判依据">
+      <section class="ov-card ov-conclusion" aria-label="市场证据">
         <div class="ov-card-head">
-          <span class="ov-card-title">研判依据</span>
-          ${chip(model.badge, model.badgeTone)}
-          <span class="ov-meta">底部 ${model.bOk}/7 · 顶部 ${model.tOk}/6</span>
+          <span class="ov-card-title">市场证据</span>
+          ${chip(model.badge, badgeToneOf(model.badge))}
+          <span class="ov-meta">${model.ruleVersion ? `规则 ${esc(model.ruleVersion)}` : "规则未运行"}</span>
         </div>
-        <p class="ov-verdict">${esc(model.verdict)}</p>
+        <p class="ov-verdict">${esc(model.summary)}</p>
+        ${model.conflicts.length
+          ? model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")
+          : ""}
         <div class="ov-pe-block">
-          ${peRows.length ? peRows.map((r) => {
-            const tone = r.pct < 0.3 ? "" : r.pct > 0.7 ? "hot" : "warm";
-            const color = r.pct < 0.3 ? C.teal : r.pct > 0.7 ? C.up : C.hold;
-            return `<div class="ov-pe-row">
-              <span class="ov-pe-name">${esc(r.name)}</span>
-              <span class="ov-pe-val">${r.pe.toFixed(1)}</span>
-              <span class="ov-pe-track ${tone}"><i style="width:${(r.pct * 100).toFixed(0)}%"></i></span>
-              <span class="ov-pe-pct" style="color:${color}">${(r.pct * 100).toFixed(0)}%</span>
-            </div>`;
-          }).join("") : `<div class="ov-empty">PE 数据不可用；点位分位仅作参考，不冒充估值锚。</div>`}
-          <div class="ov-risk">${peAsOfSub} · PE 分位是底部判断的主锚；点位分位仅作参考。</div>
+          ${peRows.length ? peRows.map((p) => peEvidenceRow(p)).join("")
+          : `<div class="ov-empty">PE 证据不可用（价值研判模块未运行或数据缺失）；点位分位仅作价格背景。</div>`}
         </div>
         <div class="ov-actions">
           <button class="btn btn-primary btn-sm" data-nav="research">查看完整研判</button>
@@ -537,9 +523,41 @@ function renderOverview() {
       </section>
     </div>
 
-    <div class="rs-note">口径说明：持仓市值不是总资产（不含现金）；浮动盈亏只统计价格与成本同时可得的持仓；信号评分是固定规则分，不是胜率或概率。数据日期 ${esc(m.trade_date)}；数据源 ${esc(m.source_note)}。</div>`;
+    <div class="rs-note">口径说明：持仓市值不是总资产（不含现金）；浮动盈亏只统计价格与成本同时可得的持仓；技术观察与估值/情绪证据并列，互相不改写。数据日期 ${esc(m.trade_date)}；数据源 ${esc(m.source_note)}。</div>`;
 
   $("#ov-ai")?.addEventListener("click", openAiReview);
+}
+
+/** 徽标配色：只由情绪/量能文案决定，不夹带估值断言。 */
+function badgeToneOf(badge) {
+  if (badge.includes("偏热")) return "red";
+  if (badge.includes("冰点")) return "teal";
+  return "hold";
+}
+
+/** PE 证据行（可用=色条；过期/样本不足/缺失=状态说明，不出分档色）。 */
+function peEvidenceRow(p) {
+  if (p.status === "available" && p.pct != null && p.pe != null) {
+    const tone = p.pct <= 0.3 ? "" : p.pct >= 0.7 ? "hot" : "warm";
+    const color = p.pct <= 0.3 ? C.teal : p.pct >= 0.7 ? C.up : C.hold;
+    return `<div class="ov-pe-row">
+      <span class="ov-pe-name">${esc(p.name)}</span>
+      <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
+      <span class="ov-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
+      <span class="ov-pe-pct" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
+    </div>`;
+  }
+  const why = {
+    stale: `数据过期（截至 ${esc(p.as_of || "—")}，不出分档）`,
+    insufficient_sample: `样本不足（${p.sample}/500），未知`,
+    missing: "数据缺失，未知",
+  }[p.status] || "未知";
+  return `<div class="ov-pe-row">
+    <span class="ov-pe-name">${esc(p.name)}</span>
+    <span class="ov-pe-val">${p.pe != null ? p.pe.toFixed(1) : "—"}</span>
+    <span class="ov-pe-track"><i style="width:0%"></i></span>
+    <span class="ov-pe-pct">${why}</span>
+  </div>`;
 }
 
 /* ---------- 持仓 ---------- */
@@ -627,8 +645,8 @@ function holdingsItems(sigByCode) {
   return state.rows.map((row, index) => ({
     row,
     index,
-    signal: sigByCode[String(row.code).trim()]?.signal || null,
-    signalError: sigByCode[String(row.code).trim()]?.error || "",
+    tech: sigByCode[String(row.code).trim()]?.tech || null,
+    techError: sigByCode[String(row.code).trim()]?.error || "",
   }));
 }
 
@@ -644,19 +662,20 @@ function sortedHoldingsItems(items) {
   const { key, dir } = state.holdingsSort;
   if (key === "default") return items;
   const factor = dir === "desc" ? -1 : 1;
+  const toneRank = (t) => (t === "strong" ? 1 : t === "weak" ? -1 : 0);
   const value = (item) => {
-    const { row, signal } = item;
+    const { row, tech } = item;
     switch (key) {
       case "name": return row.name || row.code || "";
       case "code": return row.code || "";
-      case "price": return signal?.metrics?.last_close ?? -Infinity;
+      case "price": return tech?.metrics?.last_close ?? -Infinity;
       case "cost": return Number.isFinite(row.cost) ? row.cost : -Infinity;
       case "pnl":
-        return signal && row.cost > 0
-          ? signal.metrics.last_close / row.cost - 1
+        return tech && row.cost > 0
+          ? tech.metrics.last_close / row.cost - 1
           : -Infinity;
-      case "ret20": return signal?.metrics?.ret20 ?? -Infinity;
-      case "signal": return signal?.score ?? -Infinity;
+      case "ret20": return tech?.metrics?.ret20 ?? -Infinity;
+      case "signal": return tech ? toneRank(tech.tone) : -Infinity;
       default: return 0;
     }
   };
@@ -672,24 +691,25 @@ function sortedHoldingsItems(items) {
 }
 
 function holdingsRowHtml(item) {
-  const { row, index, signal, signalError } = item;
+  const { row, index, tech, techError } = item;
   const cost = Number(row.cost);
-  const pnl = signal && cost > 0 ? signal.metrics.last_close / cost - 1 : null;
-  const pnlText = signal ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
-  const pnlTitle = signal && cost <= 0 ? "摊薄成本不大于 0，浮动盈亏不适用" : "";
+  const pnl = tech && cost > 0 ? tech.metrics.last_close / cost - 1 : null;
+  const pnlText = tech ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
+  const pnlTitle = tech && cost <= 0 ? "摊薄成本不大于 0，浮动盈亏不适用" : "";
   const meta = row.source
     ? (row.as_of ? `${row.source} · 截至 ${row.as_of}` : `${row.source} · 数据日期未知`)
     : "";
-  const name = row.name || signal?.name || "未命名";
-  const priceText = signal ? signal.metrics.last_close.toFixed(3) : "—";
+  const name = row.name || tech?.name || "未命名";
+  const priceText = tech ? tech.metrics.last_close.toFixed(3) : "—";
   const costText = Number.isFinite(cost) && cost !== 0 ? cost.toFixed(3) : "—";
-  const signalHtml = signal
-    ? `<span class="verdict ${verdictClass(signal.verdict)}">${esc(signal.verdict)}</span>`
-    : signalError
-      ? `<span class="verdict hold" title="${esc(signalError)}">数据错误</span>`
+  // 技术语气 chip：偏强/偏弱/中性（事实描述，不含加减仓指令）。
+  const toneHtml = tech
+    ? `<span class="verdict ${RM.toneClass(tech.tone)}">${RM.toneLabel(tech.tone)}</span>`
+    : techError
+      ? `<span class="verdict hold" title="${esc(techError)}">证据不足</span>`
       : "—";
   return `<div class="hold-row" data-hold-index="${index}" tabindex="0" role="button"
-      aria-label="${esc(name)}，代码 ${esc(row.code || "—")}，现价 ${esc(priceText)}，成本 ${esc(costText)}，浮盈 ${esc(pnlText)}">
+      aria-label="${esc(name)}，代码 ${esc(row.code || "—")}，现价 ${esc(priceText)}，成本 ${esc(costText)}，浮盈 ${esc(pnlText)}，技术语气 ${tech ? RM.toneLabel(tech.tone) : "证据不足"}">
     <span class="hold-id">
       <span class="hold-name">${esc(name)}</span>
       <span class="hold-code">${esc(row.code || "—")}</span>
@@ -698,8 +718,8 @@ function holdingsRowHtml(item) {
     <span class="hold-num">${esc(priceText)}</span>
     <span class="hold-num">${esc(costText)}</span>
     <span class="hold-num hold-pnl ${pnl === null ? "" : pnl >= 0 ? "pos" : "neg"}" title="${esc(pnlTitle)}">${esc(pnlText)}</span>
-    <span class="hold-num ${signal ? pctClass(signal.metrics.ret20) : ""}">${signal ? fmtPct(signal.metrics.ret20) : "—"}</span>
-    <span style="text-align:right">${signalHtml}</span>
+    <span class="hold-num ${tech ? pctClass(tech.metrics.ret20) : ""}">${tech ? fmtPct(tech.metrics.ret20) : "—"}</span>
+    <span style="text-align:right">${toneHtml}</span>
     <svg class="ic hold-chev"><use href="#i-chevron"/></svg>
   </div>`;
 }
@@ -746,23 +766,23 @@ function renderHoldings() {
   const stats = RM.portfolioStats(state.rows, state.signals);
   const sigByCode = {};
   state.signals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
-  const failedSignals = state.signals.filter((v) => !v.signal);
+  const failedSignals = state.signals.filter((v) => !v.tech);
   const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
   const signalFailure = state.signalsError
-    ? `信号计算失败：${state.signalsError}`
+    ? `技术观察计算失败：${state.signalsError}`
     : failedSignals.length
-      ? `信号计算失败：${failedSignals.length} 只持仓未能计算信号${firstSignalError ? `（${firstSignalError}）` : ""}`
+      ? `技术观察失败：${failedSignals.length} 只持仓未能生成观察${firstSignalError ? `（${firstSignalError}）` : ""}`
       : "";
   const signalStatus = state.signalsLoading
-    ? "正在计算持仓信号…"
+    ? "正在计算技术观察…"
     : signalsStale()
-      ? "持仓已变化，信号待更新。"
+      ? "持仓已变化，技术观察待更新。"
       : "";
   const marketDate = state.market?.trade_date || "";
-  const staleSignals = state.signals.filter((v) => v.signal && Array.isArray(v.dates) &&
+  const staleSignals = state.signals.filter((v) => v.tech && Array.isArray(v.dates) &&
     v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
   const staleNote = staleSignals.length
-    ? `${staleSignals.length} 只信号的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
+    ? `${staleSignals.length} 只技术观察的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
     : "";
 
   const sortLabel = (key, text) => {
@@ -777,11 +797,12 @@ function renderHoldings() {
     sortLabel("cost", "成本"),
     sortLabel("pnl", "浮盈"),
     sortLabel("ret20", "20 日"),
-    sortLabel("signal", "信号"),
+    sortLabel("signal", "技术语气"),
   ];
   // D4：宽屏（≥1280px 内容视口）且已有选中详情时，详情用右侧非模态面板；
   // 窄窗口回落到模态 sheet。
   const detailPanelOpen = state.detailIndex != null && isWideEnough();
+  const cov = stats.coverage;
 
   pane.innerHTML = `
     <div class="page-head" style="display:flex;align-items:flex-start;gap:16px">
@@ -790,7 +811,7 @@ function renderHoldings() {
           <h1>持仓</h1>
           <span class="page-badge">${state.rows.length} 只</span>
         </div>
-        <div class="sub">波段 / 中线口径；点击行查看信号详情与走势。</div>
+        <div class="sub">点击行查看技术观察与走势；加减仓不在本工具输出范围内。</div>
       </div>
       <span class="spacer"></span>
       <div class="page-actions" style="margin-top:4px">
@@ -806,9 +827,9 @@ function renderHoldings() {
       <div class="ov-cell"><div class="ov-k">总市值</div><div class="ov-v">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</div><div class="ov-s">按最新收盘价</div></div>
       <div class="ov-cell"><div class="ov-k">总成本</div><div class="ov-v">${stats.cost > 0 ? fmtWan(stats.cost) : "—"}</div><div class="ov-s">按持仓成本价</div></div>
       <div class="ov-cell"><div class="ov-k">浮动盈亏</div><div class="ov-v ${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : ""}">${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—"}</div><div class="ov-s">${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 / ${stats.missingCost} 只缺成本 / ${stats.missingPrice} 只无行情</div></div>
-      <div class="ov-cell"><div class="ov-k">信号均分</div><div class="ov-v">${stats.avg === null ? "—" : `${stats.avg > 0 ? "+" : ""}${stats.avg}`}</div><div class="ov-s">${stats.scoreN} 只可计算${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</div></div>
+      <div class="ov-cell"><div class="ov-k">技术观察</div><div class="ov-v">${cov.observed} / ${state.rows.length}</div><div class="ov-s">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</div></div>
     </div>
-    <div class="rs-note">仓位参考：${esc(RM.positionReference(stats.avg, state.market?.temperature ?? 50))}</div>
+    <div class="rs-note">${esc(RM.reviewSummary(state.market && state.market.review))}</div>
 
     <div class="hold-notes" role="status" aria-live="polite">
       ${signalFailure ? `<div class="rs-note err">${esc(signalFailure)}</div>` : ""}
@@ -832,11 +853,11 @@ function renderHoldings() {
             <div id="hold-rows"></div>
           ` : `<div class="hold-empty">
             <div class="t1">还没有持仓</div>
-            <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动计算加仓 / 持有 / 减仓信号。</div>
+            <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动生成技术观察（事实描述，不含加减仓）。</div>
             <button class="btn btn-primary btn-sm" id="btn-empty-add">${icon("plus")}添加第一只持仓</button>
           </div>`}
         </div>
-        <div class="rs-note" style="margin-top:12px">信号按 MA20/60、20 日动量、RSI(14)、60 日回撤规则生成；红涨绿跌。持仓与设置只保存在本机。</div>
+        <div class="rs-note" style="margin-top:12px">技术观察按 MA20/60、20 日动量、RSI(14)、60 日回撤规则生成（实验参数）；红涨绿跌；只描述事实，不含交易指令。持仓与设置只保存在本机。</div>
       </div>
       <aside id="detail-panel" class="detail-panel" role="region" aria-label="持仓详情"
         tabindex="-1" ${detailPanelOpen ? "" : "hidden"}></aside>
@@ -1121,15 +1142,15 @@ function renderDetailPanel() {
   $("#dp-close")?.addEventListener("click", closeDetailPanel);
   $("#dp-close-btn")?.addEventListener("click", closeDetailPanel);
   $("#dp-edit")?.addEventListener("click", () => openHoldingForm(index));
-  if (v?.signal) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
 }
 
 function holdingDetailBody(index) {
   const r = state.rows[index];
   if (!r) return { html: "", v: null };
   const v = state.signals.find((x) => x.holding.code.trim() === String(r.code).trim());
-  const s = v?.signal;
-  const signalError = v?.error || state.signalsError || "";
+  const s = v?.tech;
+  const techError = v?.error || state.signalsError || "";
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
   const marketDate = state.market?.trade_date || "";
   const staleSignal = Boolean(lastDate && marketDate && lastDate < marketDate);
@@ -1144,19 +1165,18 @@ function holdingDetailBody(index) {
     ["RSI (14)", s.metrics.rsi14.toFixed(0), ""],
     ["年化波动", `${(s.metrics.ann_vol * 100).toFixed(0)}%`, ""],
     ["距 60 日高点", `${(s.metrics.dd60 * 100).toFixed(1)}%`, ""],
-    ["信号分", `${s.score > 0 ? "+" : ""}${s.score}`, s.score > 0 ? "pos" : s.score < 0 ? "neg" : ""],
   ] : holdingMetrics;
 
   const html = `
-    <div class="detail-code">${esc(r.code)}${s ? ` · ${esc(s.verdict)}` : ""}</div>
+    <div class="detail-code">${esc(r.code)}${s ? ` · 技术语气 ${RM.toneLabel(s.tone)}` : ""}</div>
     ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 数据截至 ${esc(r.as_of)}` : " · 数据日期未知"}</div>` : ""}
     <div class="metrics">${metrics.map(([k, val, cls]) => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${val}</div></div>`).join("")}</div>
     ${s ? `
-      <div class="detail-code" style="margin-top:10px">信号行情截至 ${esc(lastDate || "—")}</div>
-      ${staleSignal ? `<div class="error" style="margin-top:6px">信号行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
-      <ul class="reasons">${s.reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>
+      <div class="detail-code" style="margin-top:10px">技术观察行情截至 ${esc(lastDate || "—")}</div>
+      ${staleSignal ? `<div class="error" style="margin-top:6px">技术观察行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
+      <ul class="reasons">${s.observations.map((o) => `<li>${esc(o.label)}<span class="hold-meta">（${esc(o.basis)}）</span></li>`).join("")}</ul>
       <div class="chart" id="holding-chart" style="height:240px"></div>
-    ` : `<div class="error">${esc(signalError || "行情暂不可用，无法生成信号。")}</div>`}`;
+    ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}`;
   return { html, v };
 }
 
@@ -1164,7 +1184,7 @@ function openHoldingDetailSheet(index) {
   const r = state.rows[index];
   if (!r) return;
   const { html, v } = holdingDetailBody(index);
-  const name = v?.signal?.name || r.name || r.code || "持仓详情";
+  const name = v?.tech?.name || r.name || r.code || "持仓详情";
   openSheet(`${sheetHead(name)}
     ${html}
     <div class="sheet-actions">
@@ -1175,7 +1195,7 @@ function openHoldingDetailSheet(index) {
 
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
   $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
-  if (v?.signal) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
 }
 
 function initHoldingChart(divId, v) {
@@ -1607,12 +1627,12 @@ const TOPS = [
 
 /* ---------- 研判 ---------- */
 const RESEARCH_TABS = [
-  ["valuation", "估值锚"],
+  ["valuation", "估值证据"],
   ["sentiment", "情绪量能"],
   ["structure", "结构分化"],
   ["leverage", "杠杆资金"],
-  ["history", "历史顶底"],
-  ["checklist", "条件清单"],
+  ["history", "历史案例"],
+  ["checklist", "观察清单"],
 ];
 
 function renderResearch() {
@@ -1633,24 +1653,26 @@ function renderResearch() {
     <div class="page-head">
       <div class="page-title-row">
         <h1>研判</h1>
-        <span class="page-badge">李大霄框架</span>
+        <span class="page-badge">${esc(model.ruleVersion || "规则未运行")}</span>
       </div>
-      <div class="sub">${esc(state.market.trade_date)} 收盘 · 按《李大霄投资战略（第三版）》方法论推演 · 不代表作者本人观点</div>
+      <div class="sub">${esc(state.market.trade_date)} · 按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据 · 不代表作者本人观点</div>
     </div>
 
     ${marketErrorBanner()}
 
     <div class="card conclusion-card">
       <div class="conclusion-head">
-        ${chip(model.badge, model.badgeTone)}
-        <span class="conclusion-meta">底部条件 ${model.bOk}/${model.bottomConds.length}（其余待确认） · 顶部条件 ${model.tOk}/${model.topConds.length}</span>
+        ${chip(model.badge, badgeToneOf(model.badge))}
+        <span class="conclusion-meta">评估日 ${esc(model.evalDate || "—")} · 观察 ${model.marketObs.length} 条${model.conflicts.length ? ` · 冲突 ${model.conflicts.length} 条` : ""}</span>
         <span class="spacer"></span>
         <button class="btn btn-ghost btn-sm" id="rs-ai">${icon("sparkle")}AI 解读</button>
       </div>
-      <p class="conclusion-text">${esc(model.verdict)}</p>
+      <p class="conclusion-text">${esc(model.summary)}</p>
+      ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
       ${risks.length
         ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
         : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
+      <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
     </div>
 
     <div class="research-tabs-wrap">
@@ -1659,7 +1681,7 @@ function renderResearch() {
       </div>
     </div>
     <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
-    <div class="sample-note">数据：${esc(state.market.source_note)} · PE 分位来自中证指数官网（近 10 年）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日，无历史分位）· 股债性价比同时展示盈利收益率与股息率两种口径 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。框架推演不代表作者本人观点；分析仅供参考，不构成投资建议。</div>`;
+    <div class="sample-note">数据：${esc(state.market.source_note)} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。框架推演不代表作者本人观点；分析仅供参考，不构成投资建议。</div>`;
 
   const tabs = [...pane.querySelectorAll("[data-rtab]")];
   const activateTab = (key, focus) => {
@@ -1702,10 +1724,17 @@ function renderResearch() {
   }
 }
 
-function condHtml(c) {
-  const ico = c.ok === true ? icon("check") : c.ok === false ? icon("x") : "?";
-  const cls = c.ok === true ? "ok" : c.ok === false ? "no" : "na";
-  return `<div class="check-item ${cls}"><span class="ck-ico">${ico}</span><span class="ck-t">${esc(c.t)}</span><span class="ck-d">${esc(c.detail)}</span></div>`;
+function condHtml(o) {
+  // 市场观察行：状态徽标 + 事实 + 数值 + 截至/原因码；不再做 ok/no 判定。
+  const cls = o.status === "available" ? "ok" : o.status === "stale" ? "no" : "na";
+  const ico = o.status === "available" ? icon("check") : o.status === "stale" ? icon("alert") : "?";
+  const value = o.value || "—";
+  const asOf = o.as_of ? ` · 截至 ${esc(o.as_of)}` : "";
+  return `<div class="check-item ${cls}" title="原因码 ${esc(o.reason)}">
+    <span class="ck-ico">${ico}</span>
+    <span class="ck-t">${esc(o.label)}</span>
+    <span class="ck-d">${esc(value)}${asOf} · ${RM.statusLabel(o.status)} · ${esc(o.reason)}</span>
+  </div>`;
 }
 
 function researchSectionHtml(model, tab) {
@@ -1717,58 +1746,79 @@ function researchSectionHtml(model, tab) {
   return rsChecklist(model);
 }
 
-function rsValuation(model) {
-  const rows = [
-    ["沪深300", model.hsPe],
-    ["中证500", model.zzPe],
-    ["上证50", model.sz50Pe],
-  ];
-  const peAsOfLine = rows
-    .map(([name, r]) => `${esc(name)} ${esc(r && r.as_of ? r.as_of : "—")}`)
-    .join(" · ");
-  const pointAsOfLine = [
-    ["沪深300", model.hs300v],
-    ["中证500", model.zz500v],
-    ["创业板50", model.cyb50v],
-  ].map(([name, v]) => `${esc(name)} ${esc(v && v.as_of ? v.as_of : "—")}`).join(" · ");
-  const peRows = rows.map(([name, r]) => {
-    if (!r) return `<div class="rs-pe-row"><span class="ov-pe-name">${name}</span><span class="ov-pe-val">—</span><span class="rs-pe-track"></span><span class="ov-pe-pct">—</span></div>`;
-    const tone = r.pct < 0.3 ? "" : r.pct > 0.7 ? "hot" : "warm";
-    const color = r.pct < 0.3 ? C.teal : r.pct > 0.7 ? C.up : C.hold;
+/** PE 证据行：可用=色条+分档；过期/样本不足/缺失=状态与原因码，不出分档。 */
+function peEvidenceRowRs(p) {
+  if (p.status === "available" && p.pct != null && p.pe != null) {
+    const tone = p.pct <= 0.3 ? "" : p.pct >= 0.7 ? "hot" : "warm";
+    const color = p.pct <= 0.3 ? C.teal : p.pct >= 0.7 ? C.up : C.hold;
     return `<div class="rs-pe-row">
-      <span class="ov-pe-name">${name}</span>
-      <span class="ov-pe-val">${r.pe.toFixed(1)}</span>
-      <span class="rs-pe-track ${tone}"><i style="width:${(r.pct * 100).toFixed(0)}%"></i></span>
-      <span class="ov-pe-pct" style="color:${color}">${(r.pct * 100).toFixed(0)}%</span>
+      <span class="ov-pe-name">${esc(p.name)}</span>
+      <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
+      <span class="rs-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
+      <span class="ov-pe-pct" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
     </div>`;
-  }).join("");
+  }
+  const why = {
+    stale: `过期（截至 ${esc(p.as_of || "—")}）`,
+    insufficient_sample: `样本不足（${p.sample}/500）`,
+    missing: "数据缺失",
+  }[p.status] || "未知";
+  return `<div class="rs-pe-row">
+    <span class="ov-pe-name">${esc(p.name)}</span>
+    <span class="ov-pe-val">${p.pe != null ? p.pe.toFixed(1) : "—"}</span>
+    <span class="rs-pe-track"><i style="width:0%"></i></span>
+    <span class="ov-pe-pct">${why} · ${RM.statusLabel(p.status)} · ${esc(p.reason)}</span>
+  </div>`;
+}
 
-  const erp = model.erp;
-  const div = model.div;
+function rsValuation(model) {
+  const peRows = (model.peRows || []).map(peEvidenceRowRs).join("");
+  const review = model.review;
+  const pointAsOfLine = (model.valuations || [])
+    .map((v) => `${esc(v.name)} ${esc(v.as_of || "—")}`)
+    .join(" · ");
+
+  const spreadRows = review
+    ? [
+        ["dividend", review.dividend_spread],
+        ["earnings", review.earnings_spread],
+      ].map(([k, s]) => {
+        if (!s) return "";
+        const value = s.value == null || !Number.isFinite(s.value)
+          ? "—（数据缺失）"
+          : `${s.value >= 0 ? "+" : ""}${s.value.toFixed(2)} 个百分点`;
+        const pctPart = s.pct != null && Number.isFinite(s.pct)
+          ? ` · 历史分位 ${(s.pct * 100).toFixed(0)}%`
+          : "";
+        const stalePart = s.status === "stale" ? " · 数据过期" : "";
+        return `<div class="rs-kv"><span class="k">${RM.spreadSentence(k, s).split("（")[0]}</span>
+          <span class="v">${value}${pctPart}${stalePart} · 截至 ${esc(s.as_of || "—")}</span></div>
+          <div class="rs-note">${esc(s.detail)}（原因码 ${esc(s.reason)}）</div>`;
+      }).join("")
+    : `<div class="ov-empty">价值研判模块未运行，价差不可用。</div>`;
+
+  const spot = model.div;
   const bond = model.bond10;
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">估值锚 · PE 分位</span><span class="rs-card-sub">近 10 年</span></div>
-        ${peRows}
-        <div class="rs-note">PE 截至：${peAsOfLine}</div>
-        <div class="rs-note">底部判断以 PE 分位为主；点位分位在历史大底时会在 9%–66% 间漂移，仅作参考。</div>
+        <div class="rs-card-head"><span class="rs-card-title">PE 分位（每指数各算各的）</span><span class="rs-card-sub">近 5 个自然年 · 样本 ≥500</span></div>
+        ${peRows || `<div class="ov-empty">PE 证据不可用。</div>`}
+        <div class="rs-note">口径：同指数、同口径的有限正 PE；只用评估日前可得历史；并列按「低于 + 0.5×等于」计。≤30% 历史低位、≥70% 历史高位，中间历史中段；样本不足或过期时不出分档。</div>
+        <div class="rs-note">PE 截至：${(model.peRows || []).map((p) => `${esc(p.name)} ${esc(p.as_of || "—")}`).join(" · ") || "—"}</div>
       </section>
       <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">股债性价比</span><span class="rs-card-sub">两种口径</span></div>
-        <div class="rs-kv"><span class="k">盈利收益率 − 10Y 国债</span><span class="v">${erp ? `${erp.erp.toFixed(2)}pct · ${(erp.pct * 100).toFixed(0)}% 分位` : "—"}</span></div>
-        <div class="rs-kv"><span class="k">沪深300 股息率</span><span class="v">${div ? `${div.dy.toFixed(2)}% · 截至 ${esc(div.date || "—")}` : "—"}</span></div>
+        <div class="rs-card-head"><span class="rs-card-title">股债差（同日）</span><span class="rs-card-sub">两种口径 · 最近共同日期</span></div>
+        ${spreadRows}
+        <div class="rs-kv"><span class="k">沪深300 股息率</span><span class="v">${spot ? `${spot.dy.toFixed(2)}% · 截至 ${esc(spot.date || "—")}` : "—"}</span></div>
         <div class="rs-kv"><span class="k">10 年期国债</span><span class="v">${bond != null ? `${bond.toFixed(2)}% · 截至 ${esc(model.bondAsOf || "—")}` : "—"}</span></div>
-        <div class="rs-kv"><span class="k">股息率 − 10Y</span><span class="v">${div && bond != null ? `${(div.dy - bond).toFixed(2)}pct` : "—"}</span></div>
-        <div class="rs-note">${div ? `股息率较 20 个交易日前 ${div.chg20 >= 0 ? "+" : ""}${div.chg20.toFixed(2)}pct。` : "股息率历史仅近 20 个交易日，暂无历史分位。"} 股债差处于历史高位时，股票的相对配置价值更高。</div>
+        <div class="rs-note">价差只在两列序列存在同一有效日期时生成，并标注该日期；不冒充当日。历史不足时只给数值，不给分位。</div>
       </section>
     </div>
     <section class="rs-card">
-      <div class="rs-card-head"><span class="rs-card-title">宽基点位分位</span><span class="rs-card-sub">仅参考，不作主锚</span></div>
-      <div class="rs-kv"><span class="k">沪深300</span><span class="v">${model.hs300p === null ? "—" : `${(model.hs300p * 100).toFixed(0)}%`}</span></div>
-      <div class="rs-kv"><span class="k">中证500</span><span class="v">${model.zz500p === null ? "—" : `${(model.zz500p * 100).toFixed(0)}%`}</span></div>
-      <div class="rs-kv"><span class="k">创业板50</span><span class="v">${model.cyb50p === null ? "—" : `${(model.cyb50p * 100).toFixed(0)}%`}</span></div>
-      <div class="rs-note">点位截至：${pointAsOfLine}</div>
+      <div class="rs-card-head"><span class="rs-card-title">宽基点位分位</span><span class="rs-card-sub">仅价格背景，不作估值证据</span></div>
+      ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${fmtPctOrNull(v.pct)}</span></div>`).join("")}
+      <div class="rs-note">点位截至：${pointAsOfLine || "—"}</div>
       <div class="rs-note">点位的 10 年分位受历史区间影响很大；本书坚持用 PE / 股息率等估值指标，而不是点位预测。</div>
     </section>
   </div>`;
@@ -1776,6 +1826,7 @@ function rsValuation(model) {
 
 function rsSentiment(model) {
   const m = model.m;
+  const sentimentObs = (model.marketObs || []).filter((o) => o.key.startsWith("sentiment:"));
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card rs-ring">
@@ -1783,12 +1834,11 @@ function rsSentiment(model) {
         <div class="ring-caption">温度越高，市场越热；反向指标</div>
       </section>
       <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">情绪与量能</span><span class="rs-card-sub">反向观察</span></div>
-        <div class="rs-kv"><span class="k">涨跌家数</span><span class="v">${m.adv} / ${m.dec}</span></div>
+        <div class="rs-card-head"><span class="rs-card-title">情绪与量能观察</span><span class="rs-card-sub">反向 · 与估值证据并列</span></div>
+        <div class="check-list">${sentimentObs.map(condHtml).join("")}</div>
         <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${fmtAmount(m.amount_yi)}</span></div>
-        <div class="rs-kv"><span class="k">量能 120 日分位</span><span class="v">${(m.vol_pct * 100).toFixed(0)}%</span></div>
         <div class="rs-kv"><span class="k">市场温度</span><span class="v">${m.temperature.toFixed(1)} · ${esc(m.band)}</span></div>
-        <div class="rs-note">温度与量能是反向指标：冰点不等于立刻反转，过热也不等于马上下跌；用于调整风险偏好，不用于预测点位。</div>
+        <div class="rs-note">温度与量能是反向指标：冰点不等于立刻反转，过热也不等于马上下跌；情绪与估值是两个维度，冲突时两条事实都保留。</div>
       </section>
     </div>
     <section class="rs-card">
@@ -1817,6 +1867,7 @@ function rsStructure(model) {
       <span class="sr-pct num ${i.pct >= 0 ? "pos" : "neg"}">${fmtPct(i.pct)}</span>
     </div>`;
   }).join("");
+  const spreadObs = (model.marketObs || []).find((o) => o.key === "structure:spread20");
   const hs50 = (m.indices || []).find((i) => i.name === "上证50") || null;
   const cyb = (m.indices || []).find((i) => i.name === "创业板50") || null;
   return `<div class="rs-section">
@@ -1826,7 +1877,8 @@ function rsStructure(model) {
       <div class="rs-note">上证50 ${hs50 ? fmtPct(hs50.pct) : "—"} · 创业板50 ${cyb ? fmtPct(cyb.pct) : "—"} · 近 20 日收益差 ${model.spread === null ? "数据不可用" : `${(model.spread * 100).toFixed(1)}pct`}。差值 >2% 视为核心资产占优，<-2% 视为高估品种占优。</div>
     </section>
     <section class="rs-card">
-      <div class="rs-card-head"><span class="rs-card-title">书的判断</span><span class="rs-card-sub">结构市</span></div>
+      <div class="rs-card-head"><span class="rs-card-title">结构观察</span><span class="rs-card-sub">书的判断</span></div>
+      ${spreadObs ? `<div class="check-list">${condHtml(spreadObs)}</div>` : `<div class="ov-empty">结构分化观察不可用。</div>`}
       <p class="rs-card-sub" style="font-size:12.5px;line-height:1.8;color:var(--label-2)">“这只是好股票的牛市，差股票是熊市甚至出清市。”齐涨齐跌时代结束，答案不在指数点位，而在持有什么。结构分化越明显，越应回到估值与质量。</p>
       <div class="rs-note">结构数据只描述当下，不构成风格轮动建议。</div>
     </section>
@@ -1855,6 +1907,41 @@ function rsLeverage(model) {
         <div class="rs-note">汇金、社保、外资动向无公开实时数据；ETF 份额级数据不可得，这里用成交活跃度代理，只作观察，不伪造结论。</div>
       </section>
     </div>
+  </div>`;
+}
+
+function rsChecklist(model) {
+  const review = model.review;
+  const obs = model.marketObs || [];
+  const pe = model.peRows || [];
+  const peRowsHtml = pe.map(peEvidenceRowRs).join("");
+  return `<div class="rs-section">
+    <div class="rs-grid">
+      <section class="rs-card">
+        <div class="rs-card-head"><span class="rs-card-title">市场观察清单</span><span class="rs-card-sub">${model.ruleVersion || "规则未运行"} · 评估日 ${esc(model.evalDate || "—")}</span></div>
+        <div class="check-list">${obs.map(condHtml).join("")}</div>
+        ${model.conflicts.length
+          ? model.conflicts.map((c) => `<div class="rs-note" style="color:var(--orange)">${esc(c)}</div>`).join("")
+          : `<div class="rs-note">当前没有估值与情绪并存的冲突记录。</div>`}
+        <div class="rs-note">每条观察登记状态与原因码；估值未知、样本不足、数据过期都在此如实呈现，不冒充结论。</div>
+      </section>
+      <section class="rs-card">
+        <div class="rs-card-head"><span class="rs-card-title">估值证据（重复列示）</span><span class="rs-card-sub">状态 / 原因码</span></div>
+        ${peRowsHtml || `<div class="ov-empty">PE 证据不可用。</div>`}
+        <div class="rs-note">完整口径见「估值证据」页签。</div>
+      </section>
+    </div>
+    <section class="rs-card action-card">
+      <div class="rs-card-head"><span class="rs-card-title">纪律清单</span><span class="rs-card-sub">书中框架 · 人工自查</span></div>
+      <ol>
+        <li>余钱投资：30-50 年不用，且能承受净值波动</li>
+        <li>只买最低估、最优质、高股息的蓝筹龙头</li>
+        <li>分批：在悲观中逆向布局，不追高</li>
+        <li>不杠杆、不投机、少交易</li>
+        <li>远离高估五类：小、新、差、题材、伪成长</li>
+        <li>长期持有 ≠ 永不卖出：价值远超价格时卖出</li>
+      </ol>
+    </section>
   </div>`;
 }
 
@@ -1887,32 +1974,6 @@ function rsHistory() {
       <div class="bt-row bt-head"><span>时点</span><span>点位分位</span><span>PE 分位</span><span>量能分位</span><span>60日涨幅</span></div>
       ${top}
       <div class="bt-note">顶部时 PE 分位高达 96%–99.8%、60 日涨幅 +5%~+56%；而底部 60 日涨幅全部为负。因此把“亢奋段（近 60 日涨幅>15%）”作为顶部辅助条件。</div>
-    </section>
-  </div>`;
-}
-
-function rsChecklist(model) {
-  return `<div class="rs-section">
-    <div class="rs-grid">
-      <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">底部条件</span><span class="rs-card-sub">钻石底 / 婴儿底模板</span></div>
-        <div class="check-list">${model.bottomConds.map(condHtml).join("")}</div>
-      </section>
-      <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">顶部条件</span><span class="rs-card-sub">地球顶模板</span></div>
-        <div class="check-list">${model.topConds.map(condHtml).join("")}</div>
-      </section>
-    </div>
-    <section class="rs-card action-card">
-      <div class="rs-card-head"><span class="rs-card-title">行动清单</span><span class="rs-card-sub">书的纪律</span></div>
-      <ol>
-        <li>余钱投资：30-50 年不用，且能承受净值波动</li>
-        <li>只买最低估、最优质、高股息的蓝筹龙头</li>
-        <li>分批：在悲观中逆向布局，不追高</li>
-        <li>不杠杆、不投机、少交易</li>
-        <li>远离高估五类：小、新、差、题材、伪成长</li>
-        <li>长期持有 ≠ 永不卖出：价值远超价格时卖出</li>
-      </ol>
     </section>
   </div>`;
 }
@@ -2888,49 +2949,44 @@ function renderAboutPanel(panel) {
 /* ---------- AI 解读 ---------- */
 function buildAiPrompt() {
   const m = state.market || {};
-  const holdings = state.signals.filter((v) => v.signal).map((v) => ({
+  const review = m.review && m.review.rule_version ? m.review : null;
+  const holdings = state.signals.filter((v) => v.tech).map((v) => ({
     code: v.holding.code,
-    name: v.signal.name,
-    verdict: v.signal.verdict,
-    score: v.signal.score,
-    reasons: v.signal.reasons,
-    metrics: v.signal.metrics,
+    name: v.tech.name,
+    tone: v.tech.tone,
+    metrics: v.tech.metrics,
+    observations: v.tech.observations,
   }));
-  const market = {
-    trade_date: m.trade_date,
-    temperature: m.temperature,
-    band: m.band,
-    adv: m.adv,
-    dec: m.dec,
-    amount_yi: Math.round(m.amount_yi || 0),
-    vol_pct: m.vol_pct,
-    indices: (m.indices || []).map((i) => ({ name: i.name, pct: +(i.pct * 100).toFixed(2) })),
-    spread20_pct: m.spread20 == null ? null : +((m.spread20 * 100).toFixed(2)),
-    hs300_ret60_pct: (() => {
-      const cs = (m.idx_points || []).map((p) => p.close);
-      return cs.length > 61 ? +((cs[cs.length - 1] / cs[cs.length - 61] - 1) * 100).toFixed(1) : null;
-    })(),
-    pe_rows: (m.pe_rows || []).map((r) => ({ name: r.name, pe: +r.pe.toFixed(2), percentile_pct: +(r.pct * 100).toFixed(1), as_of: r.as_of || null })),
-    bond10_yield: m.bond10,
-    bond_as_of: m.bond_as_of || null,
-    erp: m.erp ? { value_pct: +m.erp.erp.toFixed(2), percentile_pct: +(m.erp.pct * 100).toFixed(1) } : null,
-    margin: m.margin ? { rzye_yi: Math.round(m.margin.rzye_yi), pct_float: +m.margin.pct_float.toFixed(2), chg20_pct: +(m.margin.chg20 * 100).toFixed(1), net_buy_10d_yi: Math.round(m.margin.net_buy_10d_yi), as_of: m.margin.as_of || null } : null,
-    dividend_yield_pct: m.dividend ? { value: +m.dividend.dy.toFixed(2), chg20_pct: +m.dividend.chg20.toFixed(2), date: m.dividend.date || null } : null,
-    etf_volume_percentile_60d: m.etf_vol_pct ?? null,
-    // 点位分位与 PE 分位是两种口径，AI 输入必须分开命名，避免误读为估值锚。
-    valuations: (m.valuations || []).map((v) => ({ name: v.name, price_percentile_pct: +(v.pct * 100).toFixed(1), as_of: v.as_of || null })),
-  };
-  const fw = "研判框架（《李大霄投资战略 第三版》）：余钱/理性/价值/长期；只买最低估最优质龙头；远离高估五类（小、新、差、题材、伪成长）；六维=估值锚、情绪与量能（反向指标）、结构分化、供求与政策、杠杆水位、风向标；牢记“好股票的牛市、差股票的出清市”。请按此框架解读，不预测点位。\n";
-  return fw + "以下是量化数据 JSON：\n" + JSON.stringify({ market, holdings }, null, 2);
+  const market = review
+    ? {
+        rule_version: review.rule_version,
+        eval_date: review.eval_date,
+        pe: review.pe,
+        dividend_spread: review.dividend_spread,
+        earnings_spread: review.earnings_spread,
+        observations: review.market,
+        conflicts: review.conflicts,
+      }
+    : { note: "价值研判模块未运行，本快照无市场观察" };
+  const fw = "研判基准（李大霄《投资战略（第三版）》页 5-12/26-28/37-38/57-66/136-148/171-172/197-204/252-257；巴菲特 1986/1992/1996/2007/2013 股东信与《所有者手册》）：估值锚、情绪与量能（反向指标）、结构分化、供求与政策、杠杆水位、风向标；能力圈与长期持有。\n" +
+    "你的任务：只解释下面 JSON 里的结构化证据与缺口（状态/原因码/截至日期），指出证据之间是否一致或冲突；证据不足时明确说「证据不足」。\n" +
+    "禁止：新增规则或数据、输出加减仓建议、仓位百分比、买卖时点、预测点位；不要把技术观察当作估值证据。\n";
+  return fw + "结构化证据 JSON：\n" + JSON.stringify({ market, holdings }, null, 2);
 }
 
 function fallbackReview() {
-  const m = state.market || {};
-  const lines = [`市场温度 ${m.temperature != null ? m.temperature.toFixed(1) : "—"}（${m.band || "—"}）。今日持仓信号解读：`];
-  state.signals.filter((v) => v.signal).forEach((v) => {
-    const s = v.signal;
-    lines.push(`· ${s.name}（${v.holding.code}）：${s.verdict}（${s.score > 0 ? "+" : ""}${s.score}）。${s.reasons.slice(0, 3).join("；")}。`);
-  });
+  const model = RM.researchModel(state.market || {});
+  const lines = [];
+  lines.push(model.review ? model.review.summary : "价值研判模块未运行：本快照无市场观察。");
+  const techs = state.signals.filter((v) => v.tech);
+  if (techs.length) {
+    lines.push("持仓技术观察（事实，不含指令）：");
+    techs.forEach((v) => {
+      const s = v.tech;
+      const notable = s.observations.filter((o) => o.tone !== "neutral").slice(0, 2);
+      lines.push(`· ${s.name || v.holding.code}（${v.holding.code}）：${RM.toneLabel(s.tone)}${notable.length ? "。" + notable.map((o) => o.label).join("；") : "。全部观察处于中性区间。"}`);
+    });
+  }
   lines.push("以上由规则自动生成，仅供参考，不构成投资建议。");
   return lines.join("\n");
 }
@@ -2940,9 +2996,9 @@ let aiReviewSeq = 0;
 
 async function openAiReview() {
   const seq = ++aiReviewSeq;
-  if (!state.signals.some((v) => v.signal)) {
+  if (!state.signals.some((v) => v.tech)) {
     openSheet(`${sheetHead("AI 解读")}
-      <div class="rs-note">暂无持仓信号可解读，请先添加持仓。</div>
+      <div class="rs-note">暂无可解读的技术观察，请先添加持仓。</div>
       <div class="sheet-actions">
         <button class="btn btn-primary" id="ai-add-holding">${icon("plus")}添加持仓</button>
         <span class="spacer"></span>

@@ -6,6 +6,14 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
+use super::valuation;
+
+/// 单个 PE 序列抓取结果（带指数代码）。
+type PeFetchResult = (&'static str, Result<Cached<Vec<(String, f64)>>>);
+
+/// 进入价值研判模块的 PE 序列引用（代码、展示名、序列）。
+type PeInputRef<'a> = (&'static str, &'static str, &'a Vec<(String, f64)>);
+
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_TEXT_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -18,9 +26,6 @@ pub struct Cached<T> {
     pub stale: bool,
     pub cache_date: Option<String>,
 }
-
-/// 单个 PE 序列的抓取结果（缓存回退信息随结果携带）。
-type PeSeriesResult = Result<Cached<Vec<(String, f64)>>>;
 
 // ---------- 结构体 ----------
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +116,11 @@ pub struct MarketSnapshot {
     pub risks: Vec<RiskItem>,
     pub source_note: String,
     pub stale: bool,
+    /// 价值研判模块输出（1.2.13）：规则版本/观察/状态/原因码；
+    /// 桌面 UI、--report 日报、AI 摘要共用，前端不复算。
+    /// 旧版本缓存反序列化时缺省为「模块未运行」。
+    #[serde(default)]
+    pub review: crate::core::valuation::MarketReview,
 }
 
 /// 限制响应体大小：超限返回明确错误，不得静默截断。
@@ -858,7 +868,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     // 沪深300 长历史已在硬失败组获取，估值第一项复用它，避免重复拉同一缓存 key。
     let (
         valuation_fetches,
-        pe_fetches,
+        pe_results,
         bond_result,
         margin_result,
         dividend_result,
@@ -877,7 +887,10 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             ("000016", "上证50"),
         ]
         .iter()
-        .map(|(code, _)| s.spawn(move || csindex_pe_series(code)))
+        .map(|(code, _)| {
+            let code = *code;
+            s.spawn(move || (code, csindex_pe_series(code)))
+        })
         .collect();
 
         let bond_handle = s.spawn(bond10_series);
@@ -892,7 +905,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             .into_iter()
             .map(|h| h.join().unwrap())
             .collect();
-        let pe_rows: Vec<PeSeriesResult> =
+        let pe_results: Vec<PeFetchResult> =
             pe_handles.into_iter().map(|h| h.join().unwrap()).collect();
         let bond = bond_handle.join().unwrap();
         let margin = margin_handle.join().unwrap();
@@ -902,7 +915,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         let spread_b = spread_b.join().unwrap();
         (
             valuations,
-            pe_rows,
+            pe_results,
             bond,
             margin,
             dividend,
@@ -968,27 +981,18 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         });
     }
 
-    // 6.5) 估值锚增强：PE 分位 / 股债性价比 / 两融杠杆
-    let mut pe_rows = Vec::new();
-    let mut hs_pe_series: Vec<(String, f64)> = Vec::new();
-    let pe_names = ["沪深300", "中证500", "上证50"];
-    for (result, name) in pe_fetches.into_iter().zip(pe_names) {
+    // 6.5) 估值锚增强：PE 序列交给价值研判模块统一评估（不再在数据层各算各的）。
+    let mut pe_inputs: Vec<PeInputRef> = Vec::new();
+    for (code, result) in &pe_results {
         if let Ok(c) = result {
-            note_stale(&c, &mut stale_dates);
-            let series = c.value;
-            let vals: Vec<f64> = series.iter().rev().take(2500).map(|x| x.1).collect();
-            if let (Some(last), false) = (vals.first(), vals.is_empty()) {
-                let le = vals.iter().filter(|v| *v <= last).count();
-                let pct = le as f64 / vals.len() as f64;
-                let as_of = series
-                    .last()
-                    .map(|(d, _)| normalize_date(d))
-                    .unwrap_or_default();
-                pe_rows.push(PeRow { name: name.to_string(), pe: *last, pct, as_of });
-                if name == "沪深300" {
-                    hs_pe_series = series;
-                }
-            }
+            note_stale(c, &mut stale_dates);
+            let name = match *code {
+                "000300" => "沪深300",
+                "000905" => "中证500",
+                "000016" => "上证50",
+                _ => "未知指数",
+            };
+            pe_inputs.push((*code, name, &c.value));
         }
     }
 
@@ -1003,33 +1007,21 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         .and_then(|s| s.last())
         .map(|(d, _)| normalize_date(d))
         .filter(|d| !d.is_empty());
-    let erp = match (&bond_series, hs_pe_series.is_empty()) {
-        (Some(bs), false) => {
-            use std::collections::HashMap;
-            let map: HashMap<&str, f64> =
-                bs.iter().map(|(d, y)| (d.as_str(), *y)).collect();
-            let mut erps: Vec<f64> = Vec::new();
-            for (d, pe) in hs_pe_series.iter().rev().take(2500) {
-                if let Some(y) = map.get(d.as_str()) {
-                    erps.push(100.0 / pe - y);
-                }
-            }
-            erps.first().map(|cur| ErpInfo {
-                erp: *cur,
-                pct: erps.iter().filter(|v| *v <= cur).count() as f64 / erps.len() as f64,
-            })
-        }
-        _ => None,
-    };
     let margin_c = margin_result.ok();
     if let Some(c) = &margin_c {
         note_stale(c, &mut stale_dates);
     }
     let margin = margin_c.map(|c| c.value);
     let dividend_c = dividend_result.ok();
+    let dividend_rows_all: Vec<(String, f64, f64)> = dividend_c
+        .as_ref()
+        .map(|c| c.value.clone())
+        .unwrap_or_default();
+    if let Some(c) = &dividend_c {
+        note_stale(c, &mut stale_dates);
+    }
     let dividend = dividend_c.and_then(|c| {
-        note_stale(&c, &mut stale_dates);
-        let rows = c.value;
+        let rows = &c.value;
         if rows.len() < 2 {
             return None;
         }
@@ -1061,6 +1053,57 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let temperature = 0.4 * adv_ratio * 100.0 + 0.3 * vol_pct * 100.0 + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
     let temperature = (temperature * 10.0).round() / 10.0;
     let risks = build_risks(&closes);
+
+    // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
+    //    前端不复算市场结论。评估日=本地今天；序列只用 ≤ 评估日的历史。
+    let eval_date = chrono::Local::now().date_naive();
+    let empty_rows: Vec<(String, f64)> = Vec::new();
+    let dividend_review_rows: Vec<(String, f64)> = dividend_rows_all
+        .iter()
+        .map(|(d, _, dy)| (d.clone(), *dy))
+        .collect();
+    let hs300_price_pct = valuations
+        .iter()
+        .find(|v| v.name == "沪深300")
+        .map(|v| v.pct);
+    let review = valuation::build_review(&valuation::ReviewInput {
+        eval: eval_date,
+        pe_series: pe_inputs
+            .iter()
+            .map(|(code, name, series)| (*code, *name, series.as_slice()))
+            .collect(),
+        dividend_rows: dividend_review_rows.as_slice(),
+        bond: bond_series.as_deref().unwrap_or(empty_rows.as_slice()),
+        temperature,
+        vol_pct,
+        adv: breadth.adv,
+        dec: breadth.dec,
+        spread20,
+        hs300_price_pct,
+    });
+    // 兼容展示列：PE 现值/截至日与分位均来自模块（单一口径，不再各自计算）。
+    let pe_rows: Vec<PeRow> = review
+        .pe
+        .iter()
+        .filter_map(|p| {
+            let pe = p.pe?;
+            Some(PeRow {
+                name: p.name.clone(),
+                pe,
+                pct: p.pct.unwrap_or(0.0),
+                as_of: p.as_of.clone().unwrap_or_default(),
+            })
+        })
+        .collect();
+    // 股债性价比沿用 ErpInfo 形状；数值与分位来自模块（历史不足时无分位则不给 erp 卡）。
+    let erp = if review.earnings_spread.status == valuation::Status::Available {
+        review.earnings_spread.pct.map(|pct| ErpInfo {
+            erp: review.earnings_spread.value.unwrap_or(0.0),
+            pct,
+        })
+    } else {
+        None
+    };
 
     let trade_date = if !breadth.date.is_empty() {
         breadth.date.clone()
@@ -1099,6 +1142,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         risks,
         source_note: notes.join(" · "),
         stale,
+        review,
     })
 }
 

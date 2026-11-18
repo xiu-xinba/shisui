@@ -1,4 +1,10 @@
-/* 研判/组合领域模型：纯函数、无 DOM、无全局 state。浏览器挂 window.ShisuiResearchModel，Node 下 module.exports。 */
+/* 研判展示层（1.2.13 起）：纯展示映射，无 DOM、无全局 state。
+   浏览器挂 window.ShisuiResearchModel，Node 下 module.exports。
+
+   市场结论一律来自后端价值研判模块（market.review：规则版本/状态/原因码）；
+   本文件只做格式化与状态文案映射，**不复算任何市场结论**（任务书约束：
+   JS 只展示，不另算市场结论）。技术指标亦为后端输出的「技术观察」事实，
+   不含加仓/减仓结论或仓位比例。 */
 (function (root, factory) {
   "use strict";
   const api = factory();
@@ -11,122 +17,122 @@
     return `${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}%`;
   }
 
-  function cooldownVerdict(temp, vol, valuationLow) {
-    const lead = `情绪与量能已到冰点（温度 ${temp.toFixed(1)}、量能分位 ${(vol * 100).toFixed(0)}%），`;
-    const tail = "——这是“冷却观察区”，不等于“钻石底”。按书：不恐慌割肉，也不豪赌抄底；只在最低估最优质的核心资产上分批。";
-    if (valuationLow === true) return `${lead}估值也处于历史低位，但风向标与杠杆待确认${tail}`;
-    if (valuationLow === false) return `${lead}但估值尚未到历史低位、风向标与杠杆待确认${tail}`;
-    return `${lead}但估值数据暂不可用，风向标与杠杆待确认${tail}`;
+  /** 状态文案（与 Rust 端 status_label 一致）。 */
+  function statusLabel(status) {
+    switch (status) {
+      case "available": return "可用";
+      case "stale": return "过期";
+      case "missing": return "缺失";
+      case "insufficient_sample": return "样本不足";
+      case "not_applicable": return "不适用";
+      default: return "未知";
+    }
   }
 
+  /** 技术语气文案。 */
+  function toneLabel(tone) {
+    switch (tone) {
+      case "strong": return "偏强";
+      case "weak": return "偏弱";
+      case "neutral": return "中性";
+      default: return "—";
+    }
+  }
+
+  function toneClass(tone) {
+    switch (tone) {
+      case "strong": return "up";    // A股语义：偏强=红
+      case "weak": return "down";    // 偏弱=绿
+      default: return "hold";
+    }
+  }
+
+  function fmtPctOrNull(v, digits = 0) {
+    if (v == null || !Number.isFinite(v)) return "—";
+    return `${(v * 100).toFixed(digits)}%`;
+  }
+
+  /**
+   * 从后端快照生成展示模型：review + 少量展示性事实（点位背景/指数当日）。
+   * 不新增规则、不改写状态；review 缺失时如实标记「模块未运行」。
+   */
   function researchModel(market) {
     const m = market;
     if (!m) return null;
-    const vmap = {};
-    (m.valuations || []).forEach((v) => { vmap[v.name] = v; });
-    const hs300v = vmap["沪深300"] || null;
-    const zz500v = vmap["中证500"] || null;
-    const cyb50v = vmap["创业板50"] || null;
-    const hs300p = hs300v ? hs300v.pct : null;
-    const zz500p = zz500v ? zz500v.pct : null;
-    const cyb50p = cyb50v ? cyb50v.pct : null;
-    const temp = m.temperature;
-    const vol = m.vol_pct;
-    const spread = m.spread20 ?? null;
-    const peRows = m.pe_rows || [];
-    const peOf = (n) => peRows.find((r) => r.name === n) || null;
-    const hsPe = peOf("沪深300");
-    const zzPe = peOf("中证500");
-    const sz50Pe = peOf("上证50");
-    const hsPePct = hsPe ? hsPe.pct : null;
-    const erp = m.erp || null;
-    const bond10 = m.bond10;
-    const bondAsOf = m.bond_as_of || null;
-    const margin = m.margin || null;
-    const div = m.dividend || null;
-    const etfVol = m.etf_vol_pct;
+    const review = m.review && m.review.rule_version ? m.review : null;
+    const peRows = review ? review.pe || [] : [];
+    const marketObs = review ? review.market || [] : [];
+    const conflicts = review ? review.conflicts || [] : [];
+    const spreads = review
+      ? { dividend: review.dividend_spread, earnings: review.earnings_spread }
+      : null;
     const hsCloses = (m.idx_points || []).map((p) => p.close);
     const hsRet60 = hsCloses.length > 61
       ? hsCloses[hsCloses.length - 1] / hsCloses[hsCloses.length - 61] - 1
       : null;
-
-    const bottomValuationOk = hsPePct !== null ? hsPePct < 0.3 : null;
-    // PE 缺失时点位分位只作参考信息，绝不能冒充「PE 条件通过」。
-    const bottomValuationDetail = hsPe
-      ? `PE ${hsPe.pe.toFixed(1)} · ${(hsPe.pct * 100).toFixed(0)}% 分位`
-      : hs300p !== null
-        ? `PE 不可用；点位 ${(hs300p * 100).toFixed(0)}%（仅参考，不计入）`
-        : "估值数据不可用";
-    const zzPePct = zzPe ? zzPe.pct : null;
-    const topPeOk = (hsPePct !== null || zzPePct !== null)
-      ? ((hsPePct !== null && hsPePct > 0.7) || (zzPePct !== null && zzPePct > 0.7))
-      : null;
-    // 顶部估值条件同样只看 PE；点位分位只作参考，不作兜底判定。
-    const topValuationOk = topPeOk;
-    const topValuationDetail = topPeOk !== null
-      ? `沪深300 ${hsPe ? (hsPe.pct * 100).toFixed(0) + "%" : "—"} · 中证500 ${zzPe ? (zzPe.pct * 100).toFixed(0) + "%" : "—"}`
-      : (hs300p !== null || zz500p !== null)
-        ? `PE 不可用；点位 ${hs300p !== null ? (hs300p * 100).toFixed(0) + "%" : "—"} / ${zz500p !== null ? (zz500p * 100).toFixed(0) + "%" : "—"}（仅参考，不计入）`
-        : "估值数据不可用";
-    const bottomConds = [
-      {
-        t: "主要宽基估值处于低位区（沪深300 PE 分位<30%）",
-        ok: bottomValuationOk,
-        detail: bottomValuationDetail,
-      },
-      { t: "情绪到达冰点（温度<30）", ok: temp < 30, detail: `当前 ${temp.toFixed(1)}` },
-      { t: "量能地量（分位<30%）", ok: vol < 0.3, detail: `当前 ${(vol * 100).toFixed(0)}%` },
-      { t: "核心资产结构性抗跌（20日收益差>2%）", ok: spread === null ? null : spread > 0.02, detail: spread === null ? "数据不可用" : `当前 ${(spread * 100).toFixed(1)}%` },
-      { t: "政策友好", ok: null, detail: "需人工跟踪" },
-      { t: "风向标出手（汇金/社保/ETF/外资）", ok: null, detail: "需人工跟踪" },
-      { t: "杠杆出清", ok: null, detail: "需人工跟踪" },
-    ];
-    const topConds = [
-      {
-        t: "估值整体高位（沪深300或中证500 PE 分位>70%）",
-        ok: topValuationOk,
-        detail: topValuationDetail,
-      },
-      { t: "情绪过热（温度>70）", ok: temp > 70, detail: `当前 ${temp.toFixed(1)}` },
-      { t: "放量滞涨（量能>70% 且指数下跌）", ok: vol > 0.7 && m.last_pct < 0, detail: `量能 ${(vol * 100).toFixed(0)}% · 沪深300 ${fmtPct(m.last_pct)}` },
-      { t: "亢奋段（近60日涨幅>15%）", ok: hsRet60 !== null && hsRet60 > 0.15, detail: hsRet60 !== null ? `当前 ${fmtPct(hsRet60)}` : "需60日数据" },
-      { t: "产业资本减持 / 政策收紧 / 加杠杆", ok: null, detail: "需人工跟踪" },
-      { t: "供给放量（IPO/解禁加速）", ok: null, detail: "需人工跟踪" },
-    ];
-    const bOk = bottomConds.filter((c) => c.ok === true).length;
-    const tOk = topConds.filter((c) => c.ok === true).length;
-
-    let badge, badgeTone, verdict;
-    if (tOk >= 2) {
-      badge = "过热预警"; badgeTone = "red";
-      verdict = "顶部条件正在累积：估值偏高与情绪/量能过热若同时出现，应主动降低仓位弹性、远离高估品种。按书：顶部是“卖”的问题，不是“选”的问题。";
-    } else if (temp < 30 && vol < 0.3) {
-      badge = "冷却 · 观察区"; badgeTone = "teal";
-      verdict = cooldownVerdict(temp, vol, bottomValuationOk);
-    } else if (spread !== null && spread > 0.02) {
-      badge = "结构市 · 核心资产占优"; badgeTone = "blue";
-      verdict = "指数分化明显：核心资产相对抗跌、高估品种继续出清。这正是书中“好股票的牛市、差股票的出清市”的现实版本——答案不在指数点位，而在持有什么。";
-    } else {
-      badge = "中性 · 结构市"; badgeTone = "hold";
-      // 估值不可用时不得断言「整体估值中性」（A8）。
-      verdict = hsPePct === null
-        ? "情绪与量能常态，未出现系统性机会或风险信号；但 PE 数据暂不可用，无法确认估值水平。按书：维持结构、等待信号，不追高、不豪赌。"
-        : "整体估值中性、情绪与量能常态，未出现系统性机会或风险信号。按书：维持结构、等待信号，不追高、不豪赌。";
-    }
-
     return {
-      m, hs300v, zz500v, cyb50v, hs300p, zz500p, cyb50p, temp, vol, spread,
-      hsPe, zzPe, sz50Pe, hsPePct, zzPePct, erp, bond10, bondAsOf, margin, div, etfVol, hsRet60,
-      bottomConds, topConds, bOk, tOk, badge, badgeTone, verdict,
+      m,
+      review,
+      peRows,
+      marketObs,
+      conflicts,
+      spreads,
+      badge: review ? review.badge : "证据模块未运行",
+      summary: review
+        ? review.summary
+        : "价值研判模块未运行：本快照无市场观察，请刷新行情。",
+      ruleVersion: review ? review.rule_version : null,
+      evalDate: review ? review.eval_date : null,
+      hsRet60,
+      margin: m.margin || null,
+      etfVol: m.etf_vol_pct ?? null,
+      spread: m.spread20 ?? null,
+      valuations: m.valuations || [],
+      erp: m.erp || null,
+      bond10: m.bond10 ?? null,
+      bondAsOf: m.bond_as_of || null,
+      div: m.dividend || null,
     };
   }
 
-  /* 市值/成本各自覆盖有效字段；浮动盈亏只累计价格与成本同时具备的持仓，避免缺成本被当成 0 成本。 */
+  /** PE 行展示行：事实数值/窗口/样本/分位/分档/截至/状态/原因码（全部透传后端）。 */
+  function peSentence(p) {
+    if (!p) return "—";
+    const pct = p.status === "available" && p.pct != null
+      ? `${(p.pct * 100).toFixed(0)}%（${p.band || "—"}）`
+      : "未知（不出分档）";
+    const staleNote = p.status === "stale" ? "，数据过期" : "";
+    return `${p.name} PE 分位 ${pct}（截至 ${p.as_of || "—"}，样本 ${p.sample}${staleNote}）`;
+  }
+
+  /** 价差展示行：同日事实 + 状态；历史不足时如实写「仅数值」。 */
+  function spreadSentence(key, s) {
+    if (!s) return "—";
+    if (s.value == null || !Number.isFinite(s.value)) {
+      return `${spreadName(key)}：数据缺失，未知（原因码 ${s.reason || "—"}）`;
+    }
+    const asOf = s.as_of || "—";
+    const pctPart = s.pct != null && Number.isFinite(s.pct)
+      ? `，历史分位 ${(s.pct * 100).toFixed(0)}%`
+      : `，共同日期历史仅 ${s.history_len} 个样本，只给数值不给分位`;
+    const stalePart = s.status === "stale" ? "，数据过期" : "";
+    return `${spreadName(key)} ${s.value >= 0 ? "+" : ""}${s.value.toFixed(2)} 个百分点（截至 ${asOf}${pctPart}${stalePart}）`;
+  }
+
+  function spreadName(key) {
+    return key === "dividend" ? "股息率差" : "盈利收益率差";
+  }
+
+  /**
+   * 组合统计（纯算术）：市值/成本/浮盈各自覆盖有效字段；缺成本不当 0 成本。
+   * signals 为后端技术观察（v.tech）；覆盖率只统计有技术观察的持仓，
+   * 不再产生评分或均分。
+   */
   function portfolioStats(rows, signals) {
     const price = {};
     (signals || []).forEach((v) => {
-      if (v.signal && v.signal.metrics.last_close > 0) {
-        price[v.holding.code.trim()] = v.signal.metrics.last_close;
+      if (v.tech && v.tech.metrics && v.tech.metrics.last_close > 0) {
+        price[String(v.holding.code).trim()] = v.tech.metrics.last_close;
       }
     });
     let mv = 0;
@@ -136,8 +142,7 @@
     let pnlCount = 0;
     let missingPrice = 0;
     let missingCost = 0;
-    let scoreSum = 0;
-    let scoreN = 0;
+    const coverage = { total: 0, observed: 0, strong: 0, weak: 0, neutral: 0 };
     (rows || []).forEach((r) => {
       const shares = Number(r.shares) || 0;
       const p = price[String(r.code).trim()];
@@ -152,32 +157,45 @@
         pnlCost += shares * Number(r.cost);
         pnlCount += 1;
       }
-      const sig = (signals || []).find((v) => v.holding.code.trim() === String(r.code).trim() && v.signal);
-      if (sig) { scoreSum += sig.signal.score; scoreN++; }
+    });
+    (signals || []).forEach((v) => {
+      if (!v || !v.tech) return;
+      coverage.total += 1;
+      coverage.observed += 1;
+      if (v.tech.tone === "strong") coverage.strong += 1;
+      else if (v.tech.tone === "weak") coverage.weak += 1;
+      else coverage.neutral += 1;
     });
     const pnl = pnlMv - pnlCost;
     return {
       mv, cost, pnlMv, pnlCost, pnl, pnlCount, missingPrice, missingCost,
       hasPrice: mv > 0,
       pnlPct: pnlCost > 0 ? pnl / pnlCost : null,
-      avg: scoreN ? Math.round(scoreSum / scoreN) : null,
-      scoreN,
+      coverage,
     };
   }
 
-  function positionReference(avgScore, temperature) {
-    if (avgScore === null || avgScore === undefined) {
-      return "暂无可计算信号，维持现有仓位结构";
+  /**
+   * 证据与缺口摘要（事实，无指令）：直接透传后端 review.summary；
+   * 模块未运行时给出可读的降级文案。
+   */
+  function reviewSummary(review) {
+    if (!review || !review.rule_version) {
+      return "价值研判模块未运行：本快照无市场观察；本工具只陈述证据与缺口，不提供交易建议。";
     }
-    const base = avgScore >= 2
-      ? "信号整体偏多，可考虑小幅上调风险仓位（如 +5%~15%）"
-      : avgScore <= -2
-        ? "信号整体偏空，可考虑小幅下调风险仓位（如 -5%~15%）"
-        : "信号整体中性，建议维持现有仓位结构";
-    if (temperature > 70) return base + "；当前市场偏过热，避免追高，分批操作";
-    if (temperature < 30) return base + "；当前市场偏冷却，分批布局、留足现金";
-    return base;
+    return review.summary || "";
   }
 
-  return { fmtPct, cooldownVerdict, researchModel, portfolioStats, positionReference };
+  return {
+    fmtPct,
+    fmtPctOrNull,
+    statusLabel,
+    toneLabel,
+    toneClass,
+    researchModel,
+    peSentence,
+    spreadSentence,
+    portfolioStats,
+    reviewSummary,
+  };
 });

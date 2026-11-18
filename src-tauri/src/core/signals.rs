@@ -1,15 +1,32 @@
-//! 规则信号引擎：纯函数、可单测（与 Python 版逐条对齐）。
-//! 波段/中线口径：MA20/60 趋势 + 20 日动量 + RSI(14) + 60 日回撤。
+//! 技术观察引擎（1.2.13 起）：纯函数、可单测。
+//!
+//! 旧版规则（MA20/60、20 日动量、RSI(14)、60 日回撤）**保留为观察事实**，
+//! 但不再输出「加仓 / 减仓」结论，也不产生评分或固定百分比建议——按任务书，
+//! 技术指标只归入「技术观察」，与估值/情绪证据并列展示，不能充当独立估值证据。
+//! 每条观察登记来源（`exp:shisui` 实验参数）与口径，见 docs/rules/market-review-rules.md。
+
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TechTone {
+    /// 事实偏多（如价格在 MA20 上方）；仅描述，不含指令。
+    Strong,
+    /// 事实偏空（如跌破 MA20、RSI 超买）。
+    Weak,
+    Neutral,
+}
+
 #[derive(Clone, Debug, Serialize)]
-pub struct EtfSignal {
-    pub code: String,
-    pub name: String,
-    pub verdict: &'static str, // 加仓 / 持有 / 减仓
-    pub score: i32,
-    pub reasons: Vec<String>,
-    pub metrics: SignalMetrics,
+pub struct TechObs {
+    /// 稳定键（测试/前端定位）。
+    pub key: &'static str,
+    /// 展示文案（事实 + 数值，不含指令）。
+    pub label: String,
+    /// 偏强 / 偏弱 / 中性。
+    pub tone: TechTone,
+    /// 依据说明（口径与阈值）。
+    pub basis: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -21,6 +38,17 @@ pub struct SignalMetrics {
     pub dd60: f64,
     pub ann_vol: f64,
     pub last_close: f64,
+}
+
+/// 单只标的技术观察结果。
+#[derive(Clone, Debug, Serialize)]
+pub struct TechView {
+    pub code: String,
+    pub name: String,
+    /// 汇总语气（偏多/偏空计数聚合，实验参数）：仅描述用，不作为交易指令。
+    pub tone: TechTone,
+    pub metrics: SignalMetrics,
+    pub observations: Vec<TechObs>,
 }
 
 pub fn sma(close: &[f64], n: usize) -> Option<f64> {
@@ -94,7 +122,9 @@ pub fn annual_vol(close: &[f64], window: usize) -> f64 {
     var.sqrt() * 242.0_f64.sqrt()
 }
 
-pub fn etf_signal(code: &str, name: &str, close: &[f64]) -> Result<EtfSignal, String> {
+/// 技术观察（规则 TECH-01..05，实验参数与旧版逐条对齐）：
+/// 至少需要 70 个交易日数据，不足则报错（调用方显示「证据不足」而非臆测）。
+pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<TechView, String> {
     if close.len() < 70 {
         return Err(format!("需要至少 70 个交易日数据，当前 {}", close.len()));
     }
@@ -106,66 +136,124 @@ pub fn etf_signal(code: &str, name: &str, close: &[f64]) -> Result<EtfSignal, St
     let dd60 = drawdown_depth(close, 60);
     let ann_vol = annual_vol(close, 20);
 
-    let mut score: i32 = 0;
-    let mut reasons: Vec<String> = Vec::new();
-    if last > ma20 {
-        score += 1;
-        reasons.push(format!(
-            "收盘 {last:.3} 在 MA20({ma20:.3}) 上方，短线趋势向上"
-        ));
+    let mut observations: Vec<TechObs> = Vec::new();
+    // TECH-01：价格 vs MA20（拾穗实验参数）
+    observations.push(if last > ma20 {
+        TechObs {
+            key: "tech:ma20",
+            label: format!("收盘 {last:.3} 在 MA20({ma20:.3}) 上方，短线偏强"),
+            tone: TechTone::Strong,
+            basis: "收盘价高于 MA20（实验参数）".into(),
+        }
     } else {
-        score -= 1;
-        reasons.push(format!("收盘 {last:.3} 跌破 MA20({ma20:.3})，短线趋势转弱"));
-    }
-    if ma20 > ma60 {
-        score += 1;
-        reasons.push("MA20 > MA60，中期多头排列".into());
+        TechObs {
+            key: "tech:ma20",
+            label: format!("收盘 {last:.3} 跌破 MA20({ma20:.3})，短线偏弱"),
+            tone: TechTone::Weak,
+            basis: "收盘价低于 MA20（实验参数）".into(),
+        }
+    });
+    // TECH-02：MA20/MA60 相对位
+    observations.push(if ma20 > ma60 {
+        TechObs {
+            key: "tech:ma_align",
+            label: "MA20 > MA60，中期多头排列".into(),
+            tone: TechTone::Strong,
+            basis: "MA20 与 MA60 相对位（实验参数）".into(),
+        }
     } else {
-        score -= 1;
-        reasons.push("MA20 < MA60，中期空头排列".into());
-    }
-    if ret20 > 0.0 {
-        score += 1;
-        reasons.push(format!("20 日涨幅 {:+.1}%，动量为正", ret20 * 100.0));
+        TechObs {
+            key: "tech:ma_align",
+            label: "MA20 < MA60，中期空头排列".into(),
+            tone: TechTone::Weak,
+            basis: "MA20 与 MA60 相对位（实验参数）".into(),
+        }
+    });
+    // TECH-03：20 日动量（>0 / < −5% / 其余中性）
+    observations.push(if ret20 > 0.0 {
+        TechObs {
+            key: "tech:ret20",
+            label: format!("20 日动量 {:+.1}%", ret20 * 100.0),
+            tone: TechTone::Strong,
+            basis: "20 日收益差 >0（实验参数）".into(),
+        }
     } else if ret20 < -0.05 {
-        score -= 1;
-        reasons.push(format!("20 日跌幅 {:+.1}%，动量偏弱", ret20 * 100.0));
-    }
-    if rsi14 > 70.0 {
-        score -= 1;
-        reasons.push(format!("RSI(14)={rsi14:.0} 超买，追高需谨慎"));
-    } else if rsi14 < 30.0 {
-        score += 1;
-        reasons.push(format!("RSI(14)={rsi14:.0} 偏超卖，关注反弹"));
-    }
-    if dd60 < 0.01 {
-        score += 1;
-        reasons.push(format!(
-            "距 60 日高点仅 {:.1}%，接近创新高，走势强势",
-            dd60 * 100.0
-        ));
-    } else if dd60 > 0.15 {
-        score -= 1;
-        reasons.push(format!(
-            "距 60 日高点回撤 {:.1}%，趋势偏弱",
-            dd60 * 100.0
-        ));
-    }
-
-    let verdict = if score >= 2 {
-        "加仓"
-    } else if score <= -2 {
-        "减仓"
+        TechObs {
+            key: "tech:ret20",
+            label: format!("20 日动量 {:+.1}%，偏弱", ret20 * 100.0),
+            tone: TechTone::Weak,
+            basis: "20 日收益差 <−5%（实验参数）".into(),
+        }
     } else {
-        "持有"
+        TechObs {
+            key: "tech:ret20",
+            label: format!("20 日动量 {:+.1}%", ret20 * 100.0),
+            tone: TechTone::Neutral,
+            basis: "20 日收益差在 ±5% 内视为中性（实验参数）".into(),
+        }
+    });
+    // TECH-04：RSI(14) 超买/超卖（>70 / <30；30–35 之间不归为超卖）
+    observations.push(if rsi14 > 70.0 {
+        TechObs {
+            key: "tech:rsi",
+            label: format!("RSI(14)={rsi14:.0} 超买，交易偏热"),
+            tone: TechTone::Weak,
+            basis: "RSI(14) >70 视为超买（实验参数）".into(),
+        }
+    } else if rsi14 < 30.0 {
+        TechObs {
+            key: "tech:rsi",
+            label: format!("RSI(14)={rsi14:.0} 偏超卖"),
+            tone: TechTone::Strong,
+            basis: "RSI(14) <30 视为偏超卖（实验参数）".into(),
+        }
+    } else {
+        TechObs {
+            key: "tech:rsi",
+            label: format!("RSI(14)={rsi14:.0}"),
+            tone: TechTone::Neutral,
+            basis: "RSI(14) 在 30–70 之间视为中性（实验参数）".into(),
+        }
+    });
+    // TECH-05：60 日回撤（<1% 接近新高 / >15% 回撤偏深）
+    observations.push(if dd60 < 0.01 {
+        TechObs {
+            key: "tech:dd60",
+            label: format!("距 60 日高点仅 {:.1}%，接近创新高", dd60 * 100.0),
+            tone: TechTone::Strong,
+            basis: "60 日回撤 <1%（实验参数）".into(),
+        }
+    } else if dd60 > 0.15 {
+        TechObs {
+            key: "tech:dd60",
+            label: format!("距 60 日高点回撤 {:.1}%，趋势偏弱", dd60 * 100.0),
+            tone: TechTone::Weak,
+            basis: "60 日回撤 >15%（实验参数）".into(),
+        }
+    } else {
+        TechObs {
+            key: "tech:dd60",
+            label: format!("距 60 日高点回撤 {:.1}%", dd60 * 100.0),
+            tone: TechTone::Neutral,
+            basis: "60 日回撤在 1%–15% 之间视为中性（实验参数）".into(),
+        }
+    });
+
+    // 汇总语气：偏多/偏空计数对比（实验参数：强>弱 → 偏强；弱>强 → 偏弱；相等 → 中性）。
+    let strong = observations.iter().filter(|o| o.tone == TechTone::Strong).count();
+    let weak = observations.iter().filter(|o| o.tone == TechTone::Weak).count();
+    let tone = if strong > weak {
+        TechTone::Strong
+    } else if weak > strong {
+        TechTone::Weak
+    } else {
+        TechTone::Neutral
     };
 
-    Ok(EtfSignal {
+    Ok(TechView {
         code: code.to_string(),
         name: name.to_string(),
-        verdict,
-        score,
-        reasons,
+        tone,
         metrics: SignalMetrics {
             ma20,
             ma60,
@@ -175,25 +263,8 @@ pub fn etf_signal(code: &str, name: &str, close: &[f64]) -> Result<EtfSignal, St
             ann_vol,
             last_close: last,
         },
+        observations,
     })
-}
-
-/// 仓位参考文案（与 Python 版一致）。
-pub fn position_ref(avg_score: i32, temperature: f64) -> String {
-    let base = if avg_score >= 2 {
-        "信号整体偏多，可考虑小幅上调风险仓位（如 +5%~15%）"
-    } else if avg_score <= -2 {
-        "信号整体偏空，可考虑小幅下调风险仓位（如 -5%~15%）"
-    } else {
-        "信号整体中性，建议维持现有仓位结构"
-    };
-    if temperature > 70.0 {
-        format!("{base}；当前市场偏过热，避免追高，分批操作")
-    } else if temperature < 30.0 {
-        format!("{base}；当前市场偏冷却，分批布局、留足现金")
-    } else {
-        base.to_string()
-    }
 }
 
 #[cfg(test)]
@@ -214,31 +285,42 @@ mod tests {
             .collect()
     }
 
+    /// 旧算法迁移验收：任何输出都不得出现「加仓/减仓」结论与评分字段。
     #[test]
-    fn uptrend_scores_bullish() {
-        let s = etf_signal("510300", "测试", &uptrend(80)).unwrap();
-        assert_eq!(s.verdict, "加仓");
-        assert!(s.score >= 2);
-        assert!(s.reasons.len() >= 3);
+    fn observations_never_emit_directional_verdicts() {
+        for series in [uptrend(80), downtrend(80), sine(80)] {
+            let v = technical_observations("510300", "测试", &series).unwrap();
+            let json = serde_json::to_string(&v).unwrap();
+            assert!(!json.contains("加仓"), "不得出现加仓：{json}");
+            assert!(!json.contains("减仓"), "不得出现减仓：{json}");
+            assert!(!json.contains("\"score\""), "不得输出评分：{json}");
+            assert!(!json.contains("仓位"), "不得输出仓位建议：{json}");
+        }
     }
 
     #[test]
-    fn downtrend_scores_bearish() {
-        let s = etf_signal("510300", "测试", &downtrend(80)).unwrap();
-        assert_eq!(s.verdict, "减仓");
-        assert!(s.score <= -2);
+    fn uptrend_reads_strong_and_downtrend_reads_weak() {
+        let up = technical_observations("510300", "测试", &uptrend(80)).unwrap();
+        assert_eq!(up.tone, TechTone::Strong);
+        assert!(up.observations.len() >= 3);
+
+        let down = technical_observations("510300", "测试", &downtrend(80)).unwrap();
+        assert_eq!(down.tone, TechTone::Weak);
+        assert!(down
+            .observations
+            .iter()
+            .any(|o| o.key == "tech:ma20" && o.tone == TechTone::Weak));
     }
 
     #[test]
-    fn oscillating_holds() {
-        let s = etf_signal("510300", "测试", &sine(80)).unwrap();
-        assert_eq!(s.verdict, "持有");
-        assert!(s.score > -2 && s.score < 2);
+    fn oscillating_is_neutral() {
+        let v = technical_observations("510300", "测试", &sine(80)).unwrap();
+        assert_eq!(v.tone, TechTone::Neutral);
     }
 
     #[test]
     fn insufficient_data_errors() {
-        assert!(etf_signal("510300", "测试", &uptrend(50)).is_err());
+        assert!(technical_observations("510300", "测试", &uptrend(50)).is_err());
     }
 
     #[test]
@@ -261,25 +343,14 @@ mod tests {
             rsi > 30.0 && rsi < 35.0,
             "RSI 应落在 30–35 之间，实际 {rsi:.2}"
         );
-        let s = etf_signal("510300", "测试", &close).unwrap();
-        assert!(
-            !s.reasons.iter().any(|r| r.contains("偏超卖")),
-            "RSI 在 30–35 之间不应再加偏超卖分：{:?}"
-        , s.reasons);
+        let v = technical_observations("510300", "测试", &close).unwrap();
+        let rsi_obs = v.observations.iter().find(|o| o.key == "tech:rsi").unwrap();
+        assert_eq!(rsi_obs.tone, TechTone::Neutral, "RSI 在 30–35 之间应为中性");
     }
 
     #[test]
     fn drawdown_and_vol() {
         assert!(drawdown_depth(&uptrend(80), 60).abs() < 1e-9);
         assert!(annual_vol(&uptrend(80), 20) >= 0.0);
-    }
-
-    #[test]
-    fn position_ref_words() {
-        assert!(position_ref(3, 50.0).contains("上调"));
-        assert!(position_ref(-3, 50.0).contains("下调"));
-        assert!(position_ref(0, 50.0).contains("维持"));
-        assert!(position_ref(3, 80.0).contains("过热"));
-        assert!(position_ref(-1, 20.0).contains("冷却"));
     }
 }

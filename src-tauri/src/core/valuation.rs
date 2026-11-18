@@ -1,0 +1,1023 @@
+//! 价值研判模块（1.2.13）：规则化市场观察，桌面与 `--report` 共用，JS 只展示不复算。
+//!
+//! 设计约束（对应任务书第一阶段）：
+//! - 输入为「固定时点的数据快照」所需原始序列；输出**规则版本、评估日、观察对象、
+//!   事实数值、状态、原因码与来源**，全部可序列化、可复现。
+//! - 状态至少区分：`available`（可用）/ `stale`（过期）/ `missing`（缺失）/
+//!   `insufficient_sample`（样本不足）/ `not_applicable`（不适用）。
+//!   **真零与缺失分开**：数值为 0 是事实（`value=0`），缺失一律 `null`。
+//! - PE 分位：同指数、同口径的有限正 PE；窗口=近 5 个自然年（实验参数）、
+//!   只用评估日前可得历史、样本 ≥500；并列用 `(低于当前 + 0.5×等于当前)/样本数`。
+//!   ≤30% 历史低位、≥70% 历史高位、中间历史中段；展示实际窗口与样本数。
+//!   点位分位只作价格背景，不充当估值证据。
+//! - 股息率差 / 盈利收益率差：同标的、同币种、同口径、**同一有效日期**（取最近
+//!   共同日期并标注）；不得冒充当日；历史不足只给数值不给分位。
+//! - 估值未知就写未知；情绪/量能/技术观察各自独立、可并存；冲突时两条事实都保留。
+//! - 本模块不输出加减仓、仓位比例或交易指令。
+//!
+//! 来源分类约定（登记在 docs/rules/market-review-rules.md）：
+//! - `book:lidaxiao` —— 李大霄《投资战略（第三版）》（引用页码，不含原文）
+//! - `proxy:etf-agent` —— 以代理指标近似书中框架的工程实现
+//! - `exp:shisui` —— 拾穗实验参数（窗口/阈值/聚合方式，可被后续核验推翻）
+
+use chrono::{Datelike, NaiveDate};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// 规则版本：任何结论都必须带它，前端/日报/AI 摘要共用。
+pub const RULE_VERSION: &str = "shisui-market-review/1";
+
+// ---- 拾穗实验参数（全部登记在规则文档，调整需改文档并过测试） ----
+/// PE 分位窗口：近 5 个自然年。
+pub const PE_WINDOW_YEARS: i64 = 5;
+/// PE 分位最小样本：≥500 个有效交易日。
+pub const PE_MIN_SAMPLES: usize = 500;
+/// 低位/高位阈值（原书口径：钻石底=估值低位区、地球顶=估值高位区）。
+pub const BAND_LOW: f64 = 0.30;
+pub const BAND_HIGH: f64 = 0.70;
+/// 数据「过期」判定：序列截至日早于评估日 6 个日历日（跨长假）视为过期（实验参数）。
+pub const STALE_AFTER_DAYS: i64 = 6;
+/// 价差历史分位的最小共同日期样本（约 1 年交易日；不足只给数值）。
+pub const SPREAD_MIN_HISTORY_FOR_PCT: usize = 250;
+/// 数值合理域（防单位误填）：PE (0,10000]、股息率 (0,50]、国债 (0,50]。
+pub const PE_MAX: f64 = 10_000.0;
+pub const YIELD_MAX: f64 = 50.0;
+
+/// 观察状态。真零是事实（value="0"），缺失一律 null + 状态说明。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Available,
+    Stale,
+    Missing,
+    InsufficientSample,
+    NotApplicable,
+}
+
+/// 单条市场观察。
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct Observation {
+    /// 稳定键（前端/测试定位用），如 `pe:000300`、`spread:dividend`。
+    pub key: String,
+    /// 展示文案（事实，不含指令）。
+    pub label: String,
+    /// 可用性状态。
+    pub status: Status,
+    /// 事实数值（含单位；缺失为 None，真零为 Some("0…")）。
+    pub value: Option<String>,
+    /// 数据截至日（YYYY-MM-DD；价差=最近共同日期）。
+    pub as_of: Option<String>,
+    /// 分档（仅 PE：历史低位/中段/高位；过期或样本不足时为 None）。
+    pub band: Option<String>,
+    /// 口径说明（窗口、样本数、来源与参数）。
+    pub detail: String,
+    /// 来源分类：book:lidaxiao / proxy:etf-agent / exp:shisui。
+    pub source: String,
+    /// 原因码（见 docs/rules/market-review-rules.md 原因码表）。
+    pub reason: String,
+}
+
+/// 单个指数的 PE 分位评估结果。
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct PeAssess {
+    pub index_code: String,
+    pub name: String,
+    pub status: Status,
+    /// 最新有效 PE（真零/无效过滤后为 None）。
+    pub pe: Option<f64>,
+    /// 分位（0..1；样本不足或序列为空时 None）。
+    pub pct: Option<f64>,
+    /// 历史低位/历史中段/历史高位（仅 status=Available 时有值）。
+    pub band: Option<String>,
+    pub sample: usize,
+    pub window_start: Option<String>,
+    pub window_end: Option<String>,
+    /// 序列最后一日（已完成交易日）。
+    pub as_of: Option<String>,
+    pub reason: String,
+    /// 口径说明（窗口、样本、点位背景）。
+    pub detail: String,
+}
+
+/// 价差评估结果（股息率差 / 盈利收益率差）。
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct SpreadAssess {
+    pub status: Status,
+    /// 价差（百分点；缺失为 None）。
+    pub value: Option<f64>,
+    /// 最近共同日期（YYYY-MM-DD），绝不冒充评估当日。
+    pub as_of: Option<String>,
+    /// 共同日期历史样本数。
+    pub history_len: usize,
+    /// 历史分位（历史不足 SPREAD_MIN_HISTORY_FOR_PCT 时为 None）。
+    pub pct: Option<f64>,
+    pub reason: String,
+    pub detail: String,
+}
+
+/// 市场观察汇总：快照 → 桌面 UI / 日报 / AI 摘要共用同一份结构。
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct MarketReview {
+    pub rule_version: String,
+    /// 评估日（本地日期；数据只用 ≤ 该日的历史）。
+    pub eval_date: String,
+    /// PE 分位（每指数各算各的）。
+    pub pe: Vec<PeAssess>,
+    /// 股息率差（股息率 − 国债，同日）。
+    pub dividend_spread: SpreadAssess,
+    /// 盈利收益率差（1/PE − 国债，同日；沪深300）。
+    pub earnings_spread: SpreadAssess,
+    /// 情绪 / 量能 / 结构 / 杠杆 / 风向标观察。
+    pub market: Vec<Observation>,
+    /// 估值与情绪并存冲突（两条事实都保留时的说明）。
+    pub conflicts: Vec<String>,
+    /// 情绪与量能组成的事实徽标（不含估值断言）。
+    pub badge: String,
+    /// 事实摘要（不含加减仓/仓位比例）。
+    pub summary: String,
+}
+
+impl Default for MarketReview {
+    fn default() -> Self {
+        MarketReview {
+            rule_version: RULE_VERSION.to_string(),
+            eval_date: String::new(),
+            pe: Vec::new(),
+            dividend_spread: empty_spread("SPREAD_INPUT_MISSING"),
+            earnings_spread: empty_spread("SPREAD_INPUT_MISSING"),
+            market: Vec::new(),
+            conflicts: Vec::new(),
+            badge: "证据模块未运行".into(),
+            summary: "价值研判模块未运行，本快照无市场观察。".into(),
+        }
+    }
+}
+
+fn empty_spread(reason: &'static str) -> SpreadAssess {
+    SpreadAssess {
+        status: Status::Missing,
+        value: None,
+        as_of: None,
+        history_len: 0,
+        pct: None,
+        reason: reason.to_string(),
+        detail: "缺少输入序列，无法计算。".into(),
+    }
+}
+
+// ---------- 日期与序列工具 ----------
+
+/// 把数据源常见日期统一成 YYYY-MM-DD；无法识别返回 None（不用垃圾日期）。
+/// 支持 `20261118`、`2026-11-18`、`2026-11-18 00:00:00`。
+pub fn parse_ymd(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let date = if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') {
+        NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()?
+    } else if digits.len() == 8 {
+        NaiveDate::parse_from_str(&digits, "%Y%m%d").ok()?
+    } else {
+        return None;
+    };
+    Some(date)
+}
+
+fn ymd(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+/// 评估日 − N 个自然年（2-29 折 2-28）。
+fn shift_years(d: NaiveDate, years: i64) -> NaiveDate {
+    let y = d.year() - years as i32;
+    let m = d.month();
+    let day = d.day().min(days_in_month(y, m));
+    NaiveDate::from_ymd_opt(y, m, day).unwrap_or(d)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
+}
+
+/// 并列处理分位：(低于当前 + 0.5×等于当前) / 样本数。
+pub fn percentile_rank(samples: &[f64], x: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let below = samples.iter().filter(|&&v| v < x).count() as f64;
+    let equal = samples.iter().filter(|&&v| v == x).count() as f64;
+    (below + 0.5 * equal) / samples.len() as f64
+}
+
+/// 过滤无效行：日期可解析、日期 ≤ 评估日、数值在合理域内且有限。
+/// 返回 (有效序列升序, 剔除统计)。
+fn sanitize_series(
+    raw: &[(String, f64)],
+    eval: NaiveDate,
+    lo_excl: f64,
+    hi_incl: f64,
+) -> (Vec<(NaiveDate, f64)>, usize, usize) {
+    let mut bad_date = 0usize;
+    let mut bad_value = 0usize;
+    let mut future = 0usize;
+    let mut seen: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    for (d, v) in raw {
+        let Some(date) = parse_ymd(d) else {
+            bad_date += 1;
+            continue;
+        };
+        if date > eval {
+            future += 1;
+            continue;
+        }
+        if !v.is_finite() || *v <= lo_excl || *v > hi_incl {
+            bad_value += 1;
+            continue;
+        }
+        // 同日重复：后写覆盖（同源序列里重复行通常是数据瑕疵，以最后出现为准并计数）。
+        seen.insert(date, *v);
+    }
+    let out: Vec<(NaiveDate, f64)> = seen.into_iter().collect();
+    (out, bad_date + future, bad_value)
+}
+
+// ---------- PE 分位 ----------
+
+/// 单指数 PE 分位（规则 MR-PE-01，见 docs/rules/market-review-rules.md）。
+///
+/// `raw`：该指数的 PE 历史序列（日期任意常见格式，值=PE）。
+/// 只统计：日期 ≤ 评估日、有限正 PE、在合理域内；窗口=近 [`PE_WINDOW_YEARS`]
+/// 自然年；样本 < [`PE_MIN_SAMPLES`] → `insufficient_sample`（未知）；
+/// 序列截至早于评估日 [`STALE_AFTER_DAYS`] 天 → `stale`（给数值但不出分档）。
+pub fn pe_assess(
+    index_code: &str,
+    name: &str,
+    raw: &[(String, f64)],
+    eval: NaiveDate,
+) -> PeAssess {
+    let (all, dropped_date, dropped_value) = sanitize_series(raw, eval, 0.0, PE_MAX);
+    let window_start = shift_years(eval, PE_WINDOW_YEARS);
+    let windowed: Vec<&(NaiveDate, f64)> = all
+        .iter()
+        .filter(|(d, _)| *d >= window_start)
+        .collect();
+    let as_of = all.last().map(|(d, _)| ymd(*d));
+    let base = PeAssess {
+        index_code: index_code.into(),
+        name: name.into(),
+        status: Status::Missing,
+        pe: None,
+        pct: None,
+        band: None,
+        sample: windowed.len(),
+        window_start: Some(ymd(window_start)),
+        window_end: Some(ymd(eval)),
+        as_of: as_of.clone(),
+        reason: "OK".to_string(),
+        detail: String::new(),
+    };
+    if all.is_empty() {
+        return PeAssess {
+            reason: if dropped_value + dropped_date > 0 {
+                "PE_SERIES_EMPTY_AFTER_FILTER".to_string()
+            } else {
+                "PE_SERIES_EMPTY".to_string()
+            },
+            detail: format!(
+                "序列为空（无效日期 {dropped_date} 行、无效数值 {dropped_value} 行被过滤）；估值未知。"
+            ),
+            ..base
+        };
+    }
+    if windowed.len() < PE_MIN_SAMPLES {
+        return PeAssess {
+            status: Status::InsufficientSample,
+            reason: "PE_SAMPLE_INSUFFICIENT".to_string(),
+            detail: format!(
+                "近 {} 个自然年窗口内有效样本 {}（需 ≥{}），估值未知。",
+                PE_WINDOW_YEARS,
+                windowed.len(),
+                PE_MIN_SAMPLES
+            ),
+            ..base
+        };
+    }
+    let last_date = all.last().unwrap().0;
+    let last_pe = all.last().unwrap().1;
+    let status = if (eval - last_date).num_days() > STALE_AFTER_DAYS {
+        Status::Stale
+    } else {
+        Status::Available
+    };
+    let samples: Vec<f64> = windowed.iter().map(|(_, v)| *v).collect();
+    let pct = percentile_rank(&samples, last_pe);
+    // 分档只在「可用」时给出；过期/样本不足一律未知（旧缓存不得生成有效估值）。
+    let band = if status == Status::Available {
+        Some(pe_band(pct).to_string())
+    } else {
+        None
+    };
+    let mut out = PeAssess {
+        status,
+        pe: Some(last_pe),
+        pct: Some(pct),
+        band,
+        sample: windowed.len(),
+        as_of,
+        reason: "OK".to_string(),
+        detail: format!(
+            "窗口 {}…{}，有效样本 {}；并列按「低于 + 0.5×等于」计。",
+            ymd(window_start),
+            ymd(eval),
+            windowed.len()
+        ),
+        ..base
+    };
+    if status == Status::Stale {
+        out.detail = format!("序列截至 {}，超过 {} 天未更新：只展示数值，不出分档（旧缓存不生成有效估值）。", out.as_of.clone().unwrap_or_default(), STALE_AFTER_DAYS);
+    }
+    out
+}
+
+pub fn pe_band(pct: f64) -> &'static str {
+    if pct <= BAND_LOW {
+        "历史低位"
+    } else if pct >= BAND_HIGH {
+        "历史高位"
+    } else {
+        "历史中段"
+    }
+}
+
+// ---------- 价差 ----------
+
+/// 同日交集：把两列序列按 YYYY-MM-DD 对齐，返回共同日期（升序）上的 (a, b)。
+fn common_dates(
+    a: &[(NaiveDate, f64)],
+    b: &[(NaiveDate, f64)],
+) -> Vec<(NaiveDate, f64, f64)> {
+    let map: BTreeMap<NaiveDate, f64> = b.iter().cloned().collect();
+    a.iter()
+        .filter_map(|(d, va)| map.get(d).map(|vb| (*d, *va, *vb)))
+        .collect()
+}
+
+fn spread_assess(
+    raw_a: &[(String, f64)],
+    raw_b: &[(String, f64)],
+    eval: NaiveDate,
+    combine: impl Fn(f64, f64) -> f64,
+    value_max: f64,
+    reason_empty: &'static str,
+    value_label: &str,
+) -> SpreadAssess {
+    let (a, drop_a_date, drop_a_value) = sanitize_series(raw_a, eval, 0.0, value_max);
+    let (b, drop_b_date, drop_b_value) = sanitize_series(raw_b, eval, 0.0, YIELD_MAX);
+    if a.is_empty() || b.is_empty() {
+        // 「空序列」与「域外数值被过滤」分别说明，原因可辨（真零/单位误填 ≠ 缺失）。
+        let mut parts: Vec<String> = Vec::new();
+        if drop_a_date + drop_b_date > 0 {
+            parts.push(format!(
+                "无效/未来日期 a/b={}/{}",
+                drop_a_date, drop_b_date
+            ));
+        }
+        if drop_a_value + drop_b_value > 0 {
+            parts.push(format!(
+                "域外数值 a/b={}/{}",
+                drop_a_value, drop_b_value
+            ));
+        }
+        let detail = if parts.is_empty() {
+            "输入序列为空（数据源未提供有效数据）。".to_string()
+        } else {
+            format!("输入序列为空或过滤后为空（{}）。", parts.join("；"))
+        };
+        return SpreadAssess {
+            reason: reason_empty.to_string(),
+            detail,
+            ..empty_spread(reason_empty)
+        };
+    }
+    let pairs = common_dates(&a, &b);
+    if pairs.is_empty() {
+        return SpreadAssess {
+            reason: "NO_COMMON_DATE".to_string(),
+            detail: "两列序列没有同一有效日期，不得生成价差（防止日期错配）。".into(),
+            ..empty_spread("NO_COMMON_DATE")
+        };
+    }
+    let history: Vec<f64> = pairs.iter().map(|(_, x, y)| combine(*x, *y)).collect();
+    let (last_d, value) = (pairs.last().unwrap().0, *history.last().unwrap());
+    let status = if (eval - last_d).num_days() > STALE_AFTER_DAYS {
+        Status::Stale
+    } else {
+        Status::Available
+    };
+    // 历史分位：样本足够才算（并列同 PE 规则）；不足只给数值。
+    let pct = if history.len() >= SPREAD_MIN_HISTORY_FOR_PCT {
+        Some(percentile_rank(&history, value))
+    } else {
+        None
+    };
+    let pct_note = if pct.is_some() {
+        format!("历史分位基于 {} 个共同日期样本（并列按 0.5 计）。", history.len())
+    } else {
+        format!(
+            "共同日期历史仅 {} 个样本（<{}），只给数值不给分位。",
+            history.len(),
+            SPREAD_MIN_HISTORY_FOR_PCT
+        )
+    };
+    SpreadAssess {
+        status,
+        value: Some(value),
+        as_of: Some(ymd(last_d)),
+        history_len: history.len(),
+        pct,
+        reason: "OK".to_string(),
+        detail: format!(
+            "取最近共同日期 {} 的 {}；两列均为同标的、同币种、同口径且同日有效数据。{}",
+            ymd(last_d),
+            value_label,
+            pct_note
+        ),
+    }
+}
+
+/// 股息率差 = 股息率 − 10Y 国债（同日；规则 MR-SPREAD-01）。
+pub fn dividend_spread(
+    dividend_rows: &[(String, f64)],
+    bond: &[(String, f64)],
+    eval: NaiveDate,
+) -> SpreadAssess {
+    spread_assess(
+        dividend_rows,
+        bond,
+        eval,
+        |dy, bond| dy - bond,
+        YIELD_MAX,
+        "DIV_SERIES_EMPTY",
+        "股息率 − 国债",
+    )
+}
+
+/// 盈利收益率差 = 100/PE − 10Y 国债（同日；规则 MR-SPREAD-02）。
+pub fn earnings_spread(
+    pe_rows: &[(String, f64)],
+    bond: &[(String, f64)],
+    eval: NaiveDate,
+) -> SpreadAssess {
+    spread_assess(
+        pe_rows,
+        bond,
+        eval,
+        |pe, bond| 100.0 / pe - bond,
+        PE_MAX,
+        "PE_SERIES_EMPTY",
+        "盈利收益率 − 国债",
+    )
+}
+
+// ---------- 汇总 ----------
+
+/// 单个 PE 序列的评估输入条目（指数代码、展示名、序列）。
+pub type PeSeriesRef<'a> = (&'a str, &'a str, &'a [(String, f64)]);
+
+/// 评估输入：数据层已抓好的原始序列 + 快照事实字段。
+pub struct ReviewInput<'a> {
+    pub eval: NaiveDate,
+    /// (指数代码, 展示名, PE 序列)
+    pub pe_series: Vec<PeSeriesRef<'a>>,
+    /// 沪深300 股息率序列 (日期, 股息率%)
+    pub dividend_rows: &'a [(String, f64)],
+    /// 10Y 国债序列 (日期, 收益率%)
+    pub bond: &'a [(String, f64)],
+    /// 市场温度（0..100）
+    pub temperature: f64,
+    /// 量能 120 日分位（0..1）
+    pub vol_pct: f64,
+    /// 涨/跌家数
+    pub adv: u32,
+    pub dec: u32,
+    /// 结构分化（上证50 − 创业板50 近 20 日收益差；None=不可用）
+    pub spread20: Option<f64>,
+    /// 沪深300 点位分位（价格背景；None=不可用）
+    pub hs300_price_pct: Option<f64>,
+}
+
+/// 依据输入产出完整市场观察（规则版本/状态/原因码齐全，确定性可复现）。
+pub fn build_review(input: &ReviewInput) -> MarketReview {
+    let mut pe: Vec<PeAssess> = input
+        .pe_series
+        .iter()
+        .map(|(code, name, series)| pe_assess(code, name, series, input.eval))
+        .collect();
+
+    let dividend_spread = dividend_spread(input.dividend_rows, input.bond, input.eval);
+    // 盈利收益率差以沪深300 PE 为准（同标的）；无沪深300序列时该观察缺失。
+    let earnings_spread = match input.pe_series.iter().find(|(code, _, _)| *code == "000300") {
+        Some((_, _, series)) => earnings_spread(series, input.bond, input.eval),
+        None => empty_spread("PE_SERIES_EMPTY"),
+    };
+
+    // 价格背景：沪深300 点位分位只作参考，并入第一条 PE 观察的口径说明。
+    if let Some(first) = pe.first_mut() {
+        if first.index_code == "000300" {
+            if let Some(p) = input.hs300_price_pct {
+                first.detail = format!(
+                    "{} 点位分位 {:.0}% 仅作价格背景，不充当估值证据。",
+                    first.detail,
+                    p * 100.0
+                );
+            }
+        }
+    }
+
+    let mut market: Vec<Observation> = Vec::new();
+    // 情绪（温度）
+    let temp_band: &str = if input.temperature > 70.0 {
+        "交易偏热（温度 >70）"
+    } else if input.temperature < 30.0 {
+        "情绪冰点（温度 <30）"
+    } else {
+        "情绪与量能常态"
+    };
+    market.push(Observation {
+        key: "sentiment:temperature".into(),
+        label: format!("市场温度 {:.1}：{}", input.temperature, temp_band),
+        status: Status::Available,
+        value: Some(format!("{:.1}", input.temperature)),
+        as_of: None,
+        band: None,
+        detail: "温度=0.4×上涨占比+0.3×量能分位+0.3×MA60 相对位（拾穗实验参数，反向指标）。"
+            .into(),
+        source: "exp:shisui".to_string(),
+        reason: "OK".to_string(),
+    });
+    // 量能
+    let vol_band: &str = if input.vol_pct < 0.30 {
+        "量能地量（分位 <30%）"
+    } else if input.vol_pct > 0.70 {
+        "量能放量（分位 >70%）"
+    } else {
+        "量能常态"
+    };
+    market.push(Observation {
+        key: "sentiment:volume".into(),
+        label: format!("量能 120 日分位 {:.0}%：{}", input.vol_pct * 100.0, vol_band),
+        status: Status::Available,
+        value: Some(format!("{:.0}%", input.vol_pct * 100.0)),
+        as_of: None,
+        band: None,
+        detail: "上证指数成交量 120 日分位（拾穗实验参数，反向指标）。".into(),
+        source: "exp:shisui".to_string(),
+        reason: "OK".to_string(),
+    });
+    // 涨跌家数（事实）
+    market.push(Observation {
+        key: "sentiment:breadth".into(),
+        label: format!("上涨 {} 家 / 下跌 {} 家", input.adv, input.dec),
+        status: Status::Available,
+        value: Some(format!("{}/{}", input.adv, input.dec)),
+        as_of: None,
+        band: None,
+        detail: "东财/乐咕涨跌分布（当日事实，不参与估值判定）。".into(),
+        source: "proxy:etf-agent".to_string(),
+        reason: "OK".to_string(),
+    });
+    // 结构分化
+    match input.spread20 {
+        Some(s) => {
+            let band = if s > 0.02 {
+                "核心资产相对占优（>2%）"
+            } else if s < -0.02 {
+                "高估品种相对占优（<-2%）"
+            } else {
+                "结构分化不显著"
+            };
+            market.push(Observation {
+                key: "structure:spread20".into(),
+                label: format!("结构分化 {:+.1}%：{}", s * 100.0, band),
+                status: Status::Available,
+                value: Some(format!("{:+.1}%", s * 100.0)),
+                as_of: None,
+                band: None,
+                detail: "上证50 − 创业板50 近 20 日收益差（实验参数阈值 ±2%）。".into(),
+                source: "exp:shisui".to_string(),
+                reason: "OK".to_string(),
+            });
+        }
+        None => market.push(Observation {
+            key: "structure:spread20".into(),
+            label: "结构分化：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "上证50/创业板50 序列不足 21 日或拉取失败。".into(),
+            source: "exp:shisui".to_string(),
+            reason: "SPREAD20_UNAVAILABLE".to_string(),
+        }),
+    }
+
+    // 冲突：估值分档与情绪并存时两条事实都保留（不互相改写）。
+    let mut conflicts: Vec<String> = Vec::new();
+    let pe_low = pe.iter().any(|p| p.band.as_deref() == Some("历史低位"));
+    let pe_high = pe.iter().any(|p| p.band.as_deref() == Some("历史高位"));
+    if input.temperature > 70.0 && pe_low {
+        conflicts.push(
+            "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
+        );
+    }
+    if input.temperature < 30.0 && pe_high {
+        conflicts.push(
+            "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
+        );
+    }
+
+    // 徽标：只由情绪与量能组成（绝不夹带估值断言）。
+    let badge = match (input.temperature > 70.0, input.temperature < 30.0, input.vol_pct > 0.70, input.vol_pct < 0.30) {
+        (true, _, _, _) => "交易偏热".to_string(),
+        (_, true, _, true) => "情绪冰点 · 量能地量".to_string(),
+        (_, true, _, _) => "情绪冰点".to_string(),
+        (false, false, true, _) => "量能放量".to_string(),
+        (false, false, _, true) => "量能地量".to_string(),
+        _ => "情绪与量能常态".to_string(),
+    };
+
+    // 事实摘要：把各观察拼成一段可读文本（无指令、无固定百分比）。
+    let mut summary = String::from("市场观察：");
+    for (i, p) in pe.iter().enumerate() {
+        if i > 0 {
+            summary.push('；');
+        }
+        summary.push_str(&format!(
+            "{} PE 分位 {}",
+            p.name,
+            match (p.status, p.pct) {
+                (Status::Available, Some(v)) => format!("{:.0}%（{}，样本 {}）", v * 100.0, p.band.as_deref().unwrap_or("—"), p.sample),
+                (Status::Stale, _) => format!("数据过期（截至 {}，不出分档）", p.as_of.clone().unwrap_or_default()),
+                (Status::InsufficientSample, _) => format!("样本不足（{}/{}），未知", p.sample, PE_MIN_SAMPLES),
+                _ => "数据缺失，未知".to_string(),
+            }
+        ));
+    }
+    match dividend_spread.status {
+        Status::Available | Status::Stale => {
+            summary.push_str(&format!(
+                "；股息率差 {:+.2} 个百分点（截至 {}{}）",
+                dividend_spread.value.unwrap_or(f64::NAN),
+                dividend_spread.as_of.clone().unwrap_or_default(),
+                if dividend_spread.status == Status::Stale { "，数据过期" } else { "" }
+            ));
+        }
+        _ => summary.push_str("；股息率差：数据缺失，未知"),
+    }
+    match earnings_spread.status {
+        Status::Available | Status::Stale => {
+            summary.push_str(&format!(
+                "；盈利收益率差 {:+.2} 个百分点（截至 {}{}）",
+                earnings_spread.value.unwrap_or(f64::NAN),
+                earnings_spread.as_of.clone().unwrap_or_default(),
+                if earnings_spread.status == Status::Stale { "，数据过期" } else { "" }
+            ));
+        }
+        _ => summary.push_str("；盈利收益率差：数据缺失，未知"),
+    }
+    summary.push_str(&format!(
+        "；{}。估值与情绪证据并列展示；本工具只陈述证据与缺口，不提供任何交易建议。",
+        temp_band
+    ));
+
+    MarketReview {
+        rule_version: RULE_VERSION.to_string(),
+        eval_date: ymd(input.eval),
+        pe,
+        dividend_spread,
+        earnings_spread,
+        market,
+        conflicts,
+        badge,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    const EVAL: NaiveDate = match NaiveDate::from_ymd_opt(2026, 11, 18) {
+        Some(d) => d,
+        None => panic!("bad const date"),
+    };
+
+    /// 以评估日收尾的逐日序列（值 = base + i*step，升序）。
+    fn series_asc(n: usize, base: f64, eval: NaiveDate) -> Vec<(String, f64)> {
+        (0..n)
+            .map(|i| {
+                (
+                    ymd(eval - Duration::days((n - 1 - i) as i64)),
+                    base + i as f64 * 0.01,
+                )
+            })
+            .collect()
+    }
+
+    /// 以评估日收尾、值随时间递减（当前值=最低）。
+    fn series_desc(n: usize, base: f64, eval: NaiveDate) -> Vec<(String, f64)> {
+        series_asc(n, base, eval)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (d, _))| (d, base + (n - 1 - i) as f64 * 0.01))
+            .collect()
+    }
+
+    // ---- 日期工具 ----
+    #[test]
+    fn parse_ymd_handles_common_formats() {
+        assert_eq!(parse_ymd("20261118"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("2026-11-18"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("2026-11-18 00:00:00"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("garbage"), None);
+        assert_eq!(parse_ymd(""), None);
+    }
+
+    #[test]
+    fn percentile_rank_uses_half_credit_for_ties() {
+        let s: Vec<f64> = (1..=10).map(|v| v as f64).collect();
+        assert!((percentile_rank(&s, 5.5) - 0.5).abs() < 1e-12);
+        let same = vec![2.0f64; 7];
+        assert!((percentile_rank(&same, 2.0) - 0.5).abs() < 1e-12);
+        assert!((percentile_rank(&s, 100.0) - 1.0).abs() < 1e-12);
+    }
+
+    // ---- PE 分位 ----
+    #[test]
+    fn pe_percentile_low_mid_high_bands() {
+        // 升序：当前=最高 → 分位≈1 → 高位
+        let up = series_asc(600, 10.0, EVAL);
+        let a = pe_assess("000300", "沪深300", &up, EVAL);
+        assert_eq!(a.status, Status::Available);
+        assert_eq!(a.band.as_deref(), Some("历史高位"));
+        assert_eq!(a.sample, 600);
+        assert!(a.pct.unwrap() >= 0.70);
+
+        // 降序：当前=最低 → 分位≈0.5/600 → 低位
+        let down = series_desc(600, 20.0, EVAL);
+        let b = pe_assess("000905", "中证500", &down, EVAL);
+        assert_eq!(b.band.as_deref(), Some("历史低位"));
+        assert!(b.pct.unwrap() <= 0.30);
+
+        // 中段：把当前值设在序列 50% 位置附近
+        let mut mid = series_asc(600, 10.0, EVAL);
+        let last = mid.len() - 1;
+        mid[last].1 = 13.0; // 低于该值的约 300/600 → 分位≈0.5
+        let c = pe_assess("000016", "上证50", &mid, EVAL);
+        assert_eq!(c.band.as_deref(), Some("历史中段"));
+        assert!(c.pct.unwrap() > 0.30 && c.pct.unwrap() < 0.70);
+    }
+
+    #[test]
+    fn pe_window_limits_to_five_natural_years_and_requires_min_samples() {
+        // 10 年逐日合成序列：窗口只应取近 5 个自然年。
+        let mut long: Vec<(String, f64)> = Vec::new();
+        let start = EVAL - Duration::days(3650);
+        for i in 0..=3650usize {
+            long.push((
+                ymd(start + Duration::days(i as i64)),
+                10.0 + (i as f64 % 500.0) * 0.02,
+            ));
+        }
+        let a = pe_assess("000300", "沪深300", &long, EVAL);
+        assert_eq!(a.status, Status::Available);
+        assert_eq!(a.window_start.as_deref(), Some("2021-11-18"));
+        // 合成序列逐自然日：窗口内天数 = 2021-11-18..=2026-11-18 = 1827。
+        assert_eq!(a.sample, 1827, "窗口必须截断到近 5 个自然年");
+
+        // 样本不足（499 天）→ 未知
+        let short = series_asc(499, 10.0, EVAL);
+        let b = pe_assess("000905", "中证500", &short, EVAL);
+        assert_eq!(b.status, Status::InsufficientSample);
+        assert_eq!(b.reason, "PE_SAMPLE_INSUFFICIENT");
+        assert!(b.pct.is_none() && b.band.is_none());
+    }
+
+    #[test]
+    fn pe_stale_series_gives_value_but_no_band() {
+        // 序列截至评估日前 17 天 → 过期；数值保留、分档不出。
+        let mut old = series_asc(600, 10.0, EVAL);
+        old.truncate(600 - 17);
+        let a = pe_assess("000300", "沪深300", &old, EVAL);
+        assert_eq!(a.status, Status::Stale);
+        assert_eq!(a.as_of.as_deref(), Some("2026-11-01"));
+        assert!(a.pe.is_some() && a.pct.is_some(), "数值保留用于透明展示");
+        assert!(a.band.is_none(), "过期数据不得生成分档结论");
+    }
+
+    #[test]
+    fn pe_filters_non_positive_and_future_rows() {
+        let mut raw = series_asc(600, 10.0, EVAL);
+        raw.push((ymd(EVAL + Duration::days(2)), 10.0)); // 未来日期
+        raw.push((ymd(EVAL - Duration::days(3)), 0.0)); // 零 PE
+        raw.push((ymd(EVAL - Duration::days(4)), -3.0)); // 负 PE
+        raw.push((ymd(EVAL - Duration::days(5)), f64::NAN)); // 非有限
+        let a = pe_assess("000300", "沪深300", &raw, EVAL);
+        assert_eq!(a.status, Status::Available);
+        assert_eq!(a.as_of.as_deref(), Some("2026-11-18"));
+        assert!((a.pe.unwrap() - 15.99).abs() < 1e-9);
+    }
+
+    // ---- 价差 ----
+    #[test]
+    fn spreads_require_common_date_and_use_it() {
+        // 任务书示例：PE=10、股息率 3.0%、国债 2.5%
+        // → 股息率差 +0.5、盈利收益率差 +7.5 个百分点。
+        let d = ymd(EVAL - Duration::days(1)); // 2026-11-17
+        let div = vec![(d.clone(), 3.0f64)];
+        let pe = vec![(d.clone(), 10.0f64)];
+        let bond = vec![
+            (ymd(EVAL - Duration::days(2)), 2.4f64),
+            (d.clone(), 2.5f64),
+        ];
+
+        let ds = dividend_spread(&div, &bond, EVAL);
+        assert_eq!(ds.status, Status::Available);
+        assert_eq!(ds.as_of.as_deref(), Some("2026-11-17"));
+        assert!((ds.value.unwrap() - 0.5).abs() < 1e-9);
+
+        let es = earnings_spread(&pe, &bond, EVAL);
+        assert_eq!(es.status, Status::Available);
+        assert!((es.value.unwrap() - 7.5).abs() < 1e-9);
+        assert!(es.pct.is_none(), "共同日期历史只有 1 个样本 → 不给分位");
+        assert!(es.detail.contains("2026-11-17"), "必须标注共同日期");
+    }
+
+    #[test]
+    fn spreads_missing_when_no_common_date() {
+        let div = vec![(ymd(EVAL - Duration::days(1)), 3.0)];
+        let bond = vec![(ymd(EVAL - Duration::days(2)), 2.5)];
+        let ds = dividend_spread(&div, &bond, EVAL);
+        assert_eq!(ds.status, Status::Missing);
+        assert_eq!(ds.reason, "NO_COMMON_DATE");
+        assert!(ds.value.is_none());
+    }
+
+    #[test]
+    fn earnings_spread_gives_percentile_with_enough_history() {
+        // 300 个共同日期（以评估日收尾）：PE 10..13 线性升 → 盈利收益率递减，
+        // 最后一天盈利收益率最低 → 分位接近 0。
+        let pe: Vec<(String, f64)> = series_asc(300, 10.0, EVAL);
+        let bond: Vec<(String, f64)> = series_asc(300, 2.5, EVAL)
+            .into_iter()
+            .map(|(d, _)| (d, 2.5f64))
+            .collect();
+        let es = earnings_spread(&pe, &bond, EVAL);
+        assert_eq!(es.status, Status::Available);
+        assert!(es.pct.is_some(), "共同日期 ≥250 应给历史分位");
+        assert!(es.pct.unwrap() < 0.05);
+        assert_eq!(es.history_len, 300);
+    }
+
+    #[test]
+    fn spread_rejects_out_of_range_values() {
+        // 股息率 300% 显然是单位误填 → 过滤后序列为空 → 不得生成价差。
+        let div = vec![(ymd(EVAL - Duration::days(1)), 300.0)];
+        let bond = vec![(ymd(EVAL - Duration::days(1)), 2.5)];
+        let ds = dividend_spread(&div, &bond, EVAL);
+        assert_eq!(ds.status, Status::Missing);
+        assert_eq!(ds.reason, "DIV_SERIES_EMPTY");
+        assert!(ds.detail.contains("域外数值"), "应说明过滤原因：{}", ds.detail);
+    }
+
+    // ---- 汇总 ----
+    #[test]
+    fn build_review_marks_conflicts_and_keeps_both_facts() {
+        let div: Vec<(String, f64)> = series_asc(300, 3.0, EVAL)
+            .into_iter()
+            .map(|(d, _)| (d, 3.0f64))
+            .collect();
+        let bond: Vec<(String, f64)> = series_asc(300, 2.5, EVAL)
+            .into_iter()
+            .map(|(d, _)| (d, 2.5f64))
+            .collect();
+
+        // 冰点情绪 + PE 高位（升序序列当前=最高）→ 冲突记录，两条事实都保留。
+        let up_pe = series_asc(600, 10.0, EVAL);
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", &up_pe)],
+            dividend_rows: &div,
+            bond: &bond,
+            temperature: 20.0,
+            vol_pct: 0.2,
+            adv: 1000,
+            dec: 2000,
+            spread20: Some(0.03),
+            hs300_price_pct: Some(0.10),
+        });
+        assert!(!review.conflicts.is_empty(), "冰点+高位应记录冲突");
+        assert!(review.badge.contains("冰点"));
+        assert_eq!(review.pe[0].band.as_deref(), Some("历史高位"), "估值分档不被情绪改写");
+        assert!(
+            review.summary.contains("只陈述证据与缺口"),
+            "摘要必须声明无指令：{}",
+            review.summary
+        );
+        assert!(review.pe[0].detail.contains("点位分位 10% 仅作价格背景"));
+
+        // 偏热情绪 + PE 低位 → 另一类冲突。
+        let down_pe = series_desc(600, 20.0, EVAL);
+        let review2 = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", &down_pe)],
+            dividend_rows: &div,
+            bond: &bond,
+            temperature: 80.0,
+            vol_pct: 0.8,
+            adv: 3000,
+            dec: 300,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        assert!(!review2.conflicts.is_empty());
+        assert_eq!(review2.pe[0].band.as_deref(), Some("历史低位"));
+        assert!(review2.badge.contains("偏热"));
+    }
+
+    #[test]
+    fn review_pe_missing_keeps_valuation_unknown_and_no_directives() {
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", &[])],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: 50.0,
+            vol_pct: 0.5,
+            adv: 1500,
+            dec: 1500,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        assert_eq!(review.pe[0].status, Status::Missing);
+        assert!(review.pe[0].pct.is_none());
+        assert_eq!(review.dividend_spread.reason, "DIV_SERIES_EMPTY");
+        assert_eq!(review.earnings_spread.reason, "PE_SERIES_EMPTY");
+        assert_eq!(
+            review
+                .market
+                .iter()
+                .find(|o| o.key == "structure:spread20")
+                .unwrap()
+                .reason,
+            "SPREAD20_UNAVAILABLE"
+        );
+        assert!(
+            !review.summary.contains("加仓")
+                && !review.summary.contains("减仓")
+                && !review.summary.contains("仓位比例"),
+            "任何渠道不得出现加减仓/仓位比例：{}",
+            review.summary
+        );
+        assert!(
+            review.summary.contains("只陈述证据与缺口"),
+            "摘要必须声明无指令：{}",
+            review.summary
+        );
+    }
+
+    /// 最低验收反例：真零与缺失分开（域外 0 值有独立原因说明，不静默参与）。
+    #[test]
+    fn true_zero_is_a_fact_not_missing() {
+        let div = vec![(ymd(EVAL - Duration::days(1)), 0.0f64)];
+        let bond = vec![(ymd(EVAL - Duration::days(1)), 2.5f64)];
+        let ds = dividend_spread(&div, &bond, EVAL);
+        assert_eq!(ds.reason, "DIV_SERIES_EMPTY");
+        assert!(
+            ds.detail.contains("域外数值"),
+            "域外 0 值要有原因：{}",
+            ds.detail
+        );
+        let ds2 = dividend_spread(&[], &bond, EVAL);
+        assert!(
+            !ds2.detail.contains("域外数值"),
+            "空序列与域外数值应可区分：{}",
+            ds2.detail
+        );
+    }
+}
