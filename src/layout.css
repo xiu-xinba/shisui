@@ -212,13 +212,8 @@ body {
 #workspace-foot #status-src { overflow: hidden; text-overflow: ellipsis; }
 #workspace-foot .hint { color: var(--label-2); }
 
-/* 页面标题收敛 */
+/* 页面标题：尺寸统一由 styles.css 的 --font-title 控制，这里只管间距 */
 #main .page-head { margin-bottom: 24px; }
-#main .page-head h1 {
-  font-size: 30px;
-  letter-spacing: -0.028em;
-  line-height: 1.12;
-}
 #main .page-head .sub {
   margin-top: 7px;
   max-width: 760px;
@@ -263,8 +258,45 @@ body {
 .ov-tempbar.warm i { background: var(--orange); }
 .ov-tempbar.hot i { background: var(--red); }
 
-.ov-main { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
-.ov-lower { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.ov-main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.ov-lower { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+
+/* D2：组合概览 / 市场快照 的键值行（指标—值—口径说明 同行可见） */
+.ov-kv {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: baseline;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12.5px;
+}
+.ov-kv:last-of-type { border-bottom: 0; }
+.ov-kv > span:first-child { color: var(--label-3); }
+.ov-kv b { font-weight: 600; color: var(--label); font-variant-numeric: tabular-nums; }
+.ov-kv b .pos, .ov-kv b .neg { font-weight: 650; }
+.ov-kv-sub { font-size: 11px; color: var(--label-3); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.ov-tempbar { margin: 2px 0 10px; }
+
+/* D2：需要关注的持仓（失败 / 行情过期 / 强信号） */
+.ov-focus-list { margin-top: 6px; }
+.ov-focus {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--hairline);
+  cursor: pointer;
+}
+.ov-focus:last-of-type { border-bottom: 0; }
+.ov-focus:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ov-focus:hover .ov-focus-name { color: var(--primary); }
+.ov-focus-name { font-size: 13px; font-weight: 600; color: var(--label); transition: color 0.15s ease; min-width: 0; }
+.ov-focus-right { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.ov-focus-note { font-size: 10.5px; color: var(--label-3); font-variant-numeric: tabular-nums; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-focus.err .verdict { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+.ov-focus.warn .ov-focus-note { color: var(--orange); }
+
 .ov-card {
   background: var(--surface);
   border: 1px solid var(--hairline);
@@ -327,6 +359,12 @@ body {
 .ov-risk.warn { color: var(--orange); }
 
 /* ---------- 持仓 ---------- */
+/* D3：状态提示区固定占位（即使为空也保持行高），避免加载/错误/无结果切换时工具栏跳动 */
+.hold-notes { min-height: 20px; }
+.hold-notes .rs-note { margin-top: 0; }
+.hold-notes .rs-note.err { color: var(--red); }
+.hold-notes .rs-note.dim { color: transparent; }
+
 .hold-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -714,6 +752,5 @@ body {
   .report-status { grid-template-columns: 1fr; }
 }
 @media (min-width: 1600px) {
-  #main .page-head h1 { font-size: 32px; }
   #main .pane { padding-top: 36px; }
 }

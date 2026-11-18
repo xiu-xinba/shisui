@@ -33,6 +33,22 @@
   --radius-card: 20px;
   --radius-inner: 12px;
   --radius-pill: 999px;
+  /* 设计令牌（D1，唯一归属：styles.css）
+     间距 4/8/12/16/24/32；控件圆角 8px；工作面圆角沿用 16-20px；
+     页面标题 24px，正文/表格 14px，辅助 12px，关键金额 22-28px。 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --radius-control: 8px;
+  --font-title: 24px;
+  --font-body: 14px;
+  --font-aux: 12px;
+  /* 语义色别名：涨跌独立于品牌/警告/错误（破坏性操作见 --primary/red 组合） */
+  --up: var(--red);
+  --down: var(--green);
   /* 品牌主色（珊瑚橙，参考 CC Switch） */
   --primary: #EE6A43;
   --primary-hover: #FF7C52;
@@ -186,11 +202,12 @@ button, input { font-family: inherit; color: inherit; }
 
 .page-head { margin-bottom: 26px; }
 .page-head h1 {
-  font-size: 34px; font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
+  font-size: var(--font-title); /* D1：页面标题唯一来源 24px；@1600 升到 26px */
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
 }
-.page-head .sub { margin-top: 6px; font-size: 13.5px; color: var(--label-2); }
+.page-head .sub { margin-top: 6px; font-size: 13px; color: var(--label-2); }
 .page-title-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .page-badge {
   display: inline-flex; align-items: center; gap: 6px;
@@ -473,29 +490,33 @@ details.raw pre {
   padding: 30px 0;
 }
 
+/* ---------- 全局涨跌语义色（D1/D6/F7）：pos=涨(红) neg=跌(绿) ----------
+   此前 .pos/.neg 只在个别组件里有颜色规则，其余位置不生效。
+   现在全局生效；关键涨跌同时带 +/- 符号（fmtPct 保证），不只靠颜色。 */
+.pos { color: var(--up); }
+.neg { color: var(--down); }
+
 /* ---------- 响应式 ---------- */
 @media (max-width: 860px) {
   .pane { padding: 24px 20px 48px; }
-  .page-head h1 { font-size: 28px; }
+  .page-head h1 { font-size: 22px; }
   .row-grid { grid-template-columns: 84px 1fr 96px 96px 36px; }
   .date-chip { display: none; }
 }
 
 /* ---------- 大屏（≥1600px） ---------- */
 @media (min-width: 1600px) {
-  body { font-size: 15px; }
-  .page-head { margin-bottom: 30px; }
-  .page-head h1 { font-size: 48px; letter-spacing: -0.035em; }
-  .page-head .sub { font-size: 14.5px; margin-top: 8px; }
-  .ring-wrap { width: 300px; height: 300px; }
-  .ring-val { font-size: 54px; }
+  .page-head h1 { font-size: 26px; }
+  .page-head .sub { font-size: 13.5px; margin-top: 8px; }
+  .ring-wrap { width: 280px; height: 280px; }
+  .ring-val { font-size: 50px; }
   .ring-band { font-size: 14px; }
   .ring-caption { font-size: 12.5px; margin-top: 18px; }
   .metrics { gap: 12px 44px; margin-top: 18px; }
   .metric .k { font-size: 11.5px; }
   .metric .v { font-size: 16px; }
   .reasons li { font-size: 14.5px; }
-  .card-title { font-size: 17px; }
+  .card-title { font-size: 16.5px; }
   .cell { font-size: 14px; padding: 9px 12px; }
   .row-grid { grid-template-columns: 110px 1fr 130px 130px 40px; }
   #idx-chart { height: 300px; }
