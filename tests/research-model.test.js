@@ -88,6 +88,44 @@ test("researchModel falls back to neutral and tolerates missing valuation data",
   assert.equal(model.tOk, 0);
   assert.equal(model.badge, "中性 · 结构市");
   assert.equal(model.badgeTone, "hold");
+  // 估值未知时不得断言「整体估值中性」。
+  assert.ok(model.verdict.includes("无法确认估值水平"));
+  assert.ok(!model.verdict.includes("整体估值中性"));
+});
+
+/// A8 反例：无 PE 但点位分位 10%（温度 20、量能 20%）→ 冷却档，
+/// 估值条件必须是未知，点位只作参考；结论文案不得断言「估值也处于历史低位」。
+test("researchModel keeps valuation unknown when only point percentile exists", () => {
+  const market = marketFixture({
+    temperature: 20,
+    vol_pct: 0.2,
+  });
+  market.valuations = [{ name: "沪深300", value: 3000, pct: 0.1, as_of: "2026-11-17" }];
+  delete market.pe_rows;
+  const model = RM.researchModel(market);
+  assert.equal(model.bottomConds[0].ok, null);
+  assert.ok(model.bottomConds[0].detail.includes("仅参考"));
+  assert.equal(model.topConds[0].ok, null);
+  assert.equal(model.bOk, 2); // 温度 + 量能
+  assert.equal(model.tOk, 0);
+  assert.equal(model.badge, "冷却 · 观察区");
+  assert.ok(model.verdict.includes("估值数据暂不可用"));
+  assert.ok(!model.verdict.includes("估值也处于历史低位"));
+});
+
+/// A8：点位分位高（95%）但无 PE 时，不得凭点位判定「顶部估值高位」。
+test("researchModel does not derive top valuation from point percentile alone", () => {
+  const market = marketFixture({
+    temperature: 80,
+    vol_pct: 0.2,
+  });
+  market.valuations = [{ name: "沪深300", value: 5000, pct: 0.95, as_of: "2026-11-17" }];
+  delete market.pe_rows;
+  const model = RM.researchModel(market);
+  assert.equal(model.topConds[0].ok, null);
+  assert.ok(model.topConds[0].detail.includes("仅参考"));
+  assert.equal(model.tOk, 1); // 只有情绪过热 1 条，不足以触发过热预警
+  assert.equal(model.badge, "中性 · 结构市");
 });
 
 test("portfolioStats only counts PnL when both price and cost exist", () => {

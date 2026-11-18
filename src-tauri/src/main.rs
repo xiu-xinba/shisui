@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use core::data::MarketSnapshot;
-use core::ocr::OcrLine;
+use core::ocr::{OcrLine, OcrPreviewRow};
 use core::signals::EtfSignal;
 use core::store::Holding;
 
@@ -26,7 +26,7 @@ struct SignalView {
 #[derive(Serialize)]
 struct OcrResponse {
     lines: Vec<OcrLine>,
-    preview: Vec<Holding>,
+    preview: Vec<OcrPreviewRow>,
 }
 
 #[tauri::command]
@@ -47,26 +47,30 @@ fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn compute_signals(holdings: Vec<Holding>) -> Vec<SignalView> {
+async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // 只保留有效代码，且保留原输入下标；并行抓取后仍按输入顺序输出。
-        let valid: Vec<(usize, Holding)> = holdings
-            .into_iter()
-            .enumerate()
-            .filter(|(_, h)| !h.code.trim().is_empty())
-            .collect();
-        let mut built: Vec<Option<SignalView>> = (0..valid.len())
-            .map(|_| None)
-            .collect();
+        // 约定（与前端/报告一致）：每一条输入持仓都返回一条结果，按输入顺序输出。
+        // 代码为空的行返回「代码为空」错误，而不是被静默跳过——单只无效持仓
+        // 不能让其他持仓消失，也不能引发越界。每个下标都会被写满。
+        let mut built: Vec<Option<SignalView>> = (0..holdings.len()).map(|_| None).collect();
 
         // 每批 8 个，限制并发；单只持仓错误仍隔离到 error 字段。
-        for batch in valid.chunks(8) {
+        for (start, batch) in holdings.chunks(8).enumerate() {
             let results: Vec<Result<SignalView, String>> = std::thread::scope(|s| {
                 let handles: Vec<_> = batch
                     .iter()
-                    .map(|(_, holding)| {
+                    .map(|holding| {
                         let holding = holding.clone();
                         s.spawn(move || -> Result<SignalView, String> {
+                            if holding.code.trim().is_empty() {
+                                return Ok(SignalView {
+                                    holding,
+                                    signal: None,
+                                    error: Some("代码为空，未计算信号".to_string()),
+                                    closes: vec![],
+                                    dates: vec![],
+                                });
+                            }
                             let symbol = core::store::sina_symbol(&holding.code)
                                 .ok_or_else(|| "代码格式无效（需 6 位数字）".to_string())?;
                             let points = core::data::sina_kline(&symbol, 250)
@@ -98,7 +102,8 @@ async fn compute_signals(holdings: Vec<Holding>) -> Vec<SignalView> {
                     .collect()
             });
 
-            for ((index, holding), result) in batch.iter().zip(results) {
+            for (offset, (result, holding)) in results.into_iter().zip(batch.iter()).enumerate() {
+                let index = start * 8 + offset;
                 let view = result.unwrap_or_else(|e| SignalView {
                     holding: holding.clone(),
                     signal: None,
@@ -106,17 +111,14 @@ async fn compute_signals(holdings: Vec<Holding>) -> Vec<SignalView> {
                     closes: vec![],
                     dates: vec![],
                 });
-                built[*index] = Some(view);
+                built[index] = Some(view);
             }
         }
 
-        built
-            .into_iter()
-            .flatten()
-            .collect()
+        Ok(built.into_iter().flatten().collect())
     })
     .await
-    .unwrap_or_default()
+    .map_err(|e| format!("信号计算线程异常退出：{e}"))?
 }
 
 #[tauri::command]

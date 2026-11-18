@@ -50,28 +50,24 @@
       ? hsCloses[hsCloses.length - 1] / hsCloses[hsCloses.length - 61] - 1
       : null;
 
-    const bottomValuationOk = hsPePct !== null
-      ? hsPePct < 0.3
-      : hs300p !== null
-        ? hs300p < 0.3
-        : null;
+    const bottomValuationOk = hsPePct !== null ? hsPePct < 0.3 : null;
+    // PE 缺失时点位分位只作参考信息，绝不能冒充「PE 条件通过」。
     const bottomValuationDetail = hsPe
       ? `PE ${hsPe.pe.toFixed(1)} · ${(hsPe.pct * 100).toFixed(0)}% 分位`
       : hs300p !== null
-        ? `点位 ${(hs300p * 100).toFixed(0)}%（无PE）`
-        : "数据不可用";
-    const topPeOk = (hsPePct !== null || zzPe !== null)
-      ? ((hsPePct !== null && hsPePct > 0.7) || (zzPe !== null && zzPe.pct > 0.7))
+        ? `PE 不可用；点位 ${(hs300p * 100).toFixed(0)}%（仅参考，不计入）`
+        : "估值数据不可用";
+    const zzPePct = zzPe ? zzPe.pct : null;
+    const topPeOk = (hsPePct !== null || zzPePct !== null)
+      ? ((hsPePct !== null && hsPePct > 0.7) || (zzPePct !== null && zzPePct > 0.7))
       : null;
-    const topPxOk = (hs300p !== null || zz500p !== null)
-      ? ((hs300p !== null && hs300p > 0.7) || (zz500p !== null && zz500p > 0.7))
-      : null;
-    const topValuationOk = topPeOk !== null ? topPeOk : topPxOk;
+    // 顶部估值条件同样只看 PE；点位分位只作参考，不作兜底判定。
+    const topValuationOk = topPeOk;
     const topValuationDetail = topPeOk !== null
       ? `沪深300 ${hsPe ? (hsPe.pct * 100).toFixed(0) + "%" : "—"} · 中证500 ${zzPe ? (zzPe.pct * 100).toFixed(0) + "%" : "—"}`
-      : topPxOk !== null
-        ? `PE 不可用；点位 ${hs300p !== null ? (hs300p * 100).toFixed(0) + "%" : "—"} · ${zz500p !== null ? (zz500p * 100).toFixed(0) + "%" : "—"}`
-        : "数据不可用";
+      : (hs300p !== null || zz500p !== null)
+        ? `PE 不可用；点位 ${hs300p !== null ? (hs300p * 100).toFixed(0) + "%" : "—"} / ${zz500p !== null ? (zz500p * 100).toFixed(0) + "%" : "—"}（仅参考，不计入）`
+        : "估值数据不可用";
     const bottomConds = [
       {
         t: "主要宽基估值处于低位区（沪深300 PE 分位<30%）",
@@ -112,12 +108,15 @@
       verdict = "指数分化明显：核心资产相对抗跌、高估品种继续出清。这正是书中“好股票的牛市、差股票的出清市”的现实版本——答案不在指数点位，而在持有什么。";
     } else {
       badge = "中性 · 结构市"; badgeTone = "hold";
-      verdict = "整体估值中性、情绪与量能常态，未出现系统性机会或风险信号。按书：维持结构、等待信号，不追高、不豪赌。";
+      // 估值不可用时不得断言「整体估值中性」（A8）。
+      verdict = hsPePct === null
+        ? "情绪与量能常态，未出现系统性机会或风险信号；但 PE 数据暂不可用，无法确认估值水平。按书：维持结构、等待信号，不追高、不豪赌。"
+        : "整体估值中性、情绪与量能常态，未出现系统性机会或风险信号。按书：维持结构、等待信号，不追高、不豪赌。";
     }
 
     return {
       m, hs300v, zz500v, cyb50v, hs300p, zz500p, cyb50p, temp, vol, spread,
-      hsPe, zzPe, sz50Pe, hsPePct, erp, bond10, bondAsOf, margin, div, etfVol, hsRet60,
+      hsPe, zzPe, sz50Pe, hsPePct, zzPePct, erp, bond10, bondAsOf, margin, div, etfVol, hsRet60,
       bottomConds, topConds, bOk, tOk, badge, badgeTone, verdict,
     };
   }

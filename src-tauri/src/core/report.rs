@@ -171,12 +171,8 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
 
     let temp = snap.temperature;
     let vol = snap.vol_pct;
-    // PE 优先；PE 不可用时才用点位分位；两者都缺才是未知。
-    let valuation_low = match (hs300_pe, hs300_px) {
-        (Some(r), _) => Some(r.pct < 0.3),
-        (None, Some(p)) => Some(p < 0.3),
-        (None, None) => None,
-    };
+    // 估值低位只按 PE 分位判定；PE 不可用即为未知，点位分位不冒充估值锚。
+    let valuation_low = hs300_pe.map(|r| r.pct < 0.3);
     let (badge, verdict) = if t_ok >= 2 {
         (
             "过热预警",
@@ -191,6 +187,11 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
         (
             "结构市 · 核心资产占优",
             "指数分化明显：核心资产相对抗跌、高估品种继续出清。这正是书中“好股票的牛市、差股票的出清市”的现实版本——答案不在指数点位，而在持有什么。".to_string(),
+        )
+    } else if hs300_pe.is_none() {
+        (
+            "中性 · 结构市",
+            "情绪与量能常态，未出现系统性机会或风险信号；但 PE 数据暂不可用，无法确认估值水平。按书：维持结构、等待信号，不追高、不豪赌。".to_string(),
         )
     } else {
         (
@@ -328,10 +329,17 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
         );
     }
     if let (Some(d), Some(b)) = (&snap.dividend, snap.bond10) {
+        let diff = d.dy - b;
+        let explain = if diff > 0.0 {
+            "股息率高于国债，股票相对债券有配置价值"
+        } else if diff < 0.0 {
+            "股息率低于国债，股票相对债券的配置价值偏弱"
+        } else {
+            "与国债收益率基本相当"
+        };
         let _ = writeln!(
             out,
-            "- 股息率 − 10Y 国债：{:.2} 个百分点（股息率高于国债，股票相对债券有配置价值）",
-            d.dy - b
+            "- 股息率 − 10Y 国债：{diff:.2} 个百分点（{explain}）"
         );
     }
     let _ = writeln!(out);
@@ -580,12 +588,16 @@ fn bottom_conditions(
     hs300_pe: Option<&data::PeRow>,
     hs300_px: Option<f64>,
 ) -> Vec<Cond> {
+    // 底部估值条件只看 PE；PE 缺失时点位分位仅作参考信息，不冒充「PE 条件通过」。
     let (ok1, detail1) = match (hs300_pe, hs300_px) {
         (Some(r), _) => (
             Some(r.pct < 0.3),
             format!("PE {:.1} · {:.0}% 分位", r.pe, r.pct * 100.0),
         ),
-        (None, Some(p)) => (Some(p < 0.3), format!("点位 {:.0}% 分位（无 PE）", p * 100.0)),
+        (None, Some(p)) => (
+            None,
+            format!("PE 不可用；点位 {:.0}% 分位（仅参考，不计入）", p * 100.0),
+        ),
         (None, None) => (None, "估值数据不可用".to_string()),
     };
     vec![
@@ -638,26 +650,36 @@ fn top_conditions(
     zz500_px: Option<f64>,
     ret60: Option<f64>,
 ) -> Vec<Cond> {
+    // 顶部估值条件同样只看 PE；两者都缺时点位分位只作参考，不计入判定。
     let ok1 = match (hs300_pe, zz500_pe) {
         (Some(a), Some(b)) => Some(a.pct > 0.7 || b.pct > 0.7),
         (Some(a), None) => Some(a.pct > 0.7),
         (None, Some(b)) => Some(b.pct > 0.7),
-        (None, None) => match (hs300_px, zz500_px) {
-            (Some(a), Some(b)) => Some(a > 0.7 || b > 0.7),
-            (Some(a), None) => Some(a > 0.7),
-            (None, Some(b)) => Some(b > 0.7),
-            (None, None) => None,
-        },
+        (None, None) => None,
     };
-    let detail1 = format!(
-        "沪深300 {} · 中证500 {}",
-        hs300_pe
-            .map(|r| format!("{:.0}%", r.pct * 100.0))
-            .unwrap_or_else(|| "—".into()),
-        zz500_pe
-            .map(|r| format!("{:.0}%", r.pct * 100.0))
-            .unwrap_or_else(|| "—".into())
-    );
+    let detail1 = if hs300_pe.is_some() || zz500_pe.is_some() {
+        format!(
+            "沪深300 {} · 中证500 {}",
+            hs300_pe
+                .map(|r| format!("{:.0}%", r.pct * 100.0))
+                .unwrap_or_else(|| "—".into()),
+            zz500_pe
+                .map(|r| format!("{:.0}%", r.pct * 100.0))
+                .unwrap_or_else(|| "—".into())
+        )
+    } else if hs300_px.is_some() || zz500_px.is_some() {
+        format!(
+            "PE 不可用；点位 {} / {}（仅参考，不计入）",
+            hs300_px
+                .map(|p| format!("{:.0}%", p * 100.0))
+                .unwrap_or_else(|| "—".into()),
+            zz500_px
+                .map(|p| format!("{:.0}%", p * 100.0))
+                .unwrap_or_else(|| "—".into())
+        )
+    } else {
+        "估值数据不可用".to_string()
+    };
     vec![
         Cond {
             text: "估值整体高位（沪深300或中证500 PE 分位>70%）",
@@ -940,6 +962,114 @@ mod tests {
             .expect("应存在结构分化条件");
         assert_eq!(cond.ok, Some(true));
         assert_eq!(cond.detail, "当前 +3.0%");
+    }
+
+    /// A8 反例：无 PE 但点位分位 10%，底部估值条件必须是「未知」，
+    /// 详情只能把点位列为参考，不能标成「PE 条件通过」。
+    #[test]
+    fn bottom_valuation_condition_is_unknown_without_pe_even_if_point_is_low() {
+        let snap = MarketSnapshot::default();
+        let conds = bottom_conditions(&snap, None, Some(0.10));
+        let cond = conds
+            .iter()
+            .find(|c| c.text.contains("低位区"))
+            .expect("应存在估值条件");
+        assert_eq!(cond.ok, None);
+        assert!(cond.detail.contains("仅参考"), "详情应注明仅参考：{:?}", cond.detail);
+        assert!(!cond.detail.contains("无 PE"));
+    }
+
+    /// A8 反例：PE 与点位均缺失 → 顶部估值条件未知。
+    #[test]
+    fn top_valuation_condition_is_unknown_without_pe() {
+        let snap = MarketSnapshot::default();
+        let conds = top_conditions(&snap, None, None, Some(0.9), Some(0.8), None);
+        let cond = conds
+            .iter()
+            .find(|c| c.text.contains("估值整体高位"))
+            .expect("应存在顶部估值条件");
+        assert_eq!(cond.ok, None);
+        assert!(cond.detail.contains("仅参考"), "详情应注明仅参考：{:?}", cond.detail);
+
+        let conds = top_conditions(&snap, None, None, None, None, None);
+        let cond = conds
+            .iter()
+            .find(|c| c.text.contains("估值整体高位"))
+            .expect("应存在顶部估值条件");
+        assert_eq!(cond.ok, None);
+        assert_eq!(cond.detail, "估值数据不可用");
+    }
+
+    /// A8：估值未知时，中性结论不得断言「整体估值中性」。
+    #[test]
+    fn neutral_verdict_does_not_claim_valuation_neutral_without_pe() {
+        let snap = MarketSnapshot {
+            temperature: 50.0,
+            vol_pct: 0.5,
+            ..MarketSnapshot::default()
+        };
+        let md = render(&snap, &[]);
+        assert!(
+            md.contains("无法确认估值水平"),
+            "PE 缺失时结论应说明估值未知：{md}"
+        );
+        assert!(!md.contains("整体估值中性"));
+
+        // PE 可用且中性 → 才能说「整体估值中性」。
+        let snap = MarketSnapshot {
+            temperature: 50.0,
+            vol_pct: 0.5,
+            pe_rows: vec![data::PeRow {
+                name: "沪深300".into(),
+                pe: 12.5,
+                pct: 0.4,
+                as_of: "2026-11-17".into(),
+            }],
+            ..MarketSnapshot::default()
+        };
+        let md = render(&snap, &[]);
+        assert!(md.contains("整体估值中性"), "PE 可用时应保留原结论：{md}");
+    }
+
+    /// A8：股息率−国债为负时不得输出「股息率高于国债」。
+    #[test]
+    fn dividend_minus_bond_wording_matches_sign() {
+        let negative = MarketSnapshot {
+            dividend: Some(data::DividendInfo {
+                dy: 2.0,
+                chg20: 0.0,
+                date: "2026-11-18".into(),
+            }),
+            bond10: Some(3.0),
+            ..MarketSnapshot::default()
+        };
+        let md = render(&negative, &[]);
+        assert!(md.contains("股息率低于国债"), "负差值应说明低于国债：{md}");
+        assert!(!md.contains("股息率高于国债"));
+
+        let positive = MarketSnapshot {
+            dividend: Some(data::DividendInfo {
+                dy: 4.0,
+                chg20: 0.0,
+                date: "2026-11-18".into(),
+            }),
+            bond10: Some(3.0),
+            ..MarketSnapshot::default()
+        };
+        let md = render(&positive, &[]);
+        assert!(md.contains("股息率高于国债"));
+
+        let zero = MarketSnapshot {
+            dividend: Some(data::DividendInfo {
+                dy: 3.0,
+                chg20: 0.0,
+                date: "2026-11-18".into(),
+            }),
+            bond10: Some(3.0),
+            ..MarketSnapshot::default()
+        };
+        let md = render(&zero, &[]);
+        assert!(md.contains("基本相当"));
     }
 
     #[test]

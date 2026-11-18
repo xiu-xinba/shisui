@@ -195,6 +195,36 @@ test("mergeOcr treats a repeated new code as an update", () => {
   assert.equal(res.rows[0].name, "第二次");
 });
 
+test("mergeOcr treats null or empty cost as invalid and skips the row", () => {
+  // OCR 行的「未识别」字段是 null；绝不能被当成 0 合并进持仓。
+  const rows = [{ code: "510300", name: "旧", cost: 1, shares: 10 }];
+  const preview = [
+    { code: "510300", name: "缺成本", cost: null, shares: 20 },
+    { code: "510800", name: "空成本", cost: "", shares: 20 },
+    { code: "510900", name: "缺份额", cost: 2, shares: null },
+    { code: "510300", name: "零份额", cost: 2, shares: 0 },
+  ];
+  const res = HM.mergeOcr(rows, preview);
+  assert.equal(res.updated, 0);
+  assert.equal(res.added, 0);
+  assert.equal(res.skipped, 4);
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].cost, 1);
+  assert.equal(res.rows[0].shares, 10);
+});
+
+test("normalizeRow maps null or empty numbers to NaN instead of 0", () => {
+  const row = HM.normalizeRow({ code: "510300", name: "", cost: null, shares: "" });
+  assert.ok(Number.isNaN(row.cost));
+  assert.ok(Number.isNaN(row.shares));
+});
+
+test("validateRow rejects a missing cost instead of treating it as zero", () => {
+  const res = HM.validateRow({ code: "510300", name: "", cost: "", shares: 1 });
+  assert.equal(res.error, "成本价需为数字");
+  assert.equal(res.field, "cost");
+});
+
 test("mergeOcr preserves source and as_of from imported rows", () => {
   const rows = [{ code: "510300", name: "旧", cost: 1, shares: 1 }];
   const preview = [

@@ -47,8 +47,14 @@ const state = {
   marketLoading: false,
   rows: [],
   holdingsError: null,
+  // 持仓数据版本：state.rows 每次被替换时递增；信号结果绑定版本，
+  // 旧请求的结果不得覆盖新版本的数据。
+  holdingsRev: 0,
   signals: [],
   signalsError: null,
+  signalsRev: -1,
+  signalReqSeq: 0,
+  signalsLoading: false,
   ocr: {
     kind: null,
     path: null,
@@ -58,6 +64,7 @@ const state = {
     busy: false,
     source: null,
     as_of: null,
+    file_modified: null,
   },
   idxPeriod: 245,
   idxChart: null,
@@ -368,6 +375,11 @@ function renderOverview() {
     : failedSignals.length
       ? `信号计算失败：${failedSignals.length} 只持仓未能计算信号${firstSignalError ? `（${firstSignalError}）` : ""}`
       : "";
+  const signalStatus = state.signalsLoading
+    ? "正在计算持仓信号…"
+    : signalsStale()
+      ? "持仓已变化，信号待更新。"
+      : "";
   const temp = m.temperature;
   const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
   const peRows = [model.hsPe, model.zzPe, model.sz50Pe].filter(Boolean);
@@ -449,6 +461,7 @@ function renderOverview() {
           }).join("") : `<div class="ov-empty">${state.rows.length ? "暂无可用信号。" : "还没有持仓。添加持仓后可在这里看到加仓 / 持有 / 减仓信号。"}</div>`}
         </div>
         ${signalFailure ? `<div class="ov-empty" style="color:var(--red)">${esc(signalFailure)}</div>` : ""}
+        ${signalStatus ? `<div class="ov-empty" role="status" aria-live="polite">${esc(signalStatus)}</div>` : ""}
         <div class="ov-actions">
           <button class="btn btn-quiet btn-sm" data-nav="holdings">${state.rows.length ? "管理持仓" : "添加持仓"} ${icon("chevron")}</button>
         </div>
@@ -494,12 +507,14 @@ function renderOverview() {
 
 /* ---------- 持仓 ---------- */
 async function loadHoldings() {
+  // 重新读取也走提交队列（save=false）：避免读取与进行中的保存互相覆盖。
   try {
-    const rows = await inv("load_holdings");
-    state.rows = rows.map(normHolding);
+    await commitHoldings(async () => {
+      const rows = await inv("load_holdings");
+      return { rows: rows.map(normHolding) };
+    }, { save: false });
     state.holdingsError = null;
     if (currentPage === "holdings") renderHoldings();
-    await computeSignals();
   } catch (e) {
     state.holdingsError = String(e);
     if (currentPage === "holdings") renderHoldings();
@@ -516,6 +531,59 @@ function normHolding(x) {
     source: x.source ?? null,
     as_of: x.as_of ?? null,
   };
+}
+
+/* ---------- 持仓提交队列（A5：防止导入与编辑/删除互相覆盖） ----------
+   新增、编辑、删除、导入统一走 commitHoldings：每个操作在执行时才读取
+   state.rows 的最新值（而不是点击时的旧快照），并串行落盘，队列内前一个
+   操作的结果对后一个可见。保存失败时内存与磁盘都保持原样，弹层里的
+   输入不被清空；保存期间关闭弹层/删除预览行/重渲染都不能中断队列。 */
+let holdingsQueueBusy = false;
+const holdingsQueue = [];
+
+function bumpHoldingsRev() {
+  state.holdingsRev += 1;
+}
+
+/**
+ * 把一次持仓提交加入串行队列。
+ * op(rowsNow) 返回 { rows, error?, field? }；save=false 时只更新内存（如重新读取）。
+ * 返回 Promise，resolve 为落盘后的持仓数组；失败时 reject（错误消息可展示给用户）。
+ */
+function commitHoldings(op, { save = true, recompute = true } = {}) {
+  return new Promise((resolve, reject) => {
+    holdingsQueue.push({ op, resolve, reject, save, recompute });
+    drainHoldingsQueue();
+  });
+}
+
+async function drainHoldingsQueue() {
+  if (holdingsQueueBusy) return;
+  holdingsQueueBusy = true;
+  try {
+    while (holdingsQueue.length) {
+      const item = holdingsQueue.shift();
+      try {
+        const res = await item.op(state.rows);
+        if (!res || res.error || !Array.isArray(res.rows)) {
+          item.reject(new Error(res?.error || "持仓提交失败"));
+          continue;
+        }
+        if (item.save) {
+          await inv("save_holdings", { holdings: res.rows });
+        }
+        // 落盘成功后才更新内存与版本号；失败时 state.rows 保持原样。
+        state.rows = res.rows;
+        bumpHoldingsRev();
+        item.resolve(res.rows);
+        if (item.recompute) computeSignals();
+      } catch (e) {
+        item.reject(e);
+      }
+    }
+  } finally {
+    holdingsQueueBusy = false;
+  }
 }
 
 function holdingsItems(sigByCode) {
@@ -572,7 +640,9 @@ function holdingsRowHtml(item) {
   const pnl = signal && cost > 0 ? signal.metrics.last_close / cost - 1 : null;
   const pnlText = signal ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
   const pnlTitle = signal && cost <= 0 ? "摊薄成本不大于 0，浮动盈亏不适用" : "";
-  const meta = [row.source, row.as_of].filter(Boolean).join(" · ");
+  const meta = row.source
+    ? (row.as_of ? `${row.source} · 截至 ${row.as_of}` : `${row.source} · 数据日期未知`)
+    : "";
   const name = row.name || signal?.name || "未命名";
   const priceText = signal ? signal.metrics.last_close.toFixed(3) : "—";
   const costText = Number.isFinite(cost) && cost !== 0 ? cost.toFixed(3) : "—";
@@ -646,6 +716,11 @@ function renderHoldings() {
     : failedSignals.length
       ? `信号计算失败：${failedSignals.length} 只持仓未能计算信号${firstSignalError ? `（${firstSignalError}）` : ""}`
       : "";
+  const signalStatus = state.signalsLoading
+    ? "正在计算持仓信号…"
+    : signalsStale()
+      ? "持仓已变化，信号待更新。"
+      : "";
   const marketDate = state.market?.trade_date || "";
   const staleSignals = state.signals.filter((v) => v.signal && Array.isArray(v.dates) &&
     v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
@@ -696,6 +771,7 @@ function renderHoldings() {
     <div class="rs-note">仓位参考：${esc(RM.positionReference(stats.avg, state.market?.temperature ?? 50))}</div>
 
     ${signalFailure ? `<div class="rs-note" style="color:var(--red)">${esc(signalFailure)}</div>` : ""}
+    ${signalStatus ? `<div class="rs-note" role="status" aria-live="polite">${esc(signalStatus)}</div>` : ""}
     ${staleNote ? `<div class="rs-note">${esc(staleNote)}</div>` : ""}
 
     <div class="hold-card">
@@ -748,29 +824,52 @@ function renderHoldings() {
   }
 }
 
+/* ---------- 信号计算（A4：请求绑定持仓版本，旧结果不得覆盖新数据） ---------- */
 async function computeSignals() {
+  const rev = state.holdingsRev;
+  const seq = ++state.signalReqSeq;
+  state.signalsLoading = true;
   try {
-    state.signals = await inv("compute_signals", { holdings: state.rows });
+    const result = await inv("compute_signals", { holdings: state.rows });
+    // 持仓版本已变或已有更新的请求：丢弃本结果，不覆盖新版本的成功结果。
+    if (seq !== state.signalReqSeq || rev !== state.holdingsRev) return;
+    state.signals = result;
+    state.signalsRev = rev;
     state.signalsError = null;
   } catch (e) {
+    // 旧请求失败：不清空新请求已经成功的结果。
+    if (seq !== state.signalReqSeq || rev !== state.holdingsRev) return;
     state.signals = [];
+    state.signalsRev = rev;
     state.signalsError = String(e);
     if (window.console) console.error(e);
+  } finally {
+    if (seq === state.signalReqSeq) state.signalsLoading = false;
+    if (currentPage === "holdings") renderHoldings();
+    else if (currentPage === "overview") renderOverview();
+    else if (currentPage === "research") renderResearch();
   }
-  if (currentPage === "holdings") renderHoldings();
-  else if (currentPage === "overview") renderOverview();
-  else if (currentPage === "research") renderResearch();
+}
+
+/** 信号与持仓版本是否一致；不一致时页面要给出明确提示而不是混用数据。 */
+function signalsStale() {
+  return state.signalsRev !== state.holdingsRev;
 }
 
 function openHoldingForm(index) {
   const editing = index !== null && index !== undefined;
   const r = editing ? state.rows[index] : { code: "", name: "", cost: 0, shares: 0 };
+  // 编辑输入保留原始精度（A6）：只读展示才用 toFixed(3)。
+  const costInput = editing && Number.isFinite(Number(r.cost)) && Number(r.cost) !== 0
+    ? String(Number(r.cost))
+    : "";
+  const deleteCode = editing ? String(r.code ?? "").trim() : null;
   openSheet(`${sheetHead(editing ? "编辑持仓" : "添加持仓")}
     <div id="hf-error" class="error" role="alert" hidden style="margin-bottom:10px"></div>
     <div class="form-row"><label>ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" value="${esc(r.code)}"></div>
     <div class="form-row"><label>名称</label><input id="hf-name" placeholder="沪深300ETF" value="${esc(r.name)}"></div>
-    <div class="form-row"><label>成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" value="${r.cost ? Number(r.cost).toFixed(3) : ""}"></div>
-    <div class="form-row"><label>份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" value="${r.shares || ""}"></div>
+    <div class="form-row"><label>成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" value="${esc(costInput)}"></div>
+    <div class="form-row"><label>份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" value="${r.shares ? esc(String(Number(r.shares))) : ""}"></div>
     <div class="settings-status">代码需为 6 位数字；保存后自动刷新信号。</div>
     <div class="sheet-actions">
       ${editing ? `<button class="btn btn-ghost" id="hf-delete">${icon("trash")}删除</button>` : ""}
@@ -847,13 +946,16 @@ function openHoldingForm(index) {
     showError("");
     setBusy(true, "保存中…");
     try {
-      await inv("save_holdings", { holdings: res.rows });
-      // 后端保存成功后才更新内存，失败时 state.rows 保持原样。
-      state.rows = res.rows;
+      // 提交队列执行时才读取最新 state.rows 并重跑 upsert：
+      // 若点击后持仓又变了（如导入先落盘），这里基于最新数据合并，不丢更新。
+      const rows = await commitHoldings(() => HM.upsert(state.rows, row, editing ? index : null));
+      if (!rows.some((x) => String(x.code).trim() === String(row.code).trim())) {
+        throw new Error("保存结果未包含本次修改，请重试");
+      }
       if (saveBtn && saveBtn.isConnected) closeSheet();
       renderHoldings();
-      await computeSignals();
     } catch (e) {
+      // 保存失败：state.rows 未变，弹层输入仍在，可修改后重试。
       showError("保存失败：" + e);
     } finally {
       busy = false;
@@ -883,19 +985,15 @@ function openHoldingForm(index) {
       return;
     }
     showError("");
-    const res = HM.remove(state.rows, index);
-    if (res.error) {
-      showError(res.error);
-      busy = false;
-      setBusy(false);
-      return;
-    }
     try {
-      await inv("save_holdings", { holdings: res.rows });
-      state.rows = res.rows;
+      // 按代码定位删除目标：点击后行序可能变化，不能沿用旧下标盲删。
+      await commitHoldings(() => {
+        const idx = state.rows.findIndex((x) => String(x.code ?? "").trim() === deleteCode);
+        if (idx < 0) return { rows: null, error: "该持仓已不存在，请刷新后重试" };
+        return HM.remove(state.rows, idx);
+      });
       if (saveBtn && saveBtn.isConnected) closeSheet();
       renderHoldings();
-      await computeSignals();
     } catch (e) {
       showError("删除失败：" + e);
     } finally {
@@ -931,7 +1029,7 @@ function openHoldingDetail(index) {
 
   openSheet(`${sheetHead(name)}
     <div class="detail-code">${esc(r.code)}${s ? ` · ${esc(s.verdict)}` : ""}</div>
-    ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 截至 ${esc(r.as_of)}` : ""}</div>` : ""}
+    ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 数据截至 ${esc(r.as_of)}` : " · 数据日期未知"}</div>` : ""}
     <div class="metrics">${metrics.map(([k, val, cls]) => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${val}</div></div>`).join("")}</div>
     ${s ? `
       <div class="detail-code" style="margin-top:10px">信号行情截至 ${esc(lastDate || "—")}</div>
@@ -1138,7 +1236,8 @@ async function pickAndParseHoldingsFile() {
     state.ocr.preview = res.rows.map(normHolding);
     state.ocr.lines = [];
     state.ocr.source = res.source;
-    state.ocr.as_of = res.as_of;
+    state.ocr.as_of = res.as_of || null;
+    state.ocr.file_modified = res.file_modified || null;
     setOcrSpin(false);
     setOcrStatus(`解析完成：${res.rows.length} 行${res.skipped ? ` · 跳过 ${res.skipped} 行` : ""}`);
     const errBox = $("#import-error");
@@ -1167,6 +1266,7 @@ async function runOcr(path) {
   state.ocr.kind = "ocr";
   state.ocr.source = null;
   state.ocr.as_of = null;
+  state.ocr.file_modified = null;
   setOcrSpin(true);
   setOcrStatus("识别中（PP-OCRv4）…");
   const errBox = $("#import-error");
@@ -1177,7 +1277,13 @@ async function runOcr(path) {
     const res = await inv("run_ocr", { path });
     // 旧请求（弹层已关闭、已清空或已发起新导入）：丢弃结果，不覆盖新状态。
     if (!isCurrentOcrRun(runId, path)) return;
-    state.ocr.preview = res.preview.map(normHolding);
+    // OCR 行的 cost/shares 可能是 null（未识别），不能经过 normHolding 变成 0。
+    state.ocr.preview = res.preview.map((row) => ({
+      code: String(row.code ?? "").trim(),
+      name: String(row.name ?? "").trim(),
+      cost: row.cost == null || !Number.isFinite(Number(row.cost)) ? null : Number(row.cost),
+      shares: row.shares == null || !Number.isFinite(Number(row.shares)) ? null : Number(row.shares),
+    }));
     state.ocr.lines = res.lines;
     setOcrStatus(`识别完成：${res.lines.length} 行文本`);
     renderImportResult();
@@ -1206,22 +1312,39 @@ function renderImportResult() {
   const isFile = state.ocr.kind === "file";
   // 预览计数直接仿真实际合并逻辑，避免无效行被误计成新增/更新。
   const sim = HM.mergeOcr(state.rows, state.ocr.preview);
-  const rowsHtml = state.ocr.preview.map((row, i) => `
-    <div class="row-grid">
-      <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}">
-      <input class="cell" data-i="${i}" data-k="name" value="${esc(row.name)}">
-      <input class="cell num" data-i="${i}" data-k="cost" value="${row.cost || ""}">
-      <input class="cell num" data-i="${i}" data-k="shares" value="${row.shares || ""}">
+  // OCR 行的字段可能是「未识别」（null）：空输入框 + 待确认标记，
+  // 与「识别为零」区分；必须补全后才能合并。
+  const rowsHtml = state.ocr.preview.map((row, i) => {
+    const costKnown = row.cost != null && Number.isFinite(Number(row.cost));
+    const sharesKnown = row.shares != null && Number.isFinite(Number(row.shares));
+    const pending = !costKnown || !sharesKnown;
+    return `
+    <div class="row-grid${pending ? " row-pending" : ""}">
+      <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}" aria-label="第 ${i + 1} 行代码">
+      <input class="cell" data-i="${i}" data-k="name" value="${esc(row.name || "")}" aria-label="第 ${i + 1} 行名称">
+      <input class="cell num" data-i="${i}" data-k="cost" value="${costKnown ? esc(String(Number(row.cost))) : ""}"
+        placeholder="${costKnown ? "" : "待确认"}" aria-label="第 ${i + 1} 行成本价${costKnown ? "" : "（未识别，请填写）"}"
+        ${costKnown ? "" : 'aria-describedby="ocr-pending-hint"'}>
+      <input class="cell num" data-i="${i}" data-k="shares" value="${sharesKnown ? esc(String(Number(row.shares))) : ""}"
+        placeholder="${sharesKnown ? "" : "待确认"}" aria-label="第 ${i + 1} 行份额${sharesKnown ? "" : "（未识别，请填写）"}"
+        ${sharesKnown ? "" : 'aria-describedby="ocr-pending-hint"'}>
       <button class="icon-btn sm" data-del="${i}" title="删除此行">${icon("trash")}</button>
-    </div>`).join("");
+    </div>`;
+  }).join("");
   const sourceText = isFile && state.ocr.source ? `来源 ${state.ocr.source}` : "";
-  const asOfText = isFile && state.ocr.as_of ? `截至 ${state.ocr.as_of}` : "";
+  // 数据日期未知时如实显示；文件修改时间单独命名，不冒充数据日期（A7）。
+  const asOfText = isFile ? (state.ocr.as_of ? `数据截至 ${state.ocr.as_of}` : "数据截至 未知") : "";
+  const modifiedText = isFile && state.ocr.file_modified ? `文件修改于 ${state.ocr.file_modified}` : "";
+  const pendingCount = state.ocr.preview.filter((r) =>
+    r.cost == null || !Number.isFinite(Number(r.cost)) || r.shares == null || !Number.isFinite(Number(r.shares))).length;
   const metaText = [
     sourceText,
     asOfText,
+    modifiedText,
     `新增 ${sim.added}`,
     `更新 ${sim.updated}`,
     sim.skipped ? `跳过 ${sim.skipped} 行无效` : "",
+    pendingCount ? `待确认 ${pendingCount} 行` : "",
   ].filter(Boolean).join(" · ");
   prev.innerHTML = `
     <div class="rs-card" style="margin-top:14px">
@@ -1234,13 +1357,22 @@ function renderImportResult() {
       </div>
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
+      ${pendingCount ? `<div id="ocr-pending-hint" class="hint" style="margin-top:8px">有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。</div>` : ""}
     </div>`;
 
   prev.querySelectorAll("input[data-i]").forEach((inp) => {
     inp.addEventListener("input", () => {
       const i = +inp.dataset.i;
       const k = inp.dataset.k;
-      state.ocr.preview[i][k] = k === "cost" || k === "shares" ? Number(inp.value) || 0 : inp.value;
+      const row = state.ocr.preview[i];
+      if (!row) return;
+      if (k === "cost" || k === "shares") {
+        const raw = String(inp.value ?? "").trim();
+        const num = raw === "" ? null : Number(raw.replace(/,/g, ""));
+        row[k] = num != null && Number.isFinite(num) ? num : null;
+      } else {
+        row[k] = inp.value ?? "";
+      }
     });
   });
   prev.querySelectorAll("button[data-del]").forEach((btn) => {
@@ -1258,6 +1390,7 @@ function renderImportResult() {
     state.ocr.lines = [];
     state.ocr.source = null;
     state.ocr.as_of = null;
+    state.ocr.file_modified = null;
     const pv = $("#import-preview");
     if (pv) pv.innerHTML = emptyImportHtml();
     const imgBox = $("#import-image");
@@ -1290,7 +1423,7 @@ async function mergePreview() {
   const res = HM.mergeOcr(state.rows, state.ocr.preview);
   if (res.added + res.updated === 0) {
     if (notice) {
-      notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，份额需大于 0）${res.skipped ? `；已跳过 ${res.skipped} 行` : ""}。</div>`;
+      notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${res.skipped ? `；已跳过 ${res.skipped} 行` : ""}。</div>`;
     }
     return;
   }
@@ -1303,12 +1436,10 @@ async function mergePreview() {
   }
   if (notice) notice.innerHTML = "";
   try {
-    await inv("save_holdings", { holdings: res.rows });
-    // 只有保存成功后才更新内存；失败时 state.rows 保持原样。
-    state.rows = res.rows;
+    // 提交队列执行时才基于最新 state.rows 合并：导入不会覆盖期间的其他修改。
+    await commitHoldings(() => HM.mergeOcr(state.rows, state.ocr.preview));
     if (btn && btn.isConnected) closeSheet();
     renderHoldings();
-    await computeSignals();
   } catch (e) {
     if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}</div>`;
   } finally {
@@ -2647,7 +2778,8 @@ function buildAiPrompt() {
     margin: m.margin ? { rzye_yi: Math.round(m.margin.rzye_yi), pct_float: +m.margin.pct_float.toFixed(2), chg20_pct: +(m.margin.chg20 * 100).toFixed(1), net_buy_10d_yi: Math.round(m.margin.net_buy_10d_yi), as_of: m.margin.as_of || null } : null,
     dividend_yield_pct: m.dividend ? { value: +m.dividend.dy.toFixed(2), chg20_pct: +m.dividend.chg20.toFixed(2), date: m.dividend.date || null } : null,
     etf_volume_percentile_60d: m.etf_vol_pct ?? null,
-    valuations: (m.valuations || []).map((v) => ({ name: v.name, percentile: +(v.pct * 100).toFixed(1), as_of: v.as_of || null })),
+    // 点位分位与 PE 分位是两种口径，AI 输入必须分开命名，避免误读为估值锚。
+    valuations: (m.valuations || []).map((v) => ({ name: v.name, price_percentile_pct: +(v.pct * 100).toFixed(1), as_of: v.as_of || null })),
   };
   const fw = "研判框架（《李大霄投资战略 第三版》）：余钱/理性/价值/长期；只买最低估最优质龙头；远离高估五类（小、新、差、题材、伪成长）；六维=估值锚、情绪与量能（反向指标）、结构分化、供求与政策、杠杆水位、风向标；牢记“好股票的牛市、差股票的出清市”。请按此框架解读，不预测点位。\n";
   return fw + "以下是量化数据 JSON：\n" + JSON.stringify({ market, holdings }, null, 2);

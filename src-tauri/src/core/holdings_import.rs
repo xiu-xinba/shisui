@@ -1,7 +1,15 @@
-//! 持仓文件导入（同花顺等导出的制表符文本）。
+//! 持仓文件导入（同花顺等导出的制表符文本 / CSV）。
 //!
 //! 只信任文件内容，不信任 `.xls` 扩展名：先嗅探二进制格式，再按 UTF-8/UTF-16/GB18030
-//! 解码成文本，按表头映射列名。当前版本只导入当前持仓，不解析交割单。
+//! 解码成文本。整个文件先统一确定一个分隔符（\t / , / ;），再按该分隔符做引号感知
+//! 切分，避免同一文件的数据行各自猜出不同分隔符、也避免 `"1,000"` 这类带引号
+//! 字段被逗号切碎。成本列区分「成本价（单价）」与「成本金额（总价）」：
+//! 两者同时出现时用成本价；只出现成本金额时按 金额/份额 换算单价；表头只写「成本」
+//! 等含义不明的列名时直接报错提示映射，不做静默猜测。
+//!
+//! 数据日期（as_of）：只有文件内容里出现明确标注的日期（如「数据日期：2026-11-18」）
+//! 才会写入 `as_of`；否则为空（未知）。文件修改时间单独放在 `file_modified` 字段，
+//! 只作展示参考，绝不冒充持仓数据截至日期。
 use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use serde::Serialize;
 use std::path::Path;
@@ -14,15 +22,29 @@ const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub struct ParsedHoldings {
     pub rows: Vec<Holding>,
     pub skipped: usize,
+    /// 可读的跳过原因（最多 5 条 + 汇总），供导入预览展示。
+    #[serde(default)]
+    pub skipped_detail: Vec<String>,
     pub source: String,
-    pub as_of: String,
+    /// 持仓数据截至日期（YYYY-MM-DD）。文件内容没有明确日期时为 None（未知）。
+    pub as_of: Option<String>,
+    /// 文件修改时间（YYYY-MM-DD HH:MM，本地时间）。仅作展示，不是数据日期。
+    pub file_modified: Option<String>,
 }
+
+/// 文件内可能出现的分隔符；按表头行实际使用哪一个来决定。
+const DELIMITERS: [char; 3] = ['\t', ',', ';'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnKind {
     Code,
     Name,
-    Cost,
+    /// 成本单价：摊薄成本价 / 成本价 / 买入均价 等。
+    CostPrice,
+    /// 成本总额：成本金额 / 买入成本 等。
+    CostAmount,
+    /// 只写了「成本」等无法区分单价/金额的列名。
+    AmbiguousCost,
     Shares,
     SharesFallback,
 }
@@ -49,15 +71,17 @@ pub fn parse_holdings_file(path: &Path) -> Result<ParsedHoldings, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("持仓文件")
         .to_string();
-    let as_of = modified_date(path)?;
-    let parsed = parse_holdings_text(&text, &source, &as_of)?;
-    if parsed.rows.is_empty() {
-        return Err(format!(
-            "未识别到有效持仓行（跳过 {} 行）；请确认文件是当前持仓表，而不是交割单或空表。",
-            parsed.skipped
-        ));
-    }
-    Ok(parsed)
+    let file_modified = modified_timestamp(path).ok();
+    let as_of = content_date(&text);
+    let parsed = parse_holdings_text(&text, &source, as_of.as_deref())?;
+    Ok(ParsedHoldings {
+        rows: parsed.rows,
+        skipped: parsed.skipped,
+        skipped_detail: parsed.skipped_detail,
+        source: parsed.source,
+        as_of,
+        file_modified,
+    })
 }
 
 fn decode_text(raw: &[u8]) -> Result<String, String> {
@@ -97,27 +121,36 @@ fn decode_text(raw: &[u8]) -> Result<String, String> {
 
 fn column_kind(header: &str) -> Option<ColumnKind> {
     let key = normalize_header(header);
+    if key.is_empty() {
+        return None;
+    }
     if key.contains("证券代码") || key.contains("股票代码") || key == "代码" {
         return Some(ColumnKind::Code);
     }
     if key.contains("证券名称") || key.contains("股票名称") || key == "名称" {
         return Some(ColumnKind::Name);
     }
-    if key.contains("摊薄成本价")
-        || key.contains("成本价")
-        || key.contains("持仓成本")
-        || key.contains("成本")
-    {
-        return Some(ColumnKind::Cost);
+    if key.contains("成本金额") || key.contains("买入成本") {
+        return Some(ColumnKind::CostAmount);
+    }
+    if key.contains("成本价") || key.contains("摊薄成本") || key.contains("买入均价") {
+        return Some(ColumnKind::CostPrice);
+    }
+    // 「持仓成本」可能指单价也可能指金额；只出现时视为歧义列。
+    if key.contains("成本") {
+        return Some(ColumnKind::AmbiguousCost);
     }
     if key.contains("股票余额")
         || key.contains("持仓数量")
         || key.contains("持有数量")
         || key.contains("持股数量")
+        || key.contains("持仓份额")
+        || key.contains("持有份额")
+        || key.contains("基金份额")
     {
         return Some(ColumnKind::Shares);
     }
-    if key.contains("可用余额") || key.contains("可用数量") {
+    if key.contains("可用余额") || key.contains("可用数量") || key.contains("可用份额") {
         return Some(ColumnKind::SharesFallback);
     }
     None
@@ -171,58 +204,208 @@ fn is_summary_row(cells: &[String], code: &str, name: &str) -> bool {
     ["合计", "总计", "小计"].iter().any(|word| joined.contains(word))
 }
 
-fn modified_date(path: &Path) -> Result<String, String> {
+/// 文件修改时间（本地时区），仅供 `file_modified` 展示，不进入 as_of。
+fn modified_timestamp(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("读取持仓文件信息失败：{e}"))?;
     let modified = meta.modified().map_err(|e| format!("读取文件修改时间失败：{e}"))?;
     let local: chrono::DateTime<chrono::Local> = modified.into();
-    Ok(local.format("%Y-%m-%d").to_string())
+    Ok(local.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// 从文件内容里提取「明确标注」的数据日期，例如：
+/// `数据日期：2026-11-18` / `截至 2026-11-18` / `日期 20261118`。
+/// 找不到明确标注时返回 None，调用方必须显示「数据日期未知」。
+fn content_date(text: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for line in text.lines().take(30) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains(['日', '期', '截']) {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // 切片必须落在字符边界：只在 ASCII 字节处尝试匹配日期。
+            if !bytes[i].is_ascii() {
+                i += 1;
+                continue;
+            }
+            if i + 10 <= bytes.len() {
+                let window = &trimmed[i..i + 10];
+                if is_iso_date(window) {
+                    let m: u32 = window[5..7].parse().unwrap_or(0);
+                    let d: u32 = window[8..10].parse().unwrap_or(0);
+                    if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                        best = Some(window.to_string());
+                        break;
+                    }
+                }
+            }
+            if i + 8 <= bytes.len() {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+                let after_ok = i + 8 >= bytes.len() || !bytes[i + 8].is_ascii_digit();
+                if before_ok && after_ok && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit()) {
+                    let y = &trimmed[i..i + 4];
+                    let m = &trimmed[i + 4..i + 6];
+                    let d = &trimmed[i + 6..i + 8];
+                    let mv: u32 = m.parse().unwrap_or(0);
+                    let dv: u32 = d.parse().unwrap_or(0);
+                    if (1..=12).contains(&mv) && (1..=31).contains(&dv) {
+                        best = Some(format!("{y}-{m}-{d}"));
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+/// 引号感知切分：`"` 包裹的字段里可以出现分隔符，`""` 表示字面引号。
+/// 不依赖 csv crate：导入文件只有 tab/逗号/分号三种分隔符，手工解析足够且零依赖。
+fn split_delimited(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == delim {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// 一行表头在给定分隔符下能否映射出完整列；返回列映射。
+struct ColumnMap {
+    code: Option<usize>,
+    name: Option<usize>,
+    price: Option<usize>,
+    amount: Option<usize>,
+    shares: Option<usize>,
+}
+
+/// 表头列扫描结果（含歧义列，用于报错提示）。
+struct HeaderScan {
+    map: ColumnMap,
+    ambiguous: Option<(usize, String)>,
+}
+
+fn scan_header_row(cells: &[String]) -> HeaderScan {
+    let mut map = ColumnMap {
+        code: None,
+        name: None,
+        price: None,
+        amount: None,
+        shares: None,
+    };
+    let mut fallback: Option<usize> = None;
+    let mut ambiguous: Option<(usize, String)> = None;
+    let mut thin_price: Option<usize> = None; // 成本价 / 买入均价
+    let mut diluted_price: Option<usize> = None; // 摊薄成本价（优先）
+    for (col, cell) in cells.iter().enumerate() {
+        match column_kind(cell) {
+            Some(ColumnKind::Code) if map.code.is_none() => map.code = Some(col),
+            Some(ColumnKind::Name) if map.name.is_none() => map.name = Some(col),
+            Some(ColumnKind::CostPrice) => {
+                let key = normalize_header(cell);
+                if key.contains("摊薄") {
+                    if diluted_price.is_none() {
+                        diluted_price = Some(col);
+                    }
+                } else if thin_price.is_none() {
+                    thin_price = Some(col);
+                }
+            }
+            Some(ColumnKind::CostAmount) if map.amount.is_none() => map.amount = Some(col),
+            Some(ColumnKind::AmbiguousCost) if ambiguous.is_none() => {
+                ambiguous = Some((col, cell.trim().to_string()));
+            }
+            Some(ColumnKind::Shares) if map.shares.is_none() => map.shares = Some(col),
+            Some(ColumnKind::SharesFallback) if fallback.is_none() => fallback = Some(col),
+            _ => {}
+        }
+    }
+    // 股票余额/持仓数量优先；没有时才允许用可用余额兜底。
+    map.shares = map.shares.or(fallback);
+    // 摊薄成本价 > 成本价/买入均价；只取一列。
+    map.price = diluted_price.or(thin_price);
+    HeaderScan { map, ambiguous }
 }
 
 fn parse_holdings_text(
     text: &str,
     source: &str,
-    as_of: &str,
+    as_of: Option<&str>,
 ) -> Result<ParsedHoldings, String> {
-    let rows: Vec<Vec<String>> = text
+    // 保留原始行号（含空行），坏行提示才能对上用户看到的行。
+    let lines: Vec<(usize, &str)> = text
         .lines()
-        .map(|line| {
-            let delimiter = if line.contains('\t') {
-                '\t'
-            } else if line.contains(',') {
-                ','
-            } else {
-                ';'
-            };
-            line.split(delimiter)
-                .map(|cell| cell.trim().trim_matches('"').trim_matches('\'').to_string())
-                .collect()
-        })
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
         .collect();
+    if lines.is_empty() {
+        return Err("持仓文件没有有效内容".to_string());
+    }
 
+    // ---------- 1. 定位表头行并确定全文件唯一的分隔符 ----------
     let mut header_index = None;
-    let mut columns = [None; 4];
-    for (index, row) in rows.iter().enumerate() {
-        let mut found = [None; 5];
-        for (col, cell) in row.iter().enumerate() {
-            if let Some(kind) = column_kind(cell) {
-                let slot = match kind {
-                    ColumnKind::Code => 0,
-                    ColumnKind::Name => 1,
-                    ColumnKind::Cost => 2,
-                    ColumnKind::Shares => 3,
-                    ColumnKind::SharesFallback => 4,
-                };
-                if found[slot].is_none() {
-                    found[slot] = Some(col);
+    let mut delimiter = '\t';
+    let mut header_cells: Vec<String> = Vec::new();
+    let mut header_scan: Option<HeaderScan> = None;
+
+    'outer: for (index, (_, line)) in lines.iter().enumerate() {
+        for delim in DELIMITERS {
+            let cells = split_delimited(line, delim);
+            let scan = scan_header_row(&cells);
+            if scan.map.code.is_some() && scan.map.shares.is_some() {
+                let cost_ready = scan.map.price.is_some() || scan.map.amount.is_some();
+                if cost_ready {
+                    header_index = Some(index);
+                    delimiter = delim;
+                    header_cells = cells;
+                    header_scan = Some(scan);
+                    break 'outer;
+                }
+                // 有代码和数量但成本列歧义：先记住这个候选，继续找更好的表头；
+                // 整个文件找不到明确成本列时再用它报错。
+                if header_scan.is_none() {
+                    header_index = Some(index);
+                    delimiter = delim;
+                    header_cells = cells.clone();
+                    header_scan = Some(scan);
                 }
             }
-        }
-        // 股票余额/持仓数量优先；没有时才允许用可用余额兜底。
-        let shares = found[3].or(found[4]);
-        if found[0].is_some() && found[2].is_some() && shares.is_some() {
-            header_index = Some(index);
-            columns = [found[0], found[1], found[2], shares];
-            break;
         }
     }
 
@@ -231,52 +414,155 @@ fn parse_holdings_text(
             "未识别到持仓表头；请确认包含「代码 / 名称 / 成本价 / 股票余额」等列。".to_string(),
         );
     };
+    let scan = header_scan.expect("header_scan 已在上方赋值");
 
+    // 成本列歧义必须报错，不能静默猜测。
+    if scan.map.price.is_none() && scan.map.amount.is_none() {
+        if let Some((col, name)) = scan.ambiguous {
+            return Err(format!(
+                "表头第 {} 列「{}」无法区分是成本单价还是成本金额；请用券商软件导出包含「成本价」（或「摊薄成本价」/「成本金额」）的持仓表后再导入。",
+                col + 1,
+                name
+            ));
+        }
+        return Err(
+            "未识别到成本列；请确认导出的持仓表包含「成本价 / 摊薄成本价 / 成本金额」列。"
+                .to_string(),
+        );
+    }
+    let using_amount = scan.map.price.is_none();
+    let as_of = as_of.filter(|d| !d.trim().is_empty()).map(|d| d.to_string());
+
+    // ---------- 2. 用同一个分隔符解析数据行 ----------
     let mut parsed = Vec::new();
     let mut skipped = 0usize;
-    for row in rows.iter().skip(header_index + 1) {
-        let cell = |kind: usize| -> String {
-            columns[kind]
-                .and_then(|index| row.get(index))
+    let mut skip_detail: Vec<String> = Vec::new();
+    let header_cols = header_cells.len();
+    let push_skip = |skipped: &mut usize, detail: &mut Vec<String>, reason: String| {
+        *skipped += 1;
+        if detail.len() < 5 {
+            detail.push(reason);
+        } else if detail.len() == 5 {
+            detail.push("……其余跳过原因已省略".to_string());
+        }
+    };
+
+    for (line_no, line) in lines.iter().skip(header_index + 1) {
+        let row_no = line_no + 1;
+        let cells = split_delimited(line, delimiter);
+        if cells.len() != header_cols {
+            let got = cells.len();
+            push_skip(
+                &mut skipped,
+                &mut skip_detail,
+                format!("第 {row_no} 行：{got} 列，与表头 {header_cols} 列不符"),
+            );
+            continue;
+        }
+        let cell = |map_col: Option<usize>| -> String {
+            map_col
+                .and_then(|index| cells.get(index))
                 .cloned()
                 .unwrap_or_default()
         };
-        let code = normalize_code(&cell(0));
-        let name = cell(1);
-        let cost = parse_number(&cell(2));
-        let shares = parse_number(&cell(3));
+        let raw_code = cell(scan.map.code);
+        let code = normalize_code(&raw_code);
+        let name = cell(scan.map.name);
+        let shares_raw = cell(scan.map.shares);
+        let shares = parse_number(&shares_raw);
 
-        if is_summary_row(row, &code, &name)
-            || code.is_empty()
-            || !code.chars().all(|c| c.is_ascii_digit())
-            || code.len() != 6
-        {
-            skipped += 1;
+        if is_summary_row(&cells, &code, &name) {
+            push_skip(&mut skipped, &mut skip_detail, format!("第 {row_no} 行：合计行"));
             continue;
         }
-        let (Some(cost), Some(shares)) = (cost, shares) else {
-            skipped += 1;
+        if code.is_empty() {
+            push_skip(&mut skipped, &mut skip_detail, format!("第 {row_no} 行：代码为空"));
+            continue;
+        }
+        if !code.chars().all(|c| c.is_ascii_digit()) || code.len() != 6 {
+            push_skip(
+                &mut skipped,
+                &mut skip_detail,
+                format!("第 {row_no} 行：代码「{code}」不是 6 位数字"),
+            );
+            continue;
+        }
+        let Some(shares) = shares else {
+            push_skip(
+                &mut skipped,
+                &mut skip_detail,
+                format!("第 {row_no} 行：份额「{shares_raw}」不是数字"),
+            );
             continue;
         };
-        if !cost.is_finite() || !shares.is_finite() || shares <= 0.0 {
-            skipped += 1;
+        if !shares.is_finite() || shares <= 0.0 {
+            push_skip(
+                &mut skipped,
+                &mut skip_detail,
+                format!("第 {row_no} 行：份额无效（{shares_raw}）"),
+            );
             continue;
         }
+
+        // 成本：单价列优先；只有成本金额时按 金额/份额 换算单价。
+        let cost = if using_amount {
+            let amount_raw = cell(scan.map.amount);
+            let amount = parse_number(&amount_raw);
+            match amount {
+                Some(amount) if amount.is_finite() && shares > 0.0 => Some(amount / shares),
+                Some(_) => {
+                    push_skip(
+                        &mut skipped,
+                        &mut skip_detail,
+                        format!("第 {row_no} 行：成本金额「{amount_raw}」无效"),
+                    );
+                    continue;
+                }
+                None => {
+                    push_skip(
+                        &mut skipped,
+                        &mut skip_detail,
+                        format!("第 {row_no} 行：成本金额缺失"),
+                    );
+                    continue;
+                }
+            }
+        } else {
+            let price_raw = cell(scan.map.price);
+            match parse_number(&price_raw) {
+                Some(price) if price.is_finite() => Some(price),
+                _ => {
+                    push_skip(
+                        &mut skipped,
+                        &mut skip_detail,
+                        format!("第 {row_no} 行：成本价「{price_raw}」无效"),
+                    );
+                    continue;
+                }
+            }
+        };
+        let Some(cost) = cost else {
+            push_skip(&mut skipped, &mut skip_detail, format!("第 {row_no} 行：成本无效"));
+            continue;
+        };
+
         parsed.push(Holding {
             code,
             name: name.trim().to_string(),
             cost,
             shares,
             source: Some(source.to_string()),
-            as_of: Some(as_of.to_string()),
+            as_of: as_of.clone(),
         });
     }
 
     Ok(ParsedHoldings {
         rows: parsed,
         skipped,
+        skipped_detail: skip_detail,
         source: source.to_string(),
-        as_of: as_of.to_string(),
+        as_of,
+        file_modified: None,
     })
 }
 
@@ -286,8 +572,7 @@ mod tests {
     use encoding_rs::GB18030;
 
     fn parse(text: &str) -> ParsedHoldings {
-        parse_holdings_text(text, "table.xls", "2026-11-18")
-            .expect("示例持仓文本应能解析")
+        parse_holdings_text(text, "table.xls", None).expect("示例持仓文本应能解析")
     }
 
     #[test]
@@ -304,18 +589,111 @@ mod tests {
         assert_eq!(parsed.rows[1].code, "159915");
         assert_eq!(parsed.rows[1].shares, 1200.0);
         assert_eq!(parsed.rows[0].source.as_deref(), Some("table.xls"));
-        assert_eq!(parsed.rows[0].as_of.as_deref(), Some("2026-11-18"));
+        assert_eq!(parsed.rows[0].as_of, None);
     }
 
+    /// 反例1：CSV 引号里的千分位数字必须解析为 1000 / 3.9，而不是 1 / 0。
+    #[test]
+    fn quoted_thousands_survive_csv_split() {
+        let text = "证券代码,证券名称,股票余额,成本价\n510300,沪深300ETF,\"1,000\",3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].shares, 1000.0);
+        assert_eq!(parsed.rows[0].cost, 3.9);
+    }
+
+    /// 反例1 变体：名称里带引号转义与逗号。
+    #[test]
+    fn csv_escapes_and_comma_names() {
+        let text = "证券代码,证券名称,股票余额,成本价\n159915,\"创业板\"\"50\",800,2.500\n510300,\"华安,黄金ETF\",400,5.100";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].name, "创业板\"50");
+        assert_eq!(parsed.rows[0].shares, 800.0);
+        assert_eq!(parsed.rows[1].name, "华安,黄金ETF");
+        assert_eq!(parsed.rows[1].cost, 5.1);
+    }
+
+    /// 反例2：同时出现成本金额与成本价时，必须取成本价（3.9），不能拿 3900。
+    #[test]
+    fn cost_price_wins_over_cost_amount() {
+        let text = "证券代码\t证券名称\t股票余额\t成本金额\t成本价\n510300\tETF\t1000\t3900\t3.9";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].cost, 3.9);
+    }
+
+    /// 只有成本金额：按 金额/份额 换算单价（金额含费用时的摊薄成本口径）。
+    #[test]
+    fn amount_column_derives_unit_cost() {
+        let text = "证券代码\t证券名称\t股票余额\t成本金额\n510300\tETF\t1000\t3900\n159915\t创业板\t500\t2,650.00";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].cost, 3.9);
+        assert!((parsed.rows[1].cost - 5.3).abs() < 1e-9);
+    }
+
+    /// 表头只写「成本」：含义不明，必须报错提示映射，不能静默猜。
+    #[test]
+    fn ambiguous_cost_header_is_rejected() {
+        let text = "证券代码\t证券名称\t股票余额\t成本\n510300\tETF\t1000\t3900";
+        let err = parse_holdings_text(text, "table.xls", None).unwrap_err();
+        assert!(err.contains("成本"), "错误应指向成本列：{err}");
+        assert!(err.contains("第 4 列"), "错误应给出列位置：{err}");
+    }
+
+    /// 分号文件 + 千分位 + 逗号名称（引号包裹）。
+    #[test]
+    fn semicolon_file_with_thousands_and_quoted_name() {
+        let text = "证券代码;证券名称;股票余额;成本价\n510300;\"沪深300,ETF\";\"1,000\";3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].name, "沪深300,ETF");
+        assert_eq!(parsed.rows[0].shares, 1000.0);
+        assert_eq!(parsed.rows[0].cost, 3.9);
+    }
+
+    /// 同一文件不允许数据行各自换分隔符：表头是逗号，数据行里出现分号也不切换。
+    #[test]
+    fn delimiter_is_fixed_by_header_not_per_row() {
+        let text = "证券代码,证券名称,股票余额,成本价\n510300,沪深300ETF,1000,3.900\n159915;创业板ETF;800;2.500";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.skipped, 1);
+        assert!(
+            parsed.skipped_detail.iter().any(|d| d.contains("列")),
+            "坏行原因应说明列数问题：{:?}",
+            parsed.skipped_detail
+        );
+    }
+
+    /// GB18030 编码仍可解码。
     #[test]
     fn gb18030_text_is_decoded() {
         let text = "证券代码\t证券名称\t股票余额\t成本价\n159915\t中证500ETF\t1200\t5.600";
         let (encoded, _, _) = GB18030.encode(text);
         let decoded = decode_text(&encoded).expect("GB18030 应能解码");
-        let parsed = parse_holdings_text(&decoded, "table.xls", "2026-11-18")
-            .expect("GB18030 持仓文本应能解析");
+        let parsed = parse_holdings_text(&decoded, "table.xls", None).expect("应能解析");
         assert_eq!(parsed.rows.len(), 1);
         assert_eq!(parsed.rows[0].name, "中证500ETF");
+    }
+
+    /// UTF-16LE BOM 与 UTF-8 BOM。
+    #[test]
+    fn utf16_and_bom_text_is_decoded() {
+        let text = "证券代码\t证券名称\t股票余额\t成本价\n159915\t中证500ETF\t1200\t5.600";
+        let mut le = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_text(&le).expect("UTF-16LE 应能解码");
+        let parsed = parse_holdings_text(&decoded, "table.xls", None).expect("应能解析");
+        assert_eq!(parsed.rows[0].shares, 1200.0);
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(text.as_bytes());
+        let parsed2 = parse_holdings_text(&decode_text(&bom).unwrap(), "t.xls", None).unwrap();
+        assert_eq!(parsed2.rows[0].cost, 5.6);
     }
 
     #[test]
@@ -328,10 +706,30 @@ mod tests {
                     512880\t证券ETF\t500\t无效成本";
         let parsed = parse(text);
         assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.rows[0].code, "510300");
         assert_eq!(parsed.skipped, 4);
     }
 
+    /// 股票余额与可用余额同时存在：优先股票余额。
+    #[test]
+    fn prefers_holding_shares_over_available_shares() {
+        let text = "证券代码\t证券名称\t可用余额\t股票余额\t成本价\n\
+                    510300\t沪深300ETF\t800\t1000\t3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].shares, 1000.0);
+    }
+
+    /// 只有可用余额时兜底。
+    #[test]
+    fn uses_available_shares_only_when_needed() {
+        let text = "证券代码\t证券名称\t可用余额\t成本价\n\
+                    510300\t沪深300ETF\t800\t3.900";
+        let parsed = parse(text);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.rows[0].shares, 800.0);
+    }
+
+    /// 前导零与负摊薄成本。
     #[test]
     fn preserves_leading_zero_and_negative_cost() {
         let text = "证券代码\t证券名称\t股票余额\t成本价\n\
@@ -342,22 +740,13 @@ mod tests {
         assert_eq!(parsed.rows[0].cost, -1.25);
     }
 
+    /// 非有限数值（inf/nan 文本）按无效行处理。
     #[test]
-    fn uses_available_shares_only_when_needed() {
-        let text = "证券代码\t证券名称\t可用余额\t成本价\n\
-                    510300\t沪深300ETF\t800\t3.900";
+    fn rejects_non_finite_numbers() {
+        let text = "证券代码\t证券名称\t股票余额\t成本价\n510300\tETF\tinf\t3.9\n510500\tETF2\t1000\tnan";
         let parsed = parse(text);
-        assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.rows[0].shares, 800.0);
-    }
-
-    #[test]
-    fn prefers_holding_shares_over_available_shares() {
-        let text = "证券代码\t证券名称\t可用余额\t股票余额\t成本价\n\
-                    510300\t沪深300ETF\t800\t1000\t3.900";
-        let parsed = parse(text);
-        assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.rows[0].shares, 1000.0);
+        assert_eq!(parsed.rows.len(), 0);
+        assert_eq!(parsed.skipped, 2);
     }
 
     #[test]
@@ -368,10 +757,28 @@ mod tests {
         assert!(error.contains("ZIP 格式"));
     }
 
+    /// 空表：解析成功但无有效行（上层转成可读错误）。
     #[test]
-    fn empty_result_is_rejected_by_file_parser() {
-        let parsed = parse_holdings_text("证券代码\t证券名称\t股票余额\t成本价\n", "table.xls", "2026-11-18")
-            .expect("解析应成功但无有效行");
+    fn empty_result_is_reported_with_skip_reasons() {
+        let parsed =
+            parse_holdings_text("证券代码\t证券名称\t股票余额\t成本价\n", "table.xls", None)
+                .expect("解析应成功但无有效行");
         assert!(parsed.rows.is_empty());
+    }
+
+    /// 文件内容里带明确「数据日期」标注时才会写入 as_of；否则为 None。
+    #[test]
+    fn content_date_only_from_explicit_label() {
+        assert_eq!(
+            content_date("持仓导出\n数据日期：2026-11-18\n证券代码\t证券名称"),
+            Some("2026-11-18".to_string())
+        );
+        assert_eq!(content_date("证券代码\t证券名称\t股票余额\t成本价\n510300\tETF\t1000\t3.9"), None);
+        assert_eq!(
+            content_date("截至 20261118"),
+            Some("2026-11-18".to_string())
+        );
+        // 无标注的普通数字行不能当日期。
+        assert_eq!(content_date("510300\t3.900\t20261118"), None);
     }
 }

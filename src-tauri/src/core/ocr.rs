@@ -10,8 +10,6 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::core::store::Holding;
-
 // ---- 检测参数 ----
 const DET_LIMIT_SIDE: u32 = 960;
 const DET_THRESHOLD: f32 = 0.3;
@@ -360,8 +358,18 @@ fn sort_reading_order(lines: &mut [OcrLine]) {
     });
 }
 
+/// OCR 预览行：cost / shares 只在能确信识别时给出值；None 表示「未识别」，
+/// 必须与「识别为零」区分开。未识别的字段要等用户在预览里补全后才能合并。
+#[derive(Clone, Debug, Serialize)]
+pub struct OcrPreviewRow {
+    pub code: String,
+    pub name: String,
+    pub cost: Option<f64>,
+    pub shares: Option<f64>,
+}
+
 /// 从 OCR 行解析持仓候选（用户可在预览里修正）。
-pub fn parse_holdings(lines: &[OcrLine]) -> Vec<Holding> {
+pub fn parse_holdings(lines: &[OcrLine]) -> Vec<OcrPreviewRow> {
     // 按行聚类
     let mut rows: Vec<Vec<&OcrLine>> = Vec::new();
     for line in lines {
@@ -397,20 +405,29 @@ pub fn parse_holdings(lines: &[OcrLine]) -> Vec<Holding> {
     out
 }
 
-fn parse_row(texts: &[String]) -> Option<Holding> {
+/// 保守解析一行 OCR 文本：
+/// - 代码：第一个 6 位纯数字 token；
+/// - 份额：第一个 ≥ 10 的整数（与旧版一致；更小的整数可能是单价）；
+/// - 成本：份额之外、价格区间（0.01~10000）内的数值。
+///   * 恰好 1 个候选 → 成本（整数成本 4、带小数 3.900、负成本 -1.250 都能识别）；
+///   * 多于 1 个（如「1000 3.000 4.125」里成本 3.000 与市价 4.125 并存）→ 无法区分，
+///     保留 None 让用户在预览中确认，绝不拿市价或 0 冒充成本。
+fn parse_row(texts: &[String]) -> Option<OcrPreviewRow> {
     let mut code = String::new();
     let mut name_parts: Vec<String> = Vec::new();
     let mut numbers: Vec<f64> = Vec::new();
     for t in texts {
         for token in t.split_whitespace() {
-            let cleaned = token.replace(',', "");
-            let numeric = cleaned
-                .trim_end_matches('%')
-                .parse::<f64>()
-                .ok();
             if token.len() == 6 && token.chars().all(|c| c.is_ascii_digit()) && code.is_empty() {
                 code = token.to_string();
-            } else if let Some(v) = numeric {
+                continue;
+            }
+            if token.ends_with('%') {
+                // 仓位占比 / 涨跌幅之类的百分比不是持仓数值，跳过。
+                continue;
+            }
+            let cleaned = token.replace(',', "");
+            if let Ok(v) = cleaned.parse::<f64>() {
                 numbers.push(v);
             } else if !token.is_empty() {
                 name_parts.push(token.to_string());
@@ -420,28 +437,34 @@ fn parse_row(texts: &[String]) -> Option<Holding> {
     if code.is_empty() {
         return None;
     }
-    // 成本价：第一个带小数且合理的数，允许摊薄成本为负；份额：第一个 ≥ 10 的整数
-    let cost = numbers
+
+    // 份额：第一个 ≥ 10 的整数。
+    let shares_index = numbers
         .iter()
-        .cloned()
-        .find(|v| {
-            v.is_finite()
-                && v.fract().abs() > 1e-9
+        .position(|v| v.is_finite() && v.fract().abs() < 1e-9 && *v >= 10.0);
+    let shares = shares_index.map(|idx| numbers[idx]);
+
+    // 成本候选：排除已选中的份额（按下标，重复值不受影响），价格区间内
+    //（0.01~10000，允许整数与负数）的其余数值。
+    let candidates: Vec<f64> = numbers
+        .iter()
+        .enumerate()
+        .filter(|(i, v)| {
+            *i != shares_index.unwrap_or(usize::MAX)
+                && v.is_finite()
                 && v.abs() > 1e-9
                 && v.abs() < 10_000.0
         })
-        .unwrap_or(0.0);
-    let shares = numbers
-        .iter()
-        .cloned()
-        .find(|v| v.fract().abs() < 1e-9 && *v >= 10.0)
-        .unwrap_or(0.0);
-    Some(Holding {
+        .map(|(_, v)| *v)
+        .collect();
+
+    let cost = if candidates.len() == 1 { Some(candidates[0]) } else { None };
+
+    Some(OcrPreviewRow {
         code,
         name: name_parts.join(" "),
         cost,
         shares,
-        ..Default::default()
     })
 }
 
@@ -479,20 +502,163 @@ mod tests {
             "1000".to_string(),
             "-1.250".to_string(),
         ];
-        let holding = parse_row(&texts).expect("OCR 行应可解析");
-        assert_eq!(holding.code, "510300");
-        assert_eq!(holding.shares, 1000.0);
-        assert_eq!(holding.cost, -1.25);
+        let row = parse_row(&texts).expect("OCR 行应可解析");
+        assert_eq!(row.code, "510300");
+        assert_eq!(row.shares, Some(1000.0));
+        assert_eq!(row.cost, Some(-1.25));
     }
 
     #[test]
     fn ocr_row_parses_single_line_with_multiple_cells() {
         let texts = vec!["510300 沪深300ETF 1000 3.900".to_string()];
-        let holding = parse_row(&texts).expect("OCR 行应可解析");
-        assert_eq!(holding.code, "510300");
-        assert_eq!(holding.name, "沪深300ETF");
-        assert_eq!(holding.shares, 1000.0);
-        assert_eq!(holding.cost, 3.9);
+        let row = parse_row(&texts).expect("OCR 行应可解析");
+        assert_eq!(row.code, "510300");
+        assert_eq!(row.name, "沪深300ETF");
+        assert_eq!(row.shares, Some(1000.0));
+        assert_eq!(row.cost, Some(3.9));
+    }
+
+    /// 审查反例：「1000 3.000 4.125」有两个价格候选（成本 3.000 / 市价 4.125），
+    /// 必须保留未识别状态，绝不能自动把 4.125 当成本。
+    #[test]
+    fn ocr_row_keeps_cost_unknown_when_two_price_candidates() {
+        let texts = vec!["510300 沪深300ETF 1000 3.000 4.125".to_string()];
+        let row = parse_row(&texts).expect("OCR 行应可解析");
+        assert_eq!(row.code, "510300");
+        assert_eq!(row.shares, Some(1000.0));
+        assert_eq!(row.cost, None);
+    }
+
+    /// 整数成本必须能识别：只有一个非份额数值时取它。
+    #[test]
+    fn ocr_row_accepts_integer_cost() {
+        let row = parse_row(&["510300 ETF 1000 4".to_string()]).expect("应可解析");
+        assert_eq!(row.shares, Some(1000.0));
+        assert_eq!(row.cost, Some(4.0));
+
+        // 整数成本位于数量前方。
+        let row = parse_row(&["510300 ETF 4 1000".to_string()]).expect("应可解析");
+        assert_eq!(row.shares, Some(1000.0));
+        assert_eq!(row.cost, Some(4.0));
+    }
+
+    /// 零成本不等于未识别：0 不进入候选，保留 None 让用户补全。
+    #[test]
+    fn ocr_row_never_reports_zero_cost() {
+        let row = parse_row(&["510300 ETF 1000 0.000".to_string()]).expect("应可解析");
+        assert_eq!(row.cost, None);
+        assert_eq!(row.shares, Some(1000.0));
+    }
+
+    /// 百分比 token（仓位占比/涨跌幅）不进入数值候选。
+    #[test]
+    fn ocr_row_ignores_percent_tokens() {
+        let row = parse_row(&["510300 ETF 1000 3.900 10%".to_string()]).expect("应可解析");
+        assert_eq!(row.cost, Some(3.9));
+        assert_eq!(row.shares, Some(1000.0));
+    }
+
+    /// 只有价格没有份额：份额未识别，需用户补全。
+    #[test]
+    fn ocr_row_without_shares_keeps_shares_unknown() {
+        let row = parse_row(&["510300 ETF 3.900".to_string()]).expect("应可解析");
+        assert_eq!(row.cost, Some(3.9));
+        assert_eq!(row.shares, None);
+    }
+
+    /// 缺代码的行不产出候选。
+    #[test]
+    fn ocr_row_requires_code() {
+        assert!(parse_row(&["ETF 1000 3.900".to_string()]).is_none());
+    }
+
+    /// 真实 OCR 推理：合成一张含「510300」数字行的图片，跑完检测+识别全流程。
+    /// 跳过条件只是缺资源；有资源时必须真实推理（初始化测试不能替代本测试）。
+    #[test]
+    fn ocr_real_image_inference_recognizes_synthetic_digits() {
+        let assets = assets_dir();
+        if let Some(missing) = REQUIRED_ASSETS.iter().find(|n| !assets.join(n).exists()) {
+            eprintln!(
+                "跳过：缺少 {}（{}），跳过 OCR 真实推理测试",
+                missing,
+                assets.display()
+            );
+            return;
+        }
+
+        // 5x7 点阵数字字体，按 8 倍放大成 40x56 的块状数字。
+        const GLYPHS: [&[&str]; 4] = [
+            // '5'
+            &["11111", "10000", "10000", "11110", "00001", "00001", "11110"],
+            // '1'
+            &["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+            // '0'
+            &["01110", "10001",  "10011", "10101", "11001", "10001", "01110"],
+            // '3'
+            &["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+        ];
+        const SCALE: u32 = 8;
+        let text = "510300";
+        let glyph_w = 5 * SCALE;
+        let gap = 3 * SCALE;
+        let width = 60 + (glyph_w + gap) * text.len() as u32;
+        let height = 240;
+        let mut img = RgbImage::new(width, height);
+        for (_, _, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([255, 255, 255]);
+        }
+        let mut x = 60u32;
+        for ch in text.chars() {
+            let glyph = match ch {
+                '5' => GLYPHS[0],
+                '1' => GLYPHS[1],
+                '0' => GLYPHS[2],
+                '3' => GLYPHS[3],
+                _ => unreachable!("测试只画 510300"),
+            };
+            for (gy, row) in glyph.iter().enumerate() {
+                for (gx, bit) in row.chars().enumerate() {
+                    if bit == '1' {
+                        for dy in 0..SCALE {
+                            for dx in 0..SCALE {
+                                img.put_pixel(
+                                    x + gx as u32 * SCALE + dx,
+                                    92 + gy as u32 * SCALE + dy,
+                                    image::Rgb([10, 10, 10]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            x += glyph_w + gap;
+        }
+
+        let lines = with_ocr_engine(|engine| engine.recognize_image(&img))
+            .expect("合成数字图片应能完成检测+识别");
+        eprintln!("OCR 输出 {} 行：{:?}", lines.len(), lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>());
+        assert!(
+            !lines.is_empty(),
+            "真实推理必须产出文本行（det/rec 都已执行）"
+        );
+        let digit_count = lines
+            .iter()
+            .map(|l| l.text.chars().filter(|c| c.is_ascii_digit()).count())
+            .sum::<usize>();
+        assert!(
+            digit_count >= 3,
+            "识别出的文本应包含数字：{:?}",
+            lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        // 若整行被正确识别为代码，解析应得到代码 510300，且成本/份额保持未识别。
+        let preview = parse_holdings(&lines);
+        if let Some(row) = preview.iter().find(|r| r.code == "510300") {
+            assert_eq!(row.cost, None, "单独识别出代码行不应伪造成本");
+            assert_eq!(row.shares, None);
+        }
     }
 
     /// 连续两次走缓存入口都必须成功；修复前第二次会因 “only one environment is allowed per process” 失败。

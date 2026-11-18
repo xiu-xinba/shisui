@@ -15,8 +15,10 @@
       ...source,
       code: String(source.code ?? "").trim(),
       name: String(source.name ?? "").trim(),
-      cost: Number(source.cost),
-      shares: Number(source.shares),
+      // null / "" / undefined 表示「未填写」，必须与「填写了 0」区分：
+      // 统一归为 NaN，由 validateRow 报错，避免静默当成 0 合并。
+      cost: source.cost == null || source.cost === "" ? NaN : Number(source.cost),
+      shares: source.shares == null || source.shares === "" ? NaN : Number(source.shares),
     };
   }
 
