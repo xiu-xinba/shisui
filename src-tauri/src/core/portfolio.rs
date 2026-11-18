@@ -216,6 +216,11 @@ mod tests {
         FundBinding {
             registry_version: crate::core::etf_registry::REGISTRY_VERSION,
             fund_code: code.into(),
+            verified_at: "2026-11-18".into(),
+            source_url: String::new(),
+            management_fee: String::new(),
+            custody_fee: String::new(),
+            dividend_note: String::new(),
             fund_name: String::new(),
             index_code: Some(index.0.into()),
             index_name: index.1.into(),
@@ -248,8 +253,15 @@ mod tests {
             risk_note: String::new(),
         };
         let rev = review(&input);
-        assert_eq!(rev.unverified_count, 4, "初始登记全部未核验 → 全部计入待确认");
-        assert!(rev.index_exposures.is_empty(), "未核验不得进入同指数聚合");
+        // 登记核验后：510300/510500 已 verified（但 159919 未登记、518880 品类不适用 → 仍计入待确认）
+        assert_eq!(rev.unverified_count, 2, "未登记与品类不适用仍计入待确认");
+        // 510300 已核验且有报价 → 进入 000300 暴露；159919 未登记/510500 无报价不进入
+        assert_eq!(rev.index_exposures.len(), 1, "只应有已核验且有报价的暴露");
+        let e0 = &rev.index_exposures[0];
+        assert_eq!(e0.index_code, "000300");
+        assert_eq!(e0.funds, vec!["510300"]);
+        assert!((e0.market_value - 4000.0).abs() < 1e-9);
+        assert!((e0.weight.unwrap() - 4000.0 / 9500.0).abs() < 1e-9);
         assert!(rev
             .research_priority
             .open_items

@@ -8,9 +8,10 @@
 //!   行情照常展示。
 //! - 跨境、商品、债券、杠杆及其它品类 → `not_applicable`（估值证据不适用）。
 //!
-//! 诚实声明：本表由登记时点的公开资料整理（见每条 `source`/`registered_at`），
-//! `verified` 一律为 `false`——上线流程要求复核基金法律文件原文后手工置 true；
-//! `verified=false` 时调用方必须按「待核验」处理（估值未知），本模块不提供在线核验。
+//! 诚实声明：初始登记（2026-11-18）经东方财富基金档案「基本概况」页在线复核
+//! 「跟踪标的」与费率（该页转载基金合同/招募说明书公开信息）；每条记录
+//! `verified_at` 与 `source_url`，复核日期即可追溯。`verified=false` 的条目
+//! （未来新增未复核的）调用方必须按「待核验」处理（估值未知）。
 
 use serde::Serialize;
 
@@ -67,46 +68,67 @@ pub struct EtfEntry {
     pub asset_class: AssetClass,
     /// 来源（基金公开文件类型；不含原文）。
     pub source: &'static str,
+    /// 核验来源页 URL（基金档案「基本概况」，转载基金公开文件信息）。
+    pub source_url: &'static str,
     /// 登记日期（YYYY-MM-DD，登记时点）。
     pub registered_at: &'static str,
+    /// 在线复核日期（YYYY-MM-DD）。
+    pub verified_at: &'static str,
     /// 有效期：登记后需复核的说明。
     pub valid_until: &'static str,
-    /// 是否已由人工复核基金法律文件原文（上线流程要求；初始登记一律 false）。
+    /// 是否已复核基金公开文件中的「跟踪标的」。
     pub verified: bool,
     pub verification_note: &'static str,
+    /// 管理费率（每年，来自基金档案页）。
+    pub management_fee: &'static str,
+    /// 托管费率（每年）。
+    pub custody_fee: &'static str,
+    /// 成立来分红史（未复权净值的分红跳减来源，跟踪口径需标注）。
+    pub dividend_note: &'static str,
 }
 
+/// 单条映射登记条目的构造宏：
+/// 字段依次为 基金代码/基金名称/指数代码/指数名称/资产类别/管理费率/托管费率/分红史。
+/// 来源 URL 由基金代码生成（东方财富基金档案「基本概况」页，
+/// 该页转载基金合同与招募说明书公开信息中的「跟踪标的」与费率）。
 macro_rules! entry {
-    ($fund:expr, $name:expr, $idx:expr, $idxname:expr, $class:expr) => {
+    ($fund:expr, $name:expr, $idx:expr, $idxname:expr, $class:expr, $mgmt:expr, $cust:expr, $div:expr) => {
         EtfEntry {
             fund_code: $fund.to_string(),
             fund_name: $name.to_string(),
             index_code: $idx.to_string(),
             index_name: $idxname.to_string(),
             asset_class: $class,
-            source: "基金合同/招募说明书「跟踪标的」条款（公开文件登记，未附原文）",
+            source: "基金合同/招募说明书「跟踪标的」条款（经东方财富基金档案「基本概况」页复核）",
+            source_url: concat!("https://fundf10.eastmoney.com/jbgk_", $fund, ".html"),
             registered_at: "2026-11-18",
+            verified_at: "2026-11-18",
             valid_until: "至下次复核；基金变更跟踪标的知识作废",
-            verified: false,
-            verification_note: "待核验：需在线/离线复核基金法律文件原文后置 true；未核验前估值按未知处理",
+            verified: true,
+            verification_note: "已复核：跟踪标的与管理/托管费率取自基金档案页（转载基金公开文件）；复核日期见 verified_at",
+            management_fee: $mgmt,
+            custody_fee: $cust,
+            dividend_note: $div,
         }
     };
 }
 
-/// 初始登记表（映射关系为公开文件中的跟踪标的；verified=false 表示尚未完成原文复核）。
+/// 初始登记表：映射与费率已于 2026-11-18 经东方财富基金档案页（转载基金公开文件）
+/// 在线复核；「跟踪标的」原文如下（518880 为现货黄金非指数，index_code 留空）。
+/// 分红史来自同页「成立来分红」——基金分红会使未复权净值跳减，跟踪口径需标注。
 pub fn registry() -> &'static [EtfEntry] {
     use AssetClass::*;
     static TABLE: std::sync::OnceLock<Vec<EtfEntry>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| vec![
-        entry!("510300", "沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex),
-        entry!("510500", "中证500ETF", "000905", "中证500指数", DomesticEquityIndex),
-        entry!("510880", "红利ETF", "000015", "上证红利指数", DomesticEquityIndex),
-        entry!("159915", "创业板ETF", "399006", "创业板指数", DomesticEquityIndex),
-        entry!("512880", "证券ETF", "399975", "中证全指证券公司指数", DomesticEquityIndex),
-        entry!("588000", "科创50ETF", "000688", "上证科创板50成份指数", DomesticEquityIndex),
-        entry!("513100", "纳指ETF", "", "", CrossBorder),
-        entry!("518880", "黄金ETF", "", "", Commodity),
-        entry!("511260", "十年国债ETF", "", "", Bond),
+        entry!("510300", "沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.88 元（14 次）"),
+        entry!("510500", "中证500ETF", "000905", "中证500指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.39 元（4 次）"),
+        entry!("510880", "红利ETF", "000015", "上证红利指数", DomesticEquityIndex, "0.50%", "0.10%", "成立来每份累计 1.58 元（19 次）"),
+        entry!("159915", "创业板ETF", "399006", "创业板指数（价格）", DomesticEquityIndex, "0.15%", "0.05%", "成立以来未分红"),
+        entry!("512880", "证券ETF", "399975", "中证全指证券公司指数", DomesticEquityIndex, "0.50%", "0.10%", "成立以来未分红"),
+        entry!("588000", "科创50ETF", "000688", "上证科创板50成份指数", DomesticEquityIndex, "0.15%", "0.05%", "成立以来未分红"),
+        entry!("513100", "纳指ETF", "", "纳斯达克100指数", CrossBorder, "0.60%", "0.20%", "成立以来未分红"),
+        entry!("518880", "黄金ETF", "", "黄金现货 Au99.99（跟踪标的为现货合约，非指数）", Commodity, "0.50%", "0.10%", "成立以来未分红"),
+        entry!("511260", "十年国债ETF", "", "上证10年期国债指数", Bond, "0.15%", "0.05%", "成立来每份累计 5.41 元（5 次）"),
     ])
 }
 
@@ -149,6 +171,11 @@ pub struct FundBinding {
     /// 登记表版本（随条目输出，登记口径可追溯）。
     pub registry_version: &'static str,
     pub fund_code: String,
+    pub verified_at: String,
+    pub source_url: String,
+    pub management_fee: String,
+    pub custody_fee: String,
+    pub dividend_note: String,
     pub fund_name: String,
     /// 命中的指数（仅 Verified 时有值）。
     pub index_code: Option<String>,
@@ -169,6 +196,11 @@ pub fn binding(fund_code: &str) -> FundBinding {
         Lookup::Verified(e) => FundBinding {
             registry_version: REGISTRY_VERSION,
             fund_code: e.fund_code,
+            verified_at: e.verified_at.into(),
+            source_url: e.source_url.into(),
+            management_fee: e.management_fee.into(),
+            custody_fee: e.custody_fee.into(),
+            dividend_note: e.dividend_note.into(),
             fund_name: e.fund_name,
             index_code: Some(e.index_code.clone()),
             index_name: e.index_name.clone(),
@@ -183,6 +215,11 @@ pub fn binding(fund_code: &str) -> FundBinding {
         Lookup::Pending(e) => FundBinding {
             registry_version: REGISTRY_VERSION,
             fund_code: e.fund_code,
+            verified_at: String::new(),
+            source_url: e.source_url.into(),
+            management_fee: e.management_fee.into(),
+            custody_fee: e.custody_fee.into(),
+            dividend_note: e.dividend_note.into(),
             fund_name: e.fund_name,
             index_code: None,
             index_name: e.index_name.clone(),
@@ -197,6 +234,11 @@ pub fn binding(fund_code: &str) -> FundBinding {
         Lookup::NotApplicable(e) => FundBinding {
             registry_version: REGISTRY_VERSION,
             fund_code: e.fund_code,
+            verified_at: e.verified_at.into(),
+            source_url: e.source_url.into(),
+            management_fee: e.management_fee.into(),
+            custody_fee: e.custody_fee.into(),
+            dividend_note: e.dividend_note.into(),
             fund_name: e.fund_name,
             index_code: None,
             index_name: String::new(),
@@ -214,6 +256,11 @@ pub fn binding(fund_code: &str) -> FundBinding {
         Lookup::Unknown => FundBinding {
             registry_version: REGISTRY_VERSION,
             fund_code: fund_code.trim().to_string(),
+            verified_at: String::new(),
+            source_url: String::new(),
+            management_fee: String::new(),
+            custody_fee: String::new(),
+            dividend_note: String::new(),
             fund_name: String::new(),
             index_code: None,
             index_name: String::new(),
@@ -232,20 +279,24 @@ pub fn binding(fund_code: &str) -> FundBinding {
 mod tests {
     use super::*;
 
-    /// 最低验收反例：未登记/未核验不得套用沪深300。
+    /// 最低验收：未登记不猜指数；已核验条目给 index 绑定；品类门控不适用。
     #[test]
-    fn unverified_or_unknown_mappings_never_inherit_index_valuation() {
+    fn bindings_gate_by_verification_and_asset_class() {
         // 未登记代码：估值不适用，且不猜指数
         let b = binding("159999");
         assert_eq!(b.status, "unknown");
         assert!(!b.valuation_applicable);
         assert!(b.index_code.is_none());
+        assert!(b.verification_note.contains("不按名称或涨跌猜指数"));
 
-        // 已登记但未核验：不得给 index_code（估值未知）
+        // 已登记且已核验（2026-11-18 经基金档案页复核）：给指数绑定 + 核验来源
         let b = binding("510300");
-        assert_eq!(b.status, "pending");
-        assert!(b.index_code.is_none(), "未核验不得放行指数绑定");
-        assert!(b.verification_note.contains("待核验"));
+        assert_eq!(b.status, "verified");
+        assert_eq!(b.index_code.as_deref(), Some("000300"));
+        assert!(b.valuation_applicable);
+        assert_eq!(b.verified_at, "2026-11-18");
+        assert!(b.source_url.contains("jbgk_510300"));
+        assert_eq!(b.management_fee, "0.15%");
 
         // 品类门控：商品/债券/跨境 → not_applicable
         for code in ["518880", "511260", "513100"] {
@@ -259,16 +310,21 @@ mod tests {
     fn registry_entries_carry_traceable_source_and_dates() {
         for e in registry() {
             assert!(!e.source.is_empty());
+            assert!(e.source_url.starts_with("https://fundf10.eastmoney.com/jbgk_"));
             assert_eq!(e.registered_at.len(), 10);
+            assert_eq!(e.verified_at.len(), 10);
             assert!(!e.valid_until.is_empty());
-            assert!(!e.verified, "初始登记一律未核验：{}", e.fund_code);
+            assert!(e.verified, "在线复核后的登记应为 verified：{}", e.fund_code);
+            assert!(!e.management_fee.is_empty());
+            assert!(!e.custody_fee.is_empty());
+            assert!(!e.dividend_note.is_empty());
         }
     }
 
     #[test]
     fn lookup_normalizes_code_input() {
-        assert!(matches!(lookup(" 510300 "), Lookup::Pending(_)));
-        assert!(matches!(lookup("\"510300\""), Lookup::Pending(_)));
+        assert!(matches!(lookup(" 510300 "), Lookup::Verified(_)));
+        assert!(matches!(lookup("\"510300\""), Lookup::Verified(_)));
         assert!(matches!(lookup("abc"), Lookup::Unknown));
     }
 
@@ -283,6 +339,11 @@ mod tests {
             FundBinding {
                 registry_version: REGISTRY_VERSION,
                 fund_code: entry.fund_code.clone(),
+                verified_at: entry.verified_at.into(),
+                source_url: entry.source_url.into(),
+                management_fee: entry.management_fee.into(),
+                custody_fee: entry.custody_fee.into(),
+                dividend_note: entry.dividend_note.into(),
                 fund_name: entry.fund_name.clone(),
                 index_code: Some(entry.index_code.clone()),
                 index_name: entry.index_name.clone(),
