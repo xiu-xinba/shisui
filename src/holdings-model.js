@@ -90,7 +90,16 @@
       const row = checked.row;
       const existing = next.findIndex((x) => codeOf(x) === row.code);
       if (existing >= 0) {
-        const { code, name, cost, shares, source, as_of, ...rest } = row;
+        // B1 日期语义：as_of_known=false（文件快照、日期未知）→ 连同新来源一起
+        // 清除旧 as_of；as_of_known=true → 写入内容日期；未携带该标记（OCR/
+        // 局部修改）→ 保留既有 as_of，不冒充新日期。
+        const { code, name, cost, shares, source, as_of, as_of_known, ...rest } = row;
+        const asOfPatch =
+          "as_of_known" in row
+            ? { as_of: as_of_known ? (as_of ?? null) : null }
+            : as_of != null
+              ? { as_of }
+              : {};
         next[existing] = {
           ...next[existing],
           ...rest,
@@ -99,7 +108,7 @@
           cost,
           shares,
           ...(source != null ? { source } : {}),
-          ...(as_of != null ? { as_of } : {}),
+          ...asOfPatch,
         };
         updated += 1;
       } else {
@@ -123,5 +132,82 @@
     );
   }
 
-  return { CODE_RE, normalizeRow, validateRow, upsert, remove, mergeOcr, isDraftDirty };
+  /* ---------- 持仓提交队列（A2，生产函数） ----------
+     新增/编辑/删除/导入统一经此串行落盘：
+     - 每个操作在出队时才通过 getRows() 读取最新持仓，再用调用方冻结的输入合并；
+     - save=true 时调用 invoke("save_holdings")，成功后才 setRows + onChanged；
+     - 保存失败：磁盘与内存不变，后续操作继续，调用方可重试；
+     - 测试与生产共用同一实现（Node 下 module.exports）。 */
+  function createCommitQueue({ invoke, getRows, setRows, onChanged }) {
+    let busy = false;
+    const queue = [];
+
+    function drain() {
+      if (busy) return;
+      busy = true;
+      const run = async () => {
+        while (queue.length) {
+          const item = queue.shift();
+          try {
+            const res = await item.op(getRows());
+            if (!res || res.error || !Array.isArray(res.rows)) {
+              item.reject(new Error(res && res.error ? res.error : "持仓提交失败"));
+              continue;
+            }
+            if (item.save) {
+              // 断言点：测试用 fake invoke 记录这里真正送给后端的内容。
+              await invoke("save_holdings", { holdings: res.rows });
+            }
+            setRows(res.rows);
+            if (typeof item.onChanged === "function") item.onChanged();
+            item.resolve(res.rows);
+            if (item.recompute) item.recompute();
+          } catch (e) {
+            item.reject(e);
+          }
+        }
+        busy = false;
+        // drain 期间新入队的操作重新驱动。
+        if (queue.length) drain();
+      };
+      run();
+    }
+
+    return {
+      /**
+       * op(rowsNow) 返回 { rows, error?, field? }（同步或 Promise）；
+       * opts: { save=true, recompute（保存成功后回调标志）, onChanged }。
+       */
+      commit(op, opts = {}) {
+        return new Promise((resolve, reject) => {
+          queue.push({
+            op,
+            resolve,
+            reject,
+            save: opts.save !== false,
+            recompute: opts.recompute,
+            onChanged: opts.onChanged,
+          });
+          drain();
+        });
+      },
+      isBusy() {
+        return busy;
+      },
+      pendingCount() {
+        return queue.length + (busy ? 1 : 0);
+      },
+    };
+  }
+
+  return {
+    CODE_RE,
+    normalizeRow,
+    validateRow,
+    upsert,
+    remove,
+    mergeOcr,
+    isDraftDirty,
+    createCommitQueue,
+  };
 });

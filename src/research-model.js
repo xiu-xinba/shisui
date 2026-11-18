@@ -129,8 +129,12 @@
    * 不再产生评分或均分。
    */
   function portfolioStats(rows, signals) {
+    // A3：使用端版本校验——只统计当前 rows 里存在的代码，已删除持仓的
+    // 迟到信号不得计入覆盖或合计。
+    const codes = new Set((rows || []).map((r) => String(r.code).trim()));
     const price = {};
     (signals || []).forEach((v) => {
+      if (!codes.has(String(v.holding.code).trim())) return;
       if (v.tech && v.tech.metrics && v.tech.metrics.last_close > 0) {
         price[String(v.holding.code).trim()] = v.tech.metrics.last_close;
       }
@@ -160,6 +164,8 @@
     });
     (signals || []).forEach((v) => {
       if (!v || !v.tech) return;
+      // A3：已删除持仓的迟到信号不计入覆盖。
+      if (!codes.has(String(v.holding.code).trim())) return;
       coverage.total += 1;
       coverage.observed += 1;
       if (v.tech.tone === "strong") coverage.strong += 1;
@@ -186,9 +192,49 @@
     return review.summary || "";
   }
 
+  /**
+   * A3：AI 解读请求体由生产函数构造（Node 可测）。
+   * 只包含结构化证据与缺口；holdings 只含当前 rows 中存在的技术观察——
+   * signals 里的迟到/已删代码条目一律不得进入请求（rows 为权威来源）。
+   * 返回 { prompt, payload } —— payload 即发送给 ai_chat 的 JSON 内容。
+   */
+  function buildAiPrompt(market, signals, rows) {
+    const review = market && market.review && market.review.rule_version ? market.review : null;
+    const codes = new Set((rows || []).map((r) => String(r.code).trim()));
+    const holdings = (signals || [])
+      .filter((v) => v.tech && codes.has(String(v.holding.code).trim()))
+      .map((v) => ({
+        code: v.holding.code,
+        name: v.tech.name,
+        tone: v.tech.tone,
+        metrics: v.tech.metrics,
+        observations: v.tech.observations,
+      }));
+    const marketOut = review
+      ? {
+          rule_version: review.rule_version,
+          eval_date: review.eval_date,
+          pe: review.pe,
+          dividend_spread: review.dividend_spread,
+          earnings_spread: review.earnings_spread,
+          observations: review.market,
+          conflicts: review.conflicts,
+        }
+      : { note: "价值研判模块未运行，本快照无市场观察" };
+    const fw = "研判基准（李大霄《投资战略（第三版）》页 5-12/26-28/37-38/57-66/136-148/171-172/197-204/252-257；巴菲特 1986/1992/1996/2007/2013 股东信与《所有者手册》）：估值锚、情绪与量能（反向指标）、结构分化、供求与政策、杠杆水位、风向标；能力圈与长期持有。\n" +
+      "你的任务：只解释下面 JSON 里的结构化证据与缺口（状态/原因码/截至日期），指出证据之间是否一致或冲突；证据不足时明确说「证据不足」。\n" +
+      "禁止：新增规则或数据、输出加减仓建议、仓位百分比、买卖时点、预测点位；不要把技术观察当作估值证据。\n";
+    const payload = { market: marketOut, holdings };
+    return {
+      prompt: fw + "结构化证据 JSON：\n" + JSON.stringify(payload, null, 2),
+      payload,
+    };
+  }
+
   return {
     fmtPct,
     fmtPctOrNull,
+    buildAiPrompt,
     statusLabel,
     toneLabel,
     toneClass,

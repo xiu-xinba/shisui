@@ -304,3 +304,144 @@ test("isDraftDirty does not mutate its inputs", () => {
   assert.equal(JSON.stringify(original), beforeOriginal);
   assert.equal(JSON.stringify(draft), beforeDraft);
 });
+
+/* ---------- A2：提交队列（生产函数 createCommitQueue） ---------- */
+
+/** 可控时钟/promise 的假 invoke：记录每次 save_holdings 的实际载荷。 */
+function fakeInvoke(options = {}) {
+  const calls = [];
+  const invoke = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (options.fail) throw new Error(options.failMessage || "磁盘写入失败");
+    if (options.delayMs) await new Promise((r) => setTimeout(r, options.delayMs));
+    return "ok";
+  };
+  return { invoke, calls };
+}
+
+test("commitQueue serializes ops and asserts the exact save_holdings payload", async () => {
+  const { invoke, calls } = fakeInvoke();
+  let rows = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  const merged = await q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]));
+
+  assert.equal(merged.length, 2);
+  // A2 断言点：真正发给后端的是合并后的完整持仓数组（含冻结预览内容）。
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "save_holdings");
+  assert.deepEqual(calls[0].args, { holdings: [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ] });
+  assert.deepEqual(rows, calls[0].args.holdings);
+});
+
+test("commitQueue replays A-suspended then B-confirmed against the latest rows", async () => {
+  // 重放任务书场景：A 操作挂起期间用户又确认了 B；B 出队时读到的
+  // rows 已包含 A 的结果，最终磁盘内容是 A+B，而不是 B 覆盖 A。
+  const { invoke, calls } = fakeInvoke({ delayMs: 5 });
+  let rows = [];
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  const a = q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+  ]));
+  const b = q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]));
+  await Promise.all([a, b]);
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].args.holdings, [{ code: "510300", name: "甲", cost: 1, shares: 1 }]);
+  assert.deepEqual(calls[1].args.holdings, [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]);
+  assert.equal(rows.length, 2);
+});
+
+test("commitQueue keeps rows unchanged when save fails and still runs later ops", async () => {
+  let fail = true;
+  const { invoke, calls } = fakeInvoke();
+  const original = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  let rows = original.map((r) => ({ ...r }));
+  const q = HM.createCommitQueue({
+    invoke: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (fail) throw new Error("磁盘写入失败");
+      return "ok";
+    },
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  await assert.rejects(
+    () => q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+      { code: "510500", name: "乙", cost: 2, shares: 2 },
+    ])),
+    /磁盘写入失败/,
+  );
+  // 失败：内存与磁盘语义都不变（setRows 未被调用）。
+  assert.deepEqual(rows, original);
+  assert.equal(calls.length, 1);
+
+  fail = false;
+  const saved = await q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]));
+  assert.equal(saved.length, 2);
+  assert.equal(rows.length, 2);
+  assert.equal(calls.length, 2);
+});
+
+test("commitQueue validate errors reject without touching save_holdings", async () => {
+  const { invoke, calls } = fakeInvoke();
+  let rows = [{ code: "510300", name: "甲", cost: 1, shares: 1 }];
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  await assert.rejects(
+    () => q.commit((rowsNow) => HM.upsert(rowsNow, {
+      code: "510300", name: "重复代码", cost: 2, shares: 2,
+    }, null)),
+    /该代码已在持仓中/,
+  );
+  assert.equal(calls.length, 0, "校验失败不得调用 save_holdings");
+  assert.equal(rows.length, 1);
+});
+
+test("commitQueue isBusy and pendingCount reflect the in-flight op", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const calls = [];
+  let rows = [];
+  const q = HM.createCommitQueue({
+    invoke: async (cmd, args) => { calls.push({ cmd, args }); await gate; return "ok"; },
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  const p = q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510300", name: "甲", cost: 1, shares: 1 },
+  ]));
+  assert.equal(q.isBusy(), true);
+  assert.ok(q.pendingCount() >= 1);
+  release();
+  await p;
+  assert.equal(q.isBusy(), false);
+  assert.equal(q.pendingCount(), 0);
+});

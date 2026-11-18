@@ -211,3 +211,65 @@ test("reviewSummary degrades gracefully when module missing", () => {
   const ok = RM.reviewSummary(reviewFixture());
   assert.ok(ok.includes("市场观察") || ok.length > 0);
 });
+
+/* ---------- A3：AI 请求体由生产函数构造 ---------- */
+
+/** 合成技术观察信号（与后端 tech 输出同形的最小子集）。 */
+function signalFixture(code, overrides = {}) {
+  return {
+    holding: { code, name: `基金${code}`, cost: 1, shares: 100 },
+    tech: {
+      name: `基金${code}`,
+      tone: "neutral",
+      metrics: { last_close: 3.9, ma20: 3.8 },
+      observations: [{ tone: "neutral", label: "处于中性区间" }],
+    },
+    ...overrides,
+  };
+}
+
+test("buildAiPrompt only includes holdings that still exist in current rows", () => {
+  // A3 重放：删 510300 留 510500 后，迟到的 510300 信号不得进入请求。
+  const market = marketFixture();
+  const stale = signalFixture("510300");
+  const noTech = signalFixture("510900");
+  noTech.tech = null;
+  const signals = [stale, signalFixture("510500"), noTech];
+  const rows = [{ code: "510500", name: "基金510500", cost: 2, shares: 2 }];
+
+  const { prompt, payload } = RM.buildAiPrompt(market, signals, rows);
+
+  const sentCodes = payload.holdings.map((h) => String(h.code));
+  assert.deepEqual(sentCodes, ["510500"], "已删代码与无 tech 的条目都不得进入 payload");
+  assert.equal(payload.holdings[0].metrics.last_close, 3.9);
+  assert.ok(prompt.includes("结构化证据 JSON"), "prompt 应包含 JSON 证据段");
+  assert.ok(prompt.includes("禁止"), "prompt 应包含行为约束");
+  // JSON 段可被解析且与 payload 一致（模拟 IPC 读取实际请求内容的基础）。
+  const jsonStart = prompt.indexOf("{");
+  const parsed = JSON.parse(prompt.slice(jsonStart));
+  assert.deepEqual(parsed, payload);
+});
+
+test("buildAiPrompt carries review evidence and marks a missing module honestly", () => {
+  const withReview = RM.buildAiPrompt(marketFixture(), [signalFixture("510500")], [
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]);
+  assert.equal(withReview.payload.market.rule_version, "shisui-market-review/1");
+  assert.equal(withReview.payload.market.pe.length, 1);
+  assert.ok(withReview.payload.market.observations.length >= 1);
+
+  const noReview = RM.buildAiPrompt({}, [signalFixture("510500")], [
+    { code: "510500", name: "乙", cost: 2, shares: 2 },
+  ]);
+  assert.ok(String(noReview.payload.market.note).includes("模块未运行"));
+});
+
+test("buildAiPrompt prompt forbids position advice and directional verdicts", () => {
+  const { prompt } = RM.buildAiPrompt(
+    marketFixture(),
+    [signalFixture("510500")],
+    [{ code: "510500", name: "乙", cost: 2, shares: 2 }],
+  );
+  assert.ok(prompt.includes("加减仓建议、仓位百分比、买卖时点"), "约束必须覆盖三类禁止输出");
+  assert.ok(prompt.includes("证据不足"), "证据不足时必须如实说明");
+});
