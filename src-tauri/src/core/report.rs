@@ -51,9 +51,9 @@ impl PortfolioTotals {
     }
 }
 
-/// 拉取最新行情（只清当日缓存；历史缓存保留作回退），生成报告。
+/// 拉取最新行情（强刷绕过当日缓存读取，缓存文件保留到新内容原子覆盖；
+/// 失败时回退到最后好数据并标记 stale），生成报告。
 pub fn generate_daily_report() -> Result<PathBuf> {
-    data::clear_today_cache();
     let snap = data::fetch_market(true).context("行情拉取失败")?;
 
     let mut results = Vec::new();
@@ -567,7 +567,13 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
                 .map(|r| r.holding.clone())
                 .collect::<Vec<Holding>>(),
             quotes: &quotes,
-            valuation_valid: review.pe.iter().any(|p| p.status == Status::Available),
+            // B3：估值证据按指数列出——持仓绑定指数逐个核对，不再用全局布尔。
+            available_valuation_indexes: review
+                .pe
+                .iter()
+                .filter(|p| p.status == Status::Available)
+                .map(|p| p.index_code.clone())
+                .collect(),
             discipline_open_items: crate::core::app_prefs::discipline().open_items().into_iter().map(str::to_string).collect(),
             risk_note: String::new(),
         });

@@ -73,11 +73,23 @@ fn prefs_path() -> PathBuf {
     super::store::data_dir().join("app_prefs.json")
 }
 
-fn load() -> AppPrefs {
-    match std::fs::read_to_string(prefs_path()) {
+/// B4：路径可注入的读取/写入，测试可在临时目录验证多字段并发语义。
+fn load_from(path: &PathBuf) -> AppPrefs {
+    match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => AppPrefs::default(),
     }
+}
+
+fn load() -> AppPrefs {
+    load_from(&prefs_path())
+}
+
+fn save_to(path: &PathBuf, prefs: &AppPrefs) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(prefs)
+        .map_err(|e| format!("序列化应用偏好失败：{e}"))?;
+    super::store::write_atomic(path, &data)
+        .map_err(|e| format!("写入应用偏好失败：{e:#}"))
 }
 
 /// 当前关闭行为；None 表示未选择，下次点 X 仍会询问。
@@ -90,25 +102,45 @@ pub fn discipline() -> DisciplinePrefs {
     load().discipline.unwrap_or_default()
 }
 
-/// 保存资金纪律确认；write_atomic 原子替换。
-pub fn set_discipline(prefs: &DisciplinePrefs) -> Result<(), String> {
-    let mut all = load();
-    all.discipline = Some(*prefs);
-    let data = serde_json::to_vec_pretty(&all)
-        .map_err(|e| format!("序列化应用偏好失败：{e}"))?;
-    super::store::write_atomic(&prefs_path(), &data)
-        .map_err(|e| format!("写入应用偏好失败：{e:#}"))
+/// B4：按字段读改写——每次确认都基于磁盘上最新的一份完整偏好，只改
+/// 一个纪律字段后整体原子落盘。前端不再拿旧整份快照回写，避免两次
+/// 确认互相覆盖；与 close_action 共用文件时也不丢对方字段。
+fn set_discipline_field_in(
+    path: &PathBuf,
+    field: &str,
+    value: bool,
+) -> Result<DisciplinePrefs, String> {
+    let mut all = load_from(path);
+    let mut d = all.discipline.unwrap_or_default();
+    match field.trim() {
+        "surplus_confirmed" => d.surplus_confirmed = Some(value),
+        "no_leverage" => d.no_leverage = Some(value),
+        "understandable" => d.understandable = Some(value),
+        "risk_budget" => d.risk_budget = Some(value),
+        _ => {
+            return Err(format!(
+                "纪律字段无效：{field}（只能是 surplus_confirmed / no_leverage / understandable / risk_budget）"
+            ))
+        }
+    }
+    all.discipline = Some(d);
+    save_to(path, &all)?;
+    Ok(d)
+}
+
+/// 按字段保存资金纪律确认（write_atomic 原子替换整份文件）。
+pub fn set_discipline_field(field: &str, value: bool) -> Result<DisciplinePrefs, String> {
+    set_discipline_field_in(&prefs_path(), field, value)
+}
+
+fn set_close_action_in(path: &PathBuf, action: Option<CloseAction>) -> Result<(), String> {
+    let mut all = load_from(path);
+    all.close_action = action;
+    save_to(path, &all)
 }
 
 pub fn set_close_action(action: Option<CloseAction>) -> Result<(), String> {
-    let prefs = AppPrefs {
-        close_action: action,
-        discipline: load().discipline,
-    };
-    let data = serde_json::to_vec_pretty(&prefs)
-        .map_err(|e| format!("序列化应用偏好失败：{e}"))?;
-    super::store::write_atomic(&prefs_path(), &data)
-        .map_err(|e| format!("写入应用偏好失败：{e:#}"))
+    set_close_action_in(&prefs_path(), action)
 }
 
 #[cfg(test)]
@@ -179,5 +211,123 @@ mod tests {
         // 旧版本文件（无 discipline 字段）可反序列化且纪律为默认未确认。
         let old: AppPrefs = serde_json::from_str("{}").unwrap();
         assert!(old.discipline.is_none());
+    }
+
+    /* ---------- B4：按字段读改写（路径注入测试） ---------- */
+
+    fn temp_prefs_path(tag: &str) -> PathBuf {
+        // 写盘落在 target 内（仓库内可写目录），不依赖用户 %TEMP% 权限。
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("app-prefs-b4-tests");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("{tag}-{}.json", std::process::id()))
+    }
+
+    /// 挂起第一次保存后连续确认「余钱」和「不杠杆」：两次按字段写都基于
+    /// 磁盘最新内容，最终两项都在（旧的整份快照回写会丢掉先写的一项）。
+    #[test]
+    fn sequential_field_writes_persist_both_fields() {
+        let path = temp_prefs_path("seq-two-fields");
+        let _ = std::fs::remove_file(&path);
+
+        let d1 = set_discipline_field_in(&path, "surplus_confirmed", true).unwrap();
+        assert_eq!(d1.surplus_confirmed, Some(true));
+        assert_eq!(d1.no_leverage, None);
+
+        let d2 = set_discipline_field_in(&path, "no_leverage", true).unwrap();
+        assert_eq!(d2.surplus_confirmed, Some(true), "先确认的字段不得被覆盖丢失");
+        assert_eq!(d2.no_leverage, Some(true));
+
+        let back = load_from(&path);
+        let d = back.discipline.unwrap();
+        assert_eq!(d.surplus_confirmed, Some(true));
+        assert_eq!(d.no_leverage, Some(true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 与关闭偏好共用同一文件：纪律字段写入不丢 close_action，反之亦然。
+    #[test]
+    fn close_action_and_discipline_coexist_in_same_file() {
+        let path = temp_prefs_path("coexist");
+        let _ = std::fs::remove_file(&path);
+
+        set_close_action_in(&path, Some(CloseAction::Tray)).unwrap();
+        set_discipline_field_in(&path, "risk_budget", true).unwrap();
+
+        let back = load_from(&path);
+        assert_eq!(back.close_action, Some(CloseAction::Tray), "纪律写入不得丢关闭偏好");
+        assert_eq!(back.discipline.unwrap().risk_budget, Some(true));
+
+        // 反向：再改关闭偏好，纪律确认仍在。
+        set_close_action_in(&path, Some(CloseAction::Exit)).unwrap();
+        let back2 = load_from(&path);
+        assert_eq!(back2.close_action, Some(CloseAction::Exit));
+        assert_eq!(back2.discipline.unwrap().risk_budget, Some(true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 明确否（Some(false)）是事实，后续写字段不得把它抹回未确认。
+    #[test]
+    fn explicit_false_survives_other_field_writes() {
+        let path = temp_prefs_path("explicit-false");
+        let _ = std::fs::remove_file(&path);
+
+        set_discipline_field_in(&path, "understandable", false).unwrap();
+        set_discipline_field_in(&path, "surplus_confirmed", true).unwrap();
+
+        let d = load_from(&path).discipline.unwrap();
+        assert_eq!(d.understandable, Some(false));
+        assert_eq!(d.surplus_confirmed, Some(true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 无效字段报错且不写盘（三态语义不被脏数据破坏）。
+    #[test]
+    fn invalid_discipline_field_is_rejected_and_file_unchanged() {
+        let path = temp_prefs_path("invalid-field");
+        let _ = std::fs::remove_file(&path);
+
+        set_discipline_field_in(&path, "surplus_confirmed", true).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let err = set_discipline_field_in(&path, "leverage_ok", true).unwrap_err();
+        assert!(err.contains("纪律字段无效"), "{err}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after, "失败写入不得改动文件");
+
+        // 无字段名/空白也拒绝。
+        assert!(set_discipline_field_in(&path, "", true).is_err());
+        assert!(set_discipline_field_in(&path, "  no_leverage  ", true).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 其中一次保存失败：返回明确错误，磁盘保持上一次成功状态（前端
+    /// 显示「保存失败」后重开页面读到的是旧值，不出现半份确认）。
+    #[test]
+    fn failed_field_write_returns_error_and_keeps_last_good_state() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("app-prefs-b4-tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = temp_prefs_path("fail-then-good");
+        let _ = std::fs::remove_file(&path);
+
+        set_discipline_field_in(&path, "surplus_confirmed", true).unwrap();
+
+        // 用一个普通文件冒充父目录，让后续 create_dir_all 必败。
+        let blocker = dir.join(format!("blocked-parent-{}", std::process::id()));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let blocked_path = blocker.join("prefs.json");
+        let err = set_discipline_field_in(&blocked_path, "no_leverage", true).unwrap_err();
+        assert!(err.contains("写入应用偏好失败"), "{err}");
+
+        // 上一次成功状态仍完整可读。
+        let d = load_from(&path).discipline.unwrap();
+        assert_eq!(d.surplus_confirmed, Some(true));
+        assert_eq!(d.no_leverage, None);
+
+        let _ = std::fs::remove_file(&blocker);
+        let _ = std::fs::remove_file(&path);
     }
 }

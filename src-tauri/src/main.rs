@@ -263,24 +263,34 @@ async fn get_portfolio_review(
                 }
             }
         }
-        // 估值证据有效性：三大宽基 PE 评估任一 available（缓存序列，成本低）。
-        let valuation_valid = ["000300", "000905", "000016"]
-            .iter()
-            .any(|code| {
-                core::data::csindex_pe_series(code)
-                    .ok()
-                    .map(|c| {
-                        let eval = chrono::Local::now().date_naive();
-                        core::valuation::pe_assess(code, "", &c.value, eval)
-                    })
-                    .map(|a| a.status == core::valuation::Status::Available)
-                    .unwrap_or(false)
-            });
+        // B3：每只持仓用其绑定指数估值——对持仓实际绑定的指数逐个评估可用性。
+        let mut bound_indexes: Vec<String> = Vec::new();
+        for h in &holdings {
+            let b = core::etf_registry::binding(&h.code);
+            if b.valuation_applicable {
+                if let Some(idx) = b.index_code {
+                    if !bound_indexes.contains(&idx) {
+                        bound_indexes.push(idx);
+                    }
+                }
+            }
+        }
+        let eval = chrono::Local::now().date_naive();
+        let mut available_valuation_indexes: Vec<String> = Vec::new();
+        for idx in &bound_indexes {
+            if let Ok(c) = core::data::csindex_pe_series(idx) {
+                if core::valuation::pe_assess(idx, "", Some(&c.value), eval).status
+                    == core::valuation::Status::Available
+                {
+                    available_valuation_indexes.push(idx.clone());
+                }
+            }
+        }
         let discipline = core::app_prefs::discipline();
         core::portfolio::review(&core::portfolio::PortfolioInput {
             holdings: &holdings,
             quotes: &quotes,
-            valuation_valid,
+            available_valuation_indexes,
             discipline_open_items: discipline.open_items().into_iter().map(str::to_string).collect(),
             risk_note: String::new(),
         })
@@ -315,17 +325,22 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
             return Ok(not_available("基金代码无效（需 6 位数字）。".to_string()));
         };
 
-        // 净值序列（当日缓存）
-        let nav_url = format!("http://fund.eastmoney.com/pingzhongdata/{}.js", fund_code.trim());
-        let resp = ureq::get(&nav_url)
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-            .set("Referer", "https://fund.eastmoney.com/")
-            .timeout(std::time::Duration::from_secs(15))
-            .call()
-            .map_err(|e| format!("净值序列拉取失败：{e}"))?;
-        let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
-            .map_err(|e| format!("{e:#}"))?;
-        let nav_series = core::etf_metrics::parse_nav_series(&raw)?;
+        // 净值序列（HTTPS；当日缓存 + 失败回退旧缓存，与其他数据源一致）
+        let nav_url = format!("https://fund.eastmoney.com/pingzhongdata/{}.js", fund_code.trim());
+        let nav_cached = core::data::cached_json::<String>(&format!("nav_{}", fund_code.trim()), || {
+            let resp = ureq::get(&nav_url)
+                .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+                .set("Referer", "https://fund.eastmoney.com/")
+                .timeout(std::time::Duration::from_secs(15))
+                .call()
+                .map_err(|e| anyhow::anyhow!("净值序列拉取失败：{e}"))?;
+            let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            Ok(raw)
+        })
+        .map_err(|e| format!("{e:#}"))?;
+        let nav_series = core::etf_metrics::parse_nav_series(&nav_cached.value)
+            .map_err(|e| format!("{e}"))?;
 
         // ETF 自身收盘价（当日缓存）
         let etf_kline = core::data::sina_kline(&fund_symbol, 60).map_err(|e| format!("{e:#}"))?;
@@ -373,13 +388,15 @@ fn get_discipline() -> core::app_prefs::DisciplinePrefs {
     core::app_prefs::discipline()
 }
 
+/// B4：按字段保存资金纪律——前端只送 field+value，后端基于磁盘最新
+/// 内容读改写，避免旧整份快照回写覆盖并发确认。
 #[tauri::command]
 async fn save_discipline(
-    prefs: core::app_prefs::DisciplinePrefs,
+    field: String,
+    value: bool,
 ) -> Result<core::app_prefs::DisciplinePrefs, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        core::app_prefs::set_discipline(&prefs)?;
-        Ok(core::app_prefs::discipline())
+        core::app_prefs::set_discipline_field(&field, value)
     })
     .await
     .map_err(|e| format!("保存资金纪律线程异常退出：{e}"))?

@@ -1,6 +1,7 @@
 //! 数据层：新浪（主）+ 东方财富 push2ex / 乐咕（备）直连，无 Python 依赖。
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -12,7 +13,7 @@ use super::valuation;
 type PeFetchResult = (&'static str, Result<Cached<Vec<(String, f64)>>>);
 
 /// 进入价值研判模块的 PE 序列引用（代码、展示名、序列）。
-type PeInputRef<'a> = (&'static str, &'static str, &'a Vec<(String, f64)>);
+type PeInputRef<'a> = (&'static str, &'static str, Option<&'a Vec<(String, f64)>>);
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_TEXT_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
@@ -171,11 +172,17 @@ fn http_text_gbk(url: &str, referer: Option<&str>) -> Result<String> {
 }
 
 // ---------- 新浪：K线 ----------
+/// K 线请求 URL 的生产构造（测试断言 symbol→URL 的生产路径映射，如
+/// 指数 000300 必须走 sh000300 而不是 sz000300）。
+pub fn kline_url(symbol: &str, datalen: u32) -> String {
+    format!(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale=240&ma=no&datalen={datalen}"
+    )
+}
+
 /// symbol 形如 sh000300 / sh510300；返回近 datalen 个交易日的日线（不复权）。
 fn sina_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
-    let url = format!(
-        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={symbol}&scale=240&ma=no&datalen={datalen}"
-    );
+    let url = kline_url(symbol, datalen);
     let text = http_text(&url, Some("https://finance.sina.com.cn/"))?;
     let arr: Value = serde_json::from_str(text.trim())
         .with_context(|| format!("sina kline 解析失败: {}", text.chars().take(80).collect::<String>()))?;
@@ -422,22 +429,40 @@ fn write_cache_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()>
     ))
 }
 
+/// B2：强刷期间置位——`cached_json` 绕过当日缓存的「读取」，但当日旧
+/// 快照文件保留在原处；新内容成功抓取后走原子覆盖，抓取失败时旧快照
+/// 仍是回退候选（显式「清空行情缓存」才是唯一删除入口）。
+static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
+
+struct ForceGuard;
+impl Drop for ForceGuard {
+    fn drop(&mut self) {
+        FORCE_REFRESH.store(false, Ordering::Relaxed);
+    }
+}
+
 /// 当日 JSON 缓存核心逻辑（目录可注入，便于测试）：
 /// 命中当日缓存直接返回；抓取失败时按日期从新到旧逐个尝试旧缓存，
 /// 最新缓存损坏也能继续找更早的有效候选；全部失败才返回原始错误。
+/// `bypass_today=true` 供强刷使用：跳过当日缓存的读取（不删文件），
+/// 直接抓取新内容，成功后原子覆盖当日文件。
 fn cached_json_in<T: Serialize + serde::de::DeserializeOwned>(
     dir: &std::path::Path,
     key: &str,
     fetch: impl FnOnce() -> Result<T>,
+    bypass_today: bool,
 ) -> Result<Cached<T>> {
     let today = today_yyyymmdd();
     let file = dir.join(format!("{}_{}.json", sanitize_key(key), today));
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        if let Ok(v) = serde_json::from_str::<T>(&text) {
-            return Ok(Cached { value: v, stale: false, cache_date: None });
+    if !bypass_today {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(v) = serde_json::from_str::<T>(&text) {
+                return Ok(Cached { value: v, stale: false, cache_date: None });
+            }
         }
     }
-    // 当日缓存缺失或损坏：重新抓取。写入失败不影响本次返回值。
+    // 当日缓存缺失/损坏（或强刷绕过）：重新抓取。写入失败不影响本次返回值，
+    // 旧文件原样保留。
     let value = fetch()?;
     if let Ok(text) = serde_json::to_string(&value) {
         let _ = write_cache_atomic(&file, &text);
@@ -482,42 +507,26 @@ fn fallback_cache_in<T: serde::de::DeserializeOwned>(
 }
 
 /// 当日 JSON 缓存：命中直接返回；抓取失败回退到最近一次有效旧缓存。
+/// 强刷（FORCE_REFRESH 置位）时绕过当日缓存读取，其余行为不变。
 pub fn cached_json<T: Serialize + serde::de::DeserializeOwned>(
     key: &str,
     fetch: impl FnOnce() -> Result<T>,
 ) -> Result<Cached<T>> {
+    let bypass = FORCE_REFRESH.load(Ordering::Relaxed);
     let dir = cache_dir();
-    match cached_json_in(&dir, key, fetch) {
+    match cached_json_in(&dir, key, fetch, bypass) {
         Ok(v) => Ok(v),
         Err(e) => fallback_cache_in(&dir, key, e),
     }
 }
 
 /// 清空全部行情缓存（设置页「清空行情缓存」显式操作；确认文案需说明含历史缓存）。
+/// B2：这是唯一删除缓存文件的入口——强刷不再预删当日缓存。
 pub fn clear_cache() {
     let dir = cache_dir();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for ent in rd.flatten() {
             if ent.path().extension().map(|e| e == "json").unwrap_or(false) {
-                let _ = std::fs::remove_file(ent.path());
-            }
-        }
-    }
-}
-
-/// 只删除「今日」的缓存文件：强制刷新 / 报告生成用。
-/// 历史日期缓存全部保留，作为抓取失败时的回退数据。
-pub fn clear_today_cache() {
-    clear_today_cache_in(&cache_dir());
-}
-
-fn clear_today_cache_in(dir: &std::path::Path) {
-    let today = today_yyyymmdd();
-    let suffix = format!("_{today}.json");
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.ends_with(&suffix) {
                 let _ = std::fs::remove_file(ent.path());
             }
         }
@@ -798,12 +807,17 @@ fn format_cache_date(yyyymmdd: &str) -> String {
     }
 }
 
-/// force=true 时只删除今日缓存再抓取（强制刷新 / 报告生成），
-/// 历史日期缓存全部保留；抓取失败时仍可回退到旧数据，不毁回退能力。
+/// force=true 时绕过当日缓存重新抓取（强制刷新 / 报告生成）。
+/// B2：不再预删当日缓存——今日旧快照保留到新内容原子覆盖成功为止；
+/// 抓取失败时当日好数据仍是回退候选（标记 stale 如实呈现），显式
+/// 「清空行情缓存」才是删除入口。历史日期缓存始终保留。
 pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
-    if force {
-        clear_today_cache();
-    }
+    let _guard = if force {
+        FORCE_REFRESH.store(true, Ordering::Relaxed);
+        Some(ForceGuard)
+    } else {
+        None
+    };
     let mut notes: Vec<String> = Vec::new();
     let mut stale_dates: Vec<String> = Vec::new();
 
@@ -988,18 +1002,23 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     }
 
     // 6.5) 估值锚增强：PE 序列交给价值研判模块统一评估（不再在数据层各算各的）。
+    // 供应商单项失败 → series=None：估值行仍保留为「缺失」，不能省略指数。
     let mut pe_inputs: Vec<PeInputRef> = Vec::new();
     for (code, result) in &pe_results {
-        if let Ok(c) = result {
-            note_stale(c, &mut stale_dates);
-            let name = match *code {
-                "000300" => "沪深300",
-                "000905" => "中证500",
-                "000016" => "上证50",
-                _ => "未知指数",
-            };
-            pe_inputs.push((*code, name, &c.value));
-        }
+        let name = match *code {
+            "000300" => "沪深300",
+            "000905" => "中证500",
+            "000016" => "上证50",
+            _ => "未知指数",
+        };
+        let series = match result {
+            Ok(c) => {
+                note_stale(c, &mut stale_dates);
+                Some(&c.value)
+            }
+            Err(_) => None,
+        };
+        pe_inputs.push((*code, name, series));
     }
 
     let bond_c = bond_result.ok();
@@ -1076,7 +1095,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         eval: eval_date,
         pe_series: pe_inputs
             .iter()
-            .map(|(code, name, series)| (*code, *name, series.as_slice()))
+            .map(|(code, name, series)| (*code, *name, series.as_deref().map(|v| v.as_slice())))
             .collect(),
         dividend_rows: dividend_review_rows.as_slice(),
         bond: bond_series.as_deref().unwrap_or(empty_rows.as_slice()),
@@ -1366,11 +1385,11 @@ mod cache_tests {
     #[test]
     fn fresh_fetch_writes_today_cache_and_second_call_hits_it() {
         let dir = TempDir::new("fresh");
-        let first = cached_json_in(&dir.path, "k", ok_fetch(1)).expect("首次抓取成功");
+        let first = cached_json_in(&dir.path, "k", ok_fetch(1), false).expect("首次抓取成功");
         assert!(!first.stale);
         assert_eq!(first.cache_date, None);
         // 抓取函数这次直接报错：命中当日缓存就不该再调用。
-        let second = cached_json_in(&dir.path, "k", err_fetch()).expect("应命中当日缓存");
+        let second = cached_json_in(&dir.path, "k", err_fetch(), false).expect("应命中当日缓存");
         assert_eq!(second.value, serde_json::json!({ "v": 1 }));
     }
 
@@ -1379,7 +1398,7 @@ mod cache_tests {
         let dir = TempDir::new("fallback");
         write_cache(&dir, "k", "20261110", r#"{"v":10}"#);
         write_cache(&dir, "k", "20261112", r#"{"v":12}"#);
-        let got = cached_json_in(&dir.path, "k", err_fetch())
+        let got = cached_json_in(&dir.path, "k", err_fetch(), false)
             .or_else(|e| fallback_cache_in::<serde_json::Value>(&dir.path, "k", e))
             .expect("应回退到旧缓存");
         assert!(got.stale, "回退结果必须标记 stale");
@@ -1393,7 +1412,7 @@ mod cache_tests {
         let dir = TempDir::new("corrupt-fallback");
         write_cache(&dir, "k", "20261113", "{broken");
         write_cache(&dir, "k", "20261110", r#"{"v":10}"#);
-        let got = cached_json_in(&dir.path, "k", err_fetch())
+        let got = cached_json_in(&dir.path, "k", err_fetch(), false)
             .or_else(|e| fallback_cache_in::<serde_json::Value>(&dir.path, "k", e))
             .expect("损坏缓存之后应找到更早的有效候选");
         assert!(got.stale);
@@ -1404,7 +1423,7 @@ mod cache_tests {
     #[test]
     fn no_fallback_returns_original_error() {
         let dir = TempDir::new("nofallback");
-        let err = cached_json_in::<serde_json::Value>(&dir.path, "k", err_fetch())
+        let err = cached_json_in::<serde_json::Value>(&dir.path, "k", err_fetch(), false)
             .or_else(|e| fallback_cache_in(&dir.path, "k", e))
             .expect_err("没有可回退的缓存必须报错");
         assert!(
@@ -1413,22 +1432,77 @@ mod cache_tests {
         );
     }
 
-    /// 强制刷新只清今日缓存，历史日期缓存保留作为回退。
+    /// A4：生产路径——代码→行情符号→K 线 URL 全链路（修复「指数代码被
+    /// 当作证券代码映射成 sz 前缀」的反例：000300 必须走 sh000300）。
     #[test]
-    fn clear_today_cache_keeps_history() {
-        let dir = TempDir::new("clear-today");
+    fn kline_url_reflects_production_symbol_mapping() {
+        let fund = crate::core::store::sina_symbol("510300").expect("基金代码应可映射");
+        assert_eq!(fund, "sh510300");
+        assert!(kline_url(&fund, 60).contains("symbol=sh510300&"), "{}", kline_url(&fund, 60));
+
+        let idx = crate::core::store::index_symbol("000300").expect("指数代码应可映射");
+        assert_eq!(idx, "sh000300", "沪深300 指数走沪市符号，不得映射成 sz000300");
+        assert!(kline_url(&idx, 2500).contains("symbol=sh000300&"));
+
+        let idx2 = crate::core::store::index_symbol("399006").expect("深市指数应可映射");
+        assert_eq!(idx2, "sz399006");
+        assert!(kline_url(&idx2, 120).contains("symbol=sz399006&"));
+    }
+
+    /// B2 反例（强刷失败保留最后好数据）：当日缓存有今日好数据时强刷，
+    /// 绕过读取但不删文件；抓取失败 → 回退返回当日快照（标记 stale，
+    /// 日期如实为今日），文件仍存在，历史缓存不受影响。
+    #[test]
+    fn forced_refresh_failure_keeps_today_snapshot_as_fallback() {
+        let dir = TempDir::new("force-fail");
         let today = today_yyyymmdd();
         write_cache(&dir, "k", &today, r#"{"v":1}"#);
         write_cache(&dir, "k", "20261101", r#"{"v":2}"#);
-        clear_today_cache_in(&dir.path);
+
+        let got = cached_json_in::<serde_json::Value>(&dir.path, "k", err_fetch(), true)
+            .or_else(|e| fallback_cache_in(&dir.path, "k", e))
+            .expect("强刷失败必须回退到当日好数据");
+        assert!(got.stale, "回退结果必须标记 stale，不得冒充新抓取");
+        assert_eq!(got.cache_date.as_deref(), Some(today.as_str()), "日期如实为当日");
+        assert_eq!(got.value, serde_json::json!({ "v": 1 }));
+
         assert!(
-            !dir.path.join(format!("k_{today}.json")).exists(),
-            "今日缓存应被删除"
+            dir.path.join(format!("k_{today}.json")).exists(),
+            "强刷失败不得删除当日缓存文件"
         );
-        assert!(
-            dir.path.join("k_20261101.json").exists(),
-            "历史缓存必须保留"
-        );
+        assert!(dir.path.join("k_20261101.json").exists(), "历史缓存必须保留");
+    }
+
+    /// B2：强刷成功 → 新内容原子覆盖当日文件；历史缓存不受影响。
+    #[test]
+    fn forced_refresh_success_atomically_overwrites_today_cache() {
+        let dir = TempDir::new("force-ok");
+        let today = today_yyyymmdd();
+        write_cache(&dir, "k", &today, r#"{"v":1}"#);
+        write_cache(&dir, "k", "20261101", r#"{"v":2}"#);
+
+        let got = cached_json_in(&dir.path, "k", ok_fetch(9), true).expect("强刷应成功");
+        assert!(!got.stale);
+        assert_eq!(got.value, serde_json::json!({ "v": 9 }));
+        let text = std::fs::read_to_string(dir.path.join(format!("k_{today}.json"))).unwrap();
+        assert_eq!(text, r#"{"v":9}"#, "当日缓存应被新数据原子覆盖");
+        assert!(dir.path.join("k_20261101.json").exists());
+    }
+
+    /// B2：bypass=true 不读当日缓存（fetch 被调用）、bypass=false 命中当日
+    /// 缓存不调用 fetch —— 强刷语义只由该开关决定。
+    #[test]
+    fn bypass_flag_controls_today_cache_hit() {
+        let dir = TempDir::new("bypass-flag");
+        let today = today_yyyymmdd();
+        write_cache(&dir, "k", &today, r#"{"v":1}"#);
+
+        let bypassed = cached_json_in(&dir.path, "k", ok_fetch(7), true).expect("绕过后应重新抓取");
+        assert_eq!(bypassed.value, serde_json::json!({ "v": 7 }));
+
+        let hit = cached_json_in(&dir.path, "k", err_fetch(), false).expect("覆盖后应命中新缓存");
+        assert_eq!(hit.value, serde_json::json!({ "v": 7 }));
+        assert!(dir.path.join(format!("k_{today}.json")).exists());
     }
 
     /// 缓存写入损坏（半截 JSON）不会让下一次命中失败后丢失旧数据：
@@ -1439,7 +1513,7 @@ mod cache_tests {
         let today = today_yyyymmdd();
         write_cache(&dir, "k", &today, "{broken");
         write_cache(&dir, "k", "20261101", r#"{"v":2}"#);
-        let got = cached_json_in(&dir.path, "k", ok_fetch(9)).expect("应重新抓取成功");
+        let got = cached_json_in(&dir.path, "k", ok_fetch(9), false).expect("应重新抓取成功");
         assert!(!got.stale);
         let text = std::fs::read_to_string(dir.path.join(format!("k_{today}.json"))).unwrap();
         assert_eq!(text, r#"{"v":9}"#, "今日缓存应被新数据覆盖");
