@@ -340,7 +340,7 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
         })
         .map_err(|e| format!("{e:#}"))?;
         let nav_series = core::etf_metrics::parse_nav_series(&nav_cached.value)
-            .map_err(|e| format!("{e}"))?;
+            .map_err(|e| e.to_string())?;
 
         // ETF 自身收盘价（当日缓存）
         let etf_kline = core::data::sina_kline(&fund_symbol, 60).map_err(|e| format!("{e:#}"))?;
