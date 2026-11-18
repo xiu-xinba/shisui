@@ -1,9 +1,13 @@
-//! 组合审阅（1.2.14，规则 MR-PF-01..03）：
+//! 组合审阅（1.2.14，规则 MR-PF-01..03；1.2.16 口径修正）：
 //! - 同指数暴露聚合：**只在映射已核验**（etf_registry Verified）时按标的指数聚合；
 //!   未登记/未核验/品类不适用 → 单独归入「待确认」，不猜指数、不套用沪深300。
 //! - 覆盖分母：**有有效报价的已记录持仓市值**（缺价持仓显示为部分覆盖，不外推）。
-//! - 研究优先状态：标的已核验 + 估值证据有效 + 关键风险有覆盖 + 资金纪律已确认，
-//!   四者齐备才成立；短期涨跌不能单独切换该状态；未确认或冲突 → 给出具体复核项。
+//! - 估值证据按**持仓绑定的指数**逐个判定（1.2.16：不再是全局单布尔）：
+//!   已核验持仓 → 绑定指数在可用估值证据列表里 = available；不在 = missing
+//!   （不套用其他指数估值）；未核验/品类不适用 = not_applicable。
+//! - 研究优先状态：标的已核验 + 绑定指数估值证据可用 + 关键风险有覆盖 +
+//!   资金纪律已确认，四者齐备才成立；短期涨跌不能单独切换该状态；未确认或冲突
+//!   → 给出具体复核项。
 
 use serde::Serialize;
 
@@ -24,6 +28,10 @@ pub struct PositionReview {
     pub cost: f64,
     /// 有报价时的市值（None=不进入覆盖分母）。
     pub market_value: Option<f64>,
+    /// 该持仓的估值证据状态：available / missing / not_applicable（按绑定指数判定）。
+    pub valuation_status: &'static str,
+    /// 估值判定的具体说明（绑定了哪个指数、可用或为何缺失）。
+    pub valuation_detail: String,
 }
 
 /// 同指数暴露聚合（仅 verified 映射进入）。
@@ -58,8 +66,8 @@ pub struct PortfolioReview {
     /// 未登记/待核验/不适用 持仓数（不进入同指数聚合）。
     pub unverified_count: usize,
     pub research_priority: ResearchPriority,
-    /// 估值证据是否有效（由调用方传入：review.pe 任一 available 且无 stale 阻断）。
-    pub valuation_valid: bool,
+    /// 本快照可用的估值证据指数列表（来自 valuation review：PE 评估 available 的指数）。
+    pub available_valuation_indexes: Vec<String>,
     /// 关键风险覆盖（1.2.14 只核对纪律与估值；事件类风险留待第三阶段 → 计入缺口）。
     pub risk_note: String,
 }
@@ -68,8 +76,8 @@ pub struct PortfolioInput<'a> {
     pub holdings: &'a [Holding],
     /// 有报价持仓的市值（code → last_close>0）。
     pub quotes: &'a [(String, f64)],
-    /// 估值证据有效（来自 valuation review：至少一条 PE 分位 available）。
-    pub valuation_valid: bool,
+    /// 估值证据可用的指数列表（来自 valuation review：PE 分位 available 的指数代码）。
+    pub available_valuation_indexes: Vec<String>,
     pub discipline_open_items: Vec<String>,
     /// 关键风险覆盖说明（空=未完成；事件类证据第三阶段接入）。
     pub risk_note: String,
@@ -107,6 +115,25 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
                 }
             }
         }
+        // B3：每只持仓用其绑定指数估值——判定只看该持仓自己的绑定指数。
+        let (valuation_status, valuation_detail) = if binding.status == "verified" {
+            match binding.index_code.clone() {
+                Some(idx) if input.available_valuation_indexes.iter().any(|c| c == &idx) => (
+                    "available",
+                    format!("绑定指数 {idx}（{}）的估值证据可用", binding.index_name),
+                ),
+                Some(idx) => (
+                    "missing",
+                    format!(
+                        "绑定指数 {idx}（{}）的估值证据不可用/缺失；不套用其他指数估值",
+                        binding.index_name
+                    ),
+                ),
+                None => ("not_applicable", String::new()),
+            }
+        } else {
+            ("not_applicable", binding.verification_note.clone())
+        };
         positions.push(PositionReview {
             code,
             name: h.name.clone(),
@@ -115,6 +142,8 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
             shares: h.shares,
             cost: h.cost,
             market_value,
+            valuation_status,
+            valuation_detail,
         });
     }
 
@@ -154,8 +183,28 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
             "{unverified_count} 只持仓的 ETF 映射未登记/未核验/品类不适用（估值与穿透对待核验项不生效）"
         ));
     }
-    if !input.valuation_valid {
-        open_items.push("估值证据无效或缺失（PE 分位不可用），无法进入研究优先状态".to_string());
+    // B3：估值证据按持仓绑定指数逐个核对——missing 的持仓逐条列出。
+    let missing_valuation: Vec<&PositionReview> = positions
+        .iter()
+        .filter(|p| p.valuation_status == "missing")
+        .collect();
+    if !missing_valuation.is_empty() {
+        let mut idx_names: Vec<String> = Vec::new();
+        for p in &missing_valuation {
+            let label = format!(
+                "{}（{}）",
+                p.binding.index_name,
+                p.binding.index_code.clone().unwrap_or_default()
+            );
+            if !idx_names.contains(&label) {
+                idx_names.push(label);
+            }
+        }
+        open_items.push(format!(
+            "{} 只持仓绑定指数的估值证据不可用（{}）；不套用其他指数估值，无法进入研究优先状态",
+            missing_valuation.len(),
+            idx_names.join("、")
+        ));
     }
     if unquoted > 0 {
         open_items.push(format!("{unquoted} 只持仓无有效报价，组合覆盖为部分覆盖"));
@@ -185,7 +234,7 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         unquoted_count: unquoted,
         unverified_count,
         research_priority,
-        valuation_valid: input.valuation_valid,
+        available_valuation_indexes: input.available_valuation_indexes.clone(),
         risk_note: input.risk_note.clone(),
     }
 }
@@ -216,6 +265,9 @@ mod tests {
         FundBinding {
             registry_version: crate::core::etf_registry::REGISTRY_VERSION,
             fund_code: code.into(),
+            exchange: String::new(),
+            quote_symbol: String::new(),
+            index_quote_symbol: String::new(),
             verified_at: "2026-11-18".into(),
             source_url: String::new(),
             management_fee: String::new(),
@@ -229,39 +281,51 @@ mod tests {
             valuation_applicable: true,
             status: "verified",
             source: "测试".into(),
+            verification_channel: String::new(),
             registered_at: "2026-11-18".into(),
             verification_note: String::new(),
         }
     }
 
-    /// 最低验收：初始登记全部未核验 → 不进入同指数聚合、全部计入待确认；
-    /// 缺价 → 部分覆盖；纪律未确认 → 复核项；短期涨跌变化不得切换状态。
+    /// B3 两只同指数基金生产聚合验证：510300 与 159919 同挂 000300，
+    /// 聚合市值与权重合并；未核验/品类不适用仍排除；缺价 → 部分覆盖；
+    /// 纪律未确认 → 复核项；短期涨跌变化不得切换状态。
     #[test]
     fn same_index_two_etfs_aggregate_and_unverified_stay_out() {
         let holdings = vec![
             h("510300", "A", 3.0, 1000.0),
-            h("159919", "B", 3.0, 2000.0), // 登记外代码 → unknown
+            h("159919", "B", 3.0, 2000.0), // 000300 第二只（2026-11-18 已核验登记）
             h("518880", "金", 5.0, 300.0), // 商品 → not_applicable
-            h("510500", "C", 5.0, 400.0),  // 已登记未核验
+            h("510500", "C", 5.0, 400.0),  // 已核验但无报价
         ];
         let q = quotes(&[("510300", 4.0), ("159919", 2.0), ("518880", 5.0)]); // 510500 无报价
         let input = PortfolioInput {
             holdings: &holdings,
             quotes: &q,
-            valuation_valid: true,
+            available_valuation_indexes: vec!["000300".to_string()],
             discipline_open_items: vec!["不杠杆未确认".to_string()],
             risk_note: String::new(),
         };
         let rev = review(&input);
-        // 登记核验后：510300/510500 已 verified（但 159919 未登记、518880 品类不适用 → 仍计入待确认）
-        assert_eq!(rev.unverified_count, 2, "未登记与品类不适用仍计入待确认");
-        // 510300 已核验且有报价 → 进入 000300 暴露；159919 未登记/510500 无报价不进入
-        assert_eq!(rev.index_exposures.len(), 1, "只应有已核验且有报价的暴露");
+        // 518880 品类不适用 → 仍计入待确认；510300/159919/510500 已核验
+        assert_eq!(rev.unverified_count, 1, "品类不适用计入待确认");
+        // 两只同指数基金聚合：510300 + 159919 → 同一 000300 暴露
+        assert_eq!(rev.index_exposures.len(), 1, "同指数持仓只应有一个暴露组");
         let e0 = &rev.index_exposures[0];
         assert_eq!(e0.index_code, "000300");
-        assert_eq!(e0.funds, vec!["510300"]);
-        assert!((e0.market_value - 4000.0).abs() < 1e-9);
-        assert!((e0.weight.unwrap() - 4000.0 / 9500.0).abs() < 1e-9);
+        assert_eq!(e0.funds, vec!["510300", "159919"], "两只同指数基金合并进同一暴露");
+        assert!((e0.market_value - 8000.0).abs() < 1e-9, "4*1000 + 2*2000 = 8000");
+        assert!((e0.weight.unwrap() - 8000.0 / 9500.0).abs() < 1e-9);
+
+        // 每只持仓用其绑定指数估值：000300 在可用列表 → available；
+        // 518880（品类不适用）→ not_applicable；510500 已核验但 000905 不在列表 → missing。
+        let pos = |code: &str| rev.positions.iter().find(|p| p.code == code).unwrap();
+        assert_eq!(pos("510300").valuation_status, "available");
+        assert_eq!(pos("159919").valuation_status, "available");
+        assert_eq!(pos("518880").valuation_status, "not_applicable");
+        assert_eq!(pos("510500").valuation_status, "missing");
+        assert!(pos("510500").valuation_detail.contains("000905"));
+
         assert!(rev
             .research_priority
             .open_items
@@ -272,17 +336,26 @@ mod tests {
             .open_items
             .iter()
             .any(|s| s.contains("不杠杆")));
+        assert!(
+            rev.research_priority
+                .open_items
+                .iter()
+                .any(|s| s.contains("估值证据不可用")),
+            "missing 持仓应产生估值复核项：{:?}",
+            rev.research_priority.open_items
+        );
         assert_eq!(rev.research_priority.status, "blocked");
         // 覆盖分母：有报价持仓市值 4*1000 + 2*2000 + 5*300 = 9500；510500 无报价
         assert!((rev.quoted_market_value - 9500.0).abs() < 1e-9, "{}", rev.quoted_market_value);
         assert_eq!(rev.unquoted_count, 1);
+        assert!(rev.available_valuation_indexes == vec!["000300".to_string()]);
 
         // 短期涨跌不能单独切换状态：价格 ×10 也不得把状态变为 ready。
         let q2 = quotes(&[("510300", 40.0), ("159919", 20.0), ("518880", 50.0), ("510500", 6.0)]);
         let input2 = PortfolioInput {
             holdings: &holdings,
             quotes: &q2,
-            valuation_valid: true,
+            available_valuation_indexes: vec!["000300".to_string()],
             discipline_open_items: vec![],
             risk_note: String::new(),
         };
@@ -302,7 +375,7 @@ mod tests {
         let input = PortfolioInput {
             holdings: &holdings,
             quotes: &q,
-            valuation_valid: false,
+            available_valuation_indexes: vec!["000300".to_string(), "000905".to_string()],
             discipline_open_items: vec![],
             risk_note: String::new(),
         };
@@ -314,6 +387,12 @@ mod tests {
             .open_items
             .iter()
             .any(|s| s.contains("部分覆盖")));
+        // 绑定指数全部可用 → 无估值复核项。
+        assert!(!rev
+            .research_priority
+            .open_items
+            .iter()
+            .any(|s| s.contains("估值证据不可用")));
     }
 
     /// 注册表现状下的只读检查（登记条目数量与键唯一）。
@@ -334,7 +413,7 @@ mod tests {
         let input = PortfolioInput {
             holdings: &[],
             quotes: &[],
-            valuation_valid: true,
+            available_valuation_indexes: vec!["000300".to_string()],
             discipline_open_items: vec![],
             risk_note: String::new(),
         };

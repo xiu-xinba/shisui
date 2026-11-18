@@ -12,6 +12,13 @@
 //! 「跟踪标的」与费率（该页转载基金合同/招募说明书公开信息）；每条记录
 //! `verified_at` 与 `source_url`，复核日期即可追溯。`verified=false` 的条目
 //! （未来新增未复核的）调用方必须按「待核验」处理（估值未知）。
+//!
+//! B3 口径：登记身份必须带基金代码/交易所/实际行情符号/正式指数标识
+//! （见 FundBinding 的 exchange、quote_symbol、index_quote_symbol）；
+//! 「原始文件」（基金合同/招募说明书）与「核验渠道」（东方财富转载页）
+//! 分开标注（source 与 verification_channel）。159919（嘉实沪深300ETF，
+//! 深交所）于 2026-11-18 经基金档案页复核后加入，用于两只同指数基金
+//! （与 510300 同挂 000300）的生产聚合验证。
 
 use serde::Serialize;
 
@@ -66,8 +73,10 @@ pub struct EtfEntry {
     pub index_code: String,
     pub index_name: String,
     pub asset_class: AssetClass,
-    /// 来源（基金公开文件类型；不含原文）。
+    /// 来源（原始文件类型；不含原文）。
     pub source: &'static str,
+    /// 核验渠道（转载页说明；与原始文件分开标注）。
+    pub verification_channel: &'static str,
     /// 核验来源页 URL（基金档案「基本概况」，转载基金公开文件信息）。
     pub source_url: &'static str,
     /// 登记日期（YYYY-MM-DD，登记时点）。
@@ -99,7 +108,8 @@ macro_rules! entry {
             index_code: $idx.to_string(),
             index_name: $idxname.to_string(),
             asset_class: $class,
-            source: "基金合同/招募说明书「跟踪标的」条款（经东方财富基金档案「基本概况」页复核）",
+            source: "基金合同/招募说明书「跟踪标的」条款（原始文件）",
+            verification_channel: "东方财富基金档案「基本概况」页（转载基金公开文件，非原始文件；原始文件以基金管理人披露为准）",
             source_url: concat!("https://fundf10.eastmoney.com/jbgk_", $fund, ".html"),
             registered_at: "2026-11-18",
             verified_at: "2026-11-18",
@@ -121,6 +131,7 @@ pub fn registry() -> &'static [EtfEntry] {
     static TABLE: std::sync::OnceLock<Vec<EtfEntry>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| vec![
         entry!("510300", "沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.88 元（14 次）"),
+        entry!("159919", "嘉实沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.41 元（5 次）"),
         entry!("510500", "中证500ETF", "000905", "中证500指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.39 元（4 次）"),
         entry!("510880", "红利ETF", "000015", "上证红利指数", DomesticEquityIndex, "0.50%", "0.10%", "成立来每份累计 1.58 元（19 次）"),
         entry!("159915", "创业板ETF", "399006", "创业板指数（价格）", DomesticEquityIndex, "0.15%", "0.05%", "成立以来未分红"),
@@ -171,6 +182,12 @@ pub struct FundBinding {
     /// 登记表版本（随条目输出，登记口径可追溯）。
     pub registry_version: &'static str,
     pub fund_code: String,
+    /// 交易所（sh/sz，来自行情符号前缀）。
+    pub exchange: String,
+    /// 实际行情符号（新浪口径，如 sh510300 / sz159919）。
+    pub quote_symbol: String,
+    /// 指数的实际行情符号（如 000300 → sh000300；仅 Verified 且有指数时）。
+    pub index_quote_symbol: String,
     pub verified_at: String,
     pub source_url: String,
     pub management_fee: String,
@@ -186,92 +203,139 @@ pub struct FundBinding {
     pub valuation_applicable: bool,
     /// 状态：verified / pending / not_applicable / unknown。
     pub status: &'static str,
+    /// 来源（原始文件类型）。
     pub source: String,
+    /// 核验渠道（转载页；与原始文件分开标注）。
+    pub verification_channel: String,
     pub registered_at: String,
     pub verification_note: String,
 }
 
+/// 由条目构造共用的身份字段（交易所/行情符号/指数行情符号）。
+fn identity_fields(fund_code: &str, index_code: &str) -> (String, String, String) {
+    let quote_symbol = super::store::sina_symbol(fund_code).unwrap_or_default();
+    let exchange = quote_symbol.chars().take(2).collect::<String>();
+    let index_quote_symbol = if index_code.trim().is_empty() {
+        String::new()
+    } else {
+        super::store::index_symbol(index_code).unwrap_or_default()
+    };
+    (exchange, quote_symbol, index_quote_symbol)
+}
+
 pub fn binding(fund_code: &str) -> FundBinding {
     match lookup(fund_code) {
-        Lookup::Verified(e) => FundBinding {
-            registry_version: REGISTRY_VERSION,
-            fund_code: e.fund_code,
-            verified_at: e.verified_at.into(),
-            source_url: e.source_url.into(),
-            management_fee: e.management_fee.into(),
-            custody_fee: e.custody_fee.into(),
-            dividend_note: e.dividend_note.into(),
-            fund_name: e.fund_name,
-            index_code: Some(e.index_code.clone()),
-            index_name: e.index_name.clone(),
-            asset_class: e.asset_class.as_str(),
-            asset_class_label: e.asset_class.label(),
-            valuation_applicable: true,
-            status: "verified",
-            source: e.source.into(),
-            registered_at: e.registered_at.into(),
-            verification_note: e.verification_note.into(),
-        },
-        Lookup::Pending(e) => FundBinding {
-            registry_version: REGISTRY_VERSION,
-            fund_code: e.fund_code,
-            verified_at: String::new(),
-            source_url: e.source_url.into(),
-            management_fee: e.management_fee.into(),
-            custody_fee: e.custody_fee.into(),
-            dividend_note: e.dividend_note.into(),
-            fund_name: e.fund_name,
-            index_code: None,
-            index_name: e.index_name.clone(),
-            asset_class: e.asset_class.as_str(),
-            asset_class_label: e.asset_class.label(),
-            valuation_applicable: false,
-            status: "pending",
-            source: e.source.into(),
-            registered_at: e.registered_at.into(),
-            verification_note: e.verification_note.into(),
-        },
-        Lookup::NotApplicable(e) => FundBinding {
-            registry_version: REGISTRY_VERSION,
-            fund_code: e.fund_code,
-            verified_at: e.verified_at.into(),
-            source_url: e.source_url.into(),
-            management_fee: e.management_fee.into(),
-            custody_fee: e.custody_fee.into(),
-            dividend_note: e.dividend_note.into(),
-            fund_name: e.fund_name,
-            index_code: None,
-            index_name: String::new(),
-            asset_class: e.asset_class.as_str(),
-            asset_class_label: e.asset_class.label(),
-            valuation_applicable: false,
-            status: "not_applicable",
-            source: e.source.into(),
-            registered_at: e.registered_at.into(),
-            verification_note: format!(
-                "品类为{}，估值证据不适用（行情照常展示）",
-                e.asset_class.label()
-            ),
-        },
-        Lookup::Unknown => FundBinding {
-            registry_version: REGISTRY_VERSION,
-            fund_code: fund_code.trim().to_string(),
-            verified_at: String::new(),
-            source_url: String::new(),
-            management_fee: String::new(),
-            custody_fee: String::new(),
-            dividend_note: String::new(),
-            fund_name: String::new(),
-            index_code: None,
-            index_name: String::new(),
-            asset_class: AssetClass::Other.as_str(),
-            asset_class_label: AssetClass::Other.label(),
-            valuation_applicable: false,
-            status: "unknown",
-            source: String::new(),
-            registered_at: String::new(),
-            verification_note: "未登记：不按名称或涨跌猜指数；登记需以基金公开文件为准".into(),
-        },
+        Lookup::Verified(e) => {
+            let (exchange, quote_symbol, index_quote_symbol) =
+                identity_fields(&e.fund_code, &e.index_code);
+            FundBinding {
+                registry_version: REGISTRY_VERSION,
+                fund_code: e.fund_code,
+                exchange,
+                quote_symbol,
+                index_quote_symbol,
+                verified_at: e.verified_at.into(),
+                source_url: e.source_url.into(),
+                management_fee: e.management_fee.into(),
+                custody_fee: e.custody_fee.into(),
+                dividend_note: e.dividend_note.into(),
+                fund_name: e.fund_name,
+                index_code: Some(e.index_code.clone()),
+                index_name: e.index_name.clone(),
+                asset_class: e.asset_class.as_str(),
+                asset_class_label: e.asset_class.label(),
+                valuation_applicable: true,
+                status: "verified",
+                source: e.source.into(),
+                verification_channel: e.verification_channel.into(),
+                registered_at: e.registered_at.into(),
+                verification_note: e.verification_note.into(),
+            }
+        }
+        Lookup::Pending(e) => {
+            let (exchange, quote_symbol, index_quote_symbol) =
+                identity_fields(&e.fund_code, "");
+            FundBinding {
+                registry_version: REGISTRY_VERSION,
+                fund_code: e.fund_code,
+                exchange,
+                quote_symbol,
+                index_quote_symbol,
+                verified_at: String::new(),
+                source_url: e.source_url.into(),
+                management_fee: e.management_fee.into(),
+                custody_fee: e.custody_fee.into(),
+                dividend_note: e.dividend_note.into(),
+                fund_name: e.fund_name,
+                index_code: None,
+                index_name: e.index_name.clone(),
+                asset_class: e.asset_class.as_str(),
+                asset_class_label: e.asset_class.label(),
+                valuation_applicable: false,
+                status: "pending",
+                source: e.source.into(),
+                verification_channel: e.verification_channel.into(),
+                registered_at: e.registered_at.into(),
+                verification_note: e.verification_note.into(),
+            }
+        }
+        Lookup::NotApplicable(e) => {
+            let (exchange, quote_symbol, index_quote_symbol) =
+                identity_fields(&e.fund_code, &e.index_code);
+            FundBinding {
+                registry_version: REGISTRY_VERSION,
+                fund_code: e.fund_code,
+                exchange,
+                quote_symbol,
+                index_quote_symbol,
+                verified_at: e.verified_at.into(),
+                source_url: e.source_url.into(),
+                management_fee: e.management_fee.into(),
+                custody_fee: e.custody_fee.into(),
+                dividend_note: e.dividend_note.into(),
+                fund_name: e.fund_name,
+                index_code: None,
+                index_name: String::new(),
+                asset_class: e.asset_class.as_str(),
+                asset_class_label: e.asset_class.label(),
+                valuation_applicable: false,
+                status: "not_applicable",
+                source: e.source.into(),
+                verification_channel: e.verification_channel.into(),
+                registered_at: e.registered_at.into(),
+                verification_note: format!(
+                    "品类为{}，估值证据不适用（行情照常展示）",
+                    e.asset_class.label()
+                ),
+            }
+        }
+        Lookup::Unknown => {
+            let code = fund_code.trim().to_string();
+            let (exchange, quote_symbol, _) = identity_fields(&code, "");
+            FundBinding {
+                registry_version: REGISTRY_VERSION,
+                fund_code: code,
+                exchange,
+                quote_symbol,
+                index_quote_symbol: String::new(),
+                verified_at: String::new(),
+                source_url: String::new(),
+                management_fee: String::new(),
+                custody_fee: String::new(),
+                dividend_note: String::new(),
+                fund_name: String::new(),
+                index_code: None,
+                index_name: String::new(),
+                asset_class: AssetClass::Other.as_str(),
+                asset_class_label: AssetClass::Other.label(),
+                valuation_applicable: false,
+                status: "unknown",
+                source: String::new(),
+                verification_channel: String::new(),
+                registered_at: String::new(),
+                verification_note: "未登记：不按名称或涨跌猜指数；登记需以基金公开文件为准".into(),
+            }
+        }
     }
 }
 
@@ -328,6 +392,51 @@ mod tests {
         assert!(matches!(lookup("abc"), Lookup::Unknown));
     }
 
+    /// B3：159919（嘉实沪深300ETF）登记后与 510300 同挂 000300；
+    /// 登记身份带交易所与实际行情符号；原始文件与转载渠道分开标注。
+    #[test]
+    fn second_csi300_fund_binds_same_index_with_identity_fields() {
+        let b = binding("159919");
+        assert_eq!(b.status, "verified", "159919 已于 2026-11-18 经基金档案页复核");
+        assert_eq!(b.index_code.as_deref(), Some("000300"), "与 510300 同一正式指数标识");
+        assert_eq!(b.index_name, "沪深300指数");
+        assert!(b.valuation_applicable);
+        // 登记身份：交易所 + 实际行情符号（深交所基金）。
+        assert_eq!(b.exchange, "sz");
+        assert_eq!(b.quote_symbol, "sz159919");
+        assert_eq!(b.index_quote_symbol, "sh000300", "指数行情符号走指数映射");
+        // 原始文件与核验渠道分开标注。
+        assert!(b.source.contains("基金合同"), "{}", b.source);
+        assert!(b.source.contains("原始文件"), "{}", b.source);
+        assert!(b.verification_channel.contains("转载"), "{}", b.verification_channel);
+        assert!(b.verification_channel.contains("非原始文件"), "{}", b.verification_channel);
+        assert!(b.source_url.contains("jbgk_159919"));
+        assert_eq!(b.management_fee, "0.15%");
+        assert_eq!(b.custody_fee, "0.05%");
+
+        // 对照：沪市 510300 的身份字段。
+        let b2 = binding("510300");
+        assert_eq!(b2.exchange, "sh");
+        assert_eq!(b2.quote_symbol, "sh510300");
+        assert_eq!(b2.index_quote_symbol, "sh000300");
+    }
+
+    /// 全表身份字段一致性：已登记条目的行情符号必须可由代码推导。
+    #[test]
+    fn registry_entries_carry_identity_symbols() {
+        for e in registry() {
+            let sym = crate::core::store::sina_symbol(&e.fund_code)
+                .unwrap_or_else(|| panic!("{} 应能映射行情符号", e.fund_code));
+            assert!(sym.ends_with(&e.fund_code), "{sym} 应包含基金代码");
+            if !e.index_code.is_empty() && e.asset_class == AssetClass::DomesticEquityIndex {
+                let isym = crate::core::store::index_symbol(&e.index_code)
+                    .unwrap_or_else(|| panic!("指数 {} 应能映射行情符号", e.index_code));
+                assert!(isym.ends_with(&e.index_code), "{isym} 应包含指数代码");
+            }
+            assert!(!e.verification_channel.is_empty(), "{} 缺核验渠道标注", e.fund_code);
+        }
+    }
+
     /// 测试辅助：verified 状态下的绑定（用修改后的注册表模拟人工核验后的形态）。
     #[test]
     fn verified_entry_grants_binding_and_applicability() {
@@ -339,6 +448,9 @@ mod tests {
             FundBinding {
                 registry_version: REGISTRY_VERSION,
                 fund_code: entry.fund_code.clone(),
+                exchange: String::new(),
+                quote_symbol: String::new(),
+                index_quote_symbol: String::new(),
                 verified_at: entry.verified_at.into(),
                 source_url: entry.source_url.into(),
                 management_fee: entry.management_fee.into(),
@@ -352,6 +464,7 @@ mod tests {
                 valuation_applicable: entry.verified,
                 status: "verified",
                 source: entry.source.into(),
+                verification_channel: entry.verification_channel.into(),
                 registered_at: entry.registered_at.into(),
                 verification_note: entry.verification_note.into(),
             }
