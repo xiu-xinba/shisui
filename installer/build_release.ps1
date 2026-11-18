@@ -190,14 +190,31 @@ try {
     }
 
     # ---------- C1：第三方许可证资料入包 ----------
+    # ---------- C1：随包 ECharts 实际版本核对（文档版本=实际版本，防混淆） ----------
+    $echartsPath = Join-Path $root "src\vendor\echarts.min.js"
+    if (-not (Test-Path -LiteralPath $echartsPath -PathType Leaf)) {
+        throw "缺少随包图表库：$echartsPath"
+    }
+    $echartsText = Get-Content -LiteralPath $echartsPath -Raw -Encoding UTF8
+    $echartsMatch = [regex]::Match($echartsText, 'version:"(\d+\.\d+\.\d+)"')
+    if (-not $echartsMatch.Success) {
+        throw "无法从 src/vendor/echarts.min.js 提取 ECharts 版本（应为 version:\"x.y.z\"）"
+    }
+    $echartsVersion = $echartsMatch.Groups[1].Value
+    $noticesText = Get-Content -LiteralPath $noticesSource -Raw -Encoding UTF8
+    if (-not $noticesText.Contains($echartsVersion)) {
+        throw "THIRD_PARTY_NOTICES.md 未标注随包 ECharts 版本 $echartsVersion；文档版本必须与实际随包版本一致（防 5.5.1/5.6.0 混淆）"
+    }
+    Write-Output "ECHARTS_VERSION=$echartsVersion"
+
     Copy-Item -Path (Join-Path $licensesSource "*") -Destination (Join-Path $stageDir "licenses") -Recurse -Force
-    foreach ($requiredLicense in @("APACHE-2.0.txt", "MIT.txt", "ONNX-Runtime-LICENSE.txt", "ECharts-NOTICE.txt")) {
+    foreach ($requiredLicense in @("APACHE-2.0.txt", "MIT.txt", "ONNX-Runtime-LICENSE.txt", "ECharts-NOTICE.txt", "BSD-3-Clause.txt")) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageDir "licenses\$requiredLicense") -PathType Leaf)) {
             throw "缺少随包许可证正文：licenses\$requiredLicense"
         }
     }
 
-    # 枚举进入产物的 crate，逐个复制 registry checkout 里的 LICENSE/COPYRIGHT/NOTICE 原文。
+    # 枚举进入产物的 crate：随包（normal 依赖闭包）与仅构建（dev/build 边）分开处理。
     Write-Output "== collect crate licenses =="
     Push-Location $srcTauri
     try {
@@ -210,24 +227,58 @@ try {
     }
     $metaText = (Get-Content -LiteralPath (Join-Path $stageDir "cargo-metadata.json") -Raw -Encoding UTF8) -replace '^\xEF\xBB\xBF', ''
     $meta = $metaText | ConvertFrom-Json
-    $nodeIds = @{}
-    foreach ($node in $meta.resolve.nodes) {
-        $nodeIds[$node.id] = $true
+
+    # C1：从根包沿 normal 依赖边做闭包遍历 → 随包集合；其余（只被 dev/build 引用）= 仅构建。
+    $nodes = @{}
+    foreach ($node in $meta.resolve.nodes) { $nodes[$node.id] = $node }
+    $rootId = $meta.resolve.root
+    $shippedIds = New-Object 'System.Collections.Generic.HashSet[string]'
+    [void]$shippedIds.Add($rootId)
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    [void]$queue.Enqueue($rootId)
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        $node = $nodes[$cur]
+        if (-not $node) { continue }
+        foreach ($dep in $node.deps) {
+            foreach ($dk in $dep.dep_kinds) {
+                if (-not $dk.kind) {
+                    if (-not $shippedIds.Contains($dep.id)) {
+                        [void]$shippedIds.Add($dep.id)
+                        [void]$queue.Enqueue($dep.id)
+                    }
+                    break
+                }
+            }
+        }
     }
+
     $cratesDir = Join-Path $stageDir "licenses\crates"
     New-Item -ItemType Directory -Force -Path $cratesDir | Out-Null
     $indexLines = New-Object System.Collections.Generic.List[string]
     $indexLines.Add("拾穗随包分发的 Rust crate 许可证清单")
     $indexLines.Add("生成时间：$(Get-Date -Format o)；来源：cargo metadata（本机 Cargo.lock / registry checkout）。")
-    $indexLines.Add("每个 crate 的许可证原文位于 licenses\crates\<crate>-<version>\；")
-    $indexLines.Add("registry checkout 缺少 LICENSE 文件的 crate 在此列出，请以 crates.io 对应版本页的许可证为准。")
+    $indexLines.Add("随包 = 从 shisui 出发沿 normal 依赖边可达的 crate（其许可证原文位于 licenses\crates\<crate>-<version>\）；")
+    $indexLines.Add("仅构建 = 只出现在 dev/build 依赖边、不随包分发的 crate（单独列出，随包资料不含其许可证正文）。")
+    $indexLines.Add("registry checkout 缺少 LICENSE 文件的随包 crate 在此列出，请以 crates.io 对应版本页的许可证为准；")
+    $indexLines.Add("许可证完全不可追溯（无文件且无 license 声明）会直接导致构建失败。")
     $indexLines.Add("")
+    $indexLines.Add("[shipped]")
     $indexLines.Add("name`tversion`tlicense`tlicense_files")
     $copied = 0
     $noLicense = 0
+    $buildOnly = 0
+    $buildOnlyLines = New-Object System.Collections.Generic.List[string]
     foreach ($pkg in $meta.packages) {
         if ($pkg.name -eq "shisui") { continue }
-        if (-not $nodeIds.ContainsKey($pkg.id)) { continue }
+        if (-not $nodes.ContainsKey($pkg.id)) { continue }
+        $isShipped = $shippedIds.Contains($pkg.id) -and ($pkg.id -ne $rootId)
+        $licenseText = if ($pkg.license) { $pkg.license } else { "" }
+        if (-not $isShipped) {
+            $buildOnly++
+            $buildOnlyLines.Add("$($pkg.name)`t$($pkg.version)`t$licenseText")
+            continue
+        }
         $crateDirName = "$($pkg.name)-$($pkg.version)"
         $crateDest = Join-Path $cratesDir $crateDirName
         New-Item -ItemType Directory -Force -Path $crateDest | Out-Null
@@ -241,19 +292,28 @@ try {
                     $copiedFiles.Add($f.Name)
                 }
             }
+        } else {
+            throw "随包 crate $($pkg.name)-$($pkg.version) 的 registry checkout 缺失（$srcDir），许可证无法追溯，构建阻断"
+        }
+        # C1：无法追溯的许可证阻断发行——既无原文副本又无 license 声明。
+        if ($copiedFiles.Count -eq 0 -and [string]::IsNullOrWhiteSpace($licenseText)) {
+            throw "随包 crate $($pkg.name)-$($pkg.version) 无 LICENSE 文件且无 license 声明，许可证不可追溯，构建阻断"
         }
         if ($copiedFiles.Count -gt 0) {
             $copied++
         } else {
             $noLicense++
         }
-        $licenseText = if ($pkg.license) { $pkg.license } else { "未知（请查 crates.io）" }
         $indexLines.Add("$($pkg.name)`t$($pkg.version)`t$licenseText`t$((($copiedFiles | Sort-Object) -join '; '))")
     }
     $indexLines.Add("")
-    $indexLines.Add("总计：$($copied + $noLicense) 个 crate；$copied 个随包附有许可证原文副本；$noLicense 个 checkout 内无 LICENSE 文件（见上，按 crates.io 许可证页）。")
+    $indexLines.Add("[build-only]")
+    $indexLines.Add("name`tversion`tlicense")
+    foreach ($line in $buildOnlyLines) { $indexLines.Add($line) }
+    $indexLines.Add("")
+    $indexLines.Add("总计：随包 $($copied + $noLicense) 个（$copied 个附许可证原文副本，$noLicense 个无 LICENSE 文件但有 license 声明）；仅构建 $buildOnly 个（不随包分发）。")
     [IO.File]::WriteAllLines((Join-Path $cratesDir "CARGO-DEPENDENCIES.txt"), $indexLines)
-    Write-Output "crate licenses: copied=$copied no_license_file=$noLicense"
+    Write-Output "crate licenses: shipped=$($copied + $noLicense) copied=$copied no_license_file=$noLicense build_only=$buildOnly"
     Remove-Item -LiteralPath (Join-Path $stageDir "cargo-metadata.json") -Force
 
     Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stageDir "README.txt") -Force
@@ -311,6 +371,38 @@ try {
     $payloadExeHash = Get-Sha256 (Join-Path $payloadDir "Shisui.exe")
     $installerVersion = (Get-Item -LiteralPath $setupPath).VersionInfo.FileVersion
     $payloadVersion = (Get-Item -LiteralPath (Join-Path $payloadDir "Shisui.exe")).VersionInfo.FileVersion
+
+    # C3：构建溯源清单——安装包哈希与源码提交绑定；publish_update.ps1
+    # 发布前校验清单存在且哈希一致，并把 build_source_commit 写进 latest.json。
+    $buildCommit = ""
+    Push-Location $root
+    try {
+        $buildCommit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+    } finally {
+        Pop-Location
+    }
+    if ($buildCommit -notmatch '^[0-9a-f]{40}$') {
+        throw "无法取得 build_source_commit（git rev-parse HEAD 失败或非 40 位哈希）：'$buildCommit'"
+    }
+    $buildManifest = [ordered]@{
+        version = $version
+        build_source_commit = $buildCommit
+        built_at = (Get-Date -Format o)
+        target_exe_sha256 = $targetHash
+        payload_exe_sha256 = $payloadExeHash
+        setup_name = (Split-Path -Leaf $setupPath)
+        sha256 = $setupHash
+        setup_size = $setupSize
+        echarts_version = $echartsVersion
+        license_shipped_crates = ($copied + $noLicense)
+        license_build_only = $buildOnly
+    }
+    [IO.File]::WriteAllText(
+        (Join-Path $distDir "build-manifest-$version.json"),
+        ($buildManifest | ConvertTo-Json),
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
     Write-Output ""
     Write-Output "RELEASE_OK"
     Write-Output "BUILD_VERSION=$version"
@@ -321,11 +413,16 @@ try {
     Write-Output "PAYLOAD_VERSION=$payloadVersion"
     Write-Output "INSTALLER_VERSION=$installerVersion"
     Write-Output "OCR_FILES=$($sourceFiles.Count)"
-    Write-Output "LICENSE_CRATES=$copied"
+    Write-Output "ECHARTS_VERSION=$echartsVersion"
+    Write-Output "LICENSE_SHIPPED_CRATES=$($copied + $noLicense)"
+    Write-Output "LICENSE_COPIED=$copied"
     Write-Output "LICENSE_NO_FILE=$noLicense"
+    Write-Output "LICENSE_BUILD_ONLY=$buildOnly"
     Write-Output "SETUP_FILE=$setupPath"
     Write-Output "SETUP_SIZE=$setupSize"
     Write-Output "SETUP_SHA256=$setupHash"
+    Write-Output "BUILD_MANIFEST=build-manifest-$version.json"
+    Write-Output "BUILD_SOURCE_COMMIT=$buildCommit"
 }
 catch {
     Write-Output "RELEASE_FAILED: $($_.Exception.Message)"

@@ -6,10 +6,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.15"
+  !define PRODUCT_VERSION "1.2.16"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.15.0"
+  !define PRODUCT_VERSION4 "1.2.16.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -56,7 +56,7 @@ VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
 !define MUI_UNICON "..\src-tauri\icons\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${PRODUCT_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "将安装 ${PRODUCT_NAME} v${PRODUCT_VERSION} —— 面向 A 股 ETF 的本地量化研判工具。$\r$\n$\r$\n· 完全本地运行，行情来自公开接口；不上传用户数据$\r$\n· 持仓、设置与研判报告只保存在本机；AI 解读仅在你点击时外发到自配置接口$\r$\n· 支持原位升级，自动读取旧版安装位置，并保留计划任务的启用/禁用与时间设置$\r$\n· 按《李大霄投资战略（第三版）》框架推演，不构成投资建议"
+!define MUI_WELCOMEPAGE_TEXT "将安装 ${PRODUCT_NAME} v${PRODUCT_VERSION} —— 面向 A 股 ETF 的本地量化研判工具。$\r$\n$\r$\n· 持仓、AI Key、研判报告与界面偏好都只保存在本机$\r$\n· 只有你主动点击「AI 解读」等操作时，才会把对应内容发送到你配置的接口$\r$\n· 支持原位升级，自动读取旧版安装位置，并保留计划任务的启用/禁用与时间设置$\r$\n· 按《李大霄投资战略（第三版）》框架推演，不构成投资建议"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "若检测到旧版，安装程序会沿用原安装位置；也可在此修改。持仓、设置与研判报告不会被删除。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${PRODUCT_NAME}"
@@ -272,6 +272,19 @@ Section "主程序（必需）" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
+
+  ; C2：目录归属标记——卸载器只有看到本标记才对 $INSTDIR 做 RMDir /r。
+  FileOpen $2 "$INSTDIR\.shisui-owned" w
+  FileWrite $2 "installed by ${PRODUCT_NAME} Setup ${PRODUCT_VERSION}"
+  FileClose $2
+  SetFileAttributes "$INSTDIR\.shisui-owned" HIDDEN
+
+  ; C2：已有任务的路径迁移属于升级修复，随主程序（必选）执行，
+  ; 与「新增每日任务」选项分开——否则用户取消勾选每日任务组件时，
+  ; 旧任务会继续指向已被覆盖/删除的旧位置。
+  ${If} $TaskExists == 1
+    Call MigrateDailyTask
+  ${EndIf}
 SectionEnd
 
 Function un.CloseRunningApps
@@ -321,9 +334,10 @@ Function CreateDailyTask
   nsExec::ExecToLog 'schtasks /Create /F /TN "Shisui Daily Report" /TR "\$\"$INSTDIR\${PRODUCT_EXE}\$\" --report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 16:10'
 FunctionEnd
 
-; C3：升级且目录变化时迁移已有任务的程序路径。
+; C2/C3：升级且目录变化时迁移已有任务的程序路径。
 ; 保留原任务的启用/禁用状态与时间设置（只改 XML 里的 Command/Arguments）；
 ; 不重新创建任务、不产生重复任务；用户禁用的任务保持禁用。
+; 退出码：0=成功/无需变更；4=查询失败（区别于任务不存在）；其余=迁移失败。
 Function MigrateDailyTask
   InitPluginsDir
   File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
@@ -332,15 +346,18 @@ Function MigrateDailyTask
   Pop $1
   ${If} $0 == "0"
     DetailPrint "计划任务检查完成：程序路径与启用/禁用状态保持不变或已迁移。"
+  ${ElseIf} $0 == "4"
+    ; C2：查询失败与「任务不存在」分开提示，失败原因可见。
+    DetailPrint "计划任务查询失败（exit 4）：$1"
   ${Else}
     DetailPrint "计划任务迁移未完成（exit $0）；如需修正请重新运行安装程序或手动更新任务。"
   ${EndIf}
 FunctionEnd
 
 Section "每日自动研判（工作日 16:10）" SecDaily
+  ; C2：已有任务的迁移已随主程序步骤完成；本组件只负责「新增」任务。
   ${If} $TaskExists == 1
-    ; 已有任务：只迁移程序路径（目录变化时），保留启用/禁用与时间设置。
-    Call MigrateDailyTask
+    DetailPrint "已有「Shisui Daily Report」计划任务：启用/禁用与时间设置保持不变（路径迁移已随主程序完成）。"
   ${ElseIf} $UpgradeInstall == 1
   ${AndIf} ${Silent}
     DetailPrint "静默升级且未发现计划任务，按用户此前选择不创建。"
@@ -382,7 +399,16 @@ Section "Uninstall"
   Delete "$INSTDIR\使用说明.txt"
   RMDir /r "$INSTDIR\assets"
   RMDir /r "$INSTDIR\licenses"
-  RMDir "$INSTDIR"
+  ; C2：目录归属校验——只有带本安装器归属标记（.shisui-owned）的目录才允许
+  ; RMDir /r 整目录删除；没有标记（用户自选的共享目录、旧版安装）只删除上面
+  ; 已列出的本程序文件，目录本身保留（RMDir 不递归，目录非空时自动失败）。
+  ${If} ${FileExists} "$INSTDIR\.shisui-owned"
+    Delete "$INSTDIR\.shisui-owned"
+    RMDir /r "$INSTDIR"
+  ${Else}
+    DetailPrint "未发现安装器归属标记（.shisui-owned）：保留目录 $INSTDIR，仅删除本程序文件。"
+    RMDir "$INSTDIR"
+  ${EndIf}
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\${PRODUCT_DIR}"
@@ -394,8 +420,8 @@ Section "Uninstall"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "拾穗主程序、OCR 模型与使用说明。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDaily} "安装后工作日 16:10 自动生成研判报告，保存在 %APPDATA%\ashare-quant\reports（需电脑开机）。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "拾穗主程序、OCR 模型与使用说明（必需；升级时同时迁移已有计划任务的程序路径，启用/禁用与时间不变）。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDaily} "新增每日自动任务（工作日 16:10 自动生成研判报告，保存在 %APPDATA%\ashare-quant\reports）。已有任务不受本选项影响，需移除请在卸载时或任务计划程序中操作。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onGUIEnd

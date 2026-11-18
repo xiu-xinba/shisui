@@ -128,10 +128,16 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// C3：更新清单版本只接受三段 `1.2.N` 或等价的四段 `1.2.N.0`；
+/// 拒绝四段以上（`1.2.N.0.1`）、预发布后缀（`1.2.N-rc`）、空段等。
 fn valid_version(v: &str) -> bool {
-    !v.is_empty()
-        && v.split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    let parts: Vec<&str> = v.split('.').collect();
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    match parts.len() {
+        3 => parts.iter().all(|p| digits(p)),
+        4 => parts[..3].iter().all(|p| digits(p)) && parts[3] == "0",
+        _ => false,
+    }
 }
 
 fn valid_update_file(version: &str, file: &str) -> bool {
@@ -585,12 +591,21 @@ mod tests {
     #[test]
     fn version_format_is_strict() {
         assert!(valid_version("1.2.3"));
-        assert!(valid_version("1"));
+        assert!(valid_version("1.2.16"));
+        // 四段只有 1.2.N.0 与三段等价。
+        assert!(valid_version("1.2.3.0"));
+        assert!(!valid_version("1"));
         assert!(!valid_version(""));
         assert!(!valid_version("1..2"));
         assert!(!valid_version("1.2.3-beta"));
         assert!(!valid_version(" 1.2.3"));
         assert!(!valid_version("1.2.3 "));
+        // C3 反例：超过四段、第四段非 0、预发布后缀都必须拒绝。
+        assert!(!valid_version("1.2.3.0.1"));
+        assert!(!valid_version("1.2.3.0.0"));
+        assert!(!valid_version("1.2.3.1"));
+        assert!(!valid_version("1.2.3-rc"));
+        assert!(!valid_version("1.2.3.invalid"));
     }
 
     #[test]
