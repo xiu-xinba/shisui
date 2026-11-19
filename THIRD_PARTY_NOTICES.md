@@ -10,7 +10,10 @@
 - `licenses\MPL-2.0.txt`、`licenses\Zlib.txt` —— 对应许可证完整正文
 - `licenses\ONNX-Runtime-LICENSE.txt` —— ONNX Runtime 的 MIT 许可证（版权 Copyright (c) Microsoft Corporation）
 - `licenses\ONNX-Runtime-ThirdPartyNotices.txt` —— ONNX Runtime 官方第三方声明（含其依赖的来源与许可信息）
-- `licenses\ECharts-NOTICE.txt` —— Apache ECharts 的 NOTICE（Copyright 2017-2026 The Apache Software Foundation）
+- `licenses\ECharts-LICENSE-5.5.1.txt` —— Apache ECharts 5.5.1 的 Apache License 2.0 正文
+- `licenses\ECharts-NOTICE.txt` —— Apache ECharts 5.5.1 的 NOTICE（Copyright 2017-2024 The Apache Software Foundation）
+- `licenses\ECharts-LICENSE-d3.txt` —— ECharts 内 d3 派生部分的 BSD-3-Clause 许可（Copyright 2010-2016 Mike Bostock）
+- `licenses\zrender-LICENSE-5.6.0.txt` —— 内嵌 zrender 5.6.0 的 BSD-3-Clause 许可（Copyright (c) 2017, Baidu Inc.）
 - `licenses\crates\<crate>-<version>\` —— 随包进入产物的每个 Rust crate 的 LICENSE / COPYRIGHT / NOTICE 原文副本（构建时从 crates.io registry checkout 复制，与本机实际构建所用版本一一对应）
 - `licenses\crates\CARGO-DEPENDENCIES.txt` —— 上述 crate 的完整清单（名称、版本、许可证声明）；registry checkout 里没有 LICENSE 文件的少数 crate 也列在其中并注明。
 
@@ -37,29 +40,29 @@
 | 上游项目 | https://github.com/microsoft/onnxruntime |
 | 说明 | 通过 ORT 的 `load-dynamic` 方式加载，随安装包分发。 |
 
-## 3. Apache ECharts
+## 3. Apache ECharts（5.5.1）与内嵌 zrender（5.6.0）
 
 | 项目 | 内容 |
 | --- | --- |
-| 组件 | Apache ECharts 前端图表库（**实际随包版本 5.6.0**，由构建脚本从 `src/vendor/echarts.min.js` 内提取并核对，不与 5.5.1 等其他版本混淆） |
+| 组件 | Apache ECharts 前端图表库（**实际随包版本 5.5.1**）。构建脚本读取 UMD 导出 `.version="5.5.1"`；bundle 中 `version:"5.6.0"` 是内嵌 zrender 的版本属性，不能当作 ECharts 版本。 |
 | 随包文件 | `src/vendor/echarts.min.js`（编译进 Tauri 前端资源） |
-| 许可证 | Apache License 2.0（正文见 `licenses\APACHE-2.0.txt`） |
-| 适用 NOTICE | `licenses\ECharts-NOTICE.txt`（Apache ECharts 5.6.0 官方 NOTICE 原文，Copyright 2017-2024 The Apache Software Foundation） |
-| 版权归属 | Copyright 2017-2024 The Apache Software Foundation |
-| 上游项目 | https://github.com/apache/echarts |
-| 内嵌依赖 | 该压缩包内嵌 zrender 5.6.0（同为 Apache Software Foundation 的 Apache-2.0 产品，归属由上述 NOTICE 覆盖）。 |
-| d3 说明 | 经逐项检查，本压缩包**不含 d3 派生代码**（bundle 内无 d3/quadtree 等标记）；`licenses\BSD-3-Clause.txt` 备用于未来升级若引入 d3 派生代码时的归属。 |
-| 说明 | 文件头保留了 Apache 许可证声明；构建时版本不一致会直接失败。 |
+| ECharts 许可证 | Apache License 2.0，正文见 `licenses\ECharts-LICENSE-5.5.1.txt`（与 `licenses\APACHE-2.0.txt` 同源） |
+| ECharts NOTICE | `licenses\ECharts-NOTICE.txt`（Apache ECharts 5.5.1 官方 NOTICE 原文，Copyright 2017-2024 The Apache Software Foundation） |
+| 内嵌 zrender | 版本 5.6.0（bundle 内 `dependencies={zrender:"5.6.0"}`）。zrender 采用 **BSD-3-Clause**，正文与版权行见 `licenses\zrender-LICENSE-5.6.0.txt`（Copyright (c) 2017, Baidu Inc.）。 |
+| d3 派生部分 | ECharts 发行包包含 d3 派生代码；按上游 `licenses/LICENSE-d3` 收录 `licenses\ECharts-LICENSE-d3.txt`（Copyright 2010-2016 Mike Bostock，BSD-3-Clause）。 |
+| 版权归属 | ECharts：Copyright 2017-2024 The Apache Software Foundation；zrender：Copyright (c) 2017, Baidu Inc.；d3 派生部分：Copyright 2010-2016 Mike Bostock。 |
+| 上游项目 | https://github.com/apache/echarts 、 https://github.com/ecomfe/zrender |
+| 说明 | 文件头保留了 Apache 许可证声明；构建时同时核对 ECharts 5.5.1 与 zrender 5.6.0，任一不一致直接失败；最终 NSIS 归档内会再次核对上述许可证正文的 SHA256。 |
 
 ## 4. Rust / Cargo 依赖
 
 本软件由 Rust 构建，实际随包分发的 crate 由 `src-tauri/Cargo.lock` 锁定。构建时脚本会：
 
-1. 用 `cargo metadata --format-version 1` 枚举进入 resolve 图的每个 crate；
+1. 用 `cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc` 枚举**实际 Windows 目标**依赖图；
 2. **区分「随包」与「仅构建」**：从本包（shisui）出发，沿 **normal 依赖边**做闭包遍历——可达的 crate 视为随包分发；只出现在 dev/build 依赖边的 crate 归为「仅构建」，两者在 `licenses\crates\CARGO-DEPENDENCIES.txt` 中分开列出；
-3. 把每个**随包** crate 在本机 registry checkout 目录中的 `LICENSE*` / `COPYRIGHT*` / `NOTICE*` 原文复制到 `licenses\crates\<crate>-<version>\`；
-4. **无法追溯即阻断发行**：随包 crate 若 checkout 里没有任何许可证文件、且 `license` 字段缺失/未知，构建直接失败（不允许带着不可追溯的许可证进入发布）；
-5. 生成 `licenses\crates\CARGO-DEPENDENCIES.txt` 清单（随包与仅构建分开；checkout 缺 LICENSE 文件但 license 字段可追溯的 crate 会在清单中注明按 crates.io 许可证页）。
+3. 优先复制上游 `license_file` 指向的文件，并识别 `LICENCE` / `COPYING` / `COPYRIGHT` / `NOTICE` / `UNLICENSE` 等文件名（已覆盖 `plist` 的 `LICENCE`、`zopfli` 的 `COPYING`）；正文复制到 `licenses\crates\<crate>-<version>\`；
+4. **无法追溯即阻断发行**：随包 crate 若 checkout 里没有任何许可证正文、且 `license` 字段缺失/未知，构建直接失败；
+5. 生成 `licenses\crates\CARGO-DEPENDENCIES.txt` 清单，分 `[shipped]` / `[declared-only]` / `[build-only]` 三节；只有 SPDX 声明、checkout 无正文的 crate 进入 `[declared-only]` 并逐条注明「正文未随包、按 crates.io 对应版本许可证页核对」，不得计为已随包正文。
 
 因此**随包许可证正文与版权行来自本机构建实际使用的源码目录**，不以上游链接代替。构建时任何随包 crate 的源码目录缺失都会导致发布失败（见 `installer/build_release.ps1`）。
 

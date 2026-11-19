@@ -1,0 +1,77 @@
+﻿# C2 自检：不访问真实计划任务，只用合成 XML 验证 task_migrate.ps1 的迁移语义。
+# 覆盖：无引号路径、带引号路径、含空格路径、缺 <Arguments>、原路径已正确、
+# 非本程序任务、查询分类（未找到 / 查询失败）。
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$script = Join-Path $PSScriptRoot "task_migrate.ps1"
+$dir = Join-Path $root "target\test-tmp\c2-fixtures"
+if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$failed = 0
+$utf16 = New-Object Text.UnicodeEncoding($false, $true)
+
+function New-TaskXml([string]$command, [string]$arguments, [string]$enabled, [string]$start) {
+    $argsXml = if ($null -eq $arguments) { "" } else { "<Arguments>$arguments</Arguments>" }
+    return @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><CalendarTrigger><StartBoundary>$start</StartBoundary><ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Monday /></DaysOfWeek></ScheduleByWeek></CalendarTrigger></Triggers>
+  <Settings><Enabled>$enabled</Enabled><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>
+  <Actions Context="Author"><Exec><Command>$command</Command>$argsXml</Exec></Actions>
+</Task>
+"@
+}
+
+function Invoke-Case([string]$name, [string]$xml, [string]$target, [int]$expectedExit, [scriptblock]$assert) {
+    $path = Join-Path $dir "$name.xml"
+    [IO.File]::WriteAllText($path, $xml, $utf16)
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $script -SelfTest -TargetExe $target -SampleXml $path | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne $expectedExit) {
+        Write-Output "C2_SELFTEST_FAIL: $name exit=$code expected=$expectedExit"
+        $script:failed++
+        return
+    }
+    $out = "$path.migrated.xml"
+    if (-not (Test-Path -LiteralPath $out)) {
+        Write-Output "C2_SELFTEST_FAIL: $name 未生成迁移输出"
+        $script:failed++
+        return
+    }
+    [xml]$doc = Get-Content -LiteralPath $out -Raw
+    & $assert $doc
+}
+
+Invoke-Case "old-unquoted" (New-TaskXml "C:\Old\Shisui.exe" "--report" "false" "2026-01-01T16:10:00") "D:\New Shisui Dir\Shisui.exe" 0 {
+    param($doc)
+    if ([string]$doc.Task.Actions.Exec.Command -ne "D:\New Shisui Dir\Shisui.exe") { throw "command" }
+    if ([string]$doc.Task.Actions.Exec.Arguments -ne "--report") { throw "arguments" }
+    if ([string]$doc.Task.Settings.Enabled -ne "false") { throw "enabled" }
+    if ([string]$doc.Task.Triggers.CalendarTrigger.StartBoundary -ne "2026-01-01T16:10:00") { throw "trigger" }
+}
+Invoke-Case "quoted-missing-args" (New-TaskXml '"C:\Old Path With Spaces\Shisui.exe"' $null "true" "2026-02-02T16:10:00") "D:\New Shisui Dir\Shisui.exe" 0 {
+    param($doc)
+    if ([string]$doc.Task.Actions.Exec.Command -ne "D:\New Shisui Dir\Shisui.exe") { throw "command" }
+    if ([string]$doc.Task.Actions.Exec.Arguments -ne "--report") { throw "arguments" }
+    if ([string]$doc.Task.Settings.Enabled -ne "true") { throw "enabled" }
+}
+Invoke-Case "already-correct" (New-TaskXml "D:\New Shisui Dir\Shisui.exe" "--report" "true" "2026-03-03T16:10:00") "D:\New Shisui Dir\Shisui.exe" 6 {
+    param($doc)
+    if ([string]$doc.Task.Actions.Exec.Command -ne "D:\New Shisui Dir\Shisui.exe") { throw "command" }
+}
+Invoke-Case "not-our-task" (New-TaskXml "C:\Windows\notepad.exe" "" "true" "2026-04-04T16:10:00") "D:\New Shisui Dir\Shisui.exe" 6 {
+    param($doc)
+    if ([string]$doc.Task.Actions.Exec.Command -ne "C:\Windows\notepad.exe") { throw "command changed" }
+}
+
+& powershell -NoProfile -ExecutionPolicy Bypass -File $script -SelfTestQuery | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Output "C2_SELFTEST_FAIL: query classify exit=$LASTEXITCODE"
+    $failed++
+}
+
+if ($failed -gt 0) {
+    Write-Output "C2_SELFTEST_FAILED"
+    exit 1
+}
+Write-Output "C2_SELFTEST_OK"

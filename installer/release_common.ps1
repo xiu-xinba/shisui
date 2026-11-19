@@ -1,0 +1,144 @@
+﻿# 发布链共用工具（C3）：dist 绝对路径、目录边界、工具定位、成对提交。
+# 由 build_release.ps1 / publish_update.ps1 点源加载；本文件不执行任何构建或删除操作。
+
+$ErrorActionPreference = "Stop"
+
+function Resolve-ReleaseDist {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "dist 路径为空"
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not (Test-Path -LiteralPath $full)) {
+        New-Item -ItemType Directory -Force -Path $full | Out-Null
+    }
+    return (Resolve-Path -LiteralPath $full).Path.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+}
+
+# 目录边界：必须等于根目录或位于“根目录 + 分隔符”之下。
+# 不能只用 StartsWith(root)：同前缀兄弟目录（dist-evil）会绕过。
+function Assert-PathInside {
+    param([string]$Root, [string]$Path, [string]$What = "路径")
+    if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Path)) {
+        throw "$What 路径为空"
+    }
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $pathFull = [IO.Path]::GetFullPath($Path).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    if ($pathFull.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    $prefix = $rootFull + [IO.Path]::DirectorySeparatorChar
+    if (-not $pathFull.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "$What 不在允许的根目录内，拒绝操作：$pathFull（root=$rootFull）"
+    }
+}
+
+function Find-ReleaseTool {
+    param([string]$Name, [string[]]$Candidates = @())
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    foreach ($candidate in $Candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Get-ReleaseSourceCommit {
+    param([string]$Root, [switch]$AllowDirty)
+    Push-Location $Root
+    try {
+        $commit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+        if ($commit -notmatch '^[0-9a-f]{40}$') {
+            throw "无法取得源码提交（git rev-parse HEAD 失败或非 40 位哈希）：'$commit'"
+        }
+        $dirtyText = (& git status --porcelain 2>$null | Out-String).Trim()
+        $clean = [string]::IsNullOrWhiteSpace($dirtyText)
+        if (-not $clean -and -not $AllowDirty) {
+            throw "工作区不干净，拒绝构建（请先提交或清理；构建必须绑定干净输入）：$dirtyText"
+        }
+        return [ordered]@{ commit = $commit; clean = $clean; dirty = $dirtyText }
+    } finally {
+        Pop-Location
+    }
+}
+
+# 成对提交安装包与构建清单：先把旧文件移到 .previous，再切换新文件；
+# 任一步失败都删除本次新文件并恢复旧文件，保证旧包与旧清单仍互相匹配。
+function Publish-BuildPair {
+    param(
+        [string]$TempSetup,
+        [string]$FinalSetup,
+        [string]$TempManifest,
+        [string]$FinalManifest,
+        [string]$ExpectedSha256,
+        [string]$FailStage = ""
+    )
+    $backupSetup = "$FinalSetup.previous"
+    $backupManifest = "$FinalManifest.previous"
+    foreach ($p in @($backupSetup, $backupManifest)) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    }
+    $hadSetup = Test-Path -LiteralPath $FinalSetup -PathType Leaf
+    $hadManifest = Test-Path -LiteralPath $FinalManifest -PathType Leaf
+    if ($hadSetup) { Move-Item -LiteralPath $FinalSetup -Destination $backupSetup -Force }
+    if ($hadManifest) { Move-Item -LiteralPath $FinalManifest -Destination $backupManifest -Force }
+    try {
+        Move-Item -LiteralPath $TempSetup -Destination $FinalSetup -Force
+        if ($FailStage -eq "switch") {
+            throw "（测试钩子）FailStage=switch：安装包已切换、清单尚未切换，必须回滚旧配对。"
+        }
+        Move-Item -LiteralPath $TempManifest -Destination $FinalManifest -Force
+        $actual = (Get-FileHash -LiteralPath $FinalSetup -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "提交后安装包哈希不一致：期望 $ExpectedSha256，实际 $actual"
+        }
+        $manifest = Get-Content -LiteralPath $FinalManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]$manifest.sha256 -ne $actual) {
+            throw "提交后清单哈希与安装包不一致，回滚"
+        }
+    } catch {
+        if (Test-Path -LiteralPath $FinalSetup) { Remove-Item -LiteralPath $FinalSetup -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $FinalManifest) { Remove-Item -LiteralPath $FinalManifest -Force -ErrorAction SilentlyContinue }
+        if ($hadSetup -and (Test-Path -LiteralPath $backupSetup)) {
+            Move-Item -LiteralPath $backupSetup -Destination $FinalSetup -Force
+        }
+        if ($hadManifest -and (Test-Path -LiteralPath $backupManifest)) {
+            Move-Item -LiteralPath $backupManifest -Destination $FinalManifest -Force
+        }
+        throw
+    }
+    foreach ($p in @($backupSetup, $backupManifest)) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# 无副作用自检：含空格路径、相对路径、同前缀兄弟路径。
+function Test-ReleasePathGuard {
+    $base = Join-Path ([IO.Path]::GetTempPath()) ("shisui path guard " + [guid]::NewGuid().ToString("N"))
+    try {
+        $dist = Join-Path $base "dist with spaces"
+        New-Item -ItemType Directory -Force -Path (Join-Path $dist "payload") | Out-Null
+        New-Item -ItemType Directory -Force -Path "$dist-evil" | Out-Null
+        $root = Resolve-ReleaseDist $dist
+        Assert-PathInside $root (Join-Path $root "payload") "payload"
+        $relativeOk = $false
+        Push-Location $base
+        try {
+            $rel = Resolve-ReleaseDist "dist with spaces"
+            Assert-PathInside $rel (Join-Path $rel "payload") "payload-relative"
+            $relativeOk = $true
+        } finally { Pop-Location }
+        $siblingRejected = $false
+        try {
+            Assert-PathInside $root (Join-Path "$dist-evil" "payload") "sibling"
+        } catch { $siblingRejected = $true }
+        if (-not $relativeOk -or -not $siblingRejected) {
+            throw "路径守卫自检失败：relative=$relativeOk siblingRejected=$siblingRejected"
+        }
+        Write-Output "PATH_GUARD_OK"
+    } finally {
+        if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}

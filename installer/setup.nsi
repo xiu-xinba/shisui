@@ -3,13 +3,14 @@ Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "TextFunc.nsh"
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.16"
+  !define PRODUCT_VERSION "1.2.17"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.16.0"
+  !define PRODUCT_VERSION4 "1.2.17.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -25,6 +26,11 @@ Unicode true
 ; 安装状态变量。用自定义变量而不是 $R8/$R9，避免与 FileFunc 等宏的寄存器用法混淆
 Var UpgradeInstall
 Var TaskExists
+Var LegacyDir
+Var OwnedInstall
+Var ManifestLine
+Var ManifestHandle
+Var CheckName
 
 ; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
 !ifndef PRODUCT_OUTFILE
@@ -76,6 +82,7 @@ Function .onInit
   ; $UpgradeInstall=1 表示检测到旧安装（升级）；$TaskExists=1 表示当前已存在拾穗计划任务
   StrCpy $UpgradeInstall 0
   StrCpy $TaskExists 0
+  StrCpy $LegacyDir ""
 
   ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录
   StrCpy $0 ""
@@ -110,6 +117,14 @@ Function .onInit
     ${EndIf}
   ${EndIf}
 
+  ; 记录旧品牌遗留目录（只清理已知旧版文件，不递归删除用户文件）
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\${LEGACY_EXE}"
+    StrCpy $LegacyDir $0
+  ${ElseIf} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${LEGACY_EXE}"
+    StrCpy $LegacyDir "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+  ${EndIf}
+
   ; 判断是否升级：注册表旧目录中仍有旧版 exe、旧默认目录或当前默认目录已有程序
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\${PRODUCT_EXE}"
@@ -133,11 +148,18 @@ Function .onInit
     StrCpy $UpgradeInstall 1
   ${EndIf}
 
-  ; 只查询任务是否存在；禁用任务也算存在，后续保留其禁用状态
-  nsExec::Exec 'schtasks /Query /TN "Shisui Daily Report"'
+  ; 计划任务查询：0=不存在，3=存在（含禁用），4=查询失败（未知）。
+  ; 查询失败时 $TaskExists=2：保留现有任务，绝不进入 /Create /F 覆盖分支。
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\task_migrate.ps1" -QueryOnly'
   Pop $0
-  ${If} $0 == "0"
+  ${If} $0 == "3"
     StrCpy $TaskExists 1
+  ${ElseIf} $0 == "0"
+    StrCpy $TaskExists 0
+  ${Else}
+    StrCpy $TaskExists 2
   ${EndIf}
 
   Call CheckWebView2
@@ -220,11 +242,63 @@ Function CloseRunningApps
   close_done:
 FunctionEnd
 
+; 目录归属与同名文件冲突预检：
+; - 注册表 InstallLocation / Software\Shisui\InstallDir / 归属标记 / 旧品牌目录 → 视为本产品目录；
+; - 否则若目标目录已有本产品的顶层同名文件或 assets/licenses，则中止，避免覆盖外来文件。
+Function CheckInstallDirConflict
+  StrCpy $CheckName ""
+  ${If} ${FileExists} "$INSTDIR\.shisui-owned"
+    Goto conflict_done
+  ${EndIf}
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 == "$INSTDIR"
+    Goto conflict_done
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\${PRODUCT_DIR}" "InstallDir"
+  ${If} $0 == "$INSTDIR"
+    Goto conflict_done
+  ${EndIf}
+  ${If} $LegacyDir != ""
+  ${AndIf} $LegacyDir == "$INSTDIR"
+    Goto conflict_done
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
+    StrCpy $CheckName "${PRODUCT_EXE}"
+  ${ElseIf} ${FileExists} "$INSTDIR\README.txt"
+    StrCpy $CheckName "README.txt"
+  ${ElseIf} ${FileExists} "$INSTDIR\THIRD_PARTY_NOTICES.md"
+    StrCpy $CheckName "THIRD_PARTY_NOTICES.md"
+  ${ElseIf} ${FileExists} "$INSTDIR\daily_report.cmd"
+    StrCpy $CheckName "daily_report.cmd"
+  ${ElseIf} ${FileExists} "$INSTDIR\Uninstall.exe"
+    StrCpy $CheckName "Uninstall.exe"
+  ${ElseIf} ${FileExists} "$INSTDIR\assets\*.*"
+    StrCpy $CheckName "assets 目录"
+  ${ElseIf} ${FileExists} "$INSTDIR\licenses\*.*"
+    StrCpy $CheckName "licenses 目录"
+  ${EndIf}
+  ${If} $CheckName != ""
+    IfSilent conflict_silent
+    MessageBox MB_OK|MB_ICONSTOP "目标目录中已存在同名文件或目录：$INSTDIR\$CheckName$\r$\n$\r$\n安装程序不会覆盖不属于本产品的文件。请选择空目录，或先备份并移除冲突项后重试。" /SD IDABORT
+    Abort
+    conflict_silent:
+      SetErrorLevel 2
+      Abort
+  ${EndIf}
+  conflict_done:
+FunctionEnd
+
+Function .onVerifyInstDir
+  Call CheckInstallDirConflict
+FunctionEnd
+
 Section "主程序（必需）" SecMain
   ; C2：主程序组件不可取消（RO = read-only，勾选框置灰），避免任务/托盘等组件
   ; 指向一个没有被安装的主程序。
   SectionIn RO
   SetShellVarContext current
+  ; 静默安装也要做冲突预检（GUI 已在目录页做过）。
+  Call CheckInstallDirConflict
   SetOutPath "$INSTDIR"
 
   ; 原位升级：清理旧品牌文件、快捷方式、任务与注册表，避免出现两份安装
@@ -248,6 +322,11 @@ Section "主程序（必需）" SecMain
   File /r "${PRODUCT_PAYLOAD_DIR}\assets"
   ; C1：随包第三方许可证资料（正文 + 每 crate 副本 + 清单），缺文件时构建脚本已校验。
   File /r "${PRODUCT_PAYLOAD_DIR}\licenses"
+  ; C2：卸载清单（安装时生成，卸载器按清单逐文件删除，不再递归删除整个目录）。
+  File /oname=.shisui-files "${PRODUCT_PAYLOAD_DIR}\install-files.txt"
+  File /oname=.shisui-dirs "${PRODUCT_PAYLOAD_DIR}\install-dirs.txt"
+  SetFileAttributes "$INSTDIR\.shisui-files" HIDDEN
+  SetFileAttributes "$INSTDIR\.shisui-dirs" HIDDEN
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -273,17 +352,38 @@ Section "主程序（必需）" SecMain
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
 
-  ; C2：目录归属标记——卸载器只有看到本标记才对 $INSTDIR 做 RMDir /r。
+  ; C2：目录归属标记（仅用于识别“本安装写过这个目录”，不授权整目录递归删除）。
   FileOpen $2 "$INSTDIR\.shisui-owned" w
   FileWrite $2 "installed by ${PRODUCT_NAME} Setup ${PRODUCT_VERSION}"
   FileClose $2
   SetFileAttributes "$INSTDIR\.shisui-owned" HIDDEN
+
+  ; 旧版遗留目录：当前安装不在旧目录时，只清理已知旧版文件并尝试删除空目录；
+  ; 用户文件、资产与数据一律保留。
+  ${If} $LegacyDir != ""
+  ${AndIf} $LegacyDir != "$INSTDIR"
+    Delete "$LegacyDir\${LEGACY_EXE}"
+    Delete "$LegacyDir\使用说明.txt"
+    Delete "$LegacyDir\task_setup.log"
+    Delete "$DESKTOP\${LEGACY_NAME}.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
+    RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+    nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+    DeleteRegKey HKCU "Software\${LEGACY_DIR}"
+    RMDir "$LegacyDir"
+    DetailPrint "已清理旧版遗留目录 $LegacyDir 中的已知旧版文件；用户文件与非空子目录保留。"
+  ${EndIf}
 
   ; C2：已有任务的路径迁移属于升级修复，随主程序（必选）执行，
   ; 与「新增每日任务」选项分开——否则用户取消勾选每日任务组件时，
   ; 旧任务会继续指向已被覆盖/删除的旧位置。
   ${If} $TaskExists == 1
     Call MigrateDailyTask
+  ${ElseIf} $TaskExists == 2
+    DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
   ${EndIf}
 SectionEnd
 
@@ -340,17 +440,23 @@ FunctionEnd
 ; 退出码：0=成功/无需变更；4=查询失败（区别于任务不存在）；其余=迁移失败。
 Function MigrateDailyTask
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
+  ${IfNot} ${FileExists} "$PLUGINSDIR\task_migrate.ps1"
+    File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
+  ${EndIf}
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\task_migrate.ps1" -TargetExe "$INSTDIR\${PRODUCT_EXE}"'
   Pop $0
   Pop $1
   ${If} $0 == "0"
-    DetailPrint "计划任务检查完成：程序路径与启用/禁用状态保持不变或已迁移。"
+    DetailPrint "计划任务检查完成：未发现已有任务（不创建）。"
+  ${ElseIf} $0 == "3"
+    DetailPrint "计划任务迁移成功：仅更新程序路径与参数，触发器、时间与启用/禁用状态保留。"
+  ${ElseIf} $0 == "6"
+    DetailPrint "计划任务已指向当前程序，无需变更。"
   ${ElseIf} $0 == "4"
     ; C2：查询失败与「任务不存在」分开提示，失败原因可见。
-    DetailPrint "计划任务查询失败（exit 4）：$1"
+    DetailPrint "计划任务查询失败（exit 4）：$1；保留现有任务，未创建覆盖。"
   ${Else}
-    DetailPrint "计划任务迁移未完成（exit $0）；如需修正请重新运行安装程序或手动更新任务。"
+    DetailPrint "计划任务迁移未完成（exit $0）：$1；请重新运行安装程序或手动更新任务。"
   ${EndIf}
 FunctionEnd
 
@@ -358,6 +464,8 @@ Section "每日自动研判（工作日 16:10）" SecDaily
   ; C2：已有任务的迁移已随主程序步骤完成；本组件只负责「新增」任务。
   ${If} $TaskExists == 1
     DetailPrint "已有「Shisui Daily Report」计划任务：启用/禁用与时间设置保持不变（路径迁移已随主程序完成）。"
+  ${ElseIf} $TaskExists == 2
+    DetailPrint "计划任务查询失败：保留现有任务，不创建、不覆盖。"
   ${ElseIf} $UpgradeInstall == 1
   ${AndIf} ${Silent}
     DetailPrint "静默升级且未发现计划任务，按用户此前选择不创建。"
@@ -369,54 +477,136 @@ SectionEnd
 Section "Uninstall"
   Call un.CloseRunningApps
   SetShellVarContext current
-  Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
-  Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
-  Delete "$SMPROGRAMS\${PRODUCT_NAME}\使用说明.lnk"
-  Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
-  Delete "$SMPROGRAMS\${PRODUCT_NAME}\立即生成研判报告.lnk"
-  Delete "$SMPROGRAMS\${PRODUCT_NAME}\研判报告文件夹.lnk"
-  RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
 
-  Delete "$DESKTOP\${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
-  RMDir "$SMPROGRAMS\${LEGACY_NAME}"
-
-  nsExec::Exec 'schtasks /Delete /F /TN "Shisui Daily Report"'
-  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
-  Delete "$INSTDIR\daily_report.cmd"
-  Delete "$INSTDIR\task_setup.log"
-
-  Delete "$INSTDIR\${PRODUCT_EXE}"
-  Delete "$INSTDIR\README.txt"
-  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
-  Delete "$INSTDIR\task_migrate.ps1"
-  Delete "$INSTDIR\Uninstall.exe"
-  Delete "$INSTDIR\${LEGACY_EXE}"
-  Delete "$INSTDIR\使用说明.txt"
-  RMDir /r "$INSTDIR\assets"
-  RMDir /r "$INSTDIR\licenses"
-  ; C2：目录归属校验——只有带本安装器归属标记（.shisui-owned）的目录才允许
-  ; RMDir /r 整目录删除；没有标记（用户自选的共享目录、旧版安装）只删除上面
-  ; 已列出的本程序文件，目录本身保留（RMDir 不递归，目录非空时自动失败）。
-  ${If} ${FileExists} "$INSTDIR\.shisui-owned"
-    Delete "$INSTDIR\.shisui-owned"
-    RMDir /r "$INSTDIR"
-  ${Else}
-    DetailPrint "未发现安装器归属标记（.shisui-owned）：保留目录 $INSTDIR，仅删除本程序文件。"
-    RMDir "$INSTDIR"
+  ; 归属判定：注册表 InstallLocation 指向本目录才算“当前安装”。
+  ; 若注册表指向另一个目录（旧目录/迁移后遗留），只删除本目录内的自有文件，
+  ; 不动快捷方式、计划任务、注册表与运行数据，避免破坏当前安装。
+  StrCpy $OwnedInstall 0
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 == "$INSTDIR"
+    StrCpy $OwnedInstall 1
+  ${ElseIf} $0 == ""
+    ${If} ${FileExists} "$INSTDIR\.shisui-owned"
+      StrCpy $OwnedInstall 1
+    ${EndIf}
   ${EndIf}
 
-  DeleteRegKey HKCU "${UNINST_KEY}"
-  DeleteRegKey HKCU "Software\${PRODUCT_DIR}"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
-  DeleteRegKey HKCU "Software\${LEGACY_DIR}"
-  RMDir /r "$LOCALAPPDATA\com.shisui.desk"
-  RMDir /r "$LOCALAPPDATA\com.cangmou.desk"
-  RMDir /r "$APPDATA\com.cangmou.desk"
+  ; 按安装清单逐文件删除：清单外的既有文件、用户后放入的文件、assets/licenses 中的外来文件都保留。
+  ${If} ${FileExists} "$INSTDIR\.shisui-files"
+    FileOpen $ManifestHandle "$INSTDIR\.shisui-files" r
+    ${If} $ManifestHandle != ""
+      ${Do}
+        FileRead $ManifestHandle $ManifestLine
+        ${If} $ManifestLine != ""
+          StrCpy $ManifestLine $ManifestLine -2
+        ${EndIf}
+        ${If} $ManifestLine == ""
+          ${ExitDo}
+        ${EndIf}
+        ; 拒绝绝对路径/上跳路径，防止被篡改的清单越界删除。
+        StrCpy $CheckName $ManifestLine 1
+        ${If} $CheckName == "\"
+          Goto un_manifest_skip
+        ${EndIf}
+        StrCpy $CheckName $ManifestLine 2
+        ${If} $CheckName == ".."
+          Goto un_manifest_skip
+        ${EndIf}
+        StrCpy $CheckName $ManifestLine 1 1
+        ${If} $CheckName == ":"
+          Goto un_manifest_skip
+        ${EndIf}
+        Delete "$INSTDIR\$ManifestLine"
+        un_manifest_skip:
+      ${Loop}
+      FileClose $ManifestHandle
+    ${EndIf}
+    Delete "$INSTDIR\.shisui-files"
+  ${Else}
+    ; 旧版没有清单：只删除明确已知的本程序文件；assets/licenses 只删已知正文，
+    ; 其余内容与目录保留。
+    Delete "$INSTDIR\daily_report.cmd"
+    Delete "$INSTDIR\task_setup.log"
+    Delete "$INSTDIR\${PRODUCT_EXE}"
+    Delete "$INSTDIR\README.txt"
+    Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+    Delete "$INSTDIR\Uninstall.exe"
+    Delete "$INSTDIR\${LEGACY_EXE}"
+    Delete "$INSTDIR\使用说明.txt"
+    Delete "$INSTDIR\assets\ocr\onnxruntime.dll"
+    Delete "$INSTDIR\assets\ocr\ch_PP-OCRv4_det_infer.onnx"
+    Delete "$INSTDIR\assets\ocr\ch_PP-OCRv4_rec_infer.onnx"
+    Delete "$INSTDIR\assets\ocr\ppocr_keys_v1.txt"
+    Delete "$INSTDIR\licenses\APACHE-2.0.txt"
+    Delete "$INSTDIR\licenses\MIT.txt"
+    Delete "$INSTDIR\licenses\BSD-3-Clause.txt"
+    Delete "$INSTDIR\licenses\MPL-2.0.txt"
+    Delete "$INSTDIR\licenses\Zlib.txt"
+    Delete "$INSTDIR\licenses\ONNX-Runtime-LICENSE.txt"
+    Delete "$INSTDIR\licenses\ONNX-Runtime-ThirdPartyNotices.txt"
+    Delete "$INSTDIR\licenses\ECharts-NOTICE.txt"
+    RMDir "$INSTDIR\assets\ocr"
+    RMDir "$INSTDIR\assets"
+    RMDir "$INSTDIR\licenses"
+  ${EndIf}
+
+  ; 已空目录（清单按深度倒序生成；RMDir 非递归，目录非空时自动保留）。
+  ${If} ${FileExists} "$INSTDIR\.shisui-dirs"
+    FileOpen $ManifestHandle "$INSTDIR\.shisui-dirs" r
+    ${If} $ManifestHandle != ""
+      ${Do}
+        FileRead $ManifestHandle $ManifestLine
+        ${If} $ManifestLine != ""
+          StrCpy $ManifestLine $ManifestLine -2
+        ${EndIf}
+        ${If} $ManifestLine == ""
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $CheckName $ManifestLine 2
+        ${If} $CheckName == ".."
+          Goto un_dirs_skip
+        ${EndIf}
+        RMDir "$INSTDIR\$ManifestLine"
+        un_dirs_skip:
+      ${Loop}
+      FileClose $ManifestHandle
+    ${EndIf}
+    Delete "$INSTDIR\.shisui-dirs"
+  ${EndIf}
+
+  Delete "$INSTDIR\.shisui-owned"
+  Delete "$INSTDIR\Uninstall.exe"
+  ; 只删除空目录；目录内还有清单外文件时 RMDir 自动失败并保留。
+  RMDir "$INSTDIR"
+
+  ${If} $OwnedInstall == 1
+    Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\使用说明.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\立即生成研判报告.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}\研判报告文件夹.lnk"
+    RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
+    Delete "$DESKTOP\${LEGACY_NAME}.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
+    Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
+    RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+    nsExec::Exec 'schtasks /Delete /F /TN "Shisui Daily Report"'
+    nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+    DeleteRegKey HKCU "${UNINST_KEY}"
+    DeleteRegKey HKCU "Software\${PRODUCT_DIR}"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+    DeleteRegKey HKCU "Software\${LEGACY_DIR}"
+    RMDir /r "$LOCALAPPDATA\com.shisui.desk"
+    RMDir /r "$LOCALAPPDATA\com.cangmou.desk"
+    RMDir /r "$APPDATA\com.cangmou.desk"
+    DetailPrint "已删除本安装的快捷方式、计划任务、注册项与 WebView2 运行数据。"
+  ${Else}
+    DetailPrint "当前安装归属不在 $INSTDIR（注册表 InstallLocation=$0）：跳过快捷方式、计划任务、注册项与运行数据，避免影响另一份安装。"
+  ${EndIf}
+  ; 产品文案承诺保留持仓、设置与研判报告。
+  DetailPrint "保留持仓、设置与研判报告：$APPDATA\ashare-quant（未删除）。"
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

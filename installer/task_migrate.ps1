@@ -1,4 +1,4 @@
-﻿# 拾穗安装器 · 计划任务迁移脚本（C3/C2）
+﻿# 拾穗安装器 · 计划任务查询/迁移脚本（C2）
 #
 # 用途：升级且安装目录变化时，把已有「Shisui Daily Report」计划任务的程序路径
 # 更新为新安装位置，同时保留任务 XML 里的启用/禁用状态与用户已有的时间设置。
@@ -6,123 +6,200 @@
 #
 # 由 setup.nsi 以 -File 调用：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File task_migrate.ps1 -TargetExe "$INSTDIR\Shisui.exe"
-# 退出码：0 = 无需变更或迁移成功；2 = 参数无效；4 = 计划任务查询失败（区别于任务
-# 不存在）；6 = 自检样本无需变更；其余非 0 = 迁移失败（安装继续，但会在日志中提示）。
+#   powershell ... -File task_migrate.ps1 -QueryOnly
+# 退出码：
+#   0 = 任务不存在（无事可做）
+#   3 = 已存在并迁移成功
+#   4 = 查询失败（权限/服务/输出异常；区别于任务不存在）
+#   5 = 任务 XML 解析/重注册失败
+#   6 = 任务已正确或不是本程序的任务（无需变更）
+#   2 = 参数无效
 #
 # 自检模式（C2 验收用，不访问真实计划任务）：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File task_migrate.ps1 -SelfTest `
-#     -TargetExe "D:\New Path With Spaces\Shisui.exe" -SampleXml fixture.xml
-#   处理给定的任务 XML 样本，把结果写到 <SampleXml>.migrated.xml 并打印变更摘要。
+#   powershell -NoProfile -ExecutionPolicy Bypass -File task_migrate.ps1 -SelfTest -TargetExe "D:\New Path With Spaces\Shisui.exe" -SampleXml fixture.xml
 param(
     [string]$TargetExe,
-    # 自检模式：不访问计划任务，直接处理给定的任务 XML 样本。
     [switch]$SelfTest,
+    [switch]$QueryOnly,
+    [switch]$SelfTestQuery,
     [string]$SampleXml = ""
 )
 
 $ErrorActionPreference = "Stop"
+$taskName = "Shisui Daily Report"
 
-if ([string]::IsNullOrWhiteSpace($TargetExe)) {
-    Write-Error "TargetExe 为空"
+if ($QueryOnly) {
+    $output = @()
+    $code = 0
+    try {
+        $output = & schtasks.exe /Query /TN $taskName /XML 2>&1
+        $code = $LASTEXITCODE
+    } catch {
+        Write-Output ("QUERY_FAILED: " + $_.Exception.Message)
+        exit 4
+    }
+    if ($code -ne 0) {
+        $diag = ($output | Out-String)
+        if ($diag -match "cannot find|找不到|不存在|does not exist|没有找到|无法找到") { exit 0 }
+        Write-Output ("QUERY_FAILED: exit $code; " + $diag)
+        exit 4
+    }
+    exit 3
+}
+
+if (-not $SelfTestQuery -and [string]::IsNullOrWhiteSpace($TargetExe)) {
+    Write-Output "ERROR: TargetExe 为空"
     exit 2
 }
 
-$taskName = "Shisui Daily Report"
+function Get-CommandPath([string]$Command) {
+    if ($null -eq $Command) { return "" }
+    $text = $Command.Trim()
+    if ($text.Length -ge 2 -and $text.StartsWith('"') -and $text.EndsWith('"')) {
+        $text = $text.Substring(1, $text.Length - 2)
+    }
+    return $text.Trim()
+}
 
-# 对已加载的任务 XML 执行迁移：把指向旧位置（Shisui.exe / CangMou.exe）的
-# Exec 动作改为 TargetExe；只改程序路径与参数，Enabled/调度时间原样保留。
-# 返回是否发生了变更。
 function Invoke-TaskMigrate([System.Xml.XmlDocument]$Doc, [string]$NewTarget) {
     $changed = $false
+    $matched = $false
     $execs = @()
-    if ($Doc.Task.Actions -and $Doc.Task.Actions.Exec) {
+    if ($Doc.Task -and $Doc.Task.Actions -and $Doc.Task.Actions.Exec) {
         $execs = @($Doc.Task.Actions.Exec)
     }
     foreach ($exec in $execs) {
-        $cmd = [string]$exec.Command
+        $cmd = Get-CommandPath ([string]$exec.Command)
         if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
-        if ([IO.Path]::GetFileName($cmd) -ieq "Shisui.exe" -or [IO.Path]::GetFileName($cmd) -ieq "CangMou.exe") {
-            if ($cmd -ieq $NewTarget -and ([string]$exec.Arguments) -eq "--report") {
-                continue
-            }
-            # 只改程序路径与参数；Schedule / Enabled / 其他设置原样保留。
-            # C2：老版本任务 XML 可能缺 <Arguments> 子元素——先补元素再赋值，
-            # 否则 PS XML 适配器会因属性不存在而抛错（自检模式捕获的反例）。
-            $exec.Command = $NewTarget
-            if ($null -eq $exec["Arguments"]) {
-                [void]$exec.AppendChild($exec.OwnerDocument.CreateElement("Arguments", $exec.NamespaceURI))
-            }
-            $exec.Arguments = "--report"
-            $changed = $true
+        $leaf = [IO.Path]::GetFileName($cmd)
+        if ($leaf -ine "Shisui.exe" -and $leaf -ine "CangMou.exe") { continue }
+        $matched = $true
+        $argsElement = $exec["Arguments"]
+        $argsText = if ($null -eq $argsElement) { "" } else { [string]$exec.Arguments }
+        $pathChanged = ($cmd -ine $NewTarget.Trim())
+        $argsMissing = ($null -eq $argsElement -or [string]::IsNullOrWhiteSpace($argsText))
+        if (-not $pathChanged -and -not $argsMissing) { continue }
+        $exec.Command = $NewTarget
+        if ($null -eq $argsElement) {
+            [void]$exec.AppendChild($exec.OwnerDocument.CreateElement("Arguments", $exec.NamespaceURI))
         }
+        if ([string]::IsNullOrWhiteSpace($argsText)) {
+            $exec.Arguments = "--report"
+        }
+        $changed = $true
     }
-    return $changed
+    return @{ Changed = $changed; Matched = $matched }
+}
+
+function Get-QueryClassification([int]$Code, [string]$Text) {
+    if ($Code -eq 0) { return "found" }
+    if ($Text -match "cannot find|找不到|不存在|does not exist|没有找到|无法找到") { return "not_found" }
+    return "failed"
+}
+
+function Read-TaskXml {
+    $output = @()
+    $code = 0
+    try {
+        $output = & schtasks.exe /Query /TN $taskName /XML 2>&1
+        $code = $LASTEXITCODE
+    } catch {
+        return @{ Ok = $false; Reason = $_.Exception.Message }
+    }
+    if ($code -ne 0) {
+        $diag = ($output | Out-String)
+        $kind = Get-QueryClassification $code $diag
+        if ($kind -eq "not_found") { return @{ Ok = $true; Found = $false; Xml = "" } }
+        return @{ Ok = $false; Reason = "exit $code; $diag" }
+    }
+    $xml = ($output | Out-String)
+    if ($xml -notmatch "<Task") {
+        return @{ Ok = $false; Reason = "查询输出不是任务 XML" }
+    }
+    return @{ Ok = $true; Found = $true; Xml = $xml }
+}
+
+if ($SelfTestQuery) {
+    # 查询分类自检：不访问真实任务，验证「未找到 / 查询失败」不会混淆。
+    $cases = @(
+        @{ Code = 1; Text = "ERROR: The system cannot find the file specified."; Expect = "not_found" },
+        @{ Code = 1; Text = "错误: 系统找不到指定的文件。"; Expect = "not_found" },
+        @{ Code = 1; Text = "错误: 拒绝访问。"; Expect = "failed" },
+        @{ Code = 5; Text = "The RPC server is unavailable."; Expect = "failed" },
+        @{ Code = 0; Text = ""; Expect = "found" }
+    )
+    $bad = 0
+    foreach ($c in $cases) {
+        $actual = Get-QueryClassification $c.Code $c.Text
+        if ($actual -ne $c.Expect) { $bad++; Write-Output ("QUERY_CLASSIFY_BAD: code=$($c.Code) text=$($c.Text) expect=$($c.Expect) actual=$actual") }
+    }
+    if ($bad -gt 0) { exit 1 }
+    Write-Output "QUERY_CLASSIFY_OK"
+    exit 0
 }
 
 if ($SelfTest) {
-    # ---- 自检模式：只处理样本文件，不读/写真实计划任务 ----
     if ([string]::IsNullOrWhiteSpace($SampleXml)) {
-        Write-Error "自检模式需要 -SampleXml"
+        Write-Output "ERROR: 自检模式需要 -SampleXml"
         exit 2
     }
     if (-not (Test-Path -LiteralPath $SampleXml -PathType Leaf)) {
-        Write-Error "样本不存在：$SampleXml"
+        Write-Output "ERROR: 样本不存在：$SampleXml"
         exit 2
     }
     $doc = New-Object System.Xml.XmlDocument
     $doc.Load((Resolve-Path -LiteralPath $SampleXml).Path)
-    $changed = Invoke-TaskMigrate $doc $TargetExe
+    $result = Invoke-TaskMigrate $doc $TargetExe
     $outPath = "$SampleXml.migrated.xml"
     $doc.Save($outPath)
     $exec = @($doc.Task.Actions.Exec)[0]
-    Write-Output ("SELFTEST_CHANGED={0}" -f ($(if ($changed) { "1" } else { "0" })))
+    Write-Output ("SELFTEST_CHANGED={0}" -f ($(if ($result.Changed) { "1" } else { "0" })))
+    Write-Output ("SELFTEST_MATCHED={0}" -f ($(if ($result.Matched) { "1" } else { "0" })))
     Write-Output ("SELFTEST_COMMAND={0}" -f ([string]$exec.Command))
     Write-Output ("SELFTEST_ARGUMENTS={0}" -f ([string]$exec.Arguments))
     Write-Output ("SELFTEST_ENABLED={0}" -f ([string]$doc.Task.Settings.Enabled))
     Write-Output ("SELFTEST_OUTPUT={0}" -f $outPath)
-    if ($changed) { exit 0 } else { exit 6 }
+    if ($result.Changed) { exit 0 } else { exit 6 }
 }
 
-# ---- 正式模式 ----
-
-# 1) 查询任务；区分「任务不存在」与「查询失败」：
-#    找不到 → exit 0（无事可做，创建由 SecDaily 负责）；
-#    其他非零（权限/服务问题等）→ exit 4，安装日志会显示「查询失败」。
-$output = & schtasks.exe /Query /TN $taskName /XML 2>&1
-$code = $LASTEXITCODE
-if ($code -ne 0) {
-    $diag = ($output | Out-String)
-    if ($diag -match "cannot find|系统找不到|找不到|does not exist|不存在") {
-        exit 0
-    }
-    Write-Error "计划任务查询失败（exit $code）：$diag"
+$query = Read-TaskXml
+if (-not $query.Ok) {
+    Write-Output ("QUERY_FAILED: " + $query.Reason)
     exit 4
 }
-$xmlText = ($output | Out-String)
+if (-not $query.Found) { exit 0 }
 
-# 2) 解析任务 XML 并执行迁移。
 $doc = New-Object System.Xml.XmlDocument
-$doc.LoadXml($xmlText)
-$changed = Invoke-TaskMigrate $doc $TargetExe
-
-if (-not $changed) {
-    # 路径已正确（或不是本程序的任务）：不改动，保留用户设置。
-    exit 0
+try {
+    $doc.LoadXml($query.Xml)
+} catch {
+    Write-Output ("XML_FAILED: " + $_.Exception.Message)
+    exit 5
+}
+$result = Invoke-TaskMigrate $doc $TargetExe
+if (-not $result.Matched) {
+    Write-Output "NO_CHANGE: 任务存在但不指向 Shisui.exe / CangMou.exe，保持原样"
+    exit 6
+}
+if (-not $result.Changed) {
+    Write-Output "NO_CHANGE: 程序路径与参数已正确，保持原样"
+    exit 6
 }
 
-# 3) 用修改后的 XML 重新注册同一个任务（/F 覆盖，不产生重复任务；
-#    Enabled 与时间设置都来自原 XML，不会把用户禁用的任务重新启用）。
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("shisui-task-" + [guid]::NewGuid().ToString("N") + ".xml")
 try {
     $doc.Save($tmp)
     & schtasks.exe /Create /F /TN $taskName /XML $tmp | Out-Null
     $code = $LASTEXITCODE
     if ($code -ne 0) {
-        Write-Error "schtasks /Create /XML 失败（exit $code）"
-        exit $code
+        Write-Output ("CREATE_FAILED: schtasks /Create /XML exit $code")
+        exit 5
     }
-    exit 0
-}
-finally {
+    Write-Output ("MIGRATED: " + $TargetExe)
+    exit 3
+} catch {
+    Write-Output ("CREATE_FAILED: " + $_.Exception.Message)
+    exit 5
+} finally {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 }

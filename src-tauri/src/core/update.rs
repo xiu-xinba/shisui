@@ -295,25 +295,31 @@ fn ps_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// 安装后版本比对片段（规范化四段数字比较，禁止字符串前缀匹配）。
+/// 安装后版本比对片段（严格三段/四段数字比较，禁止字符串前缀匹配）。
 /// 单独抽出为常量：助手脚本与行为测试共用同一份文本，避免“等价实现自证正确”。
+/// C3：目标 1.2.16 与安装后的 1.2.16.0 等价；1.2.16-rc / 1.2.16.invalid /
+/// 1.2.16.0.1 / 1.2.16.1 / 1.2.160.0 一律拒绝（旧实现按段截取前导数字，
+/// 会把 -rc、.invalid、第五段等当成合法版本）。
 const PS_VERSION_CHECK: &str = r#"
-# 规范化四段数字比较：1.2.8 应等于 1.2.8.0；1.2.80.0 / 1.2.7.0 / 1.2.8.1 都不相等。
-function Get-VersionParts([string]$v) {
-    $parts = @()
-    foreach ($p in ($v.Trim() -split '\.')) {
-        $digits = ''
-        foreach ($ch in $p.ToCharArray()) {
-            if ($ch -ge '0' -and $ch -le '9') { $digits += $ch } else { break }
-        }
-        if ($digits -eq '') { $digits = '0' }
-        $parts += [int]$digits
-    }
-    while ($parts.Count -lt 4) { $parts += 0 }
+# 严格解析：仅接受三段数字，或第四段为 0 的四段数字；其余形态一律无效。
+function ConvertTo-VersionParts([string]$v) {
+    if ($null -eq $v) { return $null }
+    $text = $v.Trim()
+    if ($text -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { return $null }
+    $raw = $text.Split('.')
+    if ($raw.Count -eq 4 -and $raw[3] -ne '0') { return $null }
+    $parts = @([int]$raw[0], [int]$raw[1], [int]$raw[2], 0)
+    if ($raw.Count -eq 4) { $parts[3] = [int]$raw[3] }
     return ,$parts
 }
-$installedParts = Get-VersionParts $installed
-$targetParts = Get-VersionParts $targetVersion
+$installedParts = ConvertTo-VersionParts $installed
+$targetParts = ConvertTo-VersionParts $targetVersion
+if ($null -eq $installedParts) {
+    throw "安装后版本为 $installed，不是有效的三段/四段数字版本"
+}
+if ($null -eq $targetParts) {
+    throw "目标版本 $targetVersion 不是有效的三段/四段数字版本"
+}
 $versionOk = $true
 for ($i = 0; $i -lt 4; $i++) {
     if ($installedParts[$i] -ne $targetParts[$i]) { $versionOk = $false; break }
@@ -656,7 +662,7 @@ mod tests {
         assert!(script.contains("[IO.FileShare]::Read -bor [IO.FileShare]::Delete"));
         assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru"#));
         // C5：禁止字符串前缀比较。
-        assert!(script.contains("function Get-VersionParts"));
+        assert!(script.contains("function ConvertTo-VersionParts"));
         assert!(script.contains("安装后版本为 $installed，与目标 $targetVersion 不一致"));
         assert!(!script.contains("-notlike"));
         assert!(!script.contains("\\\\?\\"));
@@ -703,18 +709,26 @@ mod tests {
         );
     }
 
-    /// C5 版本反例矩阵：直接运行助手脚本里的比对片段（同一份 const），
-    /// 1.2.8.0 通过；1.2.80.0 / 1.2.7.0 / 1.2.8.1 / 1.2.9 拒绝；三段 1.2.8 视为通过。
+    /// C3 版本反例矩阵：直接运行助手脚本里的比对片段（同一份 const）。
+    /// 目标 1.2.16：1.2.16 / 1.2.16.0 通过；1.2.16-rc / 1.2.16.invalid /
+    /// 1.2.16.0.1 / 1.2.16.1 / 1.2.160.0 拒绝（旧实现会误接受前三种）。
     #[cfg(windows)]
     #[test]
     fn installed_version_check_matches_normalized_semantics() {
         let cases: &[(&str, bool)] = &[
-            ("1.2.8.0", true),
-            ("1.2.8", true),
-            ("1.2.80.0", false),
-            ("1.2.7.0", false),
-            ("1.2.8.1", false),
-            ("1.2.9", false),
+            ("1.2.16", true),
+            ("1.2.16.0", true),
+            (" 1.2.16.0 ", true),
+            ("1.2.16-rc", false),
+            ("1.2.16.invalid", false),
+            ("1.2.16.0.1", false),
+            ("1.2.16.1", false),
+            ("1.2.160.0", false),
+            ("1.2.16.00", false),
+            ("1.2.16.0.0", false),
+            ("v1.2.16", false),
+            ("1.2.16 ", true),
+            ("", false),
         ];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -722,7 +736,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test temp");
         for (installed, should_pass) in cases {
             let script = format!(
-                "$targetVersion = '1.2.8'\n$installed = '{}'\n{}\nexit 0\n",
+                "$targetVersion = '1.2.16'\n$installed = '{}'\n{}\nexit 0\n",
                 installed,
                 PS_VERSION_CHECK.trim()
             );

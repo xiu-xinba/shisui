@@ -103,6 +103,18 @@ try {
     # 该脚本失败时直接 throw，由 $ErrorActionPreference = "Stop" 终止。
     & (Join-Path $repoRoot "installer\check_versions.ps1")
 
+    Write-Step "安装器任务迁移自检（合成 XML，不访问真实计划任务）"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\task_migrate_selftest.ps1")
+    Assert-LastExit "task_migrate_selftest.ps1"
+
+    Write-Step "卸载清单/归属无副作用检查（合成目录）"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\uninstall_manifest_selftest.ps1")
+    Assert-LastExit "uninstall_manifest_selftest.ps1"
+
+    Write-Step "发布路径边界自检（含空格/相对/同前缀兄弟路径）"
+    & powershell -NoProfile -ExecutionPolicy Bypass -Command ". '$((Join-Path $repoRoot 'installer\release_common.ps1') -replace "'", "''")'; Test-ReleasePathGuard"
+    Assert-LastExit "Test-ReleasePathGuard"
+
     Write-Step "Rust lint（cargo clippy --offline --all-targets -- -D warnings）"
     Push-Location $cargoDir
     try {
