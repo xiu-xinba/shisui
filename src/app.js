@@ -1330,7 +1330,8 @@ async function loadEtfVerify(code, container) {
       rows.push(`<div class="rs-kv"><span class="k">管理费 / 托管费（每年）</span><span class="v">${esc(b.management_fee)} / ${esc(b.custody_fee)}</span></div>`);
       rows.push(`<div class="rs-kv"><span class="k">成立来分红</span><span class="v">${esc(b.dividend_note)}</span></div>`);
       const p = m.metrics.premium;
-      if (p.status === "available" || (p.status === "stale" && p.value != null)) {
+      const pOk = Number.isFinite(p.value) && Number.isFinite(p.close) && Number.isFinite(p.nav);
+      if ((p.status === "available" || p.status === "stale") && pOk) {
         // B3：净值滞后（stale）时数值仍是历史事实，但必须标「历史参考」，
         // 不得当作当日折溢价呈现。
         const lagTag = p.status === "stale"
@@ -1343,10 +1344,12 @@ async function loadEtfVerify(code, container) {
         rows.push(`<div class="rs-note">${esc(p.detail)}</div>`);
       }
       const t = m.metrics.tracking;
-      if (t.status === "available") {
+      const diffOk = Number.isFinite(t.difference);
+      const errOk = Number.isFinite(t.error_annualized);
+      if (t.status === "available" && diffOk && errOk) {
         rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
         rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">${(t.error_annualized * 100).toFixed(2)}%</span></div>`);
-      } else if (t.status === "insufficient_sample" && t.difference != null) {
+      } else if (diffOk) {
         // B3：样本不足/断档时误差不计算；偏离本身如实呈现但标注仅作参考。
         rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · 仅作参考</span></div>`);
         rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
