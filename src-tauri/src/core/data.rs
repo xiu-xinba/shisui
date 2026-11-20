@@ -102,6 +102,8 @@ pub struct SourceStatus {
     pub stale: bool,
     /// 数据源说明（新浪K线/东财/乐咕/中证/中债等）。
     pub source: String,
+    /// 成功/回退/失败原因（失败项也保留在列表中）。
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -648,6 +650,40 @@ pub fn clear_cache() {
     }
 }
 
+/// 供应商日期只接受完整合法日期（可带完整时间）；不能先截前 10 位再解析。
+fn normalize_supplier_date(raw: &str) -> Option<String> {
+    let d = crate::core::valuation::parse_ymd(raw)?;
+    Some(d.format("%Y%m%d").to_string())
+}
+
+/// 中证指数 PE 解析（生产入口与测试共用）。
+/// 日期合法但 PE 缺失/非数字/为 0 时写入 -1 哨兵，保留“最新候选日不可用”证据；
+/// 下游 valuation 看到 -1 会判 PE_LATEST_INVALID，而不是退回更早的合法值。
+pub(crate) fn parse_csindex_pe_payload(text: &str) -> Result<Vec<(String, f64)>> {
+    let v: Value = serde_json::from_str(text)?;
+    let mut out = Vec::new();
+    if let Some(rows) = v["data"].as_array() {
+        for r in rows {
+            let Some(date) = r["tradeDate"].as_str().and_then(normalize_supplier_date) else {
+                continue;
+            };
+            let pe = r["peg"].as_f64().or_else(|| {
+                r["peg"].as_str().and_then(|s| s.parse::<f64>().ok())
+            });
+            let value = match pe {
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                _ => -1.0,
+            };
+            out.push((date, value));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    if out.is_empty() {
+        return Err(anyhow!("csindex 无 PE 数据"));
+    }
+    Ok(out)
+}
+
 /// 中证指数日线 PE 序列（2011 年起）：date(YYYYMMDD), PE
 fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
     let end = today_yyyymmdd();
@@ -655,40 +691,22 @@ fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
         "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate=20050101&endDate={end}"
     );
     let text = http_text(&url, Some("https://www.csindex.com.cn/"))?;
-    let v: Value = serde_json::from_str(&text)?;
-    let mut out = Vec::new();
-    if let Some(rows) = v["data"].as_array() {
-        for r in rows {
-            let d = r["tradeDate"].as_str().unwrap_or_default();
-            let pe = r["peg"].as_f64().or_else(|| {
-                r["peg"].as_str().and_then(|s| s.parse::<f64>().ok())
-            });
-            if let (false, Some(pe)) = (d.is_empty(), pe) {
-                if pe > 0.0 {
-                    out.push((d.to_string(), pe));
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    if out.is_empty() {
-        return Err(anyhow!("csindex {code} 无 PE 数据"));
-    }
-    Ok(out)
+    parse_csindex_pe_payload(&text)
 }
 
-/// 中债 10 年期国债收益率序列（近期，降序接口转升序）
-fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
-    let url = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&sortColumns=SOLAR_DATE&sortTypes=-1&pageNumber=1&pageSize=5000";
-    let text = http_text(url, Some("https://data.eastmoney.com/"))?;
-    let v: Value = serde_json::from_str(&text)?;
+/// 中债 10 年期国债收益率解析（生产入口与测试共用）。
+pub(crate) fn parse_bond10_payload(text: &str) -> Result<Vec<(String, f64)>> {
+    let v: Value = serde_json::from_str(text)?;
     let mut out = Vec::new();
     if let Some(rows) = v["result"]["data"].as_array() {
         for r in rows {
-            let raw = r["SOLAR_DATE"].as_str().unwrap_or_default();
-            let date: String = raw.chars().take(10).filter(|c| *c != '-').collect();
+            let Some(date) = r["SOLAR_DATE"].as_str().and_then(normalize_supplier_date) else {
+                continue;
+            };
             if let Some(y) = r["EMM00166466"].as_f64() {
-                out.push((date, y));
+                if y.is_finite() {
+                    out.push((date, y));
+                }
             }
         }
     }
@@ -697,6 +715,13 @@ fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
         return Err(anyhow!("国债收益率无数据"));
     }
     Ok(out)
+}
+
+/// 中债 10 年期国债收益率序列（近期，降序接口转升序）
+fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
+    let url = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&sortColumns=SOLAR_DATE&sortTypes=-1&pageNumber=1&pageSize=5000";
+    let text = http_text(url, Some("https://data.eastmoney.com/"))?;
+    parse_bond10_payload(&text)
 }
 
 fn cell_f64(cell: &calamine::Data) -> Option<f64> {
@@ -929,6 +954,19 @@ fn source_status<T>(
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
         stale: cached.stale,
         source: source.to_string(),
+        reason: if cached.stale { "CACHE_FALLBACK".into() } else { "OK".into() },
+    }
+}
+
+fn failed_source(key: &str, label: &str, source: &str, reason: &str) -> SourceStatus {
+    SourceStatus {
+        key: key.to_string(),
+        label: label.to_string(),
+        data_date: String::new(),
+        cache_date: None,
+        stale: false,
+        source: source.to_string(),
+        reason: reason.to_string(),
     }
 }
 
@@ -1002,6 +1040,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         cache_date: None,
         stale: false,
         source: breadth_note.into(),
+        reason: "OK".into(),
     });
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
@@ -1105,22 +1144,22 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             None
         }
     };
-    let spread20 = match (spread_a_result, spread_b_result) {
+    let spread20 = match (&spread_a_result, &spread_b_result) {
         (Ok(a), Ok(b)) => {
-            note_stale(&a, &mut stale_dates);
-            note_stale(&b, &mut stale_dates);
+            note_stale(a, &mut stale_dates);
+            note_stale(b, &mut stale_dates);
             sources.push(source_status(
                 "kline_sh000016_30",
                 "上证50日线",
                 a.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
-                &a,
+                a,
                 "新浪K线",
             ));
             sources.push(source_status(
                 "kline_sz399673_30",
                 "创业板50日线",
                 b.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
-                &b,
+                b,
                 "新浪K线",
             ));
             match (ret20(&a.value), ret20(&b.value)) {
@@ -1128,7 +1167,15 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
                 _ => None,
             }
         }
-        _ => None,
+        _ => {
+            if let Err(e) = &spread_a_result {
+                sources.push(failed_source("kline_sh000016_30", "上证50日线", "新浪K线", &format!("SPREAD_A_FETCH_FAILED: {e:#}")));
+            }
+            if let Err(e) = &spread_b_result {
+                sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}")));
+            }
+            None
+        }
     };
 
     // 量能分位：上证指数成交量 120 日分位
@@ -1196,11 +1243,20 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
                 ));
                 Some(&c.value)
             }
-            Err(_) => None,
+            Err(e) => {
+                sources.push(failed_source(
+                    &format!("pe_{code}"),
+                    &format!("{name} PE"),
+                    "中证指数",
+                    &format!("PE_FETCH_FAILED: {e:#}"),
+                ));
+                None
+            }
         };
         pe_inputs.push((*code, name, series));
     }
 
+    let bond_err = bond_result.as_ref().err().map(|e| format!("{e:#}"));
     let bond_c = bond_result.ok();
     if let Some(c) = &bond_c {
         note_stale(c, &mut stale_dates);
@@ -1212,6 +1268,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             "中债/中证",
         ));
     }
+    if bond_c.is_none() {
+        if let Some(e) = &bond_err {
+            sources.push(failed_source("bond10", "10年期国债", "中债/中证", &format!("BOND_FETCH_FAILED: {e}")));
+        }
+    }
     let bond_series = bond_c.map(|c| c.value);
     let bond10 = bond_series.as_ref().and_then(|s| s.last().map(|x| x.1));
     let bond_as_of = bond_series
@@ -1219,12 +1280,19 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         .and_then(|s| s.last())
         .map(|(d, _)| normalize_date(d))
         .filter(|d| !d.is_empty());
+    let margin_err = margin_result.as_ref().err().map(|e| format!("{e:#}"));
     let margin_c = margin_result.ok();
     if let Some(c) = &margin_c {
         note_stale(c, &mut stale_dates);
         sources.push(source_status("margin", "两融余额", normalize_date(&c.value.as_of), c, "东方财富"));
     }
+    if margin_c.is_none() {
+        if let Some(e) = &margin_err {
+            sources.push(failed_source("margin", "两融余额", "东方财富", &format!("MARGIN_FETCH_FAILED: {e}")));
+        }
+    }
     let margin = margin_c.map(|c| c.value);
+    let dividend_err = dividend_result.as_ref().err().map(|e| format!("{e:#}"));
     let dividend_c = dividend_result.ok();
     let dividend_rows_all: Vec<(String, f64, f64)> = dividend_c
         .as_ref()
@@ -1240,6 +1308,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             "中证指数",
         ));
     }
+    if dividend_c.is_none() {
+        if let Some(e) = &dividend_err {
+            sources.push(failed_source("div_000300", "沪深300股息率", "中证指数", &format!("DIVIDEND_FETCH_FAILED: {e}")));
+        }
+    }
     let dividend = dividend_c.and_then(|c| {
         let rows = &c.value;
         if rows.len() < 2 {
@@ -1253,6 +1326,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             date: normalize_date(&last.0),
         })
     });
+    let etf_err = etf_result.as_ref().err().map(|e| format!("{e:#}"));
     let etf_c = etf_result.ok();
     if let Some(c) = &etf_c {
         note_stale(c, &mut stale_dates);
@@ -1263,6 +1337,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             c,
             "新浪K线",
         ));
+    }
+    if etf_c.is_none() {
+        if let Some(e) = &etf_err {
+            sources.push(failed_source("kline_sh510300_60", "510300 日线", "新浪K线", &format!("ETF_QUOTE_FETCH_FAILED: {e}")));
+        }
     }
     let etf_vol_pct = etf_c.map(|c| {
         let pts = c.value;
@@ -1555,6 +1634,76 @@ mod tests {
         assert_eq!(parse_legu_date(""), None);
     }
 
+
+    /// A5：供应商当日 peg=0 不能被上游抹掉；估值层必须看到最新候选日不可用。
+    #[test]
+    fn pe_payload_keeps_latest_invalid_candidate() {
+        use chrono::{Duration, NaiveDate};
+        let eval = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let start = eval - Duration::days(500);
+        let mut rows = Vec::new();
+        for i in 0..500 {
+            let d = start + Duration::days(i);
+            rows.push(serde_json::json!({
+                "tradeDate": d.format("%Y-%m-%d").to_string(),
+                "peg": 10.0
+            }));
+        }
+        rows.push(serde_json::json!({"tradeDate": "2026-11-18", "peg": 0}));
+        let payload = serde_json::json!({"data": rows}).to_string();
+        let series = parse_csindex_pe_payload(&payload).expect("生产解析入口应成功");
+        assert_eq!(series.last().map(|x| x.1), Some(-1.0));
+        let pe = crate::core::valuation::pe_assess("000300", "沪深300", Some(&series), eval);
+        assert_ne!(pe.status, crate::core::valuation::Status::Available);
+        assert!(pe.reason.contains("LATEST_INVALID"), "reason={}", pe.reason);
+        assert!(pe.pe.is_none(), "最新候选无效时当期 PE 必须为空");
+    }
+
+    /// A5：缺失/非数字同样保留日期；同日冲突仍按冲突处理。
+    #[test]
+    fn pe_payload_keeps_missing_and_conflict_evidence() {
+        use chrono::NaiveDate;
+        let eval = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let start = eval - chrono::Duration::days(500);
+        let mut rows = Vec::new();
+        for i in 0..500 {
+            let d = start + chrono::Duration::days(i);
+            rows.push(serde_json::json!({
+                "tradeDate": d.format("%Y-%m-%d").to_string(),
+                "peg": 10.0
+            }));
+        }
+        rows.push(serde_json::json!({"tradeDate": "2026-11-18", "peg": null}));
+        let series = parse_csindex_pe_payload(&serde_json::json!({"data": rows}).to_string()).unwrap();
+        let pe = crate::core::valuation::pe_assess("000300", "沪深300", Some(&series), eval);
+        assert_ne!(pe.status, crate::core::valuation::Status::Available);
+        assert!(pe.reason.contains("LATEST_INVALID"), "reason={}", pe.reason);
+
+        let mut conflict_rows = Vec::new();
+        for i in 0..500 {
+            let d = start + chrono::Duration::days(i);
+            conflict_rows.push(serde_json::json!({"tradeDate": d.format("%Y-%m-%d").to_string(), "peg": 10.0}));
+        }
+        conflict_rows.push(serde_json::json!({"tradeDate": "2026-11-17", "peg": 10.0}));
+        conflict_rows.push(serde_json::json!({"tradeDate": "2026-11-18", "peg": 10.0}));
+        conflict_rows.push(serde_json::json!({"tradeDate": "2026-11-18", "peg": 12.0}));
+        let conflict = serde_json::json!({"data": conflict_rows}).to_string();
+        let series = parse_csindex_pe_payload(&conflict).unwrap();
+        let pe = crate::core::valuation::pe_assess("000300", "沪深300", Some(&series), eval);
+        assert_ne!(pe.status, crate::core::valuation::Status::Available);
+        assert!(pe.reason.contains("CONFLICT"), "reason={}", pe.reason);
+    }
+
+    /// A5：国债供应商日期必须先完整校验，Tgarbage 不能截成有效日期。
+    #[test]
+    fn bond_payload_rejects_truncated_bad_dates() {
+        let payload = serde_json::json!({"result": {"data": [
+            {"SOLAR_DATE": "2026-11-18Tgarbage", "EMM00166466": 2.5},
+            {"SOLAR_DATE": "2026-11-17 00:00:00", "EMM00166466": 2.6}
+        ]}}).to_string();
+        let series = parse_bond10_payload(&payload).expect("应保留合法行");
+        assert_eq!(series, vec![("20261117".to_string(), 2.6)]);
+    }
     /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
     #[test]
     fn margin_info_old_cache_without_as_of_still_loads() {

@@ -16,6 +16,8 @@ use crate::core::valuation::Status;
 struct HoldingResult {
     holding: Holding,
     tech: Option<TechView>,
+    /// 独立于技术观察的报价：30 条行情不足以算技术指标时，仍可用于组合市值。
+    price: Option<f64>,
     error: Option<String>,
 }
 
@@ -62,6 +64,7 @@ pub fn generate_daily_report() -> Result<PathBuf> {
             results.push(HoldingResult {
                 holding: h,
                 tech: None,
+                price: None,
                 error: Some("代码为空，未计算技术观察".into()),
             });
             continue;
@@ -70,12 +73,18 @@ pub fn generate_daily_report() -> Result<PathBuf> {
             results.push(HoldingResult {
                 holding: h,
                 tech: None,
+                price: None,
                 error: Some("代码格式无效（需 6 位数字）".into()),
             });
             continue;
         };
-        let outcome = data::sina_kline(&symbol, 250)
-            .map(|c| c.value)
+        let points = data::sina_kline(&symbol, 250).map(|c| c.value);
+        let price = points
+            .as_ref()
+            .ok()
+            .and_then(|p| p.last().map(|x| x.close))
+            .filter(|p| p.is_finite() && *p > 0.0);
+        let outcome = points
             .map_err(|e| format!("{e:#}"))
             .and_then(|points| {
                 let closes: Vec<f64> = points.iter().map(|p| p.close).collect();
@@ -85,11 +94,13 @@ pub fn generate_daily_report() -> Result<PathBuf> {
             Ok(tech) => results.push(HoldingResult {
                 holding: h,
                 tech: Some(tech),
+                price,
                 error: None,
             }),
             Err(e) => results.push(HoldingResult {
                 holding: h,
                 tech: None,
+                price,
                 error: Some(e),
             }),
         }
@@ -141,10 +152,9 @@ fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
             continue;
         }
         let price = r
-            .tech
-            .as_ref()
-            .map(|s| s.metrics.last_close)
-            .filter(|p| *p > 0.0);
+            .price
+            .or_else(|| r.tech.as_ref().map(|s| s.metrics.last_close))
+            .filter(|p| p.is_finite() && *p > 0.0);
         let has_cost = r.holding.cost > 0.0;
 
         if let Some(p) = price {
@@ -595,14 +605,16 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
         let quotes: Vec<(String, f64)> = results
             .iter()
             .filter_map(|r| {
-                let v = r.tech.as_ref()?;
-                let p = v.metrics.last_close;
-                (p > 0.0).then(|| (r.holding.code.trim().to_string(), p))
+                let p = r.price.or_else(|| r.tech.as_ref().map(|v| v.metrics.last_close))?;
+                (p.is_finite() && p > 0.0).then(|| (r.holding.code.trim().to_string(), p))
             })
             .collect();
         // B3：日报与桌面使用同一评估日、同一绑定指数集合——按持仓实际绑定的
         // 指数逐个评估（不只三大指数），未知代码保持缺口。
-        let eval = chrono::Local::now().date_naive();
+        // 与桌面快照共用同一评估日，不另取“现在”造成跨日结论。
+        let eval = chrono::NaiveDate::parse_from_str(&review.eval_date, "%Y-%m-%d")
+            .unwrap_or_else(|_| chrono::Local::now().date_naive());
+        let review_index_codes: Vec<String> = review.pe.iter().map(|p| p.index_code.clone()).collect();
         let mut bound_indexes: Vec<String> = Vec::new();
         for h in results.iter().map(|r| &r.holding) {
             let b = crate::core::etf_registry::binding(&h.code);
@@ -622,6 +634,10 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             .collect();
         for idx in &bound_indexes {
             if available_valuation_indexes.contains(idx) {
+                continue;
+            }
+            // 已在同一 MarketReview 中评估过的指数（无论可用/缺失）不得另读缓存再判一次。
+            if review_index_codes.contains(idx) {
                 continue;
             }
             if let Ok(c) = data::csindex_pe_series(idx) {
@@ -694,11 +710,13 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
 
     let _ = writeln!(out, "## 七、数据来源与日期（缓存抓取日 ≠ 数据日期）");
     let _ = writeln!(out);
-    let _ = writeln!(out, "| 数据 | 数据日期 | 缓存回退 | 来源 |");
+    let _ = writeln!(out, "| 数据 | 数据日期 | 缓存/失败原因 | 来源 |");
     let _ = writeln!(out, "| --- | --- | --- | --- |");
     for s in &snap.sources {
         let cache = if s.stale {
             format!("回退缓存（抓取日 {}）", s.cache_date.as_deref().unwrap_or("—"))
+        } else if s.reason != "OK" {
+            format!("失败/无数据：{}", s.reason)
         } else {
             "本次/当日缓存".to_string()
         };
@@ -792,6 +810,7 @@ mod tests {
         HoldingResult {
             holding: holding(code, cost, shares),
             tech: Some(tech(price, tone)),
+            price: Some(price),
             error: None,
         }
     }
@@ -800,7 +819,17 @@ mod tests {
         HoldingResult {
             holding: holding(code, cost, shares),
             tech: None,
+            price: None,
             error: Some("行情拉取失败".to_string()),
+        }
+    }
+
+    fn failed_tech_with_quote(code: &str, cost: f64, shares: f64, price: f64) -> HoldingResult {
+        HoldingResult {
+            holding: holding(code, cost, shares),
+            tech: None,
+            price: Some(price),
+            error: Some("技术观察样本不足（30 条）".to_string()),
         }
     }
 
@@ -924,6 +953,15 @@ mod tests {
     }
 
     /// 缺 PE + 价格大跌/RSI 超卖：估值仍未知，技术观察照常并列（不同维度）。
+    #[test]
+    fn failed_tech_with_quote_still_counts_market_value() {
+        let results = vec![failed_tech_with_quote("510300", 3.5, 100.0, 4.0)];
+        let t = portfolio_totals(&results);
+        assert!((t.mv - 400.0).abs() < 1e-9, "30 条行情、技术不可用仍应计入 400 元市值");
+        assert_eq!(t.failed, 1);
+        assert_eq!(t.missing_price, 0);
+    }
+
     #[test]
     fn missing_pe_keeps_valuation_unknown_but_tech_still_shown() {
         let snap = snapshot_with_review();

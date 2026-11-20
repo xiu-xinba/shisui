@@ -338,7 +338,7 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
         let nav_cached = core::data::cached_json_checked(
             &nav_key,
             |text: &String| {
-                core::etf_metrics::parse_nav_response(text, &code)
+                core::etf_metrics::validate_nav_response(text, &code, eval)
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!(e))
             },

@@ -254,6 +254,22 @@ pub fn parse_nav_response(js: &str, expected_code: &str) -> Result<Vec<NavRow>, 
     parse_nav_series(js)
 }
 
+/// 写缓存前的净值响应校验：身份、日期、未来值、极小值都必须合格。
+/// 只有结构但全是未来/极小净值的响应会失败，从而保留上一份好缓存。
+pub fn validate_nav_response(js: &str, expected_code: &str, eval: NaiveDate) -> Result<Vec<NavRow>, String> {
+    let rows = parse_nav_response(js, expected_code)?;
+    if rows.iter().any(|(d, _, _)| *d > eval) {
+        return Err("净值响应包含未来日期，拒绝缓存".to_string());
+    }
+    if rows.iter().any(|(_, y, _)| *y < MIN_NAV) {
+        return Err(format!("净值响应包含低于 {MIN_NAV} 的极小净值，拒绝缓存"));
+    }
+    if rows.is_empty() {
+        return Err("净值响应没有有效行".to_string());
+    }
+    Ok(rows)
+}
+
 /// 把新浪 K 线日期/收盘对（任意常见日期格式）规范化成 (NaiveDate, close) 升序。
 pub fn normalize_close_series(raw: &[(String, f64)]) -> Vec<(NaiveDate, f64)> {
     let mut seen: BTreeMap<NaiveDate, f64> = BTreeMap::new();
@@ -429,14 +445,22 @@ pub fn tracking_assess(
         })
         .collect();
     common.sort_by_key(|(d, _, _, _)| *d);
+    let common_start = common.first().map(|(d, _, _, _)| *d);
+    let common_end = common.last().map(|(d, _, _, _)| *d);
+    // 分红事件按完整净值窗口判断：指数除息日缺行情时，分红日不会进入 common，
+    // 但仍必须阻止把未复权净值跳减误算成跟踪误差。
+    let dividends_in_nav_window = match (common_start, common_end) {
+        (Some(s), Some(e)) => nav_series.iter().filter(|(d, _, div)| *div && *d >= s && *d <= e).count(),
+        _ => 0,
+    };
     let base = TrackingAssess {
         status: Status::Missing,
         window: common.len(),
         difference: None,
         error_annualized: None,
-        start: common.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string()),
-        end: common.last().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string()),
-        dividend_events: common.iter().filter(|(_, _, _, div)| *div).count(),
+        start: common_start.map(|d| d.format("%Y-%m-%d").to_string()),
+        end: common_end.map(|d| d.format("%Y-%m-%d").to_string()),
+        dividend_events: dividends_in_nav_window,
         reason: "OK".into(),
         detail: String::new(),
     };
@@ -487,13 +511,21 @@ pub fn tracking_assess(
     let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
     let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (diffs.len() as f64 - 1.0).max(1.0);
     let error_annualized = var.sqrt() * ANNUALIZATION.sqrt();
-    let dividends_in_window = window.iter().filter(|(_, _, _, div)| *div).count();
+    let window_start = window.first().map(|(d, _, _, _)| *d);
+    let window_end = window.last().map(|(d, _, _, _)| *d);
+    let dividends_in_window = match (window_start, window_end) {
+        (Some(s), Some(e)) => nav_series.iter().filter(|(d, _, div)| *div && *d >= s && *d <= e).count(),
+        _ => 0,
+    };
     let start = window.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
     let end = window.last().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
 
     // 守卫顺序：分红/口径 → 断档 → 非日频/跳日 → 样本。
     let guard_note;
-    let (status, reason, error_out) = if dividends_in_window > 0 {
+    let (status, reason, error_out) = if !difference.is_finite() || !error_annualized.is_finite() || !nav_cum.is_finite() || !idx_cum.is_finite() {
+        guard_note = "收益/偏离/误差出现非有限值，指标不可用。".to_string();
+        (Status::Missing, "TRACKING_NON_FINITE", None)
+    } else if dividends_in_window > 0 {
         guard_note = format!(
             "窗口内基金分红 {dividends_in_window} 次（未复权净值跳减），日收益口径不可比，跟踪误差不可计算；偏离仅作参考。"
         );
@@ -566,6 +598,46 @@ mod tests {
             .collect()
     }
 
+
+    /// B3：指数除息日缺行情时，完整净值窗口里的分红仍必须阻止年化误差。
+    #[test]
+    fn tracking_dividend_with_missing_index_day_still_blocks_error() {
+        let eval = date(2026, 11, 18);
+        let idx = series(80, 4000.0, eval);
+        let mut nav: Vec<NavRow> = idx
+            .iter()
+            .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
+            .collect();
+        nav[40].2 = true;
+        nav[40].1 -= 0.5;
+        let idx_missing: Vec<(NaiveDate, f64)> = idx
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 40)
+            .map(|(_, x)| *x)
+            .collect();
+        let t = tracking_assess(&nav, &idx_missing, eval);
+        assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT", "{}", t.detail);
+        assert!(t.error_annualized.is_none(), "分红窗口不得年化");
+        assert!(t.dividend_events >= 1);
+    }
+
+    /// B3：写缓存前拒绝未来净值与极小净值；正常同日净值通过。
+    #[test]
+    fn validate_nav_response_rejects_future_and_tiny_values() {
+        use chrono::TimeZone;
+        let eval = date(2026, 11, 18);
+        let cst = FixedOffset::east_opt(8 * 3600).unwrap();
+        let ms = |d: NaiveDate| cst.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).unwrap().timestamp_millis();
+        let js = |x: i64, y: f64| format!(
+            "var fS_name = \"测试\";var fS_code = \"510300\";var Data_netWorthTrend = [{{\"x\":{x},\"y\":{y},\"unitMoney\":\"\"}}];"
+        );
+        assert!(validate_nav_response(&js(ms(eval), 4.0), "510300", eval).is_ok());
+        let future = js(ms(eval + chrono::Duration::days(1)), 4.0);
+        assert!(validate_nav_response(&future, "510300", eval).is_err(), "未来净值必须拒绝");
+        let tiny = js(ms(eval), 1e-9);
+        assert!(validate_nav_response(&tiny, "510300", eval).is_err(), "极小净值必须拒绝");
+    }
     #[test]
     fn parse_nav_series_reads_points_and_dividend_flags() {
         let js = r#"var fS_name = "测试";var Data_netWorthTrend = [
