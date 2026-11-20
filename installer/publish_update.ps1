@@ -83,7 +83,10 @@ foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "
 }
 if ([string]$buildManifest.version -ne $expectedVersion) { throw "清单版本与 Cargo.toml 不一致" }
 if ([string]$buildManifest.setup_name -ne $setup.Name) { throw "清单安装包名称与当前文件不一致：清单=$($buildManifest.setup_name)，实际=$($setup.Name)" }
-if ([bool]$buildManifest.source_clean -ne $true) { throw "构建输入不干净（source_clean=false），拒绝发布" }
+if ($buildManifest.source_clean -isnot [bool] -or $buildManifest.source_clean -ne $true) { throw "构建输入不干净或 source_clean 类型无效，拒绝发布" }
+if ($buildManifest.setup_size -isnot [int64] -and $buildManifest.setup_size -isnot [int] -and $buildManifest.setup_size -isnot [long]) { throw "setup_size 必须是整型，拒绝字符串/布尔伪装" }
+if (([string]$buildManifest.sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 sha256 格式无效" }
+if (([string]$buildManifest.payload_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 payload_exe_sha256 格式无效" }
 if ([string]$buildManifest.archive_check -ne "OK") { throw "构建归档核验未通过，拒绝发布" }
 if ([string]$buildManifest.build_source_commit -ne $ExpectedCommit) {
     throw "构建提交与经审核的预期提交不一致：清单=$($buildManifest.build_source_commit)，预期=$ExpectedCommit"
@@ -155,8 +158,14 @@ try {
     $signatureHex = -join ($signatureBytes | ForEach-Object { $_.ToString("x2") })
     if ($signatureHex -notmatch '^[0-9a-f]{128}$') { throw "签名不是 128 位小写十六进制" }
 
-    # ---------- C3：同版本不可变 + 原子切换 ----------
+    # ---------- C3：同版本不可变 + 原子切换（互斥覆盖检查与提交） ----------
     New-Item -ItemType Directory -Force -Path $updates | Out-Null
+    $lockName = "Global\ShisuiPublish-" + ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($updates.ToLowerInvariant()))).Replace("-", "").Substring(0, 24))
+    $publishMutex = New-Object System.Threading.Mutex($false, $lockName)
+    $lockTaken = $false
+    try {
+        $lockTaken = $publishMutex.WaitOne([TimeSpan]::FromMinutes(2))
+        if (-not $lockTaken) { throw "等待发布互斥锁超时：$updates" }
     $updatesSetup = Join-Path $updates $setup.Name
     $setupExistedBefore = Test-Path -LiteralPath $updatesSetup -PathType Leaf
     if ($setupExistedBefore) {
@@ -200,6 +209,10 @@ try {
     }
     Write-Output "published v$version -> $updates"
     Write-Output "PUBLISHED_COMMIT=$($buildManifest.build_source_commit)"
+    } finally {
+        if ($lockTaken) { $publishMutex.ReleaseMutex() }
+        $publishMutex.Dispose()
+    }
 } finally {
     if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }

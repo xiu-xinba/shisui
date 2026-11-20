@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.19"
+  !define PRODUCT_VERSION "1.2.20"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.19.0"
+  !define PRODUCT_VERSION4 "1.2.20.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -27,9 +27,8 @@ Unicode true
 Var UpgradeInstall
 Var TaskExists
 Var LegacyDir
+Var PreviousShisuiDir
 Var OwnedInstall
-Var ManifestLine
-Var ManifestHandle
 Var CheckName
 
 ; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
@@ -83,6 +82,7 @@ Function .onInit
   StrCpy $UpgradeInstall 0
   StrCpy $TaskExists 0
   StrCpy $LegacyDir ""
+  StrCpy $PreviousShisuiDir ""
 
   ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录
   StrCpy $0 ""
@@ -270,6 +270,10 @@ Function CheckInstallDirConflict
     StrCpy $CheckName "THIRD_PARTY_NOTICES.md"
   ${ElseIf} ${FileExists} "$INSTDIR\daily_report.cmd"
     StrCpy $CheckName "daily_report.cmd"
+  ${ElseIf} ${FileExists} "$INSTDIR\使用说明.txt"
+    StrCpy $CheckName "使用说明.txt"
+  ${ElseIf} ${FileExists} "$INSTDIR\task_setup.log"
+    StrCpy $CheckName "task_setup.log"
   ${ElseIf} ${FileExists} "$INSTDIR\Uninstall.exe"
     StrCpy $CheckName "Uninstall.exe"
   ${ElseIf} ${FileExists} "$INSTDIR\assets\*.*"
@@ -385,6 +389,24 @@ Section "主程序（必需）" SecMain
   ${ElseIf} $TaskExists == 2
     DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
   ${EndIf}
+  ; C2.2：跨目录升级后退役前代 1.2.16 的危险卸载器。只在新安装主程序已落地后执行；
+  ; 失败时保留旧安装与用户文件，并明确报告，不假装已退役。
+  ${If} $PreviousShisuiDir != ""
+  ${AndIf} $PreviousShisuiDir != "$INSTDIR"
+  ${AndIf} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
+  ${AndIf} ${FileExists} "$PreviousShisuiDir\Uninstall.exe"
+    ClearErrors
+    Rename "$PreviousShisuiDir\Uninstall.exe" "$PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}"
+    IfErrors retire_failed retire_ok
+    retire_failed:
+      DetailPrint "旧卸载入口退役失败：$PreviousShisuiDir\Uninstall.exe 仍可启动；已保留旧安装与用户文件，请手动确认。"
+      IfSilent retire_done
+      MessageBox MB_OK|MB_ICONEXCLAMATION "新版本已安装，但旧版卸载入口退役失败：$PreviousShisuiDir\Uninstall.exe。旧安装与用户文件已保留，请手动确认后再删除旧卸载入口。"
+      Goto retire_done
+    retire_ok:
+      DetailPrint "已退役旧卸载入口：$PreviousShisuiDir\Uninstall.exe → Uninstall.exe.retired-${PRODUCT_VERSION}；旧目录用户文件保留。"
+    retire_done:
+  ${EndIf}
 SectionEnd
 
 Function un.CloseRunningApps
@@ -491,37 +513,21 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
 
-  ; 按安装清单逐文件删除：清单外的既有文件、用户后放入的文件、assets/licenses 中的外来文件都保留。
+  ; C2/C2.4：清单卸载交给 PowerShell 助手做规范化路径、重解析点与 EOF 校验；
+  ; 助手失败时停止删除，避免被篡改的清单越界删除。
   ${If} ${FileExists} "$INSTDIR\.shisui-files"
-    FileOpen $ManifestHandle "$INSTDIR\.shisui-files" r
-    ${If} $ManifestHandle != ""
-      ${Do}
-        FileRead $ManifestHandle $ManifestLine
-        ${If} $ManifestLine != ""
-          StrCpy $ManifestLine $ManifestLine -2
-        ${EndIf}
-        ${If} $ManifestLine == ""
-          ${ExitDo}
-        ${EndIf}
-        ; 拒绝绝对路径/上跳路径，防止被篡改的清单越界删除。
-        StrCpy $CheckName $ManifestLine 1
-        ${If} $CheckName == "\"
-          Goto un_manifest_skip
-        ${EndIf}
-        StrCpy $CheckName $ManifestLine 2
-        ${If} $CheckName == ".."
-          Goto un_manifest_skip
-        ${EndIf}
-        StrCpy $CheckName $ManifestLine 1 1
-        ${If} $CheckName == ":"
-          Goto un_manifest_skip
-        ${EndIf}
-        Delete "$INSTDIR\$ManifestLine"
-        un_manifest_skip:
-      ${Loop}
-      FileClose $ManifestHandle
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\uninstall_manifest.ps1" "uninstall_manifest.ps1"
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall_manifest.ps1" -Root "$INSTDIR" -FilesManifest "$INSTDIR\.shisui-files" -DirsManifest "$INSTDIR\.shisui-dirs" -Apply'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      DetailPrint "卸载清单校验/删除失败（exit $0）：$1"
+      MessageBox MB_OK|MB_ICONSTOP "卸载清单校验失败，已停止删除以避免误删：$1"
+      Abort
     ${EndIf}
     Delete "$INSTDIR\.shisui-files"
+    Delete "$INSTDIR\.shisui-dirs"
   ${Else}
     ; 旧版没有清单：只删除明确已知的本程序文件；assets/licenses 只删已知正文，
     ; 其余内容与目录保留。
@@ -548,30 +554,6 @@ Section "Uninstall"
     RMDir "$INSTDIR\assets\ocr"
     RMDir "$INSTDIR\assets"
     RMDir "$INSTDIR\licenses"
-  ${EndIf}
-
-  ; 已空目录（清单按深度倒序生成；RMDir 非递归，目录非空时自动保留）。
-  ${If} ${FileExists} "$INSTDIR\.shisui-dirs"
-    FileOpen $ManifestHandle "$INSTDIR\.shisui-dirs" r
-    ${If} $ManifestHandle != ""
-      ${Do}
-        FileRead $ManifestHandle $ManifestLine
-        ${If} $ManifestLine != ""
-          StrCpy $ManifestLine $ManifestLine -2
-        ${EndIf}
-        ${If} $ManifestLine == ""
-          ${ExitDo}
-        ${EndIf}
-        StrCpy $CheckName $ManifestLine 2
-        ${If} $CheckName == ".."
-          Goto un_dirs_skip
-        ${EndIf}
-        RMDir "$INSTDIR\$ManifestLine"
-        un_dirs_skip:
-      ${Loop}
-      FileClose $ManifestHandle
-    ${EndIf}
-    Delete "$INSTDIR\.shisui-dirs"
   ${EndIf}
 
   Delete "$INSTDIR\.shisui-owned"

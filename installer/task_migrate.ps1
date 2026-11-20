@@ -22,29 +22,43 @@ param(
     [switch]$SelfTest,
     [switch]$QueryOnly,
     [switch]$SelfTestQuery,
-    [string]$SampleXml = ""
+    [string]$SampleXml = "",
+    [string]$SchtasksPath = "schtasks.exe"
 )
 
 $ErrorActionPreference = "Stop"
 $taskName = "Shisui Daily Report"
 
-if ($QueryOnly) {
+function Get-QueryClassification([int]$Code, [string]$Text) {
+    if ($Code -eq 0) { return "found" }
+    if ($Text -match "cannot find|找不到|不存在|does not exist|没有找到|无法找到|The system cannot find the file specified") { return "not_found" }
+    if ($Text -match "拒绝访问|Access is denied|RPC server|服务|权限|ERROR:") { return "failed" }
+    return "failed"
+}
+
+function Invoke-SchtasksQuery {
     $output = @()
     $code = 0
+    $old = $ErrorActionPreference
     try {
-        $output = & schtasks.exe /Query /TN $taskName /XML 2>&1
+        $ErrorActionPreference = "Continue"
+        $output = & $SchtasksPath /Query /TN $taskName /XML 2>&1
         $code = $LASTEXITCODE
     } catch {
-        Write-Output ("QUERY_FAILED: " + $_.Exception.Message)
-        exit 4
+        return @{ Code = 4; Text = ("EXCEPTION: " + $_.Exception.Message) }
+    } finally {
+        $ErrorActionPreference = $old
     }
-    if ($code -ne 0) {
-        $diag = ($output | Out-String)
-        if ($diag -match "cannot find|找不到|不存在|does not exist|没有找到|无法找到") { exit 0 }
-        Write-Output ("QUERY_FAILED: exit $code; " + $diag)
-        exit 4
-    }
-    exit 3
+    return @{ Code = [int]$code; Text = (($output | Out-String).Trim()) }
+}
+
+if ($QueryOnly) {
+    $result = Invoke-SchtasksQuery
+    if ($result.Code -eq 0) { exit 3 }
+    $kind = Get-QueryClassification $result.Code $result.Text
+    if ($kind -eq "not_found") { exit 0 }
+    Write-Output ("QUERY_FAILED: exit $($result.Code); " + $result.Text)
+    exit 4
 }
 
 if (-not $SelfTestQuery -and [string]::IsNullOrWhiteSpace($TargetExe)) {
@@ -91,28 +105,14 @@ function Invoke-TaskMigrate([System.Xml.XmlDocument]$Doc, [string]$NewTarget) {
     return @{ Changed = $changed; Matched = $matched }
 }
 
-function Get-QueryClassification([int]$Code, [string]$Text) {
-    if ($Code -eq 0) { return "found" }
-    if ($Text -match "cannot find|找不到|不存在|does not exist|没有找到|无法找到") { return "not_found" }
-    return "failed"
-}
-
 function Read-TaskXml {
-    $output = @()
-    $code = 0
-    try {
-        $output = & schtasks.exe /Query /TN $taskName /XML 2>&1
-        $code = $LASTEXITCODE
-    } catch {
-        return @{ Ok = $false; Reason = $_.Exception.Message }
-    }
-    if ($code -ne 0) {
-        $diag = ($output | Out-String)
-        $kind = Get-QueryClassification $code $diag
+    $result = Invoke-SchtasksQuery
+    if ($result.Code -ne 0) {
+        $kind = Get-QueryClassification $result.Code $result.Text
         if ($kind -eq "not_found") { return @{ Ok = $true; Found = $false; Xml = "" } }
-        return @{ Ok = $false; Reason = "exit $code; $diag" }
+        return @{ Ok = $false; Reason = "exit $($result.Code); $($result.Text)" }
     }
-    $xml = ($output | Out-String)
+    $xml = $result.Text
     if ($xml -notmatch "<Task") {
         return @{ Ok = $false; Reason = "查询输出不是任务 XML" }
     }

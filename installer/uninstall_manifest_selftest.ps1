@@ -31,18 +31,17 @@ foreach ($rel in ($owned + $foreign)) {
     [IO.File]::WriteAllText($p, "x")
 }
 $dirs = @("assets", "assets\ocr", "licenses", "licenses\crates", "licenses\crates\serde-1.0.0")
-[IO.File]::WriteAllLines((Join-Path $inst ".shisui-files"), $owned, (New-Object Text.UTF8Encoding($false)))
-[IO.File]::WriteAllLines((Join-Path $inst ".shisui-dirs"), ($dirs | Sort-Object { ($_.Split('\')).Count } -Descending), (New-Object Text.UTF8Encoding($false)))
+# 清单故意不带末尾换行：最后一项分别是 THIRD_PARTY_NOTICES.md / licenses。
+[IO.File]::WriteAllText((Join-Path $inst ".shisui-files"), ($owned -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $inst ".shisui-dirs"), (($dirs | Sort-Object { ($_.Split('\')).Count } -Descending) -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $inst ".shisui-owned"), "test", (New-Object Text.UTF8Encoding($false)))
 
-# 2) 模拟卸载器：只删清单文件；再按深度倒序 RMDir（非递归）。
-foreach ($rel in $owned) { Remove-Item -LiteralPath (Join-Path $inst $rel) -Force -ErrorAction SilentlyContinue }
-foreach ($rel in ($dirs | Sort-Object { ($_.Split('\')).Count } -Descending)) {
-    $p = Join-Path $inst $rel
-    if ((Test-Path -LiteralPath $p -PathType Container) -and @(Get-ChildItem -LiteralPath $p -Force).Count -eq 0) {
-        Remove-Item -LiteralPath $p -Force
-    }
-}
+# 2) 生产卸载助手：读无末尾换行的清单，逐文件删除并只清理空目录。
+$helper = Join-Path $PSScriptRoot "uninstall_manifest.ps1"
+try {
+    $out = & $helper -Root $inst -FilesManifest (Join-Path $inst ".shisui-files") -DirsManifest (Join-Path $inst ".shisui-dirs") -Apply
+    if (($out -join "`n") -notmatch "UNINSTALL_MANIFEST_OK") { Fail "卸载助手未返回成功标记" }
+} catch { Fail ("卸载助手失败：" + $_.Exception.Message) }
 Remove-Item -LiteralPath (Join-Path $inst ".shisui-files") -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $inst ".shisui-dirs") -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $inst ".shisui-owned") -Force -ErrorAction SilentlyContinue
@@ -68,6 +67,23 @@ foreach ($bad in @('RMDir /r "$INSTDIR"', 'RMDir /r "$INSTDIR\assets"', 'RMDir /
 foreach ($need in @('.shisui-files', 'install-files.txt', 'install-dirs.txt', 'InstallLocation', 'CheckInstallDirConflict', 'TaskExists == 2')) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
+
+# 5) 清单越界：..\outside.txt 必须被拒绝且外部文件不被删除。
+$badInst = Join-Path $dir "bad-install"
+New-Item -ItemType Directory -Force -Path $badInst | Out-Null
+$outside = Join-Path $dir "outside.txt"
+[IO.File]::WriteAllText($outside, "keep", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $badInst ".shisui-files"), "..\outside.txt", (New-Object Text.UTF8Encoding($false)))
+$badRejected = $false
+try { & $helper -Root $badInst -FilesManifest (Join-Path $badInst ".shisui-files") -Apply | Out-Null } catch { $badRejected = $true }
+if (-not $badRejected) { Fail "越界清单未被拒绝" }
+if (-not (Test-Path -LiteralPath $outside)) { Fail "越界清单删除了安装根外文件" }
+
+# 6) setup.nsi 静态断言：冲突名、退役旧入口、助手调用。
+foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "Uninstall.exe.retired-", "CheckInstallDirConflict")) {
+    if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
+}
+if (-not (Get-Content -LiteralPath $helper -Raw -Encoding UTF8).Contains("ReparsePoint")) { Fail "卸载助手未检查重解析点" }
 
 if ($failed -gt 0) { Write-Output "C2_MANIFEST_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_MANIFEST_SELFTEST_OK"

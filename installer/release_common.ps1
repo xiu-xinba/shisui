@@ -8,6 +8,9 @@ function Resolve-ReleaseDist {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         throw "dist 路径为空"
     }
+    if (-not [IO.Path]::IsPathRooted($Path)) {
+        $Path = Join-Path (Get-Location).ProviderPath $Path
+    }
     $full = [IO.Path]::GetFullPath($Path)
     if (-not (Test-Path -LiteralPath $full)) {
         New-Item -ItemType Directory -Force -Path $full | Out-Null
@@ -64,8 +67,7 @@ function Get-ReleaseSourceCommit {
     }
 }
 
-# 成对提交安装包与构建清单：先把旧文件移到 .previous，再切换新文件；
-# 任一步失败都删除本次新文件并恢复旧文件，保证旧包与旧清单仍互相匹配。
+# 成组提交安装包、清单与正式 payload：先复制备份，再切换；任一步失败恢复整组。
 function Publish-BuildPair {
     param(
         [string]$TempSetup,
@@ -73,22 +75,40 @@ function Publish-BuildPair {
         [string]$TempManifest,
         [string]$FinalManifest,
         [string]$ExpectedSha256,
+        [string]$TempPayload = "",
+        [string]$FinalPayload = "",
         [string]$FailStage = ""
     )
-    $backupSetup = "$FinalSetup.previous"
-    $backupManifest = "$FinalManifest.previous"
-    foreach ($p in @($backupSetup, $backupManifest)) {
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
-    }
+    $parent = Split-Path -Parent $FinalSetup
+    $backupDir = Join-Path $parent (".shisui-backup-" + [guid]::NewGuid().ToString("N"))
     $hadSetup = Test-Path -LiteralPath $FinalSetup -PathType Leaf
     $hadManifest = Test-Path -LiteralPath $FinalManifest -PathType Leaf
-    if ($hadSetup) { Move-Item -LiteralPath $FinalSetup -Destination $backupSetup -Force }
-    if ($hadManifest) { Move-Item -LiteralPath $FinalManifest -Destination $backupManifest -Force }
+    $hasPayload = ($TempPayload -ne "" -and $FinalPayload -ne "")
+    $hadPayload = $hasPayload -and (Test-Path -LiteralPath $FinalPayload -PathType Container)
+    $backupSetup = Join-Path $backupDir "setup.exe"
+    $backupManifest = Join-Path $backupDir "manifest.json"
+    $backupPayload = Join-Path $backupDir "payload"
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
     try {
+        if ($FailStage -eq "backup-setup") { throw "（测试钩子）FailStage=backup-setup：第一次备份失败，正式位置不得改变。" }
+        if ($hadSetup) { Copy-Item -LiteralPath $FinalSetup -Destination $backupSetup -Force }
+        if ($FailStage -eq "backup-manifest") { throw "（测试钩子）FailStage=backup-manifest：第二次备份失败，正式位置不得改变。" }
+        if ($hadManifest) { Copy-Item -LiteralPath $FinalManifest -Destination $backupManifest -Force }
+        if ($hadPayload) { Copy-Item -LiteralPath $FinalPayload -Destination $backupPayload -Recurse -Force }
+        if ($hadSetup -and -not (Test-Path -LiteralPath $backupSetup -PathType Leaf)) { throw "旧安装包备份缺失" }
+        if ($hadManifest -and -not (Test-Path -LiteralPath $backupManifest -PathType Leaf)) { throw "旧清单备份缺失" }
+        if ($hadPayload -and -not (Test-Path -LiteralPath $backupPayload -PathType Container)) { throw "旧 payload 备份缺失" }
+        if ($FailStage -eq "payload") { throw "（测试钩子）FailStage=payload：暂存 payload 完成后失败，正式三件必须保持原样。" }
+
+        $commitStarted = $true
+        if ($hadPayload) { Move-Item -LiteralPath $FinalPayload -Destination (Join-Path $backupDir "payload.old") -Force }
+        if ($hasPayload) { Move-Item -LiteralPath $TempPayload -Destination $FinalPayload -Force }
+        if ($hadSetup) { Move-Item -LiteralPath $FinalSetup -Destination (Join-Path $backupDir "setup.old") -Force }
         Move-Item -LiteralPath $TempSetup -Destination $FinalSetup -Force
         if ($FailStage -eq "switch") {
-            throw "（测试钩子）FailStage=switch：安装包已切换、清单尚未切换，必须回滚旧配对。"
+            throw "（测试钩子）FailStage=switch：安装包已切换、清单尚未切换，必须回滚整组产物。"
         }
+        if ($hadManifest) { Move-Item -LiteralPath $FinalManifest -Destination (Join-Path $backupDir "manifest.old") -Force }
         Move-Item -LiteralPath $TempManifest -Destination $FinalManifest -Force
         $actual = (Get-FileHash -LiteralPath $FinalSetup -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
@@ -98,19 +118,23 @@ function Publish-BuildPair {
         if ([string]$manifest.sha256 -ne $actual) {
             throw "提交后清单哈希与安装包不一致，回滚"
         }
-    } catch {
-        if (Test-Path -LiteralPath $FinalSetup) { Remove-Item -LiteralPath $FinalSetup -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $FinalManifest) { Remove-Item -LiteralPath $FinalManifest -Force -ErrorAction SilentlyContinue }
-        if ($hadSetup -and (Test-Path -LiteralPath $backupSetup)) {
-            Move-Item -LiteralPath $backupSetup -Destination $FinalSetup -Force
+        if ($hasPayload) {
+            $payloadExe = Join-Path $FinalPayload "Shisui.exe"
+            if (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) { throw "提交后正式 payload 缺少 Shisui.exe，回滚" }
+            if ([string]$manifest.payload_exe_sha256 -ne (Get-FileHash -LiteralPath $payloadExe -Algorithm SHA256).Hash.ToLowerInvariant()) { throw "提交后正式 payload 哈希与清单不一致，回滚" }
         }
-        if ($hadManifest -and (Test-Path -LiteralPath $backupManifest)) {
-            Move-Item -LiteralPath $backupManifest -Destination $FinalManifest -Force
+    } catch {
+        if ($commitStarted) {
+            if ($hasPayload -and (Test-Path -LiteralPath $FinalPayload)) { Remove-Item -LiteralPath $FinalPayload -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $FinalSetup) { Remove-Item -LiteralPath $FinalSetup -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $FinalManifest) { Remove-Item -LiteralPath $FinalManifest -Force -ErrorAction SilentlyContinue }
+            if ($hadSetup -and (Test-Path -LiteralPath $backupSetup)) { Copy-Item -LiteralPath $backupSetup -Destination $FinalSetup -Force }
+            if ($hadManifest -and (Test-Path -LiteralPath $backupManifest)) { Copy-Item -LiteralPath $backupManifest -Destination $FinalManifest -Force }
+            if ($hadPayload -and (Test-Path -LiteralPath $backupPayload)) { Copy-Item -LiteralPath $backupPayload -Destination $FinalPayload -Recurse -Force }
         }
         throw
-    }
-    foreach ($p in @($backupSetup, $backupManifest)) {
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+    } finally {
+        if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -127,6 +151,8 @@ function Test-ReleasePathGuard {
         Push-Location $base
         try {
             $rel = Resolve-ReleaseDist "dist with spaces"
+            $expectedRel = [IO.Path]::GetFullPath((Join-Path $base "dist with spaces")).TrimEnd([IO.Path]::DirectorySeparatorChar)
+            if ($rel -ne $expectedRel) { throw "相对路径解析不等于调用时工作目录下的绝对路径：$rel != $expectedRel" }
             Assert-PathInside $rel (Join-Path $rel "payload") "payload-relative"
             $relativeOk = $true
         } finally { Pop-Location }

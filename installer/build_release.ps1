@@ -288,15 +288,13 @@ try {
     $sortedDirs = $installedDirs | Sort-Object @{ Expression = { ($_.Split('\')).Count } } -Descending
     Write-Utf8NoBom (Join-Path $stageDir "install-dirs.txt") (($sortedDirs | ForEach-Object { $_ }) -join [Environment]::NewLine)
 
-    Assert-PathInside $distDir $payloadDir "payload(replace)"
-    Remove-InsideDist $payloadDir "payload(replace)"
-    Move-Item -LiteralPath $stageDir -Destination $payloadDir -Force
-    Assert-PathInside $distDir $payloadDir "payload(icacls)"
-    & icacls.exe $payloadDir /setintegritylevel Medium /T /C | Out-Null
+    # 正式 payload 在整组校验完成前不动；NSIS 直接使用隔离暂存目录。
+    Assert-PathInside $distDir $stageDir "payload(staging)"
+    & icacls.exe $stageDir /setintegritylevel Medium /T /C | Out-Null
     & icacls.exe $distDir /setintegritylevel Medium | Out-Null
 
     Write-Output "== NSIS =="
-    $nsisArgs = @("/DPRODUCT_VERSION=$version", "/DPRODUCT_VERSION4=$version4", "/DPRODUCT_OUTFILE=$tempSetupPath", "/DPRODUCT_PAYLOAD_DIR=$payloadDir", "setup.nsi")
+    $nsisArgs = @("/DPRODUCT_VERSION=$version", "/DPRODUCT_VERSION4=$version4", "/DPRODUCT_OUTFILE=$tempSetupPath", "/DPRODUCT_PAYLOAD_DIR=$stageDir", "setup.nsi")
     Push-Location $installerDir
     try { & $makensis @nsisArgs; $nsisExit = $LASTEXITCODE } finally { Pop-Location }
     if ($nsisExit -ne 0) { throw "makensis 失败（exit $nsisExit）" }
@@ -306,7 +304,7 @@ try {
     $tempSetupHash = Get-Sha256 $tempSetupPath
     $tempSetupSize = (Get-Item -LiteralPath $tempSetupPath).Length
     $installerVersion = (Get-Item -LiteralPath $tempSetupPath).VersionInfo.FileVersion
-    $payloadVersion = (Get-Item -LiteralPath (Join-Path $payloadDir "Shisui.exe")).VersionInfo.FileVersion
+    $payloadVersion = (Get-Item -LiteralPath (Join-Path $stageDir "Shisui.exe")).VersionInfo.FileVersion
     if ($installerVersion -ne $version -or $payloadVersion -ne $version) { throw "版本元数据不一致：installer=$installerVersion payload=$payloadVersion expected=$version" }
 
     New-Item -ItemType Directory -Force -Path $archiveCheckDir | Out-Null
@@ -319,12 +317,25 @@ try {
     if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
     $archiveLicenseFiles = @("THIRD_PARTY_NOTICES.md", "licenses\ECharts-LICENSE-$echartsVersion.txt", "licenses\ECharts-NOTICE.txt", "licenses\ECharts-LICENSE-d3.txt", "licenses\zrender-LICENSE-$zrenderVersion.txt", "licenses\crates\CARGO-DEPENDENCIES.txt")
     foreach ($rel in $archiveLicenseFiles) {
-        $src = Join-Path $payloadDir $rel
+        $src = Join-Path $stageDir $rel
         $found = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File | Where-Object { $_.FullName.Substring($archiveCheckDir.Length + 1).Replace('/', '\') -ieq $rel } | Select-Object -First 1
         if (-not $found) { throw "安装包归档缺少实际文件：$rel" }
         if ((Get-Sha256 $src) -ne (Get-Sha256 $found.FullName)) { throw "安装包归档内文件与 payload 正文不一致：$rel" }
     }
     $archiveLicenseCount = @(Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File | Where-Object { $_.FullName -match '\\licenses\\' }).Count
+    # C2.4：直接从归档读取两份清单，确认 EOF 无换行时最后一项仍完整。
+    $archiveFilesManifest = Join-Path $archiveCheckDir ".shisui-files"
+    $archiveDirsManifest = Join-Path $archiveCheckDir ".shisui-dirs"
+    if (-not (Test-Path -LiteralPath $archiveFilesManifest -PathType Leaf)) { throw "归档缺少 .shisui-files" }
+    if (-not (Test-Path -LiteralPath $archiveDirsManifest -PathType Leaf)) { throw "归档缺少 .shisui-dirs" }
+    $filesRaw = [IO.File]::ReadAllText($archiveFilesManifest, [Text.Encoding]::UTF8)
+    $dirsRaw = [IO.File]::ReadAllText($archiveDirsManifest, [Text.Encoding]::UTF8)
+    $lastFile = ($filesRaw.TrimEnd([char]13, [char]10) -split "`r?`n")[-1]
+    $lastDir = ($dirsRaw.TrimEnd([char]13, [char]10) -split "`r?`n")[-1]
+    if ($lastFile -ne "THIRD_PARTY_NOTICES.md") { throw "归档 .shisui-files 最后一项异常：$lastFile" }
+    if ($lastDir -ne "licenses") { throw "归档 .shisui-dirs 最后一项异常：$lastDir" }
+    Write-Output "ARCHIVE_MANIFEST_LAST=$lastFile|$lastDir"
+    if ($filesRaw.EndsWith([char]10) -or $dirsRaw.EndsWith([char]10)) { Write-Output "ARCHIVE_MANIFEST_EOF=TRAILING_NEWLINE" } else { Write-Output "ARCHIVE_MANIFEST_EOF=NO_TRAILING_NEWLINE" }
     Write-Output "ARCHIVE_CHECK=OK"
     Write-Output "ARCHIVE_LICENSE_FILES=$archiveLicenseCount"
     Assert-PathInside $distDir $archiveCheckDir "archive-check(cleanup)"
@@ -361,7 +372,7 @@ try {
     Write-Utf8NoBom $tempManifestPath ($buildManifest | ConvertTo-Json)
     if ($FailStage -eq "manifest") { throw "（测试钩子）FailStage=manifest：模拟写清单失败，旧包与旧清单必须保留。" }
 
-    Publish-BuildPair -TempSetup $tempSetupPath -FinalSetup $setupPath -TempManifest $tempManifestPath -FinalManifest $manifestPath -ExpectedSha256 $tempSetupHash -FailStage $FailStage
+    Publish-BuildPair -TempSetup $tempSetupPath -FinalSetup $setupPath -TempManifest $tempManifestPath -FinalManifest $manifestPath -ExpectedSha256 $tempSetupHash -TempPayload $stageDir -FinalPayload $payloadDir -FailStage $FailStage
 
     $finalHash = Get-Sha256 $setupPath
     $finalManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json

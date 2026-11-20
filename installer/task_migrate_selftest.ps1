@@ -70,6 +70,30 @@ if ($LASTEXITCODE -ne 0) {
     $failed++
 }
 
+# 生产 -QueryOnly 入口：替代 schtasks 的合成响应，覆盖不存在/启用/禁用/权限/未知。
+$nl = [char]13 + [char]10
+$fake = @{
+    "q-notfound" = @{ Body = "echo ERROR: The system cannot find the file specified. 1>&2" + $nl + "exit /b 1"; Expect = 0 }
+    "q-enabled" = @{ Body = "echo ^<Task^>^<Settings^>^<Enabled^>true^</Enabled^>^</Settings^>^</Task^>" + $nl + "exit /b 0"; Expect = 3 }
+    "q-disabled" = @{ Body = "echo ^<Task^>^<Settings^>^<Enabled^>false^</Enabled^>^</Settings^>^</Task^>" + $nl + "exit /b 0"; Expect = 3 }
+    "q-denied" = @{ Body = "echo ERROR: Access is denied. 1>&2" + $nl + "exit /b 1"; Expect = 4 }
+    "q-unknown" = @{ Body = "echo ERROR: Some unknown failure. 1>&2" + $nl + "exit /b 5"; Expect = 4 }
+}
+foreach ($key in $fake.Keys) {
+    $cmd = Join-Path $dir "$key.cmd"
+    [IO.File]::WriteAllText($cmd, ("@echo off" + $nl + $fake[$key].Body + $nl), (New-Object Text.UTF8Encoding($false)))
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $script -QueryOnly -SchtasksPath $cmd | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne [int]$fake[$key].Expect) {
+        Write-Output "C2_SELFTEST_FAIL: $key exit=$code expected=$($fake[$key].Expect)"
+        $failed++
+    }
+}
+$nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
+foreach ($need in @('TaskExists == 1', 'TaskExists == 2', '保留现有任务，不创建、不覆盖')) {
+    if (-not $nsi.Contains($need)) { Write-Output "C2_SELFTEST_FAIL: setup.nsi 缺少 $need"; $failed++ }
+}
+
 if ($failed -gt 0) {
     Write-Output "C2_SELFTEST_FAILED"
     exit 1

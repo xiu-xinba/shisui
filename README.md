@@ -68,7 +68,12 @@ dist/Shisui-Setup-<version>.exe
 发布更新使用：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 -Notes "更新说明"
+# 必须绑定经审核的 40 位构建提交；输出目录用隔离绝对路径，避免覆盖正式更新目录
+powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 `
+  -ExpectedCommit <40位提交> `
+  -DistDir "D:\builds\shisui-<version>" `
+  -UpdatesDir "D:\builds\shisui-updates-test" `
+  -Notes "更新说明"
 ```
 
 更新签名机制、私钥位置与威胁模型见 [installer/UPDATE_SIGNING.md](installer/UPDATE_SIGNING.md)。签名私钥不在仓库内。

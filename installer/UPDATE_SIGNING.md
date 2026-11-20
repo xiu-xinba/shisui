@@ -40,10 +40,16 @@ powershell -ExecutionPolicy Bypass -File installer/init_update_signing.ps1
 先构建安装包，再执行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 -Notes "更新说明"
+# -ExpectedCommit 必填：绑定经审核的 40 位源码提交
+# -UpdatesDir 必须是隔离目录，不得直接写正式更新目录
+powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 `
+  -ExpectedCommit <40位提交> `
+  -DistDir "D:\builds\shisui-<version>" `
+  -UpdatesDir "D:\builds\shisui-updates-test" `
+  -Notes "更新说明"
 ```
 
-默认读取 `dist\Shisui-Setup-<version>.exe`，默认写入 `%APPDATA%\ashare-quant\updates`。也可用 `-DistDir`、`-UpdatesDir`、`-KeyPath` 指定其他位置。
+默认读取 `dist\Shisui-Setup-<version>.exe`；`-UpdatesDir` 省略时仍写入 `%APPDATA%\ashare-quant\updates`，仅正式发布使用。验证/试发布必须显式指定隔离的 `-UpdatesDir`。也可用 `-DistDir`、`-KeyPath` 指定其他位置。
 
 签名内容是对以下 UTF-8 字节串的原始 Ed25519 签名，字段之间是单个换行符，`notes` 之后没有额外换行：
 

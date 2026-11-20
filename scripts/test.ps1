@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     本地完整测试：版本一致性 + Rust 单测 + 前端语法 + 持仓模型测试。
@@ -110,6 +110,14 @@ try {
     Write-Step "卸载清单/归属无副作用检查（合成目录）"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\uninstall_manifest_selftest.ps1")
     Assert-LastExit "uninstall_manifest_selftest.ps1"
+
+    Write-Step "跨目录升级旧卸载入口退役模拟（合成目录 + 1.2.16 包哈希）"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\retire_old_selftest.ps1")
+    Assert-LastExit "retire_old_selftest.ps1"
+
+    Write-Step "整组发布回滚/备份失败/路径边界自检"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\release_chain_selftest.ps1")
+    Assert-LastExit "release_chain_selftest.ps1"
 
     Write-Step "发布路径边界自检（含空格/相对/同前缀兄弟路径）"
     & powershell -NoProfile -ExecutionPolicy Bypass -Command ". '$((Join-Path $repoRoot 'installer\release_common.ps1') -replace "'", "''")'; Test-ReleasePathGuard"
