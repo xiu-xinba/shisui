@@ -4,7 +4,7 @@
 - **上一轮安装包构建提交**：4de80cbc1817ae65aa9d218cd80100a61846850c
 - **本轮开始提交**：6d98937；开始工作区 clean；旧 attempt-06 报告/证据保留
 - **本轮版本链**：1.2.19 → **1.2.20**（安装/发布链）→ **1.2.21**（数据/估值/ETF/日报）→ **1.2.22**（导入/OCR/状态/首屏）
-- **最终代码/构建提交**：0f8722c7abac7b7bbe09d2184ff2c71a8aeedb75
+- **最终代码/构建提交**：5d8eb8b759e895a487e6b4762d5013f9a59ed0bb
 - **最终验收提交**：本报告所在提交（git log -1 -- docs/acceptance/shisui/attempt-07/report.md）
 - **实施者自评**：**IMPLEMENTED_WITH_VALIDATION_GAPS**
   - 代码、构建、归档、发布链、隔离 UI/OCR/DPI 复验完成；真实安装/升级/卸载与真实计划任务写入仍为 NOT_RUN（无 Windows Sandbox/隔离 VM）。
@@ -21,9 +21,10 @@
 | 89cd89d | 1.2.22 | A2/A3/B1/UX：弹层归属、OCR 人工核对、相邻日期、成本状态、总览未就绪、晚到响应、首屏五行 |
 | ba2546e | 1.2.22 | 测试脚本 BOM 保持（纯工程） |
 | 1b4bb0e | 1.2.22 | 窄窗隐藏详情侧栏但不顶替导入工作面 |
-| 0f8722c | 1.2.22 | OCR 未核对提示先于无效行探测；空名称不覆盖已有名称（最终构建） |
+| 0f8722c | 1.2.22 | OCR 未核对提示先于无效行探测；空名称不覆盖已有名称 |
+| 5d8eb8b | 1.2.22 | ETF 折溢价/跟踪 null/非有限值显示缺失，不强制转 0.00%（最终构建） |
 
-> src/app.js 是单文件；A2/A3/UX 的前端改动与 B1 一起进入 89cd89d/1b4bb0e/0f8722c。纯文档/证据单独提交，不与行为修复混写。
+> src/app.js 是单文件；A2/A3/UX 的前端改动与 B1 一起进入 89cd89d/1b4bb0e/0f8722c/5d8eb8b。纯文档/证据单独提交，不与行为修复混写。
 
 ---
 
@@ -171,7 +172,7 @@
   - 980×820：详情模态；1920×1221：详情侧栏；Esc 焦点回 510300；导入跨断点保留。
   - 125%（forced device scale）：innerWidth 1280、innerHeight 828、DPR 1.25、footer 800、五行 bottom 537/593/649/705/761；截图 ui-real-05-125pct-1280x820-dark.png。
   - 150%：innerWidth 980、innerHeight 820、DPR 1.5；窄窗布局，截图 ui-real-06-150pct-980x820-dark.png。
-  - 深色 1280、浅色 1280 总览、OCR 核对截图齐全。
+  - 深色 1280、浅色 1280 总览、OCR 核对截图齐全；最终构建 5d8eb8b 的 1280 首屏复核见 ui-real-09-final4-holdings-1280x820-dark.png。
 - **未覆盖**：纯键盘完整 Tab 主流程未逐项截图；以 Esc/焦点与可访问性属性为主要证据。
 
 ### 文档
@@ -191,7 +192,7 @@
 | Rust 测试 | **181 passed, 0 failed, 1 ignored** |
 | Node 测试 | **56 passed, 0 failed**（holdings 35 / research 13 / view-guard 8） |
 | 安装器自检 | C2_SELFTEST_OK、C2_MANIFEST_SELFTEST_OK、C2_RETIRE_SELFTEST_OK、RELEASE_CHAIN_SELFTEST_OK、PATH_GUARD_OK |
-| 最终构建 | RELEASE_OK；BUILD_SOURCE_COMMIT=0f8722c；SOURCE_CLEAN=True |
+| 最终构建 | RELEASE_OK；BUILD_SOURCE_COMMIT=5d8eb8b；SOURCE_CLEAN=True |
 | 归档 | ARCHIVE_CHECK=OK；ARCHIVE_MANIFEST_LAST=THIRD_PARTY_NOTICES.md|licenses；ARCHIVE_MANIFEST_EOF=NO_TRAILING_NEWLINE；601 许可证文件 |
 | 发布正向 | published v1.2.22；签名/内嵌 EXE/清单 SHA256 通过 |
 | 发布反例 | 错误提交、篡改清单、同版本不同哈希均拒绝 |
@@ -200,11 +201,11 @@
 
 ### 最终产物
 
-- 安装包：target/release dist 1222-final3/Shisui-Setup-1.2.22.exe
-- 字节数：**24,424,198**
-- SHA256：**a75f87dc27337cf3a06ab19984a83e65c5a44dec7eea7d25b0a527259a01cb49**
-- 内嵌主程序 SHA256：a75ead3cc3528dc78b44e97a766a4e138a7b0f54574843f7a11c7d939146787e
-- 构建清单：build-manifest-1.2.22.json（commit=0f8722c，source_clean=true）
+- 安装包：target/release dist 1222-final4/Shisui-Setup-1.2.22.exe
+- 字节数：**24,422,964**
+- SHA256：**01a7577f59146f474a4888bbc5f551db9884f7d2dafbdbf9344eabc617e8a023**
+- 内嵌主程序 SHA256：be42795f9487cc8e20a45382070bf761c1f8696edbe4775e79cfb050c208e0fc
+- 构建清单：build-manifest-1.2.22.json（commit=5d8eb8b，source_clean=true）
 
 ---
 
