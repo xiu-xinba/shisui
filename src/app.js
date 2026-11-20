@@ -1477,7 +1477,10 @@ window.addEventListener("resize", () => {
   lastWideLayout = wide;
   if (currentPage !== "holdings" || state.detailCode == null) return;
   // 只有详情弹层可跟随断点迁移；导入/编辑/AI/更新等工作面不得被详情顶替。
-  if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") return;
+  if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") {
+    if (!wide) renderDetailPanel(); // 窄窗隐藏背后侧栏，但不触碰当前工作面
+    return;
+  }
   if (wide) {
     // 窄窗模态 → 宽窗侧栏：关闭模态但保留 detailCode，重渲染出侧栏。
     if (overlayEl.classList.contains("open")) closeSheet({ keepDetail: true });
