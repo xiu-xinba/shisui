@@ -84,6 +84,7 @@ const state = {
   holdingsSort: { key: "default", dir: "asc" },
   researchTab: "valuation",
   detailCode: null,
+  detailSheetOpen: false,
   panelChart: null,
   sheetChart: null,
 };
@@ -1355,6 +1356,9 @@ async function loadEtfVerify(code, container) {
 function openHoldingDetailSheet(index) {
   const r = state.rows[index];
   if (!r) return;
+  // 记录同一证券代码：窄窗模态 ↔ 宽窗侧栏切换时保持上下文。
+  state.detailCode = String(r.code).trim();
+  state.detailSheetOpen = true;
   const { html, v } = holdingDetailBody(index);
   const name = v?.tech?.name || r.name || r.code || "持仓详情";
   openSheet(`${sheetHead(name)}
@@ -1449,7 +1453,26 @@ function resizeCharts() {
   try { if (state.sheetChart) state.sheetChart.resize(); } catch (e) {}
   try { if (state.panelChart) state.panelChart.resize(); } catch (e) {}
 }
-window.addEventListener("resize", resizeCharts);
+let lastWideLayout = isWideEnough();
+window.addEventListener("resize", () => {
+  resizeCharts();
+  const wide = isWideEnough();
+  if (wide === lastWideLayout) return;
+  lastWideLayout = wide;
+  if (currentPage !== "holdings" || state.detailCode == null) return;
+  if (wide) {
+    // 窄窗模态 → 宽窗侧栏：关闭模态但保留 detailCode，重渲染出侧栏。
+    if (overlayEl.classList.contains("open")) closeSheet({ keepDetail: true });
+    state.detailSheetOpen = false;
+    renderHoldings();
+  } else {
+    // 宽窗侧栏 → 窄窗模态：保留代码，改为模态。
+    const index = holdingIndexByCode(state.detailCode);
+    state.detailSheetOpen = false;
+    renderHoldings();
+    if (index >= 0) openHoldingDetailSheet(index);
+  }
+});
 
 /* ---------- 导入（sheet） ---------- */
 function openImportSheet() {
@@ -3501,9 +3524,14 @@ function openSheet(html, opts = {}) {
   requestAnimationFrame(() => { if (overlayEl.classList.contains("open")) focusFirstInSheet(); });
 }
 
-function closeSheet() {
+function closeSheet(opts = {}) {
   sheetSeq += 1;
   sheetCloseGuard = null;
+  // 详情模态关闭：清除上下文；断点切换时由调用方保留 detailCode。
+  if (state.detailSheetOpen && !opts.keepDetail) {
+    state.detailSheetOpen = false;
+    state.detailCode = null;
+  }
   // 弹层关闭即作废进行中的 OCR 与 AI 解读请求：旧请求返回后不再回填。
   invalidateOcrRun();
   aiReviewSeq += 1;
