@@ -21,6 +21,8 @@ $ocrSource = Join-Path $root "assets\ocr"
 $noticesSource = Join-Path $root "THIRD_PARTY_NOTICES.md"
 $licensesSource = Join-Path $root "licenses"
 $targetTriple = "x86_64-pc-windows-msvc"
+$tempSetupPath = $null
+$tempManifestPath = $null
 $makensis = Find-ReleaseTool "makensis.exe" @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")
 $sevenZip = Find-ReleaseTool "7z.exe" @("C:\Program Files\7-Zip\7z.exe", "C:\Program Files (x86)\7-Zip\7z.exe")
 
@@ -392,7 +394,7 @@ try {
 } catch {
     Write-Output "RELEASE_FAILED: $($_.Exception.Message)"
     foreach ($p in @($tempSetupPath, $tempManifestPath)) {
-        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+        if ($p -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
     }
     foreach ($p in @($stageDir, $archiveCheckDir)) {
         if (Test-Path -LiteralPath $p) {
