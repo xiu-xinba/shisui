@@ -1190,6 +1190,8 @@ function openHoldingDetailByCode(code) {
     requestAnimationFrame(() => $("#detail-panel")?.focus());
     return;
   }
+  // 窄窗模态：先把焦点放到触发行，关闭/Esc 后才能归还到同一证券。
+  document.querySelector(`[data-hold-code="${CSS.escape(String(r.code).trim())}"]`)?.focus?.();
   openHoldingDetailSheet(index);
 }
 
@@ -1468,8 +1470,10 @@ window.addEventListener("resize", () => {
   } else {
     // 宽窗侧栏 → 窄窗模态：保留代码，改为模态。
     const index = holdingIndexByCode(state.detailCode);
+    const code = state.detailCode;
     state.detailSheetOpen = false;
     renderHoldings();
+    document.querySelector(`[data-hold-code="${CSS.escape(code)}"]`)?.focus?.();
     if (index >= 0) openHoldingDetailSheet(index);
   }
 });
