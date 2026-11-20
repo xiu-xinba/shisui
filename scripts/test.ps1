@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     本地完整测试：版本一致性 + Rust 单测 + 前端语法 + 持仓模型测试。
