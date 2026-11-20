@@ -193,12 +193,26 @@
   }
 
   /**
+   * A3：有效信号入口。只有 signalsRev === holdingsRev 的快照可用于任何
+   * 现行持仓结论（总览/列表/详情/图表/汇总/模板/AI 请求）。
+   * 返回 { signals, stale }；stale=true 时 signals 必为空数组。
+   */
+  function effectiveSignals(signals, signalsRev, holdingsRev) {
+    const stale = Number(signalsRev) !== Number(holdingsRev);
+    return { signals: stale ? [] : (Array.isArray(signals) ? signals : []), stale };
+  }
+
+  /**
    * A3：AI 解读请求体由生产函数构造（Node 可测）。
    * 只包含结构化证据与缺口；holdings 只含当前 rows 中存在的技术观察——
    * signals 里的迟到/已删代码条目一律不得进入请求（rows 为权威来源）。
-   * 返回 { prompt, payload } —— payload 即发送给 ai_chat 的 JSON 内容。
+   * revs 可选：{ signalsRev, holdingsRev }；不一致时返回 blocked，不构造 payload。
+   * 返回 { prompt, payload } 或 { blocked: true, reason }。
    */
-  function buildAiPrompt(market, signals, rows) {
+  function buildAiPrompt(market, signals, rows, revs) {
+    if (revs && Number(revs.signalsRev) !== Number(revs.holdingsRev)) {
+      return { blocked: true, reason: "STALE_SIGNALS", prompt: "", payload: null };
+    }
     const review = market && market.review && market.review.rule_version ? market.review : null;
     const codes = new Set((rows || []).map((r) => String(r.code).trim()));
     const holdings = (signals || [])
@@ -234,6 +248,7 @@
   return {
     fmtPct,
     fmtPctOrNull,
+    effectiveSignals,
     buildAiPrompt,
     statusLabel,
     toneLabel,

@@ -273,3 +273,59 @@ test("buildAiPrompt prompt forbids position advice and directional verdicts", ()
   assert.ok(prompt.includes("加减仓建议、仓位百分比、买卖时点"), "约束必须覆盖三类禁止输出");
   assert.ok(prompt.includes("证据不足"), "证据不足时必须如实说明");
 });
+
+
+test("A3 effectiveSignals only accepts signalsRev === holdingsRev", () => {
+  const stale = RM.effectiveSignals([{ holding: { code: "510300" } }], 1, 2);
+  assert.equal(stale.stale, true);
+  assert.deepEqual(stale.signals, [], "旧版本信号不得进入任何现行结论");
+  const fresh = RM.effectiveSignals([{ holding: { code: "510500" } }], 2, 2);
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.signals.length, 1);
+});
+
+test("A3 replays rev1 success/failure and rev2 edit: no old name or old observation leaves", () => {
+  const market = { review: reviewFixture() };
+  const rowsRev1 = [
+    { code: "510300", name: "沪深300ETF" },
+    { code: "510500", name: "中证500ETF-旧名称" },
+  ];
+  const rowsRev2 = [{ code: "510500", name: "中证500ETF-新名称" }];
+  const signalsRev1 = [
+    {
+      holding: { code: "510300", name: "沪深300ETF" },
+      tech: { name: "沪深300ETF", tone: "strong", metrics: { last_close: 4 }, observations: [{ label: "旧观察-300" }] },
+    },
+    {
+      holding: { code: "510500", name: "中证500ETF-旧名称" },
+      tech: { name: "中证500ETF-旧名称", tone: "weak", metrics: { last_close: 6 }, observations: [{ label: "旧观察-500" }] },
+    },
+  ];
+  const signalsRev2 = [
+    {
+      holding: { code: "510500", name: "中证500ETF-新名称" },
+      tech: { name: "中证500ETF-新名称", tone: "neutral", metrics: { last_close: 6.2 }, observations: [{ label: "新观察-500" }] },
+    },
+  ];
+
+  // 旧成功/旧失败都不得进入页面模型或请求体。
+  assert.deepEqual(RM.effectiveSignals(signalsRev1, 1, 2).signals, []);
+  const blocked = RM.buildAiPrompt(market, signalsRev1, rowsRev2, { signalsRev: 1, holdingsRev: 2 });
+  assert.equal(blocked.blocked, true);
+  assert.equal(blocked.payload, null, "版本不一致时不得构造 payload");
+  assert.equal(blocked.prompt, "");
+
+  // rev2 正常结果：只含当前 510500 与新名称/新观察。
+  const fresh = RM.effectiveSignals(signalsRev2, 2, 2);
+  assert.equal(fresh.stale, false);
+  const built = RM.buildAiPrompt(market, fresh.signals, rowsRev2, { signalsRev: 2, holdingsRev: 2 });
+  assert.equal(built.blocked, undefined);
+  assert.equal(built.payload.holdings.length, 1);
+  assert.equal(built.payload.holdings[0].code, "510500");
+  assert.equal(built.payload.holdings[0].name, "中证500ETF-新名称");
+  const json = JSON.stringify(built.payload);
+  assert.ok(!json.includes("510300"), "不得含已删除代码");
+  assert.ok(!json.includes("旧名称"), "不得含旧名称");
+  assert.ok(!json.includes("旧观察"), "不得含旧观察");
+  assert.ok(json.includes("新观察-500"));
+});

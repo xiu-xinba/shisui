@@ -299,12 +299,17 @@ async fn get_portfolio_review(
     .map_err(|e| format!("组合审阅线程异常退出：{e}"))
 }
 
-/// ETF 核验指标（1.2.15）：映射绑定/费率 + 折溢价（同日）+ 跟踪偏离与误差。
-/// 净值序列来自东方财富基金档案接口（当日缓存）；价格/指数来自新浪 K 线缓存。
+/// ETF 核验指标（1.2.15，1.2.18 分项降级）：映射绑定/费率 + 折溢价（同日）+
+/// 跟踪偏离与误差。净值、ETF 收盘价、指数行情各自独立获取：单项失败不丢档案，
+/// 指数失败时同日折溢价仍可用；每项带自己的日期、缓存回退与来源状态。
 #[tauri::command]
 async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetricsWithBinding, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let binding = core::etf_registry::binding(&fund_code);
+        use core::etf_metrics::EtfSourceInfo;
+        use core::valuation::Status;
+
+        let code = fund_code.trim().to_string();
+        let binding = core::etf_registry::binding(&code);
         let not_available = |detail: String| core::etf_metrics::EtfMetricsWithBinding {
             binding: binding.clone(),
             metrics: core::etf_metrics::not_applicable_metrics(&detail),
@@ -321,48 +326,157 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
         let Some(index_symbol) = core::store::index_symbol(&index_code) else {
             return Ok(not_available(format!("指数代码 {index_code} 无法映射行情符号，跟踪指标不可用。")));
         };
-        let Some(fund_symbol) = core::store::sina_symbol(&fund_code) else {
+        let Some(fund_symbol) = core::store::sina_symbol(&code) else {
             return Ok(not_available("基金代码无效（需 6 位数字）。".to_string()));
         };
+        let eval = chrono::Local::now().date_naive();
 
-        // 净值序列（HTTPS；当日缓存 + 失败回退旧缓存，与其他数据源一致）
-        let nav_url = format!("https://fund.eastmoney.com/pingzhongdata/{}.js", fund_code.trim());
-        let nav_cached = core::data::cached_json::<String>(&format!("nav_{}", fund_code.trim()), || {
-            let resp = ureq::get(&nav_url)
-                .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-                .set("Referer", "https://fund.eastmoney.com/")
-                .timeout(std::time::Duration::from_secs(15))
-                .call()
-                .map_err(|e| anyhow::anyhow!("净值序列拉取失败：{e}"))?;
-            let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
-                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            Ok(raw)
-        })
-        .map_err(|e| format!("{e:#}"))?;
-        let nav_series = core::etf_metrics::parse_nav_series(&nav_cached.value)
-            .map_err(|e| e.to_string())?;
-
-        // ETF 自身收盘价（当日缓存）
-        let etf_kline = core::data::sina_kline(&fund_symbol, 60).map_err(|e| format!("{e:#}"))?;
-        // 指数序列（当日缓存，长窗口保证 60 个共同日）
-        let index_kline = core::data::sina_kline(&index_symbol, 120).map_err(|e| format!("{e:#}"))?;
-
-        let close_series = core::etf_metrics::normalize_close_series(
-            &etf_kline
-                .value
-                .iter()
-                .map(|p| (p.date.clone(), p.close))
-                .collect::<Vec<_>>(),
+        // 净值：先校验（基金身份/日期/重复冲突/有限正值/结构）再写缓存；
+        // HTTP 200 的错误正文或坏内容不会覆盖已有好缓存。
+        let nav_key = format!("nav_{code}");
+        let nav_url = format!("https://fund.eastmoney.com/pingzhongdata/{code}.js");
+        let nav_cached = core::data::cached_json_checked(
+            &nav_key,
+            |text: &String| {
+                core::etf_metrics::parse_nav_response(text, &code)
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!(e))
+            },
+            || {
+                let resp = ureq::get(&nav_url)
+                    .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
+                    .set("Referer", "https://fund.eastmoney.com/")
+                    .timeout(std::time::Duration::from_secs(15))
+                    .call()
+                    .map_err(|e| anyhow::anyhow!("净值序列拉取失败：{e}"))?;
+                let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+                    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                Ok(raw)
+            },
         );
-        let index_series = core::etf_metrics::normalize_close_series(
-            &index_kline
-                .value
-                .iter()
-                .map(|p| (p.date.clone(), p.close))
-                .collect::<Vec<_>>(),
-        );
-        let premium = core::etf_metrics::premium_assess(&close_series, &nav_series);
-        let tracking = core::etf_metrics::tracking_assess(&nav_series, &index_series);
+        let (nav_series, nav_source, nav_error) = match &nav_cached {
+            Ok(c) => {
+                let rows = core::etf_metrics::parse_nav_response(&c.value, &code).unwrap_or_default();
+                let as_of = rows.last().map(|(d, _, _)| d.format("%Y-%m-%d").to_string());
+                let status = if c.stale { Status::Stale } else { Status::Available };
+                let reason = if c.stale { "CACHE_FALLBACK" } else { "OK" };
+                (
+                    rows,
+                    EtfSourceInfo {
+                        status,
+                        as_of,
+                        cache_date: c.cache_date.clone(),
+                        stale: c.stale,
+                        reason: reason.into(),
+                        detail: "净值响应已核验基金代码/名称/日期/重复冲突/有限正值".into(),
+                    },
+                    None,
+                )
+            }
+            Err(e) => (
+                Vec::new(),
+                EtfSourceInfo {
+                    status: Status::Missing,
+                    as_of: None,
+                    cache_date: None,
+                    stale: false,
+                    reason: "NAV_FETCH_FAILED".into(),
+                    detail: format!("净值序列不可用：{e:#}"),
+                },
+                Some(format!("{e:#}")),
+            ),
+        };
+
+        // ETF 收盘价与指数行情各自独立；任一失败不阻断另一项。
+        let etf_kline = core::data::sina_kline(&fund_symbol, 60);
+        let (close_series, quote_source) = match &etf_kline {
+            Ok(c) => {
+                let series = core::etf_metrics::normalize_close_series(
+                    &c.value.iter().map(|p| (p.date.clone(), p.close)).collect::<Vec<_>>(),
+                );
+                let as_of = series.last().map(|(d, _)| d.format("%Y-%m-%d").to_string());
+                (
+                    series,
+                    EtfSourceInfo {
+                        status: if c.stale { Status::Stale } else { Status::Available },
+                        as_of,
+                        cache_date: c.cache_date.clone(),
+                        stale: c.stale,
+                        reason: if c.stale { "CACHE_FALLBACK" } else { "OK" }.into(),
+                        detail: "ETF 收盘价（新浪 K 线）".into(),
+                    },
+                )
+            }
+            Err(e) => (
+                Vec::new(),
+                EtfSourceInfo {
+                    status: Status::Missing,
+                    as_of: None,
+                    cache_date: None,
+                    stale: false,
+                    reason: "QUOTE_FETCH_FAILED".into(),
+                    detail: format!("ETF 收盘价不可用：{e:#}"),
+                },
+            ),
+        };
+        let index_kline = core::data::sina_kline(&index_symbol, 120);
+        let (index_series, index_source) = match &index_kline {
+            Ok(c) => {
+                let series = core::etf_metrics::normalize_close_series(
+                    &c.value.iter().map(|p| (p.date.clone(), p.close)).collect::<Vec<_>>(),
+                );
+                let as_of = series.last().map(|(d, _)| d.format("%Y-%m-%d").to_string());
+                (
+                    series,
+                    EtfSourceInfo {
+                        status: if c.stale { Status::Stale } else { Status::Available },
+                        as_of,
+                        cache_date: c.cache_date.clone(),
+                        stale: c.stale,
+                        reason: if c.stale { "CACHE_FALLBACK" } else { "OK" }.into(),
+                        detail: format!("跟踪指数 {index_code} 价格指数（新浪 K 线）"),
+                    },
+                )
+            }
+            Err(e) => (
+                Vec::new(),
+                EtfSourceInfo {
+                    status: Status::Missing,
+                    as_of: None,
+                    cache_date: None,
+                    stale: false,
+                    reason: "INDEX_FETCH_FAILED".into(),
+                    detail: format!("指数行情不可用：{e:#}"),
+                },
+            ),
+        };
+
+        let premium = if nav_series.is_empty() {
+            core::etf_metrics::unavailable_premium(
+                "NAV_UNAVAILABLE",
+                nav_error.as_deref().unwrap_or("净值序列不可用，折溢价未知。"),
+            )
+        } else if close_series.is_empty() {
+            core::etf_metrics::unavailable_premium(
+                "QUOTE_UNAVAILABLE",
+                "ETF 收盘价不可用，折溢价未知；净值与档案仍保留。",
+            )
+        } else {
+            core::etf_metrics::premium_assess(&close_series, &nav_series, eval)
+        };
+        let tracking = if nav_series.is_empty() {
+            core::etf_metrics::unavailable_tracking(
+                "NAV_UNAVAILABLE",
+                nav_error.as_deref().unwrap_or("净值序列不可用，跟踪指标未知。"),
+            )
+        } else if index_series.is_empty() {
+            core::etf_metrics::unavailable_tracking(
+                "INDEX_UNAVAILABLE",
+                "指数行情不可用，跟踪指标未知；静态档案与折溢价不受影响。",
+            )
+        } else {
+            core::etf_metrics::tracking_assess(&nav_series, &index_series, eval)
+        };
         let nav_as_of = nav_series
             .last()
             .map(|(d, _, _)| d.format("%Y-%m-%d").to_string());
@@ -371,9 +485,12 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
             binding,
             metrics: core::etf_metrics::EtfMetrics {
                 rule_version: core::etf_metrics::METRICS_RULE_VERSION,
-                fund_code: fund_code.trim().to_string(),
+                fund_code: code,
                 nav_as_of,
                 nav_latest,
+                nav_source,
+                quote_source,
+                index_source,
                 premium,
                 tracking,
             },

@@ -355,13 +355,18 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
                 .map(|p| format!("，历史分位 {:.0}%", p * 100.0))
                 .unwrap_or_default();
             let as_of = s.as_of.clone().unwrap_or_default();
+            let history = match (s.history_value, s.history_as_of.as_deref()) {
+                (Some(v), Some(d)) => format!("；历史参考 {v:+.2} 个百分点（{d}）"),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "- {}：{}（截至 {}{}；状态 {}；原因码 {}）",
+                "- {}：{}（截至 {}{}{}；状态 {}；原因码 {}）",
                 name,
                 value,
                 as_of,
                 pct,
+                history,
                 status_label(s.status),
                 s.reason
             );
@@ -512,6 +517,40 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             }
         }
 
+        // B3：ETF 档案独立于技术观察——技术观察失败时仍展示已核验绑定、费率与来源。
+        let _ = writeln!(out, "### ETF 档案（登记表 {}）", crate::core::etf_registry::REGISTRY_VERSION);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| 代码 | 名称 | 状态 | 绑定指数 | 管理/托管费 | 档案来源 |");
+        let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- |");
+        for r in results {
+            let b = crate::core::etf_registry::binding(&r.holding.code);
+            let index = if b.index_code.is_some() {
+                format!("{}（{}）", b.index_name, b.index_code.clone().unwrap_or_default())
+            } else if b.status == "unknown" {
+                "未知（未登记）".to_string()
+            } else {
+                b.index_name.clone()
+            };
+            let fee = if b.management_fee.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{} / {}", b.management_fee, b.custody_fee)
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                b.fund_code,
+                if b.fund_name.is_empty() { "—" } else { &b.fund_name },
+                b.status,
+                index,
+                fee,
+                b.source
+            );
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "> 登记来源为基金合同/招募说明书；核验渠道：东方财富基金档案（转载）。未核验/未登记不套用指数估值。");
+        let _ = writeln!(out);
+
         // 组合汇总：只陈述事实，不含仓位建议。
         let totals = portfolio_totals(results);
         let _ = writeln!(out, "### 组合汇总");
@@ -561,6 +600,38 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
                 (p > 0.0).then(|| (r.holding.code.trim().to_string(), p))
             })
             .collect();
+        // B3：日报与桌面使用同一评估日、同一绑定指数集合——按持仓实际绑定的
+        // 指数逐个评估（不只三大指数），未知代码保持缺口。
+        let eval = chrono::Local::now().date_naive();
+        let mut bound_indexes: Vec<String> = Vec::new();
+        for h in results.iter().map(|r| &r.holding) {
+            let b = crate::core::etf_registry::binding(&h.code);
+            if b.valuation_applicable {
+                if let Some(idx) = b.index_code {
+                    if !bound_indexes.contains(&idx) {
+                        bound_indexes.push(idx);
+                    }
+                }
+            }
+        }
+        let mut available_valuation_indexes: Vec<String> = review
+            .pe
+            .iter()
+            .filter(|p| p.status == Status::Available)
+            .map(|p| p.index_code.clone())
+            .collect();
+        for idx in &bound_indexes {
+            if available_valuation_indexes.contains(idx) {
+                continue;
+            }
+            if let Ok(c) = data::csindex_pe_series(idx) {
+                if crate::core::valuation::pe_assess(idx, "", Some(&c.value), eval).status
+                    == Status::Available
+                {
+                    available_valuation_indexes.push(idx.clone());
+                }
+            }
+        }
         let pf = crate::core::portfolio::review(&crate::core::portfolio::PortfolioInput {
             holdings: &results
                 .iter()
@@ -568,12 +639,7 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
                 .collect::<Vec<Holding>>(),
             quotes: &quotes,
             // B3：估值证据按指数列出——持仓绑定指数逐个核对，不再用全局布尔。
-            available_valuation_indexes: review
-                .pe
-                .iter()
-                .filter(|p| p.status == Status::Available)
-                .map(|p| p.index_code.clone())
-                .collect(),
+            available_valuation_indexes,
             discipline_open_items: crate::core::app_prefs::discipline().open_items().into_iter().map(str::to_string).collect(),
             risk_note: String::new(),
         });
@@ -626,6 +692,27 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     let _ = writeln!(out, "6. 独立思考、独立决策、独立承担。");
     let _ = writeln!(out);
 
+    let _ = writeln!(out, "## 七、数据来源与日期（缓存抓取日 ≠ 数据日期）");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| 数据 | 数据日期 | 缓存回退 | 来源 |");
+    let _ = writeln!(out, "| --- | --- | --- | --- |");
+    for s in &snap.sources {
+        let cache = if s.stale {
+            format!("回退缓存（抓取日 {}）", s.cache_date.as_deref().unwrap_or("—"))
+        } else {
+            "本次/当日缓存".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} |",
+            s.label,
+            if s.data_date.is_empty() { "未知" } else { &s.data_date },
+            cache,
+            s.source
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "> 数据日期来自数据内容；缓存抓取日只说明回退来源，不能当作数据更新时间。\n");
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "数据来源：{}", snap.source_note);
     let _ = writeln!(out);

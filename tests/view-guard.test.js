@@ -85,3 +85,19 @@ test("stale failure cannot clear a newer successful result", () => {
   assert.equal(applyFailure(a, 2), false);
   assert.deepEqual(signals, [{ holding: { code: "510500" } }]);
 });
+
+
+test("A3 aiResultAllowed drops late config/AI responses after holdings or signals change", () => {
+  const base = { requestSeq: 3, currentSeq: 3, revAtOpen: 2, holdingsRev: 2, signalsRev: 2, sheetConnected: true };
+  assert.equal(VG.aiResultAllowed(base), true);
+  // 配置响应晚到：期间持仓改为 rev3
+  assert.equal(VG.aiResultAllowed({ ...base, holdingsRev: 3 }), false);
+  // AI 响应晚到：信号版本仍是 rev2，持仓已是 rev3
+  assert.equal(VG.aiResultAllowed({ ...base, holdingsRev: 3, signalsRev: 2 }), false);
+  // 弹层被关闭/替换
+  assert.equal(VG.aiResultAllowed({ ...base, sheetConnected: false }), false);
+  // 已有更新的 AI 请求
+  assert.equal(VG.aiResultAllowed({ ...base, currentSeq: 4 }), false);
+  // rev2 正常完成：允许显示/发送
+  assert.equal(VG.aiResultAllowed(base), true);
+});

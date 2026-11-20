@@ -73,6 +73,14 @@ fn prefs_path() -> PathBuf {
     super::store::data_dir().join("app_prefs.json")
 }
 
+/// B4：同一偏好文件的所有写入共用一把进程内锁，覆盖「读取—修改—写回」全程。
+/// 测试通过路径注入调用同一把锁；生产入口也走这里。
+static PREFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_prefs() -> std::sync::MutexGuard<'static, ()> {
+    PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// B4：路径可注入的读取/写入，测试可在临时目录验证多字段并发语义。
 fn load_from(path: &Path) -> AppPrefs {
     match std::fs::read_to_string(path) {
@@ -110,6 +118,7 @@ fn set_discipline_field_in(
     field: &str,
     value: bool,
 ) -> Result<DisciplinePrefs, String> {
+    let _guard = lock_prefs();
     let mut all = load_from(path);
     let mut d = all.discipline.unwrap_or_default();
     match field.trim() {
@@ -134,6 +143,7 @@ pub fn set_discipline_field(field: &str, value: bool) -> Result<DisciplinePrefs,
 }
 
 fn set_close_action_in(path: &Path, action: Option<CloseAction>) -> Result<(), String> {
+    let _guard = lock_prefs();
     let mut all = load_from(path);
     all.close_action = action;
     save_to(path, &all)
@@ -330,4 +340,64 @@ mod tests {
         let _ = std::fs::remove_file(&blocker);
         let _ = std::fs::remove_file(&path);
     }
+
+    /// B4 反例：两项纪律同时保存。使用可控并发屏障让两个线程同时进入
+    /// 生产读改写路径；锁必须覆盖读取—修改—写回，最终两个字段都留存。
+    #[test]
+    fn concurrent_discipline_writes_share_read_modify_write_scope() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..30 {
+            let path = temp_prefs_path(&format!("concurrent-two-{round}"));
+            let _ = std::fs::remove_file(&path);
+            let barrier = Arc::new(Barrier::new(2));
+            let p1 = path.clone();
+            let p2 = path.clone();
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    b1.wait();
+                    set_discipline_field_in(&p1, "surplus_confirmed", true).unwrap();
+                });
+                s.spawn(move || {
+                    b2.wait();
+                    set_discipline_field_in(&p2, "no_leverage", true).unwrap();
+                });
+            });
+            let d = load_from(&path).discipline.unwrap();
+            assert_eq!(d.surplus_confirmed, Some(true), "round {round}: 余钱丢失");
+            assert_eq!(d.no_leverage, Some(true), "round {round}: 不杠杆丢失");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// B4：纪律确认与关闭偏好同时写同一文件，互不覆盖。
+    #[test]
+    fn concurrent_discipline_and_close_pref_share_the_same_scope() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..20 {
+            let path = temp_prefs_path(&format!("concurrent-close-{round}"));
+            let _ = std::fs::remove_file(&path);
+            let barrier = Arc::new(Barrier::new(2));
+            let p1 = path.clone();
+            let p2 = path.clone();
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    b1.wait();
+                    set_discipline_field_in(&p1, "risk_budget", true).unwrap();
+                });
+                s.spawn(move || {
+                    b2.wait();
+                    set_close_action_in(&p2, Some(CloseAction::Exit)).unwrap();
+                });
+            });
+            let back = load_from(&path);
+            assert_eq!(back.close_action, Some(CloseAction::Exit), "round {round}: 关闭偏好丢失");
+            assert_eq!(back.discipline.unwrap().risk_budget, Some(true), "round {round}: 纪律丢失");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
 }

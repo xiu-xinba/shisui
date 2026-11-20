@@ -1,7 +1,6 @@
 //! 数据层：新浪（主）+ 东方财富 push2ex / 乐咕（备）直连，无 Python 依赖。
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -91,6 +90,20 @@ pub struct RiskItem {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceStatus {
+    pub key: String,
+    pub label: String,
+    /// 数据自身的最新日期（YYYY-MM-DD；未知为空）。
+    pub data_date: String,
+    /// 回退缓存的抓取日期（YYYYMMDD；未回退为 None）。
+    pub cache_date: Option<String>,
+    /// 是否使用了旧日期缓存。
+    pub stale: bool,
+    /// 数据源说明（新浪K线/东财/乐咕/中证/中债等）。
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MarketSnapshot {
     pub trade_date: String,
@@ -117,6 +130,9 @@ pub struct MarketSnapshot {
     pub risks: Vec<RiskItem>,
     pub source_note: String,
     pub stale: bool,
+    /// B2：逐数据源的日期/缓存日期/回退/来源，页面与日报逐项展示。
+    #[serde(default)]
+    pub sources: Vec<SourceStatus>,
     /// 价值研判模块输出（1.2.13）：规则版本/观察/状态/原因码；
     /// 桌面 UI、--report 日报、AI 摘要共用，前端不复算。
     /// 旧版本缓存反序列化时缺省为「模块未运行」。
@@ -239,9 +255,14 @@ fn sina_quotes_uncached(symbols: &[&str]) -> Result<Vec<SinaQuote>> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn sina_quotes(symbols: &[&str]) -> Result<Cached<Vec<SinaQuote>>> {
+    sina_quotes_with(symbols, false)
+}
+
+pub fn sina_quotes_with(symbols: &[&str], force: bool) -> Result<Cached<Vec<SinaQuote>>> {
     let key = format!("quotes_{}", symbols.join("_"));
-    cached_json(&key, || sina_quotes_uncached(symbols))
+    cached_json_with(&key, force, || sina_quotes_uncached(symbols))
 }
 
 // ---------- 东方财富：涨跌分布 ----------
@@ -429,17 +450,9 @@ fn write_cache_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()>
     ))
 }
 
-/// B2：强刷期间置位——`cached_json` 绕过当日缓存的「读取」，但当日旧
-/// 快照文件保留在原处；新内容成功抓取后走原子覆盖，抓取失败时旧快照
-/// 仍是回退候选（显式「清空行情缓存」才是唯一删除入口）。
-static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
-
-struct ForceGuard;
-impl Drop for ForceGuard {
-    fn drop(&mut self) {
-        FORCE_REFRESH.store(false, Ordering::Relaxed);
-    }
-}
+// B2：强刷策略随请求传递（`cached_json_with` 的 `bypass_today` 参数），
+// 不再使用进程级全局开关——强刷 A 与普通请求重叠时，普通请求仍按正常
+// 当日缓存策略读取；B 先结束也不会改变 A 的策略。
 
 /// 当日 JSON 缓存核心逻辑（目录可注入，便于测试）：
 /// 命中当日缓存直接返回；抓取失败时按日期从新到旧逐个尝试旧缓存，
@@ -507,16 +520,118 @@ fn fallback_cache_in<T: serde::de::DeserializeOwned>(
 }
 
 /// 当日 JSON 缓存：命中直接返回；抓取失败回退到最近一次有效旧缓存。
-/// 强刷（FORCE_REFRESH 置位）时绕过当日缓存读取，其余行为不变。
+/// 普通请求（`cached_json`）始终按当日缓存策略；强刷通过 `cached_json_with`
+/// 显式传入 `bypass_today=true`，策略只作用于本次调用及其嵌套抓取。
+#[allow(dead_code)]
 pub fn cached_json<T: Serialize + serde::de::DeserializeOwned>(
     key: &str,
     fetch: impl FnOnce() -> Result<T>,
 ) -> Result<Cached<T>> {
-    let bypass = FORCE_REFRESH.load(Ordering::Relaxed);
+    cached_json_with(key, false, fetch)
+}
+
+/// B2：请求级缓存策略。`bypass_today=true` 只绕过当日缓存读取，不删除文件；
+/// 新内容成功后原子覆盖，失败时当日/更旧的好缓存仍可回退。
+pub fn cached_json_with<T: Serialize + serde::de::DeserializeOwned>(
+    key: &str,
+    bypass_today: bool,
+    fetch: impl FnOnce() -> Result<T>,
+) -> Result<Cached<T>> {
     let dir = cache_dir();
-    match cached_json_in(&dir, key, fetch, bypass) {
+    match cached_json_in(&dir, key, fetch, bypass_today) {
         Ok(v) => Ok(v),
         Err(e) => fallback_cache_in(&dir, key, e),
+    }
+}
+
+/// 带内容校验的当日 JSON 缓存（B3）：缓存命中与新鲜抓取都必须通过 validate；
+/// 校验失败的新内容不会写入缓存（HTTP 200 错误正文不能覆盖好缓存），
+/// 随后按日期回退到最近一份通过校验的旧缓存。
+fn cached_json_checked_in<T, V>(
+    dir: &std::path::Path,
+    key: &str,
+    bypass_today: bool,
+    validate: &V,
+    fetch: impl FnOnce() -> Result<T>,
+) -> Result<Cached<T>>
+where
+    T: Serialize + serde::de::DeserializeOwned,
+    V: Fn(&T) -> Result<()>,
+{
+    let today = today_yyyymmdd();
+    let file = dir.join(format!("{}_{}.json", sanitize_key(key), today));
+    if !bypass_today {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(v) = serde_json::from_str::<T>(&text) {
+                if validate(&v).is_ok() {
+                    return Ok(Cached { value: v, stale: false, cache_date: None });
+                }
+            }
+        }
+    }
+    let value = fetch()?;
+    validate(&value)?;
+    if let Ok(text) = serde_json::to_string(&value) {
+        let _ = write_cache_atomic(&file, &text);
+    }
+    Ok(Cached { value, stale: false, cache_date: None })
+}
+
+fn fallback_cache_checked_in<T, V>(
+    dir: &std::path::Path,
+    key: &str,
+    original: anyhow::Error,
+    validate: &V,
+) -> Result<Cached<T>>
+where
+    T: serde::de::DeserializeOwned,
+    V: Fn(&T) -> Result<()>,
+{
+    let prefix = format!("{}_", sanitize_key(key));
+    let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".json") {
+                let stem = name.trim_end_matches(".json").to_string();
+                let date = stem.rsplit('_').next().unwrap_or_default().to_string();
+                if !date.is_empty() && date.chars().all(|c| c.is_ascii_digit()) {
+                    candidates.push((date, ent.path()));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (date, path) in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<T>(&text) {
+                if validate(&v).is_ok() {
+                    return Ok(Cached {
+                        value: v,
+                        stale: true,
+                        cache_date: Some(date),
+                    });
+                }
+            }
+        }
+    }
+    Err(original)
+}
+
+/// 带校验的缓存入口：命中/抓取/回退都校验，坏内容不得进入缓存或冒充好数据。
+pub fn cached_json_checked<T, V>(
+    key: &str,
+    validate: V,
+    fetch: impl FnOnce() -> Result<T>,
+) -> Result<Cached<T>>
+where
+    T: Serialize + serde::de::DeserializeOwned,
+    V: Fn(&T) -> Result<()>,
+{
+    let dir = cache_dir();
+    match cached_json_checked_in(&dir, key, false, &validate, fetch) {
+        Ok(v) => Ok(v),
+        Err(e) => fallback_cache_checked_in(&dir, key, e, &validate),
     }
 }
 
@@ -799,6 +914,24 @@ fn note_stale<T>(cached: &Cached<T>, dates: &mut Vec<String>) {
     }
 }
 
+/// B2：构造逐数据源状态（数据日期、缓存日期、是否回退、来源）。
+fn source_status<T>(
+    key: &str,
+    label: &str,
+    data_date: String,
+    cached: &Cached<T>,
+    source: &str,
+) -> SourceStatus {
+    SourceStatus {
+        key: key.to_string(),
+        label: label.to_string(),
+        data_date,
+        cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
+        stale: cached.stale,
+        source: source.to_string(),
+    }
+}
+
 fn format_cache_date(yyyymmdd: &str) -> String {
     if yyyymmdd.len() == 8 && yyyymmdd.bytes().all(|b| b.is_ascii_digit()) {
         format!("{}-{}-{}", &yyyymmdd[0..4], &yyyymmdd[4..6], &yyyymmdd[6..8])
@@ -812,25 +945,21 @@ fn format_cache_date(yyyymmdd: &str) -> String {
 /// 抓取失败时当日好数据仍是回退候选（标记 stale 如实呈现），显式
 /// 「清空行情缓存」才是删除入口。历史日期缓存始终保留。
 pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
-    let _guard = if force {
-        FORCE_REFRESH.store(true, Ordering::Relaxed);
-        Some(ForceGuard)
-    } else {
-        None
-    };
+    // B2：force 只作为本次请求的缓存策略向下传递，不设置进程级全局状态。
     let mut notes: Vec<String> = Vec::new();
     let mut stale_dates: Vec<String> = Vec::new();
+    let mut sources: Vec<SourceStatus> = Vec::new();
 
     // 硬失败项并行执行：任一失败仍然按原来的 context 返回 Err。
     let (hs300_result, quotes_result, breadth_result, sh_index_result) =
         std::thread::scope(|s| {
             let hs300 =
-                s.spawn(|| sina_kline("sh000300", 2500).context("沪深300 历史拉取失败"));
-            let quotes = s.spawn(|| {
-                sina_quotes(&[
+                s.spawn(move || sina_kline_with("sh000300", 2500, force).context("沪深300 历史拉取失败"));
+            let quotes = s.spawn(move || {
+                sina_quotes_with(&[
                     "s_sh000001", "s_sz399001", "s_sh000300",
                     "s_sh000016", "s_sh000905", "s_sz399673",
-                ])
+                ], force)
                 .context("新浪快照拉取失败")
             });
             let breadth = s.spawn(|| -> Result<(Breadth, &'static str)> {
@@ -840,7 +969,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
                 }
             });
             let sh_index =
-                s.spawn(|| sina_kline("sh000001", 130).context("上证指数历史拉取失败"));
+                s.spawn(move || sina_kline_with("sh000001", 130, force).context("上证指数历史拉取失败"));
             (
                 hs300.join().unwrap(),
                 quotes.join().unwrap(),
@@ -851,15 +980,38 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
 
     let hs300_c = hs300_result?;
     note_stale(&hs300_c, &mut stale_dates);
+    sources.push(source_status(
+        "kline_sh000300_2500",
+        "沪深300日线",
+        hs300_c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+        &hs300_c,
+        "新浪K线",
+    ));
     let hs300 = hs300_c.value;
     notes.push("新浪K线".to_string());
     let quotes_c = quotes_result?;
     note_stale(&quotes_c, &mut stale_dates);
+    sources.push(source_status("quotes", "宽基快照", String::new(), &quotes_c, "新浪快照"));
     let quotes = quotes_c.value;
     let (breadth, breadth_note) = breadth_result?;
     notes.push(breadth_note.to_string());
+    sources.push(SourceStatus {
+        key: "breadth".into(),
+        label: "涨跌家数".into(),
+        data_date: normalize_date(&breadth.date),
+        cache_date: None,
+        stale: false,
+        source: breadth_note.into(),
+    });
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
+    sources.push(source_status(
+        "kline_sh000001_130",
+        "上证指数日线",
+        sh_index_c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+        &sh_index_c,
+        "新浪K线",
+    ));
     let sh_index = sh_index_c.value;
 
     let amount_yi = turnover_yi(&quotes);
@@ -898,7 +1050,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     ) = std::thread::scope(|s| {
         let mut valuation_handles = Vec::with_capacity(VALUATION_SYMBOLS.len() - 1);
         for (symbol, _) in &VALUATION_SYMBOLS[1..] {
-            valuation_handles.push(s.spawn(move || sina_kline(symbol, 2500)));
+            valuation_handles.push(s.spawn(move || sina_kline_with(symbol, 2500, force)));
         }
 
         let pe_handles: Vec<_> = [
@@ -909,17 +1061,17 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         .iter()
         .map(|(code, _)| {
             let code = *code;
-            s.spawn(move || (code, csindex_pe_series(code)))
+            s.spawn(move || (code, csindex_pe_series_with(code, force)))
         })
         .collect();
 
-        let bond_handle = s.spawn(bond10_series);
-        let margin_handle = s.spawn(margin_info);
-        let dividend_handle = s.spawn(|| csindex_indicator("000300"));
-        let etf_handle = s.spawn(|| sina_kline("sh510300", 60));
+        let bond_handle = s.spawn(move || bond10_series_with(force));
+        let margin_handle = s.spawn(move || margin_info_with(force));
+        let dividend_handle = s.spawn(move || csindex_indicator_with("000300", force));
+        let etf_handle = s.spawn(move || sina_kline_with("sh510300", 60, force));
 
-        let spread_a = s.spawn(|| sina_kline("sh000016", 30));
-        let spread_b = s.spawn(|| sina_kline("sz399673", 30));
+        let spread_a = s.spawn(move || sina_kline_with("sh000016", 30, force));
+        let spread_b = s.spawn(move || sina_kline_with("sz399673", 30, force));
 
         let valuations: Vec<Result<Cached<Vec<IndexPoint>>>> = valuation_handles
             .into_iter()
@@ -957,6 +1109,20 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         (Ok(a), Ok(b)) => {
             note_stale(&a, &mut stale_dates);
             note_stale(&b, &mut stale_dates);
+            sources.push(source_status(
+                "kline_sh000016_30",
+                "上证50日线",
+                a.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+                &a,
+                "新浪K线",
+            ));
+            sources.push(source_status(
+                "kline_sz399673_30",
+                "创业板50日线",
+                b.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+                &b,
+                "新浪K线",
+            ));
             match (ret20(&a.value), ret20(&b.value)) {
                 (Some(ra), Some(rb)) => Some(ra - rb),
                 _ => None,
@@ -978,6 +1144,13 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             match valuation_fetches[index - 1].as_ref() {
                 Ok(c) => {
                     note_stale(c, &mut stale_dates);
+                    sources.push(source_status(
+                        &format!("kline_{}_2500", VALUATION_SYMBOLS[index].0),
+                        &format!("{name}日线"),
+                        c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+                        c,
+                        "新浪K线",
+                    ));
                     Some(&c.value)
                 }
                 Err(_) => None,
@@ -1014,6 +1187,13 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         let series = match result {
             Ok(c) => {
                 note_stale(c, &mut stale_dates);
+                sources.push(source_status(
+                    &format!("pe_{code}"),
+                    &format!("{name} PE"),
+                    c.value.last().map(|(d, _)| normalize_date(d)).unwrap_or_default(),
+                    c,
+                    "中证指数",
+                ));
                 Some(&c.value)
             }
             Err(_) => None,
@@ -1024,6 +1204,13 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let bond_c = bond_result.ok();
     if let Some(c) = &bond_c {
         note_stale(c, &mut stale_dates);
+        sources.push(source_status(
+            "bond10",
+            "10年期国债",
+            c.value.last().map(|(d, _)| normalize_date(d)).unwrap_or_default(),
+            c,
+            "中债/中证",
+        ));
     }
     let bond_series = bond_c.map(|c| c.value);
     let bond10 = bond_series.as_ref().and_then(|s| s.last().map(|x| x.1));
@@ -1035,6 +1222,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let margin_c = margin_result.ok();
     if let Some(c) = &margin_c {
         note_stale(c, &mut stale_dates);
+        sources.push(source_status("margin", "两融余额", normalize_date(&c.value.as_of), c, "东方财富"));
     }
     let margin = margin_c.map(|c| c.value);
     let dividend_c = dividend_result.ok();
@@ -1044,6 +1232,13 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         .unwrap_or_default();
     if let Some(c) = &dividend_c {
         note_stale(c, &mut stale_dates);
+        sources.push(source_status(
+            "div_000300",
+            "沪深300股息率",
+            c.value.last().map(|(d, _, _)| normalize_date(d)).unwrap_or_default(),
+            c,
+            "中证指数",
+        ));
     }
     let dividend = dividend_c.and_then(|c| {
         let rows = &c.value;
@@ -1061,6 +1256,13 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let etf_c = etf_result.ok();
     if let Some(c) = &etf_c {
         note_stale(c, &mut stale_dates);
+        sources.push(source_status(
+            "kline_sh510300_60",
+            "510300 日线",
+            c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+            c,
+            "新浪K线",
+        ));
     }
     let etf_vol_pct = etf_c.map(|c| {
         let pts = c.value;
@@ -1167,31 +1369,69 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         risks,
         source_note: notes.join(" · "),
         stale,
+        sources,
         review,
     })
 }
 
 // ---------- 带当日缓存的公开接口 ----------
 pub fn sina_kline(symbol: &str, datalen: u32) -> Result<Cached<Vec<IndexPoint>>> {
-    cached_json(&format!("kline_{symbol}_{datalen}"), || {
+    sina_kline_with(symbol, datalen, false)
+}
+
+pub fn sina_kline_with(
+    symbol: &str,
+    datalen: u32,
+    force: bool,
+) -> Result<Cached<Vec<IndexPoint>>> {
+    cached_json_with(&format!("kline_{symbol}_{datalen}"), force, || {
         sina_kline_uncached(symbol, datalen)
     })
 }
 
 pub fn csindex_pe_series(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json(&format!("pe_{code}"), || csindex_pe_series_uncached(code))
+    csindex_pe_series_with(code, false)
 }
 
+pub fn csindex_pe_series_with(
+    code: &str,
+    force: bool,
+) -> Result<Cached<Vec<(String, f64)>>> {
+    cached_json_with(&format!("pe_{code}"), force, || {
+        csindex_pe_series_uncached(code)
+    })
+}
+
+#[allow(dead_code)]
 pub fn bond10_series() -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json("bond10", bond10_series_uncached)
+    bond10_series_with(false)
 }
 
+pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
+    cached_json_with("bond10", force, bond10_series_uncached)
+}
+
+#[allow(dead_code)]
 pub fn margin_info() -> Result<Cached<MarginInfo>> {
-    cached_json("margin", margin_info_uncached)
+    margin_info_with(false)
 }
 
+pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
+    cached_json_with("margin", force, margin_info_uncached)
+}
+
+#[allow(dead_code)]
 pub fn csindex_indicator(code: &str) -> Result<Cached<Vec<(String, f64, f64)>>> {
-    cached_json(&format!("div_{code}"), || csindex_indicator_uncached(code))
+    csindex_indicator_with(code, false)
+}
+
+pub fn csindex_indicator_with(
+    code: &str,
+    force: bool,
+) -> Result<Cached<Vec<(String, f64, f64)>>> {
+    cached_json_with(&format!("div_{code}"), force, || {
+        csindex_indicator_uncached(code)
+    })
 }
 
 #[cfg(test)]
@@ -1518,6 +1758,64 @@ mod cache_tests {
         let text = std::fs::read_to_string(dir.path.join(format!("k_{today}.json"))).unwrap();
         assert_eq!(text, r#"{"v":9}"#, "今日缓存应被新数据覆盖");
         assert!(dir.path.join("k_20261101.json").exists());
+    }
+
+    /// B2 反例：强刷 A、普通请求、强刷 B 重叠。缓存策略随请求传递，
+    /// 普通请求即使与强刷重叠也必须命中当日缓存；B 先结束不改变 A。
+    #[test]
+    fn request_scoped_bypass_is_isolated_across_overlapping_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let dir = TempDir::new("policy-overlap");
+        let today = today_yyyymmdd();
+        write_cache(&dir, "plain", &today, r#"{"v":1}"#);
+        write_cache(&dir, "a", &today, r#"{"v":1}"#);
+        write_cache(&dir, "b", &today, r#"{"v":1}"#);
+        let barrier = Arc::new(Barrier::new(3));
+        let plain_fetches = Arc::new(AtomicUsize::new(0));
+
+        let plain_dir = dir.path.clone();
+        let plain_barrier = barrier.clone();
+        let plain_counter = plain_fetches.clone();
+        let plain = std::thread::spawn(move || {
+            plain_barrier.wait();
+            cached_json_in::<serde_json::Value>(&plain_dir, "plain", || {
+                plain_counter.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("普通请求不应抓取"))
+            }, false)
+            .expect("普通请求应命中当日缓存")
+        });
+
+        let a_dir = dir.path.clone();
+        let a_barrier = barrier.clone();
+        let force_a = std::thread::spawn(move || {
+            a_barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cached_json_in(&a_dir, "a", ok_fetch(10), true).expect("强刷 A 成功")
+        });
+
+        let b_dir = dir.path.clone();
+        let b_barrier = barrier.clone();
+        let force_b = std::thread::spawn(move || {
+            b_barrier.wait();
+            cached_json_in(&b_dir, "b", ok_fetch(20), true).expect("强刷 B 成功")
+        });
+
+        let p = plain.join().unwrap();
+        let a = force_a.join().unwrap();
+        let b = force_b.join().unwrap();
+        assert_eq!(p.value, serde_json::json!({ "v": 1 }), "普通请求必须保持正常缓存策略");
+        assert_eq!(plain_fetches.load(Ordering::SeqCst), 0, "普通请求不得被强刷带走");
+        assert_eq!(a.value, serde_json::json!({ "v": 10 }));
+        assert_eq!(b.value, serde_json::json!({ "v": 20 }));
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join(format!("a_{today}.json"))).unwrap(),
+            r#"{"v":10}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join(format!("b_{today}.json"))).unwrap(),
+            r#"{"v":20}"#
+        );
     }
 }
 

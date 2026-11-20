@@ -368,6 +368,20 @@ async function refreshMarket() {
    持仓市值≠总资产、浮动盈亏仅可计算部分、信号评分不是胜率。 */
 const OVERVIEW_FOCUS_LIMIT = 6;
 
+/** B2：逐数据源日期/缓存回退/来源；缓存抓取日与数据日分开显示。 */
+function dataSourcesHtml(m) {
+  const list = Array.isArray(m?.sources) ? m.sources : [];
+  if (!list.length) return "";
+  const rows = list.map((s) => {
+    const dataDate = s.data_date ? `数据日期 ${esc(s.data_date)}` : "数据日期未知";
+    const cache = s.stale
+      ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
+      : " · 本次/当日缓存";
+    return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${cache} · ${esc(s.source || "—")}</span></div>`;
+  }).join("");
+  return `<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
+}
+
 function renderOverview() {
   const pane = $("#tab-overview");
   if (!pane) return;
@@ -378,8 +392,11 @@ function renderOverview() {
   }
   const m = state.market;
   const model = RM.researchModel(state.market);
-  const stats = RM.portfolioStats(state.rows, state.signals);
-  const failedSignals = state.signals.filter((v) => !v.tech);
+  // A3：现行持仓结论只从有效信号入口取数；版本不一致时为空并显示等待状态。
+  const signalView = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
+  const effectiveSignals = signalView.signals;
+  const stats = RM.portfolioStats(state.rows, effectiveSignals);
+  const failedSignals = effectiveSignals.filter((v) => !v.tech);
   const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
   const signalFailure = state.signalsError
     ? `技术观察计算失败：${state.signalsError}`
@@ -388,8 +405,8 @@ function renderOverview() {
       : "";
   const signalStatus = state.signalsLoading
     ? "正在计算技术观察…"
-    : signalsStale()
-      ? "持仓已变化，技术观察待更新。"
+    : signalView.stale
+      ? "持仓已变化，技术观察待更新；当前不展示旧指标。"
       : "";
   const temp = m.temperature;
   const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
@@ -409,7 +426,7 @@ function renderOverview() {
       tone: "err",
     });
   }
-  const staleRows = state.signals.filter((v) => v.tech && Array.isArray(v.dates) &&
+  const staleRows = effectiveSignals.filter((v) => v.tech && Array.isArray(v.dates) &&
     v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
   for (const v of staleRows) {
     const s = v.tech;
@@ -421,7 +438,7 @@ function renderOverview() {
       tone: "warn",
     });
   }
-  const notableTech = state.signals
+  const notableTech = effectiveSignals
     .filter((v) => v.tech && v.tech.tone !== "neutral")
     .slice(0, OVERVIEW_FOCUS_LIMIT);
   for (const v of notableTech) {
@@ -525,6 +542,7 @@ function renderOverview() {
       </section>
     </div>
 
+    ${dataSourcesHtml(m)}
     <div class="rs-note">口径说明：持仓市值不是总资产（不含现金）；浮动盈亏只统计价格与成本同时可得的持仓；技术观察与估值/情绪证据并列，互相不改写。数据日期 ${esc(m.trade_date)}；数据源 ${esc(m.source_note)}。</div>`;
 
   $("#ov-ai")?.addEventListener("click", openAiReview);
@@ -677,13 +695,13 @@ function holdingsRowHtml(item) {
   const cost = Number(row.cost);
   const pnl = tech && cost > 0 ? tech.metrics.last_close / cost - 1 : null;
   const pnlText = tech ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
-  const pnlTitle = tech && cost <= 0 ? "摊薄成本不大于 0，浮动盈亏不适用" : "";
+  const pnlTitle = tech && cost <= 0 ? "成本不大于 0，收益率不适用（成本与份额仍如实展示）" : "";
   const meta = row.source
     ? (row.as_of ? `${row.source} · 截至 ${row.as_of}` : `${row.source} · 数据日期未知`)
     : "";
   const name = row.name || tech?.name || "未命名";
   const priceText = tech ? tech.metrics.last_close.toFixed(3) : "—";
-  const costText = Number.isFinite(cost) && cost !== 0 ? cost.toFixed(3) : "—";
+  const costText = Number.isFinite(cost) ? cost.toFixed(3) : "—";
   // 技术语气 chip：偏强/偏弱/中性（事实描述，不含加减仓指令）。
   const toneHtml = tech
     ? `<span class="verdict ${RM.toneClass(tech.tone)}">${RM.toneLabel(tech.tone)}</span>`
@@ -748,10 +766,16 @@ function renderPortfolioReview(rv) {
   const body = $("#pf-review-body");
   const sub = $("#pf-review-sub");
   if (!body) return;
-  if (sub) {
-    sub.textContent = `规则 ${rv.rule_version} · 有报价覆盖 ${fmtWan(rv.quoted_market_value)}${rv.unquoted_count ? ` · ${rv.unquoted_count} 只无报价（部分覆盖）` : ""}`;
-  }
   const exposures = (rv.index_exposures || []);
+  const pr = rv.research_priority;
+  if (sub) {
+    // 首屏一行摘要：最大同指数暴露 + 研究优先状态；细节展开后可见。
+    const top = exposures[0];
+    const exposureLine = top
+      ? `${top.index_name} ${fmtWan(top.market_value)}${top.weight != null ? ` · ${(top.weight * 100).toFixed(1)}%` : ""}`
+      : `无已核验同指数暴露`;
+    sub.textContent = `${exposureLine} · 有报价覆盖 ${fmtWan(rv.quoted_market_value)}${rv.unquoted_count ? ` · ${rv.unquoted_count} 只无报价` : ""} · 研究优先${pr.status === "ready" ? "就绪" : "未达成"}`;
+  }
   const exposureHtml = exposures.length
     ? exposures.map((e) => {
         const w = e.weight != null ? ` · 占有报价市值 ${(e.weight * 100).toFixed(1)}%` : "";
@@ -759,7 +783,6 @@ function renderPortfolioReview(rv) {
           <div class="rs-note">经由：${e.funds.map((f) => esc(f)).join("、")}</div>`;
       }).join("")
     : `<div class="rs-note">暂无已核验的同指数暴露（${rv.unverified_count} 只持仓待核验/未登记/品类不适用；映射核验后方可聚合）。</div>`;
-  const pr = rv.research_priority;
   const prHtml = pr.status === "ready"
     ? `<div class="rs-note" style="color:var(--teal)">研究优先状态：就绪（标的已核验、估值证据有效、关键风险有覆盖、资金纪律已确认）。</div>`
     : `<div class="rs-note" style="color:var(--orange)">研究优先状态：未达成。复核项：</div>
@@ -790,10 +813,13 @@ function renderHoldings() {
       inv("open_folder", { kind: "data" }).catch(() => {}));
     return;
   }
-  const stats = RM.portfolioStats(state.rows, state.signals);
+  // A3：同一有效信号入口；版本不一致时不展示旧指标。
+  const signalView = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
+  const effectiveSignals = signalView.signals;
+  const stats = RM.portfolioStats(state.rows, effectiveSignals);
   const sigByCode = {};
-  state.signals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
-  const failedSignals = state.signals.filter((v) => !v.tech);
+  effectiveSignals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
+  const failedSignals = effectiveSignals.filter((v) => !v.tech);
   const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
   const signalFailure = state.signalsError
     ? `技术观察计算失败：${state.signalsError}`
@@ -802,11 +828,11 @@ function renderHoldings() {
       : "";
   const signalStatus = state.signalsLoading
     ? "正在计算技术观察…"
-    : signalsStale()
-      ? "持仓已变化，技术观察待更新。"
+    : signalView.stale
+      ? "持仓已变化，技术观察待更新；当前不展示旧指标。"
       : "";
   const marketDate = state.market?.trade_date || "";
-  const staleSignals = state.signals.filter((v) => v.tech && Array.isArray(v.dates) &&
+  const staleSignals = effectiveSignals.filter((v) => v.tech && Array.isArray(v.dates) &&
     v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
   const staleNote = staleSignals.length
     ? `${staleSignals.length} 只技术观察的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
@@ -843,8 +869,8 @@ function renderHoldings() {
       <span class="spacer"></span>
       <div class="page-actions" style="margin-top:4px">
         <button class="btn btn-ghost btn-sm" id="btn-import">${icon("upload")}导入</button>
-        <button class="btn btn-ghost btn-sm" id="btn-add">${icon("plus")}添加持仓</button>
-        <button class="btn btn-ghost btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
+        <button class="btn btn-primary btn-sm" id="btn-add">${icon("plus")}添加持仓</button>
+        <button class="btn btn-quiet btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
       </div>
     </div>
 
@@ -865,10 +891,10 @@ function renderHoldings() {
       ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
     </div>
 
-    <div class="rs-card" id="pf-review" aria-live="polite">
-      <div class="rs-card-head"><span class="rs-card-title">组合审阅</span><span class="rs-card-sub" id="pf-review-sub">读取中…</span></div>
+    <details class="pf-brief" id="pf-review" aria-live="polite">
+      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span><span class="pf-brief-hint">展开</span></summary>
       <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
-    </div>
+    </details>
 
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
@@ -966,7 +992,8 @@ function openHoldingForm(index) {
   const editing = index !== null && index !== undefined;
   const r = editing ? state.rows[index] : { code: "", name: "", cost: 0, shares: 0 };
   // 编辑输入保留原始精度（A6）：只读展示才用 toFixed(3)。
-  const costInput = editing && Number.isFinite(Number(r.cost)) && Number(r.cost) !== 0
+  // B1：零成本与有限负成本必须忠实回显；只有缺失（NaN）才留空。
+  const costInput = editing && Number.isFinite(Number(r.cost))
     ? String(Number(r.cost))
     : "";
   const deleteCode = editing ? String(r.code ?? "").trim() : null;
@@ -1221,7 +1248,8 @@ function renderDetailPanel() {
 function holdingDetailBody(index) {
   const r = state.rows[index];
   if (!r) return { html: "", v: null };
-  const v = state.signals.find((x) => x.holding.code.trim() === String(r.code).trim());
+  const v = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev)
+    .signals.find((x) => x.holding.code.trim() === String(r.code).trim());
   const s = v?.tech;
   const techError = v?.error || state.signalsError || "";
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
@@ -1229,7 +1257,7 @@ function holdingDetailBody(index) {
   const staleSignal = Boolean(lastDate && marketDate && lastDate < marketDate);
   const holdingMetrics = [
     ["份额", fmtShares(r.shares), ""],
-    ["成本", Number(r.cost) > 0 ? Number(r.cost).toFixed(3) : "—", ""],
+    ["成本", Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—", ""],
   ];
   const metrics = s ? [
     ...holdingMetrics,
@@ -1249,11 +1277,11 @@ function holdingDetailBody(index) {
       ${staleSignal ? `<div class="error" style="margin-top:6px">技术观察行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
       <ul class="reasons">${s.observations.map((o) => `<li>${esc(o.label)}<span class="hold-meta">（${esc(o.basis)}）</span></li>`).join("")}</ul>
       <div class="chart" id="holding-chart" style="height:240px"></div>
-      <div class="rs-card" id="etf-verify" style="margin-top:14px">
-        <div class="rs-card-head"><span class="rs-card-title">ETF 核验</span><span class="rs-card-sub" id="etf-verify-sub">读取中…</span></div>
-        <div id="etf-verify-body"><div class="rs-note">正在读取映射绑定、费率、折溢价与跟踪指标…</div></div>
-      </div>
-    ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}`;
+    ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}
+    <div class="rs-card" id="etf-verify" style="margin-top:14px">
+      <div class="rs-card-head"><span class="rs-card-title">ETF 核验</span><span class="rs-card-sub" id="etf-verify-sub">读取中…</span></div>
+      <div id="etf-verify-body"><div class="rs-note">正在读取映射绑定、费率、折溢价与跟踪指标…</div></div>
+    </div>`;
   return { html, v };
 }
 
@@ -1270,6 +1298,15 @@ async function loadEtfVerify(code, container) {
       sub.textContent = `${b.status === "verified" ? "已核验" : b.status === "not_applicable" ? "品类不适用" : b.status === "pending" ? "待核验" : "未登记"} · 规则 ${m.metrics.rule_version}`;
     }
     const rows = [];
+    const srcRow = (label, s) => {
+      if (!s) return "";
+      const date = s.as_of ? `数据日期 ${esc(s.as_of)}` : "数据日期未知";
+      const cache = s.stale ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）` : " · 本次/当日缓存";
+      return `<div class="rs-kv"><span class="k">${esc(label)}</span><span class="v">${esc(RM.statusLabel(s.status))} · ${date}${cache} · ${esc(s.reason)}</span></div>`;
+    };
+    rows.push(srcRow("净值", m.metrics.nav_source));
+    rows.push(srcRow("ETF 收盘价", m.metrics.quote_source));
+    rows.push(srcRow("跟踪指数行情", m.metrics.index_source));
     if (b.status === "verified") {
       rows.push(`<div class="rs-kv"><span class="k">绑定指数</span><span class="v">${esc(b.index_name)}（${esc(b.index_code)}）</span></div>`);
       rows.push(`<div class="rs-kv"><span class="k">核验来源</span><span class="v"><a href="${esc(b.source_url)}" target="_blank" rel="noreferrer">基金档案·基本概况</a> · 复核于 ${esc(b.verified_at)}</span></div>`);
@@ -1279,7 +1316,9 @@ async function loadEtfVerify(code, container) {
       if (p.status === "available" || (p.status === "stale" && p.value != null)) {
         // B3：净值滞后（stale）时数值仍是历史事实，但必须标「历史参考」，
         // 不得当作当日折溢价呈现。
-        const lagTag = p.status === "stale" ? " · 历史参考（净值滞后）" : "";
+        const lagTag = p.status === "stale"
+          ? (p.reason === "DATA_STALE" ? " · 历史参考（同日已过期）" : " · 历史参考（净值滞后）")
+          : "";
         rows.push(`<div class="rs-kv"><span class="k">折溢价（同日）</span><span class="v"><span class="${p.value >= 0 ? "pos" : "neg"}">${(p.value * 100).toFixed(2)}%</span>${lagTag} · 截至 ${esc(p.as_of)}</span></div>`);
         rows.push(`<div class="rs-note">${esc(p.detail)}（收盘 ${p.close.toFixed(3)} / 净值 ${p.nav.toFixed(4)}）</div>`);
       } else {
@@ -1526,6 +1565,7 @@ async function pickAndRecognize() {
     }
   }
   if (!path) return;
+  if (importCommitPending) return;
   await runOcr(path);
 }
 
@@ -1544,9 +1584,11 @@ async function pickAndParseHoldingsFile() {
       setOcrStatus("文件导入优先 · OCR 备用");
       return;
     }
+    // A2：保存期间即使文件对话框/解析晚到，也不得换文件或重启合并。
+    if (importCommitPending) return;
     state.ocr.path = path;
     const res = await inv("parse_holdings_file", { path });
-    if (!isCurrentOcrRun(runId, path)) return;
+    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
     state.ocr.kind = "file";
     state.ocr.path = path;
     state.ocr.preview = res.rows.map(normHolding);
@@ -1568,12 +1610,12 @@ async function pickAndParseHoldingsFile() {
     if (prev) prev.innerHTML = "";
     renderImportResult();
   } catch (e) {
-    if (!isCurrentOcrRun(runId, path)) return;
+    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
     showImportError(e);
     setOcrSpin(false);
     setOcrStatus("文件解析失败");
   } finally {
-    if (state.ocr.runId === runId) {
+    if (!importCommitPending && state.ocr.runId === runId) {
       state.ocr.busy = false;
       setPickDisabled(false);
       setOcrSpin(false);
@@ -1597,24 +1639,25 @@ async function runOcr(path) {
   if (prev) prev.innerHTML = "";
   try {
     const res = await inv("run_ocr", { path });
-    // 旧请求（弹层已关闭、已清空或已发起新导入）：丢弃结果，不覆盖新状态。
-    if (!isCurrentOcrRun(runId, path)) return;
+    // 旧请求（弹层已关闭、已清空、已发起新导入或正在保存）：丢弃结果。
+    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
     // OCR 行的 cost/shares 可能是 null（未识别），不能经过 normHolding 变成 0。
     state.ocr.preview = res.preview.map((row) => ({
       code: String(row.code ?? "").trim(),
       name: String(row.name ?? "").trim(),
       cost: row.cost == null || !Number.isFinite(Number(row.cost)) ? null : Number(row.cost),
       shares: row.shares == null || !Number.isFinite(Number(row.shares)) ? null : Number(row.shares),
+      requires_manual_review: row.requires_manual_review !== false,
     }));
     state.ocr.lines = res.lines;
     setOcrStatus(`识别完成：${res.lines.length} 行文本`);
     renderImportResult();
   } catch (e) {
-    if (!isCurrentOcrRun(runId, path)) return;
+    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
     showImportError(e);
     setOcrStatus("识别失败");
   } finally {
-    if (state.ocr.runId === runId) {
+    if (!importCommitPending && state.ocr.runId === runId) {
       state.ocr.busy = false;
       setPickDisabled(false);
       setOcrSpin(false);
@@ -1681,6 +1724,7 @@ function renderImportResult() {
       </div>
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
+      ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
       ${pendingCount ? `<div id="ocr-pending-hint" class="hint" style="margin-top:8px">有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。</div>` : ""}
     </div>`;
 
@@ -1782,6 +1826,7 @@ async function mergePreview() {
   }
   if (notice) notice.innerHTML = "";
   importCommitPending = true;
+  const btnHtml = btn ? btn.innerHTML : "";
   setImportControlsDisabled(true);
   if (btn) {
     btn.disabled = true;
@@ -1999,8 +2044,11 @@ function rsValuation(model) {
           ? ` · 历史分位 ${(s.pct * 100).toFixed(0)}%`
           : "";
         const stalePart = s.status === "stale" ? " · 数据过期" : "";
+        const historyPart = s.history_value != null && Number.isFinite(s.history_value)
+          ? ` · 历史参考 ${s.history_value >= 0 ? "+" : ""}${s.history_value.toFixed(2)} 个百分点（${esc(s.history_as_of || "—")}）`
+          : "";
         return `<div class="rs-kv"><span class="k">${RM.spreadSentence(k, s).split("（")[0]}</span>
-          <span class="v">${value}${pctPart}${stalePart} · 截至 ${esc(s.as_of || "—")}</span></div>
+          <span class="v">${value}${pctPart}${stalePart}${historyPart} · 截至 ${esc(s.as_of || "—")}</span></div>
           <div class="rs-note">${esc(s.detail)}（原因码 ${esc(s.reason)}）</div>`;
       }).join("")
     : `<div class="ov-empty">价值研判模块未运行，价差不可用。</div>`;
@@ -2028,7 +2076,8 @@ function rsValuation(model) {
       ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${RM.fmtPctOrNull(v.pct)}</span></div>`).join("")}
       <div class="rs-note">点位截至：${pointAsOfLine || "—"}</div>
       <div class="rs-note">点位的 10 年分位受历史区间影响很大；本书坚持用 PE / 股息率等估值指标，而不是点位预测。</div>
-    </section>
+        ${dataSourcesHtml(model.m)}
+</section>
   </div>`;
 }
 
@@ -2164,6 +2213,7 @@ function rsChecklist(model) {
 
 /* ---------- 资金纪律确认（1.2.14） ---------- */
 let disciplineSeq = 0;
+let disciplineSaveSeq = 0;
 
 async function loadDiscipline() {
   const body = $("#discipline-body");
@@ -2201,12 +2251,16 @@ async function loadDiscipline() {
   body.querySelectorAll("[data-disc]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.disc;
-      btn.disabled = true;
+      const saveSeq = ++disciplineSaveSeq;
+      body.querySelectorAll("[data-disc]").forEach((b) => { b.disabled = true; });
       try {
         // B4：只送 field+value，后端按磁盘最新内容读改写——连续确认两项
         // 互不覆盖；失败时明确报错，页面状态不变。
         const saved = await inv("save_discipline", { field: key, value: btn.dataset.v === "true" });
+        // 晚到响应不得把新确认项回填成旧状态：只有最新一次保存可以刷新页面。
+        if (saveSeq !== disciplineSaveSeq || !body.isConnected) return;
         await loadDiscipline();
+        if (saveSeq !== disciplineSaveSeq) return;
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
         const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
         if (allOk && currentPage === "holdings") loadPortfolioReview();
@@ -2215,7 +2269,9 @@ async function loadDiscipline() {
           body.insertAdjacentHTML("beforeend", `<div class="rs-note err">保存失败：${esc(String(e))}</div>`);
         }
       } finally {
-        if (btn.isConnected) btn.disabled = false;
+        if (saveSeq === disciplineSaveSeq && body.isConnected) {
+          body.querySelectorAll("[data-disc]").forEach((b) => { b.disabled = false; });
+        }
       }
     });
   });
@@ -3085,12 +3141,19 @@ async function startUpdateInstall(token) {
   }
 }
 
+let closePrefSeq = 0;
+
 async function loadClosePref() {
+  const seq = ++closePrefSeq;
+  let value = null;
   try {
-    state.closePref = await inv("get_close_pref");
+    value = await inv("get_close_pref");
   } catch (e) {
-    state.closePref = null;
+    value = null;
   }
+  // 读取晚到不得覆盖期间用户已保存的新选择。
+  if (seq !== closePrefSeq) return;
+  state.closePref = value;
   syncClosePrefControls();
 }
 
@@ -3105,8 +3168,11 @@ function syncClosePrefControls() {
 
 async function saveClosePref(value) {
   const status = $("#close-pref-status");
+  const seq = ++closePrefSeq;
   try {
     const saved = await inv("save_close_pref", { action: value });
+    // 晚到的旧保存响应不得把新选择回填成旧状态。
+    if (seq !== closePrefSeq) return;
     state.closePref = saved ?? null;
     syncClosePrefControls();
     if (status) {
@@ -3228,7 +3294,8 @@ function fallbackReview() {
   const lines = [];
   lines.push(model.review ? model.review.summary : "价值研判模块未运行：本快照无市场观察。");
   const codes = new Set(state.rows.map((r) => String(r.code).trim()));
-  const techs = state.signals.filter((v) => v.tech && codes.has(String(v.holding.code).trim()));
+  const techs = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev)
+    .signals.filter((v) => v.tech && codes.has(String(v.holding.code).trim()));
   if (techs.length) {
     lines.push("持仓技术观察（事实，不含指令）：");
     techs.forEach((v) => {
@@ -3246,9 +3313,25 @@ let aiReviewSeq = 0;
 
 async function openAiReview() {
   const seq = ++aiReviewSeq;
-  // A3：点击 AI 即绑定持仓版本；配置等待与 ai_chat 返回后都重新校验。
+  // A3：点击 AI 即绑定持仓版本；配置等待、请求前、返回后都校验版本与弹层代次。
   const revAtOpen = state.holdingsRev;
-  if (!state.signals.some((v) => v.tech)) {
+  const signalsAtOpen = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
+  if (signalsAtOpen.stale) {
+    openSheet(`${sheetHead("AI 解读")}
+      <div class="rs-note" id="ai-wait">持仓已变化，技术观察正在重算；当前没有可用于解读的有效信号。</div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" id="ai-retry-signals">重新计算技术观察</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" id="ai-close-wait">关闭</button>
+      </div>`);
+    $("#ai-retry-signals")?.addEventListener("click", async () => {
+      await computeSignals();
+      if (overlayEl.classList.contains("open")) openAiReview();
+    });
+    $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
+    return;
+  }
+  if (!signalsAtOpen.signals.some((v) => v.tech)) {
     openSheet(`${sheetHead("AI 解读")}
       <div class="rs-note">暂无可解读的技术观察，请先添加持仓。</div>
       <div class="sheet-actions">
@@ -3263,16 +3346,43 @@ async function openAiReview() {
   openSheet(`${sheetHead("AI 解读")}
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
     <div id="ai-body"></div>`, { wide: true });
-  // 打开时就捕获目标节点：后续等待期间弹层可能被替换/关闭，旧请求不得回填新 DOM。
   const body = $("#ai-body");
   const loading = $("#ai-loading");
   const gone = () => seq !== aiReviewSeq || !body || !body.isConnected;
+  const signalsCurrent = () => state.signalsRev === state.holdingsRev;
+  // A3：生产守卫——晚到的配置/AI 响应必须同时满足代次、持仓版本、信号版本与 DOM 连接。
+  const aiAllowed = () => VM.aiResultAllowed({
+    requestSeq: seq,
+    currentSeq: aiReviewSeq,
+    revAtOpen,
+    holdingsRev: state.holdingsRev,
+    signalsRev: state.signalsRev,
+    sheetConnected: !!(body && body.isConnected),
+  });
+  const abandon = (message) => {
+    if (gone()) return;
+    if (loading && loading.isConnected) loading.remove();
+    body.innerHTML = `<div class="rs-note" id="ai-wait">${esc(message)}</div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" id="ai-retry-signals">重新计算技术观察</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" id="ai-close-wait">关闭</button>
+      </div>`;
+    $("#ai-retry-signals")?.addEventListener("click", async () => {
+      await computeSignals();
+      if (overlayEl.classList.contains("open")) openAiReview();
+    });
+    $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
+  };
 
   let cfg = { base_url: "", model: "", api_key: "" };
   let cfgErr = null;
   try { cfg = await inv("get_ai_config"); } catch (e) { cfgErr = String(e); }
-  // A3：配置等待期间换持仓 → 本次解读作废（旧结果不能发给 ai_chat）。
-  if (gone() || revAtOpen !== state.holdingsRev) return;
+  // A3：配置等待期间换持仓/信号作废 → 退出加载状态并明确提示，不发送旧内容。
+  if (!aiAllowed()) {
+    abandon("持仓已变化或解读窗口已关闭，本次 AI 解读已取消；未发送旧内容。");
+    return;
+  }
 
   // B2：配置损坏/读取失败 ≠ 未配置——分开提示，模板解读入口都保留。
   if (cfgErr) {
@@ -3300,22 +3410,38 @@ async function openAiReview() {
   }
 
   try {
-    // A3：发送前用当前版本重算请求体；发出去的内容只含当前版本持仓。
-    if (revAtOpen !== state.holdingsRev) return;
-    const built = RM.buildAiPrompt(state.market, state.signals, state.rows);
+    // A3：发送前用当前版本重算请求体；版本不一致时生产函数直接 blocked。
+    if (!aiAllowed()) {
+      abandon("持仓已变化，本次 AI 解读已取消；未发送任何旧持仓内容。");
+      return;
+    }
+    const built = RM.buildAiPrompt(state.market, state.signals, state.rows, {
+      signalsRev: state.signalsRev,
+      holdingsRev: state.holdingsRev,
+    });
+    if (built.blocked) {
+      abandon("技术观察与当前持仓版本不一致，本次 AI 解读已取消；未发送旧指标。");
+      return;
+    }
     const text = await inv("ai_chat", {
       prompt: built.prompt,
       base_url: cfg.base_url,
       api_key: cfg.api_key,
       model: cfg.model,
     });
-    // A3：ai_chat 返回时持仓版本已变 → 丢弃结果，不覆盖新弹层。
-    if (gone() || revAtOpen !== state.holdingsRev) return;
+    // A3：ai_chat 返回时持仓/信号/弹层代次已变 → 丢弃结果，不覆盖新弹层。
+    if (!aiAllowed()) {
+      abandon("持仓已变化或解读窗口已关闭，已丢弃本次 AI 返回结果。");
+      return;
+    }
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(text)}</div>
       <div class="ai-meta">由 ${esc(cfg.model)} 生成 · 分析仅供参考，不构成投资建议。</div>`;
   } catch (e) {
-    if (gone() || revAtOpen !== state.holdingsRev) return;
+    if (!aiAllowed()) {
+      abandon("持仓已变化或解读窗口已关闭，本次 AI 调用结果已作废。");
+      return;
+    }
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
       <div class="ai-meta" style="color:var(--red)">AI 调用失败：${esc(e)}（已降级为模板解读）</div>

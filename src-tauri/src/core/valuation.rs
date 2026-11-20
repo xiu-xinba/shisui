@@ -20,7 +20,7 @@
 //! - `proxy:etf-agent` —— 以代理指标近似书中框架的工程实现
 //! - `exp:shisui` —— 拾穗实验参数（窗口/阈值/聚合方式，可被后续核验推翻）
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -39,9 +39,13 @@ pub const BAND_HIGH: f64 = 0.70;
 pub const STALE_AFTER_DAYS: i64 = 6;
 /// 价差历史分位的最小共同日期样本（约 1 年交易日；不足只给数值）。
 pub const SPREAD_MIN_HISTORY_FOR_PCT: usize = 250;
-/// 数值合理域（防单位误填）：PE (0,10000]、股息率 (0,50]、国债 (0,50]。
+/// 数值合理域（防单位误填）：PE [0.01,10000]、股息率 (0,50]、国债 (0,50]。
+/// PE 下限同时挡住 0 与极小正值参与 100/PE（避免派生值溢出/失真）。
+pub const PE_MIN: f64 = 0.01;
 pub const PE_MAX: f64 = 10_000.0;
 pub const YIELD_MAX: f64 = 50.0;
+/// 派生价差的合理上限（百分点）；超出视为输入/派生异常，不进入当期或历史。
+pub const SPREAD_DERIVED_MAX: f64 = 1_000.0;
 
 /// 观察状态。真零是事实（value="0"），缺失一律 null + 状态说明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -105,12 +109,17 @@ pub struct SpreadAssess {
     pub status: Status,
     /// 价差（百分点；缺失为 None）。
     pub value: Option<f64>,
-    /// 最近共同日期（YYYY-MM-DD），绝不冒充评估当日。
+    /// 最近共同候选日期（YYYY-MM-DD），绝不冒充评估当日。
     pub as_of: Option<String>,
     /// 共同日期历史样本数。
     pub history_len: usize,
     /// 历史分位（历史不足 SPREAD_MIN_HISTORY_FOR_PCT 时为 None）。
     pub pct: Option<f64>,
+    /// B3：最新共同候选日冲突时，较早的合法价差单列为历史参考。
+    #[serde(default)]
+    pub history_value: Option<f64>,
+    #[serde(default)]
+    pub history_as_of: Option<String>,
     pub reason: String,
     pub detail: String,
 }
@@ -160,6 +169,8 @@ fn empty_spread(reason: &'static str) -> SpreadAssess {
         as_of: None,
         history_len: 0,
         pct: None,
+        history_value: None,
+        history_as_of: None,
         reason: reason.to_string(),
         detail: "缺少输入序列，无法计算。".into(),
     }
@@ -168,23 +179,50 @@ fn empty_spread(reason: &'static str) -> SpreadAssess {
 // ---------- 日期与序列工具 ----------
 
 /// 把数据源常见日期统一成 YYYY-MM-DD；无法识别返回 None（不用垃圾日期）。
-/// 支持 `20261118`、`2026-11-18`、`2026-11-18 00:00:00`。
+/// 支持 20261118、2026-11-18、2026-11-18 00:00:00、2026-11-18T00:00:00。
+/// 严格：拒绝尾随垃圾（2026-11-18Tgarbage）、分散数字（xx2026oo11zz18）、
+/// 非法日历日与未来值由调用方按评估日过滤。
 pub fn parse_ymd(raw: &str) -> Option<NaiveDate> {
     let s = raw.trim();
-    // YYYY-MM-DD 形态（可带空格或时间后缀）：尾随垃圾拒绝，切片必须落在字符边界。
     if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.is_char_boundary(10) {
         let head = &s[..10];
         if let Ok(d) = NaiveDate::parse_from_str(head, "%Y-%m-%d") {
             let rest = &s[10..];
-            let allowed = rest.is_empty() || rest.starts_with(' ') || rest.starts_with('T');
-            return if allowed { Some(d) } else { None };
+            if rest.is_empty() {
+                return Some(d);
+            }
+            // 只允许完整时间：空格/T + HH:MM 或 HH:MM:SS（可带小数秒）。
+            let time_part = if let Some(x) = rest.strip_prefix('T') {
+                x
+            } else {
+                rest.strip_prefix(' ')?
+            };
+            if time_part.is_empty() {
+                return None;
+            }
+            let ok = NaiveTime::parse_from_str(time_part, "%H:%M").is_ok()
+                || NaiveTime::parse_from_str(time_part, "%H:%M:%S").is_ok()
+                || NaiveTime::parse_from_str(time_part, "%H:%M:%S%.f").is_ok();
+            return if ok { Some(d) } else { None };
         }
         return None;
     }
-    // 连续 8 位数字形态（其余字符忽略，例如「20261118导出」）；chrono 校验真实日历。
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 8 {
-        return NaiveDate::parse_from_str(&digits, "%Y%m%d").ok();
+    // 连续 8 位数字：必须是前后都不是数字的独立 8 位串（允许尾随中文注释）。
+    let bytes = s.as_bytes();
+    if bytes.len() >= 8 {
+        for i in 0..=bytes.len() - 8 {
+            let window = &bytes[i..i + 8];
+            if !window.iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let after_ok = i + 8 == bytes.len() || !bytes[i + 8].is_ascii_digit();
+            if before_ok && after_ok {
+                if let Ok(d) = NaiveDate::parse_from_str(&s[i..i + 8], "%Y%m%d") {
+                    return Some(d);
+                }
+            }
+        }
     }
     None
 }
@@ -233,6 +271,10 @@ struct Sanitized {
     dropped_value: usize,
     /// 同日出现两个不同值（冲突）：这些日期整体剔除，不按输入顺序/最大值挑选。
     conflict_dates: Vec<NaiveDate>,
+    /// 所有可解析且 ≤ 评估日的候选日期（无论数值是否在域内）。
+    candidate_dates: std::collections::BTreeSet<NaiveDate>,
+    /// 最近一个「有有效值或冲突」的日期：下一日域外值不能把前一日冲突掩盖掉。
+    latest_evidence: Option<NaiveDate>,
 }
 
 impl Sanitized {
@@ -256,6 +298,8 @@ fn sanitize_series(
     let mut future = 0usize;
     let mut seen: BTreeMap<NaiveDate, f64> = BTreeMap::new();
     let mut conflict: std::collections::BTreeSet<NaiveDate> = std::collections::BTreeSet::new();
+    let mut candidate_dates: std::collections::BTreeSet<NaiveDate> = std::collections::BTreeSet::new();
+    let mut latest_evidence: Option<NaiveDate> = None;
     for (d, v) in raw {
         let Some(date) = parse_ymd(d) else {
             bad_date += 1;
@@ -270,14 +314,17 @@ fn sanitize_series(
         } else {
             v.is_finite() && *v > lo && *v <= hi
         };
+        candidate_dates.insert(date);
         if !in_range {
             bad_value += 1;
             continue;
         }
+        latest_evidence = Some(latest_evidence.map_or(date, |d| d.max(date)));
         match seen.get(&date) {
             Some(prev) if *prev == *v => {} // 完全重复：去重，无需记录
             Some(_) => {
                 conflict.insert(date); // 冲突：剔除该日期，两条值都不采用
+                latest_evidence = Some(latest_evidence.map_or(date, |d| d.max(date)));
             }
             None => {
                 seen.insert(date, *v);
@@ -292,6 +339,8 @@ fn sanitize_series(
         dropped_date: bad_date + future,
         dropped_value: bad_value,
         conflict_dates: conflict.into_iter().collect(),
+        candidate_dates,
+        latest_evidence,
     }
 }
 
@@ -326,7 +375,7 @@ pub fn pe_assess(
     let Some(raw) = raw else {
         return base;
     };
-    let san = sanitize_series(raw, eval, 0.0, PE_MAX, false);
+    let san = sanitize_series(raw, eval, PE_MIN, PE_MAX, false);
     let all = &san.rows;
     let window_start = shift_years(eval, PE_WINDOW_YEARS);
     let windowed: Vec<&(NaiveDate, f64)> = all
@@ -400,31 +449,50 @@ pub fn pe_assess(
         out.detail = format!("序列截至 {}，超过 {} 天未更新：只展示数值，不出分档（旧缓存不生成有效估值）。", out.as_of.clone().unwrap_or_default(), STALE_AFTER_DAYS);
     }
     // A5：同日冲突值——整个日期剔除，不按顺序/最大值/随机挑选；
-    // 最新评估日被冲突污染时，本期不出分档（此前可靠值仅作历史参考）。
-    if !san.conflict_dates.is_empty() {
-        let max_raw = raw
-            .iter()
-            .filter_map(|(d, _)| parse_ymd(d))
-            .filter(|d| *d <= eval)
-            .max();
-        let newest_conflicted = max_raw
-            .map(|m| san.conflict_dates.contains(&m))
-            .unwrap_or(false);
+    // 最新“有证据”的日期被冲突污染时，本期不出分档（此前可靠值仅作历史参考）。
+    // 关键：latest_evidence 不受“下一日域外值”影响——域外行不能把前一日的
+    // 冲突掩盖成正常结论。
+    let latest_candidate = san.candidate_dates.iter().next_back().copied();
+    if !san.conflict_dates.is_empty() || latest_candidate > san.latest_evidence {
         let list: Vec<String> = san
             .conflict_dates
             .iter()
             .map(|d| ymd(*d))
             .collect();
+        let newest_conflicted = san
+            .latest_evidence
+            .map(|d| san.conflict_dates.contains(&d))
+            .unwrap_or(false);
+        let latest_invalid = latest_candidate > san.latest_evidence;
+        let historical = format!(
+            "较早有效值 {:.2}（{}）仅作历史参考",
+            last_pe,
+            ymd(last_date)
+        );
+        let tail = if newest_conflicted {
+            format!("最新有证据日期被冲突污染，本期不出分档（估值未知）；{historical}。")
+        } else if latest_invalid {
+            format!(
+                "最新候选日 {} 无有效 PE（域外/坏值），本期不出分档；{historical}。",
+                latest_candidate.map(ymd).unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
         out.detail = format!(
-            "{} 同日冲突值 {} 个（{}）：这些日期已剔除，不按顺序/最大值挑选{}。",
+            "{} 同日冲突值 {} 个（{}）：这些日期已剔除，不按顺序/最大值挑选。{}",
             out.detail,
             san.conflict_dates.len(),
             list.join("、"),
-            if newest_conflicted { "；最新日期被冲突污染，本期不出分档（估值未知）" } else { "" }
+            tail
         );
-        if newest_conflicted {
+        if newest_conflicted || latest_invalid {
             out.status = Status::Missing;
-            out.reason = "PE_VALUE_CONFLICT".to_string();
+            out.reason = if newest_conflicted {
+                "PE_VALUE_CONFLICT".to_string()
+            } else {
+                "PE_LATEST_INVALID".to_string()
+            };
             out.pe = None;
             out.pct = None;
             out.band = None;
@@ -456,17 +524,20 @@ fn common_dates(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spread_assess(
     raw_a: &[(String, f64)],
     raw_b: &[(String, f64)],
     eval: NaiveDate,
     combine: impl Fn(f64, f64) -> f64,
+    a_min: f64,
+    a_min_inclusive: bool,
     value_max: f64,
     reason_empty: &'static str,
     value_label: &str,
 ) -> SpreadAssess {
-    // a 列（PE/股息率）允许真零：0 是有效事实而非域外（lo_inclusive=true）。
-    let sa = sanitize_series(raw_a, eval, 0.0, value_max, true);
+    // 股息率允许真零（0 是事实）；PE 不允许 0/极小正值参与 100/PE。
+    let sa = sanitize_series(raw_a, eval, a_min, value_max, a_min_inclusive);
     let sb = sanitize_series(raw_b, eval, 0.0, YIELD_MAX, false);
     let (a, drop_a_date, drop_a_value) = (&sa.rows, sa.dropped_dates(), sa.dropped_value);
     let (b, drop_b_date, drop_b_value) = (&sb.rows, sb.dropped_dates(), sb.dropped_value);
@@ -504,60 +575,103 @@ fn spread_assess(
             ..empty_spread("NO_COMMON_DATE")
         };
     }
-    let history: Vec<f64> = pairs.iter().map(|(_, x, y)| combine(*x, *y)).collect();
-    let (last_d, value) = (pairs.last().unwrap().0, *history.last().unwrap());
-    // A5：最近共同日期被冲突污染 → 本期价差不可用（此前值仅历史参考）。
-    let latest_conflicted = sa
-        .conflict_dates
+    // 派生值必须有限且在合理域内；极小 PE 造成的巨大/无穷盈利收益率差不得进入结论。
+    let valid_pairs: Vec<(NaiveDate, f64, f64)> = pairs
         .iter()
-        .any(|d| pairs.last().map(|(pd, _, _)| pd == d).unwrap_or(false))
-        || sb
-            .conflict_dates
-            .iter()
-            .any(|d| pairs.last().map(|(pd, _, _)| pd == d).unwrap_or(false));
-    let status = if latest_conflicted {
-        Status::Missing
-    } else if (eval - last_d).num_days() > STALE_AFTER_DAYS {
-        Status::Stale
-    } else {
-        Status::Available
-    };
-    // 历史分位：样本足够才算（并列同 PE 规则）；不足只给数值。
-    let pct = if history.len() >= SPREAD_MIN_HISTORY_FOR_PCT {
-        Some(percentile_rank(&history, value))
+        .filter(|(_, x, y)| {
+            let v = combine(*x, *y);
+            v.is_finite() && v.abs() <= SPREAD_DERIVED_MAX
+        })
+        .cloned()
+        .collect();
+    if valid_pairs.is_empty() {
+        return SpreadAssess {
+            reason: "SPREAD_DERIVED_INVALID".to_string(),
+            detail: format!(
+                "两列同日数据存在，但派生价差不是有限合理值（上限 ±{SPREAD_DERIVED_MAX} 个百分点），本期不可用。"
+            ),
+            ..empty_spread("SPREAD_DERIVED_INVALID")
+        };
+    }
+    let history: Vec<f64> = valid_pairs.iter().map(|(_, x, y)| combine(*x, *y)).collect();
+    // A5：最近共同“候选”日期（含域外/冲突）——不能因为后续域外值就退回更早日期冒充当期。
+    let latest_candidate = sa
+        .candidate_dates
+        .iter()
+        .filter(|d| sb.candidate_dates.contains(d))
+        .max()
+        .copied();
+    let latest_conflicted = latest_candidate
+        .map(|d| sa.conflict_dates.contains(&d) || sb.conflict_dates.contains(&d))
+        .unwrap_or(false);
+    let (last_d, value) = (valid_pairs.last().unwrap().0, *history.last().unwrap());
+    let latest_valid = Some(last_d) == latest_candidate;
+    let history_ref = if !latest_valid {
+        valid_pairs.last().map(|(d, _, _)| (ymd(*d), *history.last().unwrap()))
     } else {
         None
     };
-    let pct_note = if pct.is_some() {
+    let (status, reason, value_out, pct_out, as_of, tail) = if latest_conflicted {
+        (
+            Status::Missing,
+            "SPREAD_DATE_CONFLICT",
+            None,
+            None,
+            latest_candidate.map(ymd).or_else(|| Some(ymd(last_d))),
+            " 最新共同候选日存在冲突值，本期价差不可用；较早合法值仅作历史参考。",
+        )
+    } else if !latest_valid {
+        (
+            Status::Missing,
+            "SPREAD_LATEST_INVALID",
+            None,
+            None,
+            latest_candidate.map(ymd).or_else(|| Some(ymd(last_d))),
+            " 最新共同候选日没有有效值（域外/坏值），本期价差不可用；较早合法值仅作历史参考。",
+        )
+    } else {
+        let pct = if history.len() >= SPREAD_MIN_HISTORY_FOR_PCT {
+            Some(percentile_rank(&history, value))
+        } else {
+            None
+        };
+        let stale = (eval - last_d).num_days() > STALE_AFTER_DAYS;
+        (
+            if stale { Status::Stale } else { Status::Available },
+            if stale { "DATA_STALE" } else { "OK" },
+            Some(value),
+            pct,
+            Some(ymd(last_d)),
+            if stale { " 数据已超过过期阈值，仅作历史参考。" } else { "" },
+        )
+    };
+    let pct_note = if pct_out.is_some() {
         format!("历史分位基于 {} 个共同日期样本（并列按 0.5 计）。", history.len())
     } else {
         format!(
-            "共同日期历史仅 {} 个样本（<{}），只给数值不给分位。",
+            "共同日期历史 {} 个有效样本（<{} 或本期不可用），只给数值不给分位。",
             history.len(),
             SPREAD_MIN_HISTORY_FOR_PCT
         )
     };
     SpreadAssess {
         status,
-        value: if latest_conflicted { None } else { Some(value) },
-        as_of: Some(ymd(last_d)),
+        value: value_out,
+        as_of,
         history_len: history.len(),
-        pct: if latest_conflicted { None } else { pct },
-        reason: if latest_conflicted {
-            "SPREAD_DATE_CONFLICT".to_string()
-        } else {
-            "OK".to_string()
-        },
+        pct: pct_out,
+        history_value: history_ref.as_ref().map(|(_, v)| *v),
+        history_as_of: history_ref.as_ref().map(|(d, _)| d.clone()),
+        reason: reason.to_string(),
         detail: format!(
-            "取最近共同日期 {} 的 {}；两列均为同标的、同币种、同口径且同日有效数据。{}{}",
-            ymd(last_d),
+            "取最近共同候选日期 {} 的 {}；两列均为同标的、同币种、同口径且同日有效数据。{}{}",
+            latest_candidate
+                .map(ymd)
+                .or_else(|| Some(ymd(last_d)))
+                .unwrap_or_default(),
             value_label,
             pct_note,
-            if latest_conflicted {
-                " 最新共同日期存在冲突值，本期价差不可用（此前值仅历史参考）。"
-            } else {
-                ""
-            }
+            tail
         ),
     }
 }
@@ -573,6 +687,8 @@ pub fn dividend_spread(
         bond,
         eval,
         |dy, bond| dy - bond,
+        0.0,
+        true,
         YIELD_MAX,
         "DIV_SERIES_EMPTY",
         "股息率 − 国债",
@@ -590,6 +706,8 @@ pub fn earnings_spread(
         bond,
         eval,
         |pe, bond| 100.0 / pe - bond,
+        PE_MIN,
+        false,
         PE_MAX,
         "PE_SERIES_EMPTY",
         "盈利收益率 − 国债",
@@ -1211,4 +1329,104 @@ mod tests {
         assert_eq!(ds2.reason, "DIV_SERIES_EMPTY");
         assert!(!ds2.detail.contains("域外数值"), "{}", ds2.detail);
     }
+
+    /// A5 反例：最新共同候选日（11-18）股息率 3%/5% 冲突、同日国债 2.5%，
+    /// 11-17 历史差 +0.5。交换行顺序结果一致；当期不得为 Available/OK +0.5，
+    /// 较早合法值只能单列为历史参考。
+    #[test]
+    fn spread_latest_conflict_is_unavailable_with_history_reference() {
+        let eval = date(2026, 11, 18);
+        let mut div: Vec<(String, f64)> = series_asc(300, 3.0, eval)
+            .into_iter()
+            .map(|(d, _)| (d, 3.0))
+            .collect();
+        let mut bond: Vec<(String, f64)> = series_asc(300, 2.5, eval)
+            .into_iter()
+            .map(|(d, _)| (d, 2.5))
+            .collect();
+        let last = ymd(eval);
+        let prev = ymd(eval - Duration::days(1));
+        // 11-17 历史 +0.5 已由 series 覆盖；11-18 冲突。
+        div.retain(|(d, _)| d != &last);
+        div.push((last.clone(), 3.0));
+        div.push((last.clone(), 5.0));
+        bond.retain(|(d, _)| d != &last);
+        bond.push((last.clone(), 2.5));
+        let a = dividend_spread(&div, &bond, eval);
+        // 交换冲突行顺序
+        let mut swapped = div.clone();
+        swapped.retain(|(d, v)| !(d == &last && *v == 3.0));
+        swapped.insert(swapped.len() - 1, (last.clone(), 3.0));
+        let b = dividend_spread(&swapped, &bond, eval);
+        for s in [&a, &b] {
+            assert_eq!(s.status, Status::Missing, "最新共同候选日冲突不得可用：{s:?}");
+            assert_eq!(s.reason, "SPREAD_DATE_CONFLICT");
+            assert!(s.value.is_none(), "当期值必须为空");
+            assert_eq!(s.as_of.as_deref(), Some(last.as_str()));
+            assert!((s.history_value.unwrap() - 0.5).abs() < 1e-9);
+            assert_eq!(s.history_as_of.as_deref(), Some(prev.as_str()));
+            assert!(s.detail.contains("历史参考"));
+        }
+    }
+
+    /// A5 反例：PE 最新日冲突后，下一日域外值（10001）不能把冲突掩盖成正常结论。
+    #[test]
+    fn pe_next_day_out_of_domain_does_not_mask_conflict() {
+        let eval = date(2026, 11, 19);
+        let mut raw = series_asc(600, 10.0, eval);
+        raw.retain(|(d, _)| d != &ymd(eval - Duration::days(1)) && d != &ymd(eval));
+        raw.push((ymd(eval - Duration::days(1)), 3.0));
+        raw.push((ymd(eval - Duration::days(1)), 100.0));
+        raw.push((ymd(eval), 10001.0));
+        let a = pe_assess("000300", "沪深300", Some(&raw), eval);
+        assert_eq!(a.status, Status::Missing);
+        assert_eq!(a.reason, "PE_VALUE_CONFLICT");
+        assert!(a.pe.is_none() && a.band.is_none());
+        assert!(a.detail.contains("历史参考"), "{}", a.detail);
+
+        // 最新日只有域外值（无冲突）→ 也不得用更早值冒充当期。
+        let mut raw2 = series_asc(600, 10.0, eval);
+        raw2.retain(|(d, _)| d != &ymd(eval));
+        raw2.push((ymd(eval), 10001.0));
+        let b = pe_assess("000300", "沪深300", Some(&raw2), eval);
+        assert_eq!(b.status, Status::Missing);
+        assert_eq!(b.reason, "PE_LATEST_INVALID");
+        assert!(b.pe.is_none() && b.band.is_none());
+    }
+
+    /// A5：极小正 PE 参与 100/PE 产生非有限/超域派生值 → 当期不可用。
+    #[test]
+    fn earnings_spread_rejects_tiny_pe_derived_values() {
+        let d = ymd(EVAL - Duration::days(1));
+        let bond = vec![(d.clone(), 2.5f64)];
+        // 低于 PE_MIN 的极小正值在输入域即被拒绝，不参与 100/PE。
+        let tiny = vec![(d.clone(), 1e-12f64)];
+        let es_tiny = earnings_spread(&tiny, &bond, EVAL);
+        assert_eq!(es_tiny.reason, "PE_SERIES_EMPTY");
+        assert!(es_tiny.value.is_none());
+
+        // 通过输入域但派生值超出合理上限 → 派生值校验拒绝。
+        let pe = vec![(d.clone(), 0.0101f64)];
+        let es = earnings_spread(&pe, &bond, EVAL);
+        assert_eq!(es.status, Status::Missing);
+        assert_eq!(es.reason, "SPREAD_DERIVED_INVALID");
+        assert!(es.value.is_none());
+
+        // PE=0 直接被域过滤；不能参与 100/PE。
+        let zero = vec![(d.clone(), 0.0f64)];
+        let es0 = earnings_spread(&zero, &bond, EVAL);
+        assert_eq!(es0.reason, "PE_SERIES_EMPTY");
+    }
+
+    /// A5：日期解析拒绝分散数字/尾随垃圾，接受完整时间格式。
+    #[test]
+    fn parse_ymd_rejects_scattered_digits_and_bad_time_suffix() {
+        assert_eq!(parse_ymd("xx2026oo11zz18"), None);
+        assert_eq!(parse_ymd("2026-11-18Tgarbage"), None);
+        assert_eq!(parse_ymd("2026-11-18T00:00:00garbage"), None);
+        assert_eq!(parse_ymd("2026-11-18 00:00"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("2026-11-18T00:00:00"), Some(date(2026, 11, 18)));
+        assert_eq!(parse_ymd("20261118导出"), Some(date(2026, 11, 18)));
+    }
+
 }

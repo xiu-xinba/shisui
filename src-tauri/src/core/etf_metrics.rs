@@ -18,15 +18,19 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-use crate::core::valuation::{parse_ymd, Status};
-use chrono::FixedOffset;
-use chrono::NaiveDate;
+use crate::core::valuation::{parse_ymd, Status, STALE_AFTER_DAYS};
+use chrono::{Datelike, FixedOffset, NaiveDate};
 
 pub const METRICS_RULE_VERSION: &str = "shisui-etf-metrics/1";
 /// 跟踪窗口：最近 60 个共同交易日（实验参数）。
 pub const TRACKING_WINDOW_DAYS: usize = 60;
 /// A 股年化交易日（实验参数，与 signals.annual_vol 一致）。
 pub const ANNUALIZATION: f64 = 242.0;
+/// 单位净值合理下限：低于此值视为异常（防止极小净值把折溢价放大成假信号）。
+pub const MIN_NAV: f64 = 0.0001;
+/// 相邻采样中位间隔上限（自然日）：中位间隔大于 4 天说明不是日频采样，
+/// 不得把周频/隔周数据年化成“日频跟踪误差”。
+pub const TRACKING_MAX_MEDIAN_GAP_DAYS: i64 = 4;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PremiumAssess {
@@ -66,6 +70,17 @@ pub struct EtfMetricsWithBinding {
     pub metrics: EtfMetrics,
 }
 
+fn source_not_applicable(detail: &str) -> EtfSourceInfo {
+    EtfSourceInfo {
+        status: Status::NotApplicable,
+        as_of: None,
+        cache_date: None,
+        stale: false,
+        reason: "NOT_APPLICABLE".into(),
+        detail: detail.to_string(),
+    }
+}
+
 /// 品类/映射不适用时的占位指标（状态 not_applicable，原因如实）。
 pub fn not_applicable_metrics(detail: &str) -> EtfMetrics {
     EtfMetrics {
@@ -73,6 +88,9 @@ pub fn not_applicable_metrics(detail: &str) -> EtfMetrics {
         fund_code: String::new(),
         nav_as_of: None,
         nav_latest: None,
+        nav_source: source_not_applicable(detail),
+        quote_source: source_not_applicable(detail),
+        index_source: source_not_applicable(detail),
         premium: PremiumAssess {
             status: Status::NotApplicable,
             value: None,
@@ -97,11 +115,27 @@ pub fn not_applicable_metrics(detail: &str) -> EtfMetrics {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct EtfSourceInfo {
+    pub status: Status,
+    /// 数据自身最新日期（YYYY-MM-DD）。
+    pub as_of: Option<String>,
+    /// 回退缓存的抓取日期（YYYYMMDD）。
+    pub cache_date: Option<String>,
+    pub stale: bool,
+    pub reason: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct EtfMetrics {
     pub rule_version: &'static str,
     pub fund_code: String,
     pub nav_as_of: Option<String>,
     pub nav_latest: Option<f64>,
+    /// B3：净值、ETF 收盘价、指数行情各自独立的状态与日期。
+    pub nav_source: EtfSourceInfo,
+    pub quote_source: EtfSourceInfo,
+    pub index_source: EtfSourceInfo,
     pub premium: PremiumAssess,
     pub tracking: TrackingAssess,
 }
@@ -111,8 +145,10 @@ pub struct EtfMetrics {
 /// 单位净值序列的一行（日期, 净值, 是否分红日）。
 pub type NavRow = (NaiveDate, f64, bool);
 
-/// 解析东方财富 pingzhongdata 的 `Data_netWorthTrend=[...]` 片段。
-/// 时间戳为 ms（按东八区取日）；`unitMoney` 非空视为分红日。
+/// 解析东方财富 pingzhongdata 的 Data_netWorthTrend 片段。
+/// 时间戳为 ms（按东八区取日）；unitMoney 非空视为分红日。
+/// B3 完整性：缺时间戳/非法时间戳/非有限非正净值的行跳过（不默认 1970 年）；
+/// 同日不同净值视为冲突并拒绝整份响应；同日同值去重。
 pub fn parse_nav_series(js: &str) -> Result<Vec<NavRow>, String> {
     let start = js
         .find("Data_netWorthTrend")
@@ -128,23 +164,94 @@ pub fn parse_nav_series(js: &str) -> Result<Vec<NavRow>, String> {
     let raw = &js[open + 1..close];
     let values: Vec<serde_json::Value> =
         serde_json::from_str(&format!("[{raw}]")).map_err(|e| format!("净值序列解析失败：{e}"))?;
-    // 东八区：图表时间戳取当日 00:00 (+08:00)。
+    if values.is_empty() {
+        return Err("净值序列为空".to_string());
+    }
     let cst = FixedOffset::east_opt(8 * 3600).unwrap();
     let mut seen: BTreeMap<NaiveDate, (f64, bool)> = BTreeMap::new();
+    let mut skipped = 0usize;
     for v in values {
-        let x = v["x"].as_i64().unwrap_or(0);
-        let y = v["y"].as_f64().unwrap_or(f64::NAN);
-        let unit_money = v["unitMoney"].as_str().unwrap_or("").trim().to_string();
-        let dt = chrono::DateTime::from_timestamp_millis(x)
-            .ok_or_else(|| format!("净值时间戳无效：{x}"))?;
+        let Some(x) = v["x"].as_i64() else {
+            skipped += 1;
+            continue;
+        };
+        if x <= 0 {
+            skipped += 1;
+            continue;
+        }
+        let Some(y) = v["y"].as_f64() else {
+            skipped += 1;
+            continue;
+        };
+        if !y.is_finite() || y <= 0.0 {
+            skipped += 1;
+            continue;
+        }
+        let Some(dt) = chrono::DateTime::from_timestamp_millis(x) else {
+            skipped += 1;
+            continue;
+        };
         let date = dt.with_timezone(&cst).date_naive();
+        if !(1990..=2100).contains(&date.year()) {
+            skipped += 1;
+            continue;
+        }
+        let unit_money = v["unitMoney"].as_str().unwrap_or("").trim().to_string();
         let is_dividend = !unit_money.is_empty() && unit_money != "0.00";
-        seen.insert(date, (y, is_dividend));
+        match seen.get(&date) {
+            Some((prev, prev_div)) if *prev == y => {
+                if is_dividend && !*prev_div {
+                    seen.insert(date, (y, true));
+                }
+            }
+            Some((prev, _)) if *prev != y => {
+                return Err(format!(
+                    "净值序列同日冲突：{} 同时出现 {prev} 与 {y}",
+                    date.format("%Y-%m-%d")
+                ));
+            }
+            _ => {
+                seen.insert(date, (y, is_dividend));
+            }
+        }
+    }
+    if seen.is_empty() {
+        return Err(format!("净值序列没有有效行（跳过 {skipped} 行）"));
     }
     Ok(seen
         .into_iter()
         .map(|(d, (y, div))| (d, y, div))
         .collect())
+}
+
+/// 提取 JS 里 fS_code = "510300"; 这类字符串变量。
+fn js_string_var(js: &str, name: &str) -> Option<String> {
+    let pos = js.find(name)?;
+    let rest = &js[pos + name.len()..];
+    let q1 = rest.find('"')?;
+    let after = &rest[q1 + 1..];
+    let q2 = after.find('"')?;
+    Some(after[..q2].to_string())
+}
+
+/// 带基金身份核验的净值响应解析（B3）：代码必须与请求一致、名称非空，
+/// 再走结构/日期/净值完整性解析。HTTP 200 的错误正文会在这里被拒绝。
+pub fn parse_nav_response(js: &str, expected_code: &str) -> Result<Vec<NavRow>, String> {
+    let code = js_string_var(js, "fS_code")
+        .ok_or_else(|| "净值响应缺少基金代码（fS_code），拒绝缓存".to_string())?;
+    let name = js_string_var(js, "fS_name")
+        .ok_or_else(|| "净值响应缺少基金名称（fS_name），拒绝缓存".to_string())?;
+    if name.trim().is_empty() {
+        return Err("净值响应基金名称为空，拒绝缓存".to_string());
+    }
+    let expected = expected_code.trim();
+    if code.trim() != expected {
+        return Err(format!(
+            "净值响应基金代码不匹配：请求 {expected}，响应 {}",
+            code.trim()
+        ));
+    }
+    parse_nav_series(js)
 }
 
 /// 把新浪 K 线日期/收盘对（任意常见日期格式）规范化成 (NaiveDate, close) 升序。
@@ -160,61 +267,129 @@ pub fn normalize_close_series(raw: &[(String, f64)]) -> Vec<(NaiveDate, f64)> {
     seen.into_iter().collect()
 }
 
-// ---------- 折溢价 ----------
-
-/// MR-ETF-02：同日收盘价 / 净值 − 1。日期不一致 → missing（不跨日计算）。
-/// B3：T 日缺净值时不得把 T−1 的结果冒充当日——净值滞后于最新收盘日 →
-/// 状态 stale（历史参考），日期如实标注。
-pub fn premium_assess(
-    close_series: &[(NaiveDate, f64)],
-    nav_series: &[NavRow],
-) -> PremiumAssess {
-    let nav_map: BTreeMap<NaiveDate, f64> = nav_series
-        .iter()
-        .map(|(d, y, _)| (*d, *y))
-        .collect();
-    // 找最近一个「ETF 收盘日 == 净值日」的日期（都用 ≤ 今天的数据）。
-    for (d, close) in close_series.iter().rev() {
-        if let Some(nav) = nav_map.get(d) {
-            if nav.is_finite() && *nav > 0.0 {
-                let premium = close / nav - 1.0;
-                let as_of = d.format("%Y-%m-%d").to_string();
-                // 净值滞后：还存在比共同日更新的收盘日（净值通常 T+1 发布）。
-                let nav_lags = close_series
-                    .last()
-                    .map(|(cd, _)| *cd > *d)
-                    .unwrap_or(false);
-                let (status, reason, tail) = if nav_lags {
-                    (
-                        Status::Stale,
-                        "NAV_LAGS_CLOSE",
-                        "净值尚未更新到最新交易日，本值为历史参考，不是当日折溢价。",
-                    )
-                } else {
-                    (Status::Available, "OK", "")
-                };
-                return PremiumAssess {
-                    status,
-                    value: Some(premium),
-                    as_of: Some(as_of.clone()),
-                    close: Some(*close),
-                    nav: Some(*nav),
-                    reason: reason.into(),
-                    detail: format!(
-                        "同日（{as_of}）收盘价 {close:.3} / 单位净值 {nav:.4} − 1；净值与价格必须同一交易日才计算。{tail}"
-                    ),
-                };
-            }
-        }
-    }
+/// 数据源不可用时的占位折溢价（保留明确原因，不伪造数值）。
+pub fn unavailable_premium(reason: &str, detail: &str) -> PremiumAssess {
     PremiumAssess {
         status: Status::Missing,
         value: None,
         as_of: None,
         close: None,
         nav: None,
-        reason: "NO_COMMON_DATE".into(),
-        detail: "ETF 收盘日与净值公布日没有同日数据（净值通常 T+1 发布），不跨日计算折溢价。".into(),
+        reason: reason.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// 数据源不可用时的占位跟踪指标（保留明确原因，不伪造数值）。
+pub fn unavailable_tracking(reason: &str, detail: &str) -> TrackingAssess {
+    TrackingAssess {
+        status: Status::Missing,
+        window: 0,
+        difference: None,
+        error_annualized: None,
+        start: None,
+        end: None,
+        dividend_events: 0,
+        reason: reason.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+// ---------- 折溢价 ----------
+
+/// MR-ETF-02：同日收盘价 / 净值 − 1。日期不一致 → missing（不跨日计算）。
+/// B3：评估日边界——未来同日数据拒绝；净值滞后或两项同日但已过期 → stale
+/// （历史参考），不得为 Available/OK；极小/非法净值拒绝。
+pub fn premium_assess(
+    close_series: &[(NaiveDate, f64)],
+    nav_series: &[NavRow],
+    eval: NaiveDate,
+) -> PremiumAssess {
+    let close_map: BTreeMap<NaiveDate, f64> = close_series
+        .iter()
+        .filter(|(_, v)| v.is_finite() && *v > 0.0)
+        .map(|(d, v)| (*d, *v))
+        .collect();
+    let nav_map: BTreeMap<NaiveDate, f64> = nav_series
+        .iter()
+        .filter(|(_, y, _)| y.is_finite() && *y > 0.0)
+        .map(|(d, y, _)| (*d, *y))
+        .collect();
+    let missing = |reason: &str, detail: String| PremiumAssess {
+        status: Status::Missing,
+        value: None,
+        as_of: None,
+        close: None,
+        nav: None,
+        reason: reason.to_string(),
+        detail,
+    };
+    if close_map.is_empty() || nav_map.is_empty() {
+        return missing(
+            "INPUT_EMPTY",
+            "ETF 收盘价或单位净值序列为空，无法计算折溢价。".into(),
+        );
+    }
+    let Some((&d, &close)) = close_map.iter().rev().find(|(d, _)| nav_map.contains_key(d)) else {
+        return missing(
+            "NO_COMMON_DATE",
+            "ETF 收盘日与净值公布日没有同日数据（净值通常 T+1 发布），不跨日计算折溢价。"
+                .into(),
+        );
+    };
+    if d > eval {
+        return missing(
+            "FUTURE_DATA",
+            format!(
+                "最近同日数据为 {}，晚于评估日 {}，拒绝把未来数据当作当期折溢价。",
+                d.format("%Y-%m-%d"),
+                eval.format("%Y-%m-%d")
+            ),
+        );
+    }
+    let nav = nav_map[&d];
+    if nav < MIN_NAV {
+        return missing(
+            "NAV_INVALID",
+            format!(
+                "{} 单位净值 {nav} 低于合理下限 {MIN_NAV}，拒绝用极小净值放大折溢价。",
+                d.format("%Y-%m-%d")
+            ),
+        );
+    }
+    let premium = close / nav - 1.0;
+    if !premium.is_finite() || premium <= -1.0 {
+        return missing(
+            "PREMIUM_INVALID",
+            format!("折溢价计算结果无效：收盘价 {close} / 净值 {nav}。"),
+        );
+    }
+    let latest_close = close_map.keys().next_back().copied();
+    let nav_lags = latest_close.map(|cd| cd > d).unwrap_or(false);
+    let stale_days = (eval - d).num_days() > STALE_AFTER_DAYS;
+    let (status, reason) = if nav_lags {
+        (Status::Stale, "NAV_LAGS_CLOSE")
+    } else if stale_days {
+        (Status::Stale, "DATA_STALE")
+    } else {
+        (Status::Available, "OK")
+    };
+    let tail = match reason {
+        "NAV_LAGS_CLOSE" => "净值尚未更新到最新交易日，本值为历史参考，不是当日折溢价。",
+        "DATA_STALE" => "两项同日但已超过过期阈值，本值仅作历史参考，不是当期折溢价。",
+        _ => "",
+    };
+    PremiumAssess {
+        status,
+        value: Some(premium),
+        as_of: Some(d.format("%Y-%m-%d").to_string()),
+        close: Some(close),
+        nav: Some(nav),
+        reason: reason.into(),
+        detail: format!(
+            "同日（{}）收盘价 {close:.3} / 单位净值 {nav:.4} − 1；净值与价格必须同一交易日才计算。{tail}",
+            d.format("%Y-%m-%d")
+        ),
     }
 }
 
@@ -227,26 +402,33 @@ pub const TRACKING_MAX_GAP_DAYS: i64 = 14;
 
 /// MR-ETF-03：最近 60 个共同交易日的跟踪偏离与误差。
 /// 偏离 = 基金累计收益 − 基准累计收益（算术差，百分点；10%−8%=2pp）。
-/// 误差只在样本≥30 且窗口内日期间隔≤14 天时计算，否则 insufficient_sample。
-/// `index_series`：跟踪指数的价格序列（来自新浪 K 线缓存）。
+/// 误差只在以下条件同时满足时计算，否则 insufficient_sample：
+/// - 样本 ≥30 个日差；
+/// - 共同日期最大间隔 ≤14 天（序列断档守卫）；
+/// - 采样对应相邻交易日：中位间隔 ≤4 天，且共同日期之间没有指数交易日被跳过；
+/// - 窗口内无基金分红（未复权净值跳减会让日差不可比，停止输出伪日频误差）。
 pub fn tracking_assess(
     nav_series: &[NavRow],
     index_series: &[(NaiveDate, f64)],
+    eval: NaiveDate,
 ) -> TrackingAssess {
     let idx_map: BTreeMap<NaiveDate, f64> = index_series
         .iter()
-        .filter(|(_, v)| v.is_finite() && *v > 0.0)
+        .filter(|(d, v)| *d <= eval && v.is_finite() && *v > 0.0)
         .map(|(d, v)| (*d, *v))
         .collect();
-    // 共同日期（升序），只保留两天都有数据的位置；日收益用相邻共同日期。
-    let common: Vec<(NaiveDate, f64, f64, bool)> = nav_series
+    let mut common: Vec<(NaiveDate, f64, f64, bool)> = nav_series
         .iter()
         .filter_map(|(d, y, div)| {
+            if *d > eval {
+                return None;
+            }
             let idx = idx_map.get(d).copied()?;
             (y.is_finite() && *y > 0.0 && idx.is_finite() && idx > 0.0)
                 .then_some((*d, *y, idx, *div))
         })
         .collect();
+    common.sort_by_key(|(d, _, _, _)| *d);
     let base = TrackingAssess {
         status: Status::Missing,
         window: common.len(),
@@ -280,7 +462,8 @@ pub fn tracking_assess(
     let mut nav_cum = 1.0f64;
     let mut idx_cum = 1.0f64;
     let mut diffs: Vec<f64> = Vec::new();
-    let mut max_gap_days: i64 = 0;
+    let mut gaps: Vec<i64> = Vec::new();
+    let mut skipped_index_days = 0usize;
     for pair in window.windows(2) {
         let (d0, nav0, idx0, _) = pair[0];
         let (d1, nav1, idx1, _) = pair[1];
@@ -289,10 +472,17 @@ pub fn tracking_assess(
         nav_cum *= 1.0 + rn;
         idx_cum *= 1.0 + ri;
         diffs.push(rn - ri);
-        max_gap_days = max_gap_days.max((*d1 - *d0).num_days());
+        gaps.push((*d1 - *d0).num_days());
+        // 相邻共同日期之间若还有指数交易日，说明采样跳过了交易日。
+        skipped_index_days += idx_map
+            .keys()
+            .filter(|d| **d > *d0 && **d < *d1)
+            .count();
     }
+    gaps.sort_unstable();
+    let median_gap = gaps[gaps.len() / 2];
+    let max_gap_days = *gaps.iter().max().unwrap_or(&0);
     // B3 定义：偏离 = 基金累计收益 − 基准累计收益（算术差，百分点）。
-    // 不是 (1+rf)/(1+rb)−1 的相对比值——两者在小差值时近似、大差值时明显不同。
     let difference = nav_cum - idx_cum;
     let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
     let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (diffs.len() as f64 - 1.0).max(1.0);
@@ -301,14 +491,25 @@ pub fn tracking_assess(
     let start = window.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
     let end = window.last().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
 
-    // 守卫：样本不足或日期断档 → 误差缺位，状态如实标注。
+    // 守卫顺序：分红/口径 → 断档 → 非日频/跳日 → 样本。
     let guard_note;
-    let (status, reason, error_out) = if max_gap_days > TRACKING_MAX_GAP_DAYS {
+    let (status, reason, error_out) = if dividends_in_window > 0 {
+        guard_note = format!(
+            "窗口内基金分红 {dividends_in_window} 次（未复权净值跳减），日收益口径不可比，跟踪误差不可计算；偏离仅作参考。"
+        );
+        (Status::InsufficientSample, "TRACKING_DIVIDEND_EVENT", None)
+    } else if max_gap_days > TRACKING_MAX_GAP_DAYS {
         guard_note = format!(
             "窗口内共同日期最大间隔 {} 个自然日（>{}，序列断档），跟踪误差不可计算。",
             max_gap_days, TRACKING_MAX_GAP_DAYS
         );
         (Status::InsufficientSample, "TRACKING_DATE_GAP", None)
+    } else if median_gap > TRACKING_MAX_MEDIAN_GAP_DAYS || skipped_index_days > 0 {
+        guard_note = format!(
+            "采样不是相邻交易日（中位间隔 {} 天，跳过指数交易日 {} 个），不能按日频年化跟踪误差；偏离仅作参考。",
+            median_gap, skipped_index_days
+        );
+        (Status::InsufficientSample, "TRACKING_NOT_ADJACENT", None)
     } else if diffs.len() < TRACKING_MIN_SAMPLES {
         guard_note = format!(
             "日差样本 {} 个（<{}），跟踪误差不可计算；偏离仅作参考。",
@@ -393,7 +594,7 @@ mod tests {
             .into_iter()
             .map(|(d, v)| (d, v / 1.01, false)) // 净值 = 价格/1.01 → 溢价 ≈ 1%
             .collect();
-        let p = premium_assess(&closes, &nav);
+        let p = premium_assess(&closes, &nav, eval);
         assert_eq!(p.status, Status::Available);
         assert_eq!(p.as_of.as_deref(), Some("2026-11-18"));
         assert!((p.value.unwrap() - 0.01).abs() < 1e-6);
@@ -402,7 +603,7 @@ mod tests {
         // B3 反例修复：净值缺最后两日 → 最近共同日 = eval-2 < 最新收盘日。
         // 不得把 T−1 冒充当日：状态 stale、原因 NAV_LAGS_CLOSE、标注历史参考。
         let nav_short: Vec<NavRow> = nav.iter().take(3).cloned().collect();
-        let p2 = premium_assess(&closes, &nav_short);
+        let p2 = premium_assess(&closes, &nav_short, eval);
         assert_eq!(p2.status, Status::Stale);
         assert_eq!(p2.reason, "NAV_LAGS_CLOSE");
         assert_eq!(p2.as_of.as_deref(), Some("2026-11-16"), "日期如实为共同日");
@@ -415,7 +616,7 @@ mod tests {
             .into_iter()
             .map(|(d, v)| (d, v, false))
             .collect();
-        let p3 = premium_assess(&closes, &nav_far);
+        let p3 = premium_assess(&closes, &nav_far, eval);
         assert_eq!(p3.status, Status::Missing);
         assert_eq!(p3.reason, "NO_COMMON_DATE");
         assert!(p3.value.is_none());
@@ -432,7 +633,7 @@ mod tests {
             .iter()
             .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
             .collect();
-        let t = tracking_assess(&nav, &idx);
+        let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::Available);
         assert!((t.difference.unwrap()).abs() < 1e-9, "同步序列偏离应为 0");
         assert!((t.error_annualized.unwrap()).abs() < 1e-6);
@@ -446,7 +647,7 @@ mod tests {
             .enumerate()
             .map(|(i, (d, v))| (*d, v * 4.0 / 4000.0 * 1.0005_f64.powi(i as i32), false))
             .collect();
-        let t2 = tracking_assess(&nav2, &idx);
+        let t2 = tracking_assess(&nav2, &idx, eval);
         assert!(t2.difference.unwrap() > 0.0);
         assert!(t2.error_annualized.unwrap() < 0.001, "恒定日差的误差应≈0");
 
@@ -454,9 +655,12 @@ mod tests {
         let mut nav3 = nav.clone();
         let n = nav3.len();
         nav3[n - 10].2 = true; // 分红标记
-        let t3 = tracking_assess(&nav3, &idx);
+        let t3 = tracking_assess(&nav3, &idx, eval);
         assert_eq!(t3.dividend_events, 1);
         assert!(t3.detail.contains("分红"), "{}", t3.detail);
+        assert_eq!(t3.status, Status::InsufficientSample);
+        assert_eq!(t3.reason, "TRACKING_DIVIDEND_EVENT");
+        assert!(t3.error_annualized.is_none(), "分红窗口不得输出伪日频年化误差");
     }
 
     /// B3 定义回归（任务书例子）：基金累计 10%、基准累计 8% → 偏离 2 个百分点。
@@ -478,7 +682,7 @@ mod tests {
                 (*d, 100.0 * 1.10_f64.powf(i / (n - 1) as f64), false)
             })
             .collect();
-        let t = tracking_assess(&nav, &idx);
+        let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::Available);
         let diff = t.difference.unwrap();
         assert!((diff - 0.02).abs() < 1e-6, "10%−8% 应得 2 个百分点，实际 {diff}");
@@ -497,7 +701,7 @@ mod tests {
             .iter()
             .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
             .collect();
-        let t = tracking_assess(&nav, &idx);
+        let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::InsufficientSample);
         assert_eq!(t.reason, "TRACKING_SAMPLE_INSUFFICIENT");
         assert!(t.error_annualized.is_none(), "样本不足时误差不得计算");
@@ -523,7 +727,7 @@ mod tests {
             .iter()
             .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
             .collect();
-        let t = tracking_assess(&nav, &idx);
+        let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::InsufficientSample);
         assert_eq!(t.reason, "TRACKING_DATE_GAP");
         assert!(t.error_annualized.is_none(), "断档时误差不得计算");
@@ -536,8 +740,103 @@ mod tests {
         let nav: Vec<NavRow> = series(1, 4.0, eval).into_iter().map(|(d, v)| (d, v, false)).collect();
         let idx = series(1, 4000.0, eval);
         // 单共同日 <2 → 走 NO_COMMON_DATE 分支（窗口无法取 2 天）。
-        let t = tracking_assess(&nav, &idx);
+        let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::Missing);
         assert_eq!(t.reason, "NO_COMMON_DATE");
     }
+
+    /// B3：净值响应必须核验基金身份；缺时间戳的行跳过（不默认 1970），
+    /// 同日冲突拒绝整份响应，非有限/非正净值跳过。
+    #[test]
+    fn nav_response_validates_identity_and_integrity() {
+        let js = r#"var fS_name = "沪深300ETF";var fS_code = "510300";var Data_netWorthTrend = [
+            {"x":1794758400000,"y":4.0549,"unitMoney":""},
+            {"x":1794844800000,"y":3.8549,"unitMoney":"0.20"}
+        ];"#;
+        let rows = parse_nav_response(js, "510300").expect("正确基金应可解析");
+        assert_eq!(rows.len(), 2);
+        assert!(parse_nav_response(js, "159919").is_err(), "不同基金必须拒绝");
+        assert!(parse_nav_response("var x = 1;", "510300").is_err(), "缺身份必须拒绝");
+
+        let with_missing = r#"var fS_name = "测试";var fS_code = "510300";var Data_netWorthTrend = [
+            {"y":9.99},
+            {"x":0,"y":9.99},
+            {"x":1794758400000,"y":4.05}
+        ];"#;
+        let rows = parse_nav_response(with_missing, "510300").expect("缺时间戳行应跳过而不是 1970");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.format("%Y-%m-%d").to_string(), "2026-11-16");
+
+        let conflict = r#"var fS_name = "测试";var fS_code = "510300";var Data_netWorthTrend = [
+            {"x":1794758400000,"y":4.05},
+            {"x":1794758400000,"y":4.06}
+        ];"#;
+        assert!(parse_nav_response(conflict, "510300").is_err(), "同日冲突必须拒绝");
+    }
+
+    /// B3：同日但同时过期/未来/极小净值不得为 Available/OK。
+    #[test]
+    fn premium_rejects_future_stale_and_tiny_nav() {
+        let eval = date(2026, 11, 18);
+        let close = |d: NaiveDate, v: f64| vec![(d, v)];
+        let nav = |d: NaiveDate, v: f64| vec![(d, v, false)];
+
+        let ok = premium_assess(&close(eval, 4.04), &nav(eval, 4.0), eval);
+        assert_eq!(ok.status, Status::Available);
+
+        let old_day = eval - chrono::Duration::days(17);
+        let stale = premium_assess(&close(old_day, 4.04), &nav(old_day, 4.0), eval);
+        assert_eq!(stale.status, Status::Stale);
+        assert_eq!(stale.reason, "DATA_STALE");
+        assert!(stale.value.is_some(), "历史值仍可展示");
+
+        let future = eval + chrono::Duration::days(1);
+        let fut = premium_assess(&close(future, 4.04), &nav(future, 4.0), eval);
+        assert_eq!(fut.status, Status::Missing);
+        assert_eq!(fut.reason, "FUTURE_DATA");
+
+        let tiny = premium_assess(&close(eval, 4.04), &nav(eval, 1e-9), eval);
+        assert_eq!(tiny.status, Status::Missing);
+        assert_eq!(tiny.reason, "NAV_INVALID");
+        assert!(tiny.value.is_none());
+    }
+
+    /// B3 反例：每 7 天一条、共 60 条（净值与指数成比例）——旧实现按 59 个
+    /// 日差年化，输出伪日频跟踪误差；新实现识别非相邻交易日，误差缺位。
+    #[test]
+    fn tracking_weekly_sampling_stops_pseudo_daily_error() {
+        let eval = date(2026, 11, 18);
+        let n = 60;
+        let idx: Vec<(NaiveDate, f64)> = (0..n)
+            .map(|i| (eval - chrono::Duration::days((n - 1 - i) as i64 * 7), 4000.0 + i as f64))
+            .collect();
+        let nav: Vec<NavRow> = idx
+            .iter()
+            .map(|(d, v)| (*d, *v * 4.0 / 4000.0, false))
+            .collect();
+        let t = tracking_assess(&nav, &idx, eval);
+        assert_eq!(t.status, Status::InsufficientSample);
+        assert_eq!(t.reason, "TRACKING_NOT_ADJACENT");
+        assert!(t.error_annualized.is_none(), "不得输出伪日频年化误差");
+        assert!(t.difference.is_some(), "累计偏离仍可呈现并标注");
+        assert!(t.detail.contains("相邻交易日"), "{}", t.detail);
+    }
+
+    /// B3：窗口内有分红（未复权净值跳减）→ 停止输出年化误差。
+    #[test]
+    fn tracking_dividend_window_stops_annualized_error() {
+        let eval = date(2026, 11, 18);
+        let idx = series(80, 4000.0, eval);
+        let mut nav: Vec<NavRow> = idx
+            .iter()
+            .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
+            .collect();
+        let n = nav.len();
+        nav[n - 10].2 = true;
+        let t = tracking_assess(&nav, &idx, eval);
+        assert_eq!(t.status, Status::InsufficientSample);
+        assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT");
+        assert!(t.error_annualized.is_none());
+    }
+
 }

@@ -33,5 +33,20 @@
     };
   }
 
-  return { createRevisionGate };
+  /**
+   * A3：AI 解读/配置晚到响应的统一判据。
+   * 只有「弹层代次仍最新 + 持仓版本未变 + 信号版本与持仓一致 + 目标节点仍连接」
+   * 时才允许回填或发送；任一变化都丢弃旧响应。
+   */
+  function aiResultAllowed(s) {
+    if (!s) return false;
+    return (
+      Number(s.requestSeq) === Number(s.currentSeq) &&
+      Number(s.revAtOpen) === Number(s.holdingsRev) &&
+      Number(s.signalsRev) === Number(s.holdingsRev) &&
+      s.sheetConnected !== false
+    );
+  }
+
+  return { createRevisionGate, aiResultAllowed };
 });
