@@ -85,6 +85,11 @@
     let skipped = 0;
 
     for (const item of list) {
+      // B1：OCR 行必须逐行人工核对；未勾选“已核对”不得写入。
+      if (item && item.requires_manual_review && item.reviewed !== true) {
+        skipped += 1;
+        continue;
+      }
       const checked = validateRow(item);
       // 手动表单允许份额为 0；OCR 行没有实际份额，跳过，避免把已有持仓清零。
       if (checked.error || !(checked.row.shares > 0)) {

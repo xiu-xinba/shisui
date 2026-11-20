@@ -716,7 +716,9 @@ body {
 .import-sheet .page-head { margin-bottom: 18px; }
 .import-sheet .page-head h1 { font-size: 20px; }
 .import-sheet .toolbar { margin-bottom: 14px; }
-.import-sheet .row-grid { grid-template-columns: 100px 1fr 110px 110px 36px; }
+.import-sheet .row-grid { grid-template-columns: 100px 1fr 100px 100px 76px 36px; }
+.import-sheet .ocr-review { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--label-2); white-space: nowrap; }
+.import-sheet .ocr-review input { width: auto; }
 /* D4：大工作面——预览与（OCR 的）原图/识别文本并排 */
 .sheet.sheet-max { width: min(1080px, calc(100vw - 56px)); }
 .import-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
@@ -846,10 +848,11 @@ body {
 .pf-brief #pf-review-body { padding: 0 0 14px; }
 .pf-brief:focus-within { outline: 2px solid var(--primary); outline-offset: 1px; }
 
-/* UX：五条合成持仓在 1280×820 首屏可见；行高略收紧。 */
-.hold-row { padding: 12px 10px; }
-.hold-summary { margin-bottom: 12px; }
-#main .page-head { margin-bottom: 18px; }
+/* UX：五条合成持仓完整行必须位于滚动容器可见区（底栏之上），而非只看 innerHeight。 */
+.hold-row { padding: 8px 10px; }
+.hold-summary { margin-bottom: 10px; }
+.hold-summary .ov-cell { padding: 12px 16px; }
+#main .page-head { margin-bottom: 12px; }
 
 @media (max-width: 1100px) {
   .ov-portfolio { grid-template-columns: 1fr; }

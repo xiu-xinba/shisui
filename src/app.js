@@ -85,6 +85,7 @@ const state = {
   researchTab: "valuation",
   detailCode: null,
   detailSheetOpen: false,
+  sheetKind: null,
   panelChart: null,
   sheetChart: null,
 };
@@ -375,9 +376,10 @@ function dataSourcesHtml(m) {
   if (!list.length) return "";
   const rows = list.map((s) => {
     const dataDate = s.data_date ? `数据日期 ${esc(s.data_date)}` : "数据日期未知";
+    const failed = s.reason && s.reason !== "OK" && s.reason !== "CACHE_FALLBACK";
     const cache = s.stale
       ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
-      : " · 本次/当日缓存";
+      : failed ? ` · 失败/无数据：${esc(s.reason)}` : " · 本次/当日缓存";
     return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${cache} · ${esc(s.source || "—")}</span></div>`;
   }).join("");
   return `<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
@@ -457,6 +459,13 @@ function renderOverview() {
   const pnlHtml = stats.pnlPct !== null
     ? `<span class="${stats.pnl >= 0 ? "pos" : "neg"}">${(stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl)}（${fmtPct(stats.pnlPct)}）</span>`
     : "—";
+  const signalsIncomplete = state.signalsLoading || signalView.stale ||
+    state.signalsRev !== state.holdingsRev || cov.observed < state.rows.length;
+  const emptyFocusText = !state.rows.length
+    ? "还没有持仓。添加持仓后，这里会列出需要关注的事项。"
+    : signalsIncomplete
+      ? `技术观察尚未就绪（${cov.observed}/${state.rows.length}）：不据此断言“数据完整、行情未过期”。`
+      : "没有需要处理的持仓：数据完整、行情未过期、技术语气都在中性区间。";
 
   pane.innerHTML = `
     <div class="page-head">
@@ -477,7 +486,7 @@ function renderOverview() {
           <span class="ov-meta">${signalStatus}</span>
         </div>
         <div class="ov-kv"><span>持仓市值</span><b class="num">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</b><span class="ov-kv-sub">仅统计有行情的持仓</span></div>
-        <div class="ov-kv"><span>可计算浮盈</span><b class="num">${pnlHtml}</b><span class="ov-kv-sub">${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 无行情 ${stats.missingPrice}</span></div>
+        <div class="ov-kv"><span>可计算浮盈</span><b class="num">${pnlHtml}</b><span class="ov-kv-sub">${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 无行情 ${stats.missingPrice}</span></div>
         <div class="ov-kv"><span>技术观察</span><b class="num">${cov.observed} / ${state.rows.length}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</b><span class="ov-kv-sub">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}</span></div>
         <div class="ov-risk">技术观察只描述事实；加减仓与仓位比例不在本工具输出范围内。</div>
         <div class="ov-actions">
@@ -496,7 +505,7 @@ function renderOverview() {
               <span class="ov-focus-name">${esc(f.name)}<br><span class="ov-signal-code">${esc(f.code)}</span></span>
               <span class="ov-focus-right">${f.right}${f.note ? `<span class="ov-focus-note">${esc(f.note)}</span>` : ""}</span>
             </div>`).join("")
-          : `<div class="ov-empty">${state.rows.length ? "没有需要处理的持仓：数据完整、行情未过期、技术语气都在中性区间。" : "还没有持仓。添加持仓后，这里会列出需要关注的事项。"}</div>`}
+          : `<div class="ov-empty">${emptyFocusText}</div>`}
           ${focusHidden > 0 ? `<div class="ov-empty">另有 ${focusHidden} 条，进入「持仓」查看全部。</div>` : ""}
         </div>
         <div class="ov-actions">
@@ -880,7 +889,7 @@ function renderHoldings() {
     <div class="hold-summary">
       <div class="ov-cell"><div class="ov-k">总市值</div><div class="ov-v">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</div><div class="ov-s">按最新收盘价</div></div>
       <div class="ov-cell"><div class="ov-k">总成本</div><div class="ov-v">${stats.cost > 0 ? fmtWan(stats.cost) : "—"}</div><div class="ov-s">按持仓成本价</div></div>
-      <div class="ov-cell"><div class="ov-k">浮动盈亏</div><div class="ov-v ${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : ""}">${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—"}</div><div class="ov-s">${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 / ${stats.missingCost} 只缺成本 / ${stats.missingPrice} 只无行情</div></div>
+      <div class="ov-cell"><div class="ov-k">浮动盈亏</div><div class="ov-v ${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : ""}">${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—"}</div><div class="ov-s">${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 / ${stats.missingCost} 只缺成本 / ${stats.costNotUsable || 0} 只成本不可用 / ${stats.missingPrice} 只无行情</div></div>
       <div class="ov-cell"><div class="ov-k">技术观察</div><div class="ov-v">${cov.observed} / ${state.rows.length}</div><div class="ov-s">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</div></div>
     </div>
     <div class="rs-note">${esc(RM.reviewSummary(state.market && state.market.review))}</div>
@@ -934,6 +943,11 @@ function renderHoldings() {
       state.holdingsSearch = e.target.value ?? "";
       renderHoldingsRows(sigByCode);
     });
+    // A3/UX：列表已更新时，打开的详情模态必须同步当前数据，不能静默显示旧值。
+    if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
+      const idx = holdingIndexByCode(state.detailCode);
+      if (idx >= 0) requestAnimationFrame(() => openHoldingDetailSheet(idx));
+    }
     pane.querySelectorAll("[data-sort]").forEach((el) => {
       const applySort = () => {
         const key = el.dataset.sort;
@@ -1010,7 +1024,7 @@ function openHoldingForm(index) {
       <span class="spacer"></span>
       <button class="btn btn-ghost" id="hf-cancel">取消</button>
       <button class="btn btn-primary" id="hf-save">${icon("check")}保存</button>
-    </div>`);
+    </div>`, { kind: "edit" });
 
   const readDraft = () => ({
     code: $("#hf-code")?.value ?? "",
@@ -1369,7 +1383,7 @@ function openHoldingDetailSheet(index) {
       <button class="btn btn-ghost" id="hd-edit">${icon("edit")}编辑</button>
       <span class="spacer"></span>
       <button class="btn btn-quiet" id="hd-close">关闭</button>
-    </div>`, { wide: true });
+    </div>`, { wide: true, kind: "detail" });
 
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
   $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
@@ -1462,6 +1476,8 @@ window.addEventListener("resize", () => {
   if (wide === lastWideLayout) return;
   lastWideLayout = wide;
   if (currentPage !== "holdings" || state.detailCode == null) return;
+  // 只有详情弹层可跟随断点迁移；导入/编辑/AI/更新等工作面不得被详情顶替。
+  if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") return;
   if (wide) {
     // 窄窗模态 → 宽窗侧栏：关闭模态但保留 detailCode，重渲染出侧栏。
     if (overlayEl.classList.contains("open")) closeSheet({ keepDetail: true });
@@ -1487,7 +1503,7 @@ function openImportSheet() {
   }
   // D4：导入是专门的大工作面（宽屏并排「预览 + 原图/识别文本」），不受普通 680px 弹层限制。
   openSheet(`${sheetHead("导入持仓")}
-    <div class="import-sheet" id="import-root"></div>`, { wide: true, max: true });
+    <div class="import-sheet" id="import-root"></div>`, { wide: true, max: true, kind: "import" });
   // A2：提交期间禁止关闭工作面（关闭会销毁 DOM，但队列仍会写盘——为避免
   // 「界面已关但还在写」的歧义，直接拦截关闭并提示）。
   sheetCloseGuard = async () => {
@@ -1675,6 +1691,7 @@ async function runOcr(path) {
       cost: row.cost == null || !Number.isFinite(Number(row.cost)) ? null : Number(row.cost),
       shares: row.shares == null || !Number.isFinite(Number(row.shares)) ? null : Number(row.shares),
       requires_manual_review: row.requires_manual_review !== false,
+      reviewed: false,
     }));
     state.ocr.lines = res.lines;
     setOcrStatus(`识别完成：${res.lines.length} 行文本`);
@@ -1720,6 +1737,9 @@ function renderImportResult() {
       <input class="cell num" data-i="${i}" data-k="shares" value="${sharesKnown ? esc(String(Number(row.shares))) : ""}"
         placeholder="${sharesKnown ? "" : "待确认"}" aria-label="第 ${i + 1} 行份额${sharesKnown ? "" : "（未识别，请填写）"}"
         ${sharesKnown ? "" : 'aria-describedby="ocr-pending-hint"'}>
+      <label class="ocr-review" title="逐行核对后勾选">
+        <input type="checkbox" data-review="${i}" ${row.reviewed ? "checked" : ""}> 已核对
+      </label>
       <button class="icon-btn sm" data-del="${i}" title="删除此行">${icon("trash")}</button>
     </div>`;
   }).join("");
@@ -1731,6 +1751,7 @@ function renderImportResult() {
   const modifiedText = isFile && state.ocr.file_modified ? `文件修改于 ${state.ocr.file_modified}` : "";
   const pendingCount = state.ocr.preview.filter((r) =>
     r.cost == null || !Number.isFinite(Number(r.cost)) || r.shares == null || !Number.isFinite(Number(r.shares))).length;
+  const unreviewedCount = state.ocr.preview.filter((r) => r.requires_manual_review && r.reviewed !== true).length;
   const metaText = [
     sourceText,
     asOfText,
@@ -1739,6 +1760,7 @@ function renderImportResult() {
     `更新 ${sim.updated}`,
     sim.skipped ? `跳过 ${sim.skipped} 行无效` : "",
     pendingCount ? `待确认 ${pendingCount} 行` : "",
+    unreviewedCount ? `待核对 ${unreviewedCount} 行` : "",
   ].filter(Boolean).join(" · ");
   prev.innerHTML = `
     <div class="rs-card">
@@ -1749,7 +1771,7 @@ function renderImportResult() {
         <button id="btn-merge" class="btn btn-primary btn-sm">${icon("check")}合并到持仓</button>
         <button id="btn-clear-ocr" class="btn btn-ghost btn-sm">清空</button>
       </div>
-      <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span></span></div>
+      <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>核对</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
       ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
       ${pendingCount ? `<div id="ocr-pending-hint" class="hint" style="margin-top:8px">有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。</div>` : ""}
@@ -1768,6 +1790,19 @@ function renderImportResult() {
       } else {
         row[k] = inp.value ?? "";
       }
+      // 改动任何已核对字段 → 重新变为待核对。
+      if (row.requires_manual_review) {
+        row.reviewed = false;
+        const cb = prev.querySelector(`input[data-review="${i}"]`);
+        if (cb) cb.checked = false;
+      }
+    });
+  });
+  prev.querySelectorAll("input[data-review]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const row = state.ocr.preview[+cb.dataset.review];
+      if (!row) return;
+      row.reviewed = cb.checked === true;
     });
   });
   prev.querySelectorAll("button[data-del]").forEach((btn) => {
@@ -1851,8 +1886,15 @@ async function mergePreview() {
     }
     return;
   }
+  // B1：OCR 行未逐行确认时，第一次点合并只提示，不触发保存。
+  const unreviewed = frozenPreview.filter((r) => r.requires_manual_review && r.reviewed !== true);
+  if (unreviewed.length) {
+    if (notice) notice.innerHTML = `<div class="error">还有 ${unreviewed.length} 行 OCR 结果未逐行核对。请核对代码/成本/份额并勾选「已核对」后再合并；不会自动保存识别结果。</div>`;
+    return;
+  }
   if (notice) notice.innerHTML = "";
   importCommitPending = true;
+  invalidateOcrRun();
   const btnHtml = btn ? btn.innerHTML : "";
   setImportControlsDisabled(true);
   if (btn) {
@@ -2284,16 +2326,18 @@ async function loadDiscipline() {
         // B4：只送 field+value，后端按磁盘最新内容读改写——连续确认两项
         // 互不覆盖；失败时明确报错，页面状态不变。
         const saved = await inv("save_discipline", { field: key, value: btn.dataset.v === "true" });
-        // 晚到响应不得把新确认项回填成旧状态：只有最新一次保存可以刷新页面。
-        if (saveSeq !== disciplineSaveSeq || !body.isConnected) return;
+        // 后端是唯一事实源：任何一次保存成功后都从磁盘重读当前页面，
+        // 这样 A 挂起、B 成功、A 最后提交时，视图最终显示 A+B。
+        // 晚到失败不得覆盖新成功提示（下方 catch 用 saveSeq 守卫）。
+        if (saveSeq !== disciplineSaveSeq && !$("#discipline-body")) return;
         await loadDiscipline();
-        if (saveSeq !== disciplineSaveSeq) return;
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
         const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
         if (allOk && currentPage === "holdings") loadPortfolioReview();
       } catch (e) {
-        if (body.isConnected) {
-          body.insertAdjacentHTML("beforeend", `<div class="rs-note err">保存失败：${esc(String(e))}</div>`);
+        if (saveSeq === disciplineSaveSeq) {
+          const live = $("#discipline-body");
+          if (live) live.insertAdjacentHTML("beforeend", `<div class="rs-note err">保存失败：${esc(String(e))}</div>`);
         }
       } finally {
         if (saveSeq === disciplineSaveSeq && body.isConnected) {
@@ -3113,7 +3157,7 @@ async function runUpdateSheetCheck(token) {
 function openUpdateSheet() {
   if (state.updateInstalling) return;
   const token = ++updateSheetRun;
-  openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`);
+  openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`, { kind: "update" });
   sheetCloseGuard = async () => !state.updateInstalling;
   runUpdateSheetCheck(token);
 }
@@ -3212,6 +3256,8 @@ async function saveClosePref(value) {
       status.className = "settings-status ok";
     }
   } catch (e) {
+    // 旧请求的失败晚到，不得覆盖新选择已成功的提示。
+    if (seq !== closePrefSeq) return;
     if (status) {
       status.textContent = "保存关闭行为失败：" + e;
       status.className = "settings-status err";
@@ -3229,7 +3275,7 @@ function openCloseChoiceSheet() {
       <button class="btn btn-ghost" id="close-choice-tray">最小化到托盘</button>
       <button class="btn btn-ghost" id="close-choice-cancel">取消</button>
     </div>
-    <div class="settings-status" id="close-choice-status" role="status" aria-live="polite" aria-atomic="true"></div>`);
+    <div class="settings-status" id="close-choice-status" role="status" aria-live="polite" aria-atomic="true"></div>`, { kind: "close" });
   $("#close-choice-exit")?.addEventListener("click", () => chooseCloseBehavior("exit"));
   $("#close-choice-tray")?.addEventListener("click", () => chooseCloseBehavior("tray"));
   $("#close-choice-cancel")?.addEventListener("click", () => {
@@ -3350,7 +3396,7 @@ async function openAiReview() {
         <button class="btn btn-primary" id="ai-retry-signals">重新计算技术观察</button>
         <span class="spacer"></span>
         <button class="btn btn-ghost" id="ai-close-wait">关闭</button>
-      </div>`);
+      </div>`, { kind: "ai" });
     $("#ai-retry-signals")?.addEventListener("click", async () => {
       await computeSignals();
       if (overlayEl.classList.contains("open")) openAiReview();
@@ -3365,20 +3411,20 @@ async function openAiReview() {
         <button class="btn btn-primary" id="ai-add-holding">${icon("plus")}添加持仓</button>
         <span class="spacer"></span>
         <button class="btn btn-ghost" id="ai-close-empty">关闭</button>
-      </div>`);
+      </div>`, { kind: "ai" });
     $("#ai-add-holding")?.addEventListener("click", () => openHoldingForm(null));
     $("#ai-close-empty")?.addEventListener("click", () => requestCloseSheet());
     return;
   }
   openSheet(`${sheetHead("AI 解读")}
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
-    <div id="ai-body"></div>`, { wide: true });
+    <div id="ai-body"></div>`, { wide: true, kind: "ai" });
   const body = $("#ai-body");
   const loading = $("#ai-loading");
   const gone = () => seq !== aiReviewSeq || !body || !body.isConnected;
   const signalsCurrent = () => state.signalsRev === state.holdingsRev;
   // A3：生产守卫——晚到的配置/AI 响应必须同时满足代次、持仓版本、信号版本与 DOM 连接。
-  const aiAllowed = () => VM.aiResultAllowed({
+  const aiAllowed = () => state.sheetKind === "ai" && VM.aiResultAllowed({
     requestSeq: seq,
     currentSeq: aiReviewSeq,
     revAtOpen,
@@ -3513,6 +3559,7 @@ function openSheet(html, opts = {}) {
     lastFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     appEl?.setAttribute("inert", "");
   }
+  state.sheetKind = opts.kind || "generic";
   sheetEl.className = "sheet" + (opts.wide ? " sheet-wide" : "") + (opts.max ? " sheet-max" : "");
   sheetEl.innerHTML = html;
   const titleEl = sheetEl.querySelector(".sheet-title");
@@ -3541,6 +3588,7 @@ function closeSheet(opts = {}) {
   aiReviewSeq += 1;
   const wasOpen = overlayEl.classList.contains("open");
   overlayEl.classList.remove("open");
+  state.sheetKind = null;
   sheetEl.innerHTML = "";
   if (state.sheetChart) { try { state.sheetChart.dispose(); } catch (e) {} state.sheetChart = null; }
   if (!wasOpen) return;

@@ -229,50 +229,35 @@ fn content_date(text: &str) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let Some(label_pos) = LABELS
+        let Some((label_pos, label)) = LABELS
             .iter()
-            .filter_map(|label| trimmed.find(label))
-            .min()
+            .filter_map(|label| trimmed.find(label).map(|p| (p, *label)))
+            .min_by_key(|(p, _)| *p)
         else {
             continue;
         };
-        let after = &trimmed[label_pos..];
+        // 日期必须与标签相邻：只允许分隔符/空白，遇到“未知”或其他文字立即放弃，
+        // 不能越过后续「首次买入日期」再取一个日期。
+        let after = &trimmed[label_pos + label.len()..];
+        let after = after.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '=' | '\t')
+        });
+        if after.is_empty() || after.starts_with("未知") || after.starts_with("未提供") {
+            continue;
+        }
+        if let Some(d) = crate::core::valuation::parse_ymd(after) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+        // ISO 日期可带中文尾注，但 T/空格 开头的时间后缀必须完整。
         let bytes = after.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii() {
-                i += 1;
-                continue;
-            }
-            // ISO 形态：交给 parse_ymd 校验完整时间后缀，拒绝 2026-11-18Tgarbage。
-            if i + 10 <= bytes.len() && after.is_char_boundary(i + 10) {
-                if let Some(d) = crate::core::valuation::parse_ymd(&after[i..]) {
+        if bytes.len() >= 10 && after.is_char_boundary(10) {
+            let rest = &after[10..];
+            let time_like = rest.starts_with('T') || rest.starts_with(' ');
+            if !time_like {
+                if let Ok(d) = chrono::NaiveDate::parse_from_str(&after[..10], "%Y-%m-%d") {
                     return Some(d.format("%Y-%m-%d").to_string());
                 }
-                // 标签后的日期可带中文尾注（如「截至2026-11-18中」）；但 T/空格
-                // 开头的时间后缀必须完整，避免把 2026-11-18Tgarbage 当日期。
-                let rest = &after[i + 10..];
-                let time_like = rest.starts_with('T') || rest.starts_with(' ');
-                if !time_like {
-                    if let Ok(d) = chrono::NaiveDate::parse_from_str(&after[i..i + 10], "%Y-%m-%d") {
-                        return Some(d.format("%Y-%m-%d").to_string());
-                    }
-                }
             }
-            // 8 位纯数字形态（前后不得再是数字）。
-            if i + 8 <= bytes.len()
-                && after.is_char_boundary(i + 8)
-                && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit())
-            {
-                let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
-                let after_ok = i + 8 >= bytes.len() || !bytes[i + 8].is_ascii_digit();
-                if before_ok && after_ok {
-                    if let Some(d) = crate::core::valuation::parse_ymd(&after[i..]) {
-                        return Some(d.format("%Y-%m-%d").to_string());
-                    }
-                }
-            }
-            i += 1;
         }
     }
     None
@@ -856,5 +841,10 @@ mod tests {
         );
         // 无标注的普通数字行不能当日期。
         assert_eq!(content_date("510300\t3.900\t20261118"), None);
+        assert_eq!(
+            content_date("数据日期,未知,首次买入日期,2026-01-20"),
+            None,
+            "未知数据日期不能借后面的买入日期"
+        );
     }
 }

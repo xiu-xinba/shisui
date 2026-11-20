@@ -514,3 +514,20 @@ test("A2 replay: A save pending, B confirmed, preview changed to C — disk is A
   assert.equal(savedB.as_of, "2026-11-18");
   assert.equal(calls.length, 2);
 });
+
+test("B1 OCR manual review gates merge until confirmed", () => {
+  const rows = [{ code: "510300", name: "旧", cost: 3.9, shares: 1000 }];
+  const unreviewed = [{
+    code: "510300", name: "沪深300ETF", cost: 3.9, shares: 1000,
+    requires_manual_review: true, reviewed: false,
+  }];
+  const skipped = HM.mergeOcr(rows, unreviewed);
+  assert.equal(skipped.updated, 0);
+  assert.equal(skipped.skipped, 1);
+  assert.equal(rows[0].name, "旧");
+
+  const reviewed = [{ ...unreviewed[0], reviewed: true }];
+  const merged = HM.mergeOcr(rows, reviewed);
+  assert.equal(merged.updated, 1);
+  assert.equal(merged.rows[0].name, "沪深300ETF");
+});

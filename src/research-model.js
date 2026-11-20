@@ -146,17 +146,21 @@
     let pnlCount = 0;
     let missingPrice = 0;
     let missingCost = 0;
+    let costNotUsable = 0;
     const coverage = { total: 0, observed: 0, strong: 0, weak: 0, neutral: 0 };
     (rows || []).forEach((r) => {
       const shares = Number(r.shares) || 0;
       const p = price[String(r.code).trim()];
       const hasPrice = shares > 0 && Number(p) > 0;
-      const hasCost = shares > 0 && Number(r.cost) > 0;
+      const rawCost = Number(r.cost);
+      const costKnown = r.cost !== null && r.cost !== undefined && String(r.cost).trim() !== "" && Number.isFinite(rawCost);
+      const hasUsableCost = shares > 0 && costKnown && rawCost > 0;
       if (hasPrice) mv += shares * p;
       else if (shares > 0) missingPrice += 1;
-      if (hasCost) cost += shares * Number(r.cost);
+      if (costKnown) cost += shares * rawCost;
       else if (shares > 0) missingCost += 1;
-      if (hasPrice && hasCost) {
+      if (shares > 0 && costKnown && rawCost <= 0) costNotUsable += 1;
+      if (hasPrice && hasUsableCost) {
         pnlMv += shares * p;
         pnlCost += shares * Number(r.cost);
         pnlCount += 1;
@@ -174,7 +178,7 @@
     });
     const pnl = pnlMv - pnlCost;
     return {
-      mv, cost, pnlMv, pnlCost, pnl, pnlCount, missingPrice, missingCost,
+      mv, cost, pnlMv, pnlCost, pnl, pnlCount, missingPrice, missingCost, costNotUsable,
       hasPrice: mv > 0,
       pnlPct: pnlCost > 0 ? pnl / pnlCost : null,
       coverage,

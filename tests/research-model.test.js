@@ -171,7 +171,8 @@ test("portfolioStats counts arithmetic and tech coverage without scores", () => 
   assert.equal(stats.cost, 320);
   assert.equal(stats.pnl, 100);
   assert.equal(stats.pnlCount, 1);
-  assert.equal(stats.missingCost, 1);
+  assert.equal(stats.missingCost, 0, "成本 0 是已知但不可用于收益率，不是缺成本");
+  assert.equal(stats.costNotUsable, 1);
   assert.equal(stats.missingPrice, 1);
   assert.equal(stats.pnlPct, 100 / 300);
   // 覆盖率：无评分、无均分
