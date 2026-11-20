@@ -113,7 +113,8 @@
           ...next[existing],
           ...rest,
           code,
-          name,
+          // OCR/导入未识别名称时保留已有名称，不用空串覆盖。
+          name: name || next[existing].name || "",
           cost,
           shares,
           ...(source != null ? { source } : {}),

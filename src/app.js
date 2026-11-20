@@ -1761,7 +1761,7 @@ function renderImportResult() {
     modifiedText,
     `新增 ${sim.added}`,
     `更新 ${sim.updated}`,
-    sim.skipped ? `跳过 ${sim.skipped} 行无效` : "",
+    sim.skipped ? `跳过 ${sim.skipped} 行（未核对/无效）` : "",
     pendingCount ? `待确认 ${pendingCount} 行` : "",
     unreviewedCount ? `待核对 ${unreviewedCount} 行` : "",
   ].filter(Boolean).join(" · ");
@@ -1882,17 +1882,17 @@ async function mergePreview() {
     as_of: state.ocr.as_of,
     as_of_known: state.ocr.as_of_known,
   };
+  // B1：OCR 行未逐行确认时，第一次点合并只提示，不触发保存。
+  const unreviewed = frozenPreview.filter((r) => r.requires_manual_review && r.reviewed !== true);
+  if (unreviewed.length) {
+    if (notice) notice.innerHTML = `<div class="error">还有 ${unreviewed.length} 行 OCR 结果未逐行核对。请核对代码/成本/份额并勾选「已核对」后再合并；不会自动保存识别结果。</div>`;
+    return;
+  }
   const probe = HM.mergeOcr(state.rows, frozenPreview);
   if (probe.added + probe.updated === 0) {
     if (notice) {
       notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${probe.skipped ? `；已跳过 ${probe.skipped} 行` : ""}。</div>`;
     }
-    return;
-  }
-  // B1：OCR 行未逐行确认时，第一次点合并只提示，不触发保存。
-  const unreviewed = frozenPreview.filter((r) => r.requires_manual_review && r.reviewed !== true);
-  if (unreviewed.length) {
-    if (notice) notice.innerHTML = `<div class="error">还有 ${unreviewed.length} 行 OCR 结果未逐行核对。请核对代码/成本/份额并勾选「已核对」后再合并；不会自动保存识别结果。</div>`;
     return;
   }
   if (notice) notice.innerHTML = "";
