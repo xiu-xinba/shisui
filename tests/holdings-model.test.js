@@ -445,3 +445,72 @@ test("commitQueue isBusy and pendingCount reflect the in-flight op", async () =>
   assert.equal(q.isBusy(), false);
   assert.equal(q.pendingCount(), 0);
 });
+
+
+test("B1 whitespace-only cost/shares are missing, not zero", () => {
+  for (const value of ["   ", "\t", "\n "]) {
+    const cost = HM.validateRow({ code: "510300", name: "", cost: value, shares: 1000 });
+    assert.equal(cost.error, "成本价需为数字", "纯空格成本必须提示必填");
+    const shares = HM.validateRow({ code: "510300", name: "", cost: 1, shares: value });
+    assert.equal(shares.error, "份额需为不小于 0 的数字", "纯空格份额必须提示必填");
+  }
+});
+
+test("B1 zero and finite negative cost are faithfully preserved", () => {
+  const zero = HM.validateRow({ code: "510300", name: "", cost: "0", shares: "1000" });
+  assert.equal(zero.error, null);
+  assert.equal(zero.row.cost, 0);
+  const negative = HM.validateRow({ code: "510300", name: "", cost: "-1.25", shares: "1000" });
+  assert.equal(negative.error, null);
+  assert.equal(negative.row.cost, -1.25);
+  assert.equal(negative.row.shares, 1000);
+});
+
+test("B1 ambiguous OCR row cannot overwrite an existing holding", () => {
+  const rows = [{ code: "510300", name: "沪深300ETF", cost: 3.9, shares: 1000 }];
+  // 18/1000 均无法确定栏位 → 预览行 cost/shares 为 null，mergeOcr 必须跳过。
+  const merged = HM.mergeOcr(rows, [
+    { code: "510300", name: "沪深300ETF", cost: null, shares: null, requires_manual_review: true },
+  ]);
+  assert.equal(merged.added, 0);
+  assert.equal(merged.updated, 0);
+  assert.equal(merged.skipped, 1);
+  assert.deepEqual(merged.rows, rows);
+});
+
+
+test("A2 replay: A save pending, B confirmed, preview changed to C — disk is A+B with B source", async () => {
+  let rows = [];
+  const calls = [];
+  let releaseA;
+  const aGate = new Promise((resolve) => { releaseA = resolve; });
+  let first = true;
+  const invoke = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (first) {
+      first = false;
+      await aGate; // A 的 save_holdings 挂起
+    }
+    return "ok";
+  };
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+  const frozenA = [{ code: "510300", name: "A", cost: 1, shares: 100, source: "A.xls", as_of: "2026-11-10" }];
+  const frozenB = [{ code: "510500", name: "B", cost: 2, shares: 200, source: "B.xls", as_of: "2026-11-18" }];
+  const a = q.commit((rowsNow) => HM.mergeOcr(rowsNow, frozenA));
+  const b = q.commit((rowsNow) => HM.mergeOcr(rowsNow, frozenB));
+  // 用户未确认 C，只改了预览；不得进入落盘。
+  const previewC = [{ code: "510880", name: "C", cost: 3, shares: 300, source: "C.xls", as_of: "2026-11-19" }];
+  assert.equal(previewC.length, 1);
+  releaseA();
+  await Promise.all([a, b]);
+  assert.deepEqual(rows.map((r) => r.code).sort(), ["510300", "510500"]);
+  assert.ok(!rows.some((r) => r.code === "510880"), "未确认的 C 不得落盘");
+  const savedB = rows.find((r) => r.code === "510500");
+  assert.equal(savedB.source, "B.xls");
+  assert.equal(savedB.as_of, "2026-11-18");
+  assert.equal(calls.length, 2);
+});

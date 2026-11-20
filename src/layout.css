@@ -790,3 +790,67 @@ body {
 @media (min-width: 1600px) {
   #main .pane { padding-top: 36px; }
 }
+
+/* UX：总览横向组合摘要；关注持仓与市场快照在其下。 */
+.ov-main { grid-template-columns: minmax(0, 1fr); }
+.ov-portfolio {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 26px;
+  align-items: start;
+}
+.ov-portfolio .ov-card-head { grid-column: 1 / -1; }
+.ov-portfolio .ov-kv {
+  display: block;
+  padding: 4px 0;
+  border-bottom: 0;
+}
+.ov-portfolio .ov-kv-sub {
+  display: block;
+  margin-top: 3px;
+  text-align: left;
+  max-width: none;
+  white-space: normal;
+}
+.ov-portfolio .ov-risk,
+.ov-portfolio .ov-actions { grid-column: 1 / -1; }
+.ov-portfolio .ov-actions { margin-top: 2px; }
+
+/* UX：组合审阅一行可展开摘要（首屏保留入口，不挤占持仓表）。 */
+.pf-brief {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-panel);
+  margin: 0 0 12px;
+  padding: 0 16px;
+}
+.pf-brief > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  color: var(--label-2);
+}
+.pf-brief > summary::-webkit-details-marker { display: none; }
+.pf-brief-title { font-weight: 650; color: var(--label); white-space: nowrap; }
+.pf-brief-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pf-brief-hint { margin-left: auto; color: var(--label-3); font-size: 11px; white-space: nowrap; }
+.pf-brief[open] .pf-brief-hint { color: var(--primary); }
+.pf-brief[open] .pf-brief-hint::after { content: "收起"; }
+.pf-brief:not([open]) .pf-brief-hint::after { content: "展开"; }
+.pf-brief:not([open]) .pf-brief-hint { font-size: 0; }
+.pf-brief:not([open]) .pf-brief-hint::after { font-size: 11px; }
+.pf-brief #pf-review-body { padding: 0 0 14px; }
+.pf-brief:focus-within { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+/* UX：五条合成持仓在 1280×820 首屏可见；行高略收紧。 */
+.hold-row { padding: 12px 10px; }
+.hold-summary { margin-bottom: 12px; }
+#main .page-head { margin-bottom: 18px; }
+
+@media (max-width: 1100px) {
+  .ov-portfolio { grid-template-columns: 1fr; }
+}

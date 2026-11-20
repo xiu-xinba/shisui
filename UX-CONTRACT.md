@@ -32,7 +32,7 @@
 ## 4. 持仓数据流契约（1.2.8+）
 
 - **提交队列**：新增/编辑/删除/导入全部经 `commitHoldings(op)` 串行执行；op 在执行时读取最新 `state.rows` 并返回 `{rows, error?, field?}`；落盘成功后才替换内存并 `bumpHoldingsRev()`。保存失败：磁盘与内存不变，弹层输入保留。
-- **信号版本守卫**：`computeSignals()` 请求绑定 `(seq, rev)`；返回时 `seq !== state.signalReqSeq || rev !== state.holdingsRev` 即丢弃结果（成功或失败都不覆盖）。页面用 `signalsStale()` / `signalsLoading` 提示「持仓已变化 / 计算中」。
+- **信号版本守卫**：`computeSignals()` 请求绑定 `(seq, rev)`；返回时 `seq !== state.signalReqSeq || rev !== state.holdingsRev` 即丢弃结果（成功或失败都不覆盖）。页面只通过 `RM.effectiveSignals(signals, signalsRev, holdingsRev)` 取数：`signalsRev !== holdingsRev` 时返回空数组，总览/列表/排序/详情/图表/组合汇总/模板/AI 请求都不得使用旧指标；页面显示「持仓已变化，技术观察待更新」与重算入口。
 - **编辑精度**：表单显示原始数值（`String(Number(cost))`），只读展示才 `toFixed(3)`；`HM.normalizeRow` 把 null/"" 映射为 NaN（"未填写"≠"0"）。
 - **导入日期**：文件导入的 `as_of` 只来自文件内容明确标注；`file_modified` 单独展示为「文件修改于」。
 
@@ -40,7 +40,8 @@
 
 - **sheet**（模态）：`openSheet/closeSheet/requestCloseSheet` 统一入口；`sheetCloseGuard` 由打开方注册（保存中拒绝关闭；有未保存修改弹确认；取消则保持原状）。焦点管理：打开记录 `lastFocused`，关闭归还；`inert` 隔离背景；Tab 循环在 sheet 内；Esc 走 `requestCloseSheet`（可取消），绝不绕过 guard。`opts.max` 提供大工作面（导入，≤1080px 宽）。
 - **详情面板**（非模态，D4）：内容视口 ≥1280px 时持仓详情在列表右侧停靠（`#detail-panel`，`role="region"`），列表保持可见与可操作；窄窗口回落到模态 sheet。Esc 优先级：弹层 > 详情面板 > 全屏；关闭面板后焦点归还触发行。离开持仓页自动收起。
-- **代次作废**：`closeSheet()` 递增 `sheetSeq` / `aiReviewSeq` 并 `invalidateOcrRun()`——旧 OCR/AI 请求返回后不得回填新 DOM，也不得对新弹层发起新调用（AI 打开时捕获目标节点，等待后校验 `isConnected` + 代次）。信号计算的版本守卫语义由共享模块 `view-guard.js` 提供（Node 测试直接执行生产模块）。
+- **代次作废**：`closeSheet()` 递增 `sheetSeq` / `aiReviewSeq` 并 `invalidateOcrRun()`——旧 OCR/AI 请求返回后不得回填新 DOM，也不得对新弹层发起新调用。AI 等待配置、发送前、返回时统一用 `view-guard.aiResultAllowed`（代次 + 持仓版本 + 信号版本 + 节点连接）判定；任一变化即退出加载状态并明确提示，不发送/不回填旧内容。信号计算的版本守卫语义由共享模块 `view-guard.js` 提供（Node 测试直接执行生产模块）。
+- **导入提交冻结**：点击「合并到持仓」即冻结当次预览与来源/日期；提交期间禁止重选文件、改预览、清空与关闭；文件解析/OCR 晚到不得换文件或重启合并。保存失败解除禁用、保留输入/错误/重试入口。
 
 ## 6. 图表运行时色
 
@@ -63,5 +64,5 @@
 ## 9. 已知边界（如实记录）
 
 - 详情面板在 <1280px 内容视口回落为模态 sheet；未做列自定义（<1000px 隐藏部分列，详情页保留全部指标）。
-- 详情面板未在真实 WebView2 中跑过多视口截图对比，见 docs/acceptance 记录。
-- 竞态守卫的 Node 测试执行生产 `view-guard.js`；app.js 侧 `computeSignals` 与守卫的接线尚无浏览器自动化验证。
+- 详情面板/持仓首屏的 125%、150% 显示缩放与真实 WebView2 截图本轮未全部执行，见 docs/acceptance/shisui/attempt-06 记录；模拟布局与生产 CSS 规则分开登记。
+- 竞态守卫的 Node 测试执行生产 `view-guard.js`；app.js 侧 `computeSignals` 与守卫的接线由生产守卫函数 + Node 重放覆盖，尚无浏览器自动化验证。

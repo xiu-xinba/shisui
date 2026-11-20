@@ -27,6 +27,13 @@
 | DIV_SERIES_EMPTY | 股息率序列为空或过滤后为空 |
 | SPREAD20_UNAVAILABLE | 结构分化序列不足 21 日或拉取失败 |
 | SPREAD_INPUT_MISSING | 模块未收到输入（模块未运行） |
+| PE_VALUE_CONFLICT | 最新有证据日 PE 同日冲突，本期估值未知 |
+| PE_LATEST_INVALID | 最新候选日 PE 域外/坏值，不用更早值冒充当期 |
+| SPREAD_DATE_CONFLICT | 最新共同候选日价差冲突，当期不可用（历史参考单列） |
+| SPREAD_LATEST_INVALID | 最新共同候选日无有效值，当期不可用 |
+| SPREAD_DERIVED_INVALID | 派生价差非有限/超出合理上限 |
+| NAV_LAGS_CLOSE / DATA_STALE / FUTURE_DATA / NAV_INVALID | 折溢价净值滞后/同日过期/未来数据/极小净值 |
+| TRACKING_DATE_GAP / TRACKING_NOT_ADJACENT / TRACKING_DIVIDEND_EVENT | 跟踪误差断档/非相邻交易日/分红窗口，误差不计算 |
 
 ## MR-PE-01 单指数 PE 分位
 
@@ -85,7 +92,8 @@
 - 来源：基金合同/招募说明书「跟踪标的」条款（每条登记 source/registered_at/valid_until/verification_note）；实现 `core/etf_registry.rs`（`shisui-etf-registry/1`）。
 - 适用对象：以交易所+基金代码为键的登记条目；**不按基金名称或涨跌猜指数**。
 - 门控：`verified=false`（初始登记一律未核验）→ 基金估值未知，不套用任何指数估值，行情照常展示；债券/商品/跨境/杠杆品类 → `not_applicable`；未登记 → `unknown`。
-- 验收用例（etf_registry tests）：未登记/未核验不产生 index_code 绑定；条目来源与日期齐全；verified 路径构造（供人工核验后接入）。
+- 登记状态：随包登记表 10 条（510300/159919/510500/510880/159915/512880/588000/513100/518880/511260），2026-11-18 经东方财富基金档案「基本概况」页（转载基金合同/招募说明书）复核；source=原始文件类型，verification_channel=转载渠道，两者分开标注。510300 与 159919 均绑定 000300。
+- 验收用例（etf_registry tests）：未登记/未核验不产生 index_code 绑定；条目来源与日期齐全；同指数两只基金身份字段齐全；未知代码保持缺口。
 
 ## MR-PF-01/02/03 组合审阅（1.2.14）
 
@@ -105,16 +113,19 @@
 
 - 来源：`book:lidaxiao`（价格与价值的关系）+ `proxy:etf-agent`（ETF 价格/净值代理）+ `exp:shisui`（同日约束）。
 - 数据源：正式单位净值=东方财富基金档案 pingzhongdata 接口（`Data_netWorthTrend`，未复权单位净值，含分红标记）；收盘价=新浪 K 线当日缓存。
-- 口径：**同日**收盘价 / 单位净值 − 1；净值通常 T+1 发布，无同日数据 → `missing`（`NO_COMMON_DATE`），不跨日计算。
+- 口径：**同一合格交易日**的 ETF 收盘价 / 单位净值 − 1；净值通常 T+1 发布。净值滞后于最新收盘日 → `stale`（`NAV_LAGS_CLOSE`，历史参考）；两项同日但同时早于评估日 6 个自然日 → `stale`（`DATA_STALE`）；未来同日数据 → `missing`（`FUTURE_DATA`）；极小/非法净值 → `missing`（`NAV_INVALID`）；无共同日 → `missing`（`NO_COMMON_DATE`）。
+- 净值响应核验：基金代码/名称必须与请求一致；缺时间戳的行跳过（不默认 1970）；同日不同净值冲突整份拒绝；非有限/非正净值跳过；校验通过后才写缓存，HTTP 200 错误正文不得覆盖好缓存。
+- 状态：净值、ETF 收盘价、指数行情各自独立（`nav_source` / `quote_source` / `index_source`，含数据日期、缓存抓取日、是否回退、原因码）。指数行情失败时静态档案与合格折溢价仍可用。
 - 缺失行为：品类不适用/未登记 → `not_applicable`（附原因）。
-- 验收用例（etf_metrics tests）：同日 → 溢价 1%；净值缺最近两日 → 取最近共同日并标注；无共同日 → missing。
+- 验收用例（etf_metrics tests）：同日 → 溢价 1%；净值滞后/同日过期/未来/极小净值分别给出 stale/missing；无共同日 → missing；不同基金代码拒绝。
 
 ## MR-ETF-03 跟踪偏离与跟踪误差（1.2.15）
 
 - 来源：`book:lidaxiao`（指数化投资须跟得住）+ `proxy:etf-agent` + `exp:shisui`（60 共同交易日窗口、242 年化）。
-- 口径：日差 = 净值收益 − **价格指数**收益（不含成份股分红）；偏离=窗口累计 (1+Σ净值)/(1+Σ指数) − 1；误差=日差年化标准差；窗口内基金分红（净值跳减，由 `unitMoney` 标记检测）→ detail 标注「偏离含分红影响」。
-- 状态：共同日 <2 → `missing`；≥2 即计算（窗口不足 60 时如实展示实际窗口）。
-- 验收用例：净值与指数成比例 → 偏离 0、误差 0；净值每日 +0.05% 复利 → 偏离>0、误差≈0；分红日计数与标注。
+- 口径：偏离 = **基金累计收益 − 基准累计收益（算术差，百分点）**，如 10%−8%=2pp；不是 (1+r_f)/(1+r_i)−1 的相对比值。误差 = 日差（净值收益 − 价格指数收益）的年化标准差。
+- 误差可用条件（全部满足才输出）：日差样本 ≥30；窗口内共同日期最大间隔 ≤14 天；采样对应相邻交易日（中位间隔 ≤4 天，且共同日期之间没有被跳过的指数交易日）；窗口内无基金分红（未复权净值跳减使日收益口径不可比）。不满足 → `insufficient_sample`、误差 None，原因码分别 `TRACKING_SAMPLE_INSUFFICIENT` / `TRACKING_DATE_GAP` / `TRACKING_NOT_ADJACENT` / `TRACKING_DIVIDEND_EVENT`；偏离仍呈现但标注仅作参考。
+- 状态：共同日 <2 → `missing`（`NO_COMMON_DATE`）；≥2 可给偏离；窗口不足 60 时如实展示实际窗口。
+- 验收用例：净值与指数成比例 → 偏离 0、误差 0；净值每日 +0.05% 复利 → 偏离>0、误差≈0；每 7 天一条、共 60 条 → 停止输出伪日频年化误差；分红窗口 → 停止输出年化误差；净值与指数成比例且无分红 → 正向用例通过。
 
 ## 尚未实现（登记为 NOT_RUN / 计划）
 

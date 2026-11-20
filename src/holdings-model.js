@@ -9,16 +9,20 @@
 
   const CODE_RE = /^\d{6}$/;
 
+  function isBlank(value) {
+    return value == null || (typeof value === "string" && value.trim() === "");
+  }
+
   function normalizeRow(row) {
     const source = row && typeof row === "object" ? row : {};
     return {
       ...source,
       code: String(source.code ?? "").trim(),
       name: String(source.name ?? "").trim(),
-      // null / "" / undefined 表示「未填写」，必须与「填写了 0」区分：
+      // null / "" / 纯空格 / undefined 表示「未填写」，必须与「填写了 0」区分：
       // 统一归为 NaN，由 validateRow 报错，避免静默当成 0 合并。
-      cost: source.cost == null || source.cost === "" ? NaN : Number(source.cost),
-      shares: source.shares == null || source.shares === "" ? NaN : Number(source.shares),
+      cost: isBlank(source.cost) ? NaN : Number(source.cost),
+      shares: isBlank(source.shares) ? NaN : Number(source.shares),
     };
   }
 

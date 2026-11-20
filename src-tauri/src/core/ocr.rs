@@ -440,6 +440,14 @@ pub struct OcrPreviewRow {
     pub name: String,
     pub cost: Option<f64>,
     pub shares: Option<f64>,
+    /// OCR 结果必须人工核对（基线合成图 510300 被识别成 510388）。
+    #[serde(default = "default_true")]
+    pub requires_manual_review: bool,
+}
+
+#[allow(dead_code)]
+fn default_true() -> bool {
+    true
 }
 
 /// 从 OCR 行解析持仓候选（用户可在预览里修正）。
@@ -512,10 +520,19 @@ fn parse_row(texts: &[String]) -> Option<OcrPreviewRow> {
         return None;
     }
 
-    // 份额：第一个 ≥ 10 的整数。
-    let shares_index = numbers
+    // 份额：只有当恰好一个 ≥10 的整数时才可确定；「18 1000」这类
+    // 无可靠栏位依据的行保持待确认，不能自动覆盖已有持仓。
+    let integer_positions: Vec<usize> = numbers
         .iter()
-        .position(|v| v.is_finite() && v.fract().abs() < 1e-9 && *v >= 10.0);
+        .enumerate()
+        .filter(|(_, v)| v.is_finite() && v.fract().abs() < 1e-9 && **v >= 10.0)
+        .map(|(i, _)| i)
+        .collect();
+    let shares_index = if integer_positions.len() == 1 {
+        Some(integer_positions[0])
+    } else {
+        None
+    };
     let shares = shares_index.map(|idx| numbers[idx]);
 
     // 成本候选：排除已选中的份额（按下标，重复值不受影响），价格区间内
@@ -539,6 +556,7 @@ fn parse_row(texts: &[String]) -> Option<OcrPreviewRow> {
         name: name_parts.join(" "),
         cost,
         shares,
+        requires_manual_review: true,
     })
 }
 
@@ -622,6 +640,17 @@ mod tests {
         let row = parse_row(&["510300 ETF 1000 0.000".to_string()]).expect("应可解析");
         assert_eq!(row.cost, None);
         assert_eq!(row.shares, Some(1000.0));
+    }
+
+    /// B1 反例：「18 1000」没有可靠栏位依据 → 成本/份额都待确认，
+    /// 不得自动解析成 18 份 / 1000 成本覆盖已有持仓。
+    #[test]
+    fn ocr_row_ambiguous_numbers_require_confirmation() {
+        let row = parse_row(&["510300 ETF 18 1000".to_string()]).expect("应可解析");
+        assert_eq!(row.code, "510300");
+        assert_eq!(row.shares, None, "多个 ≥10 整数不能猜份额");
+        assert_eq!(row.cost, None, "多个数值不能猜成本");
+        assert!(row.requires_manual_review);
     }
 
     /// 百分比 token（仓位占比/涨跌幅）不进入数值候选。
@@ -732,11 +761,18 @@ mod tests {
             "识别出的文本应包含数字：{:?}",
             lines.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
-        // 若整行被正确识别为代码，解析应得到代码 510300，且成本/份额保持未识别。
+        // 准确性：基线合成图输入 510300，引擎当前输出 510388（已知错码）。
+        // 记录错码并强制人工核对；若引擎改进为 510300，本断言会提示更新基线。
         let preview = parse_holdings(&lines);
-        if let Some(row) = preview.iter().find(|r| r.code == "510300") {
-            assert_eq!(row.cost, None, "单独识别出代码行不应伪造成本");
-            assert_eq!(row.shares, None);
+        assert!(!preview.is_empty(), "识别行应能解析出候选");
+        assert!(preview.iter().all(|r| r.requires_manual_review), "OCR 结果必须人工核对");
+        let code = preview[0].code.clone();
+        if code == "510300" {
+            assert_eq!(preview[0].cost, None, "单独识别出代码行不应伪造成本");
+            assert_eq!(preview[0].shares, None);
+        } else {
+            assert_eq!(code, "510388", "基线错码记录：510300 被识别成 510388");
+            eprintln!("OCR_ACCURACY=WRONG_CODE: expected 510300, got {code}");
         }
     }
 

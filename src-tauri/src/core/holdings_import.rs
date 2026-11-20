@@ -218,53 +218,64 @@ fn modified_timestamp(path: &Path) -> Result<String, String> {
     Ok(local.format("%Y-%m-%d %H:%M").to_string())
 }
 
-/// 从文件内容里提取「明确标注」的数据日期，例如：
-/// `数据日期：2026-11-18` / `截至 2026-11-18` / `数据日期：20261118导出`。
-/// 候选必须通过真实日历校验（parse_ymd）；所有切片都在字符边界上，多字节字符不会 panic。
-/// 找不到明确标注时返回 None，调用方必须显示「数据日期未知」。
+/// 从文件内容里提取「明确标注」的快照日期。只认快照类标签：
+/// 数据日期 / 截至 / 快照日期 / 持仓日期。首次买入日期、成交日期等
+/// 交易日期不是快照日期，不能写入 as_of（B1 反例）。
+/// 候选必须通过真实日历校验（parse_ymd）；所有切片都在字符边界上。
 fn content_date(text: &str) -> Option<String> {
-    let mut best: Option<String> = None;
+    const LABELS: [&str; 4] = ["数据日期", "截至", "快照日期", "持仓日期"];
     for line in text.lines().take(30) {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains(['日', '期', '截']) {
+        if trimmed.is_empty() {
             continue;
         }
-        let bytes = trimmed.as_bytes();
+        let Some(label_pos) = LABELS
+            .iter()
+            .filter_map(|label| trimmed.find(label))
+            .min()
+        else {
+            continue;
+        };
+        let after = &trimmed[label_pos..];
+        let bytes = after.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             if !bytes[i].is_ascii() {
                 i += 1;
                 continue;
             }
-            // ISO 形态（YYYY-MM-DD，可带空格/时间后缀）：切片必须落在字符边界。
-            if i + 10 <= bytes.len() && trimmed.is_char_boundary(i + 10) {
-                let window = &trimmed[i..i + 10];
-                if let Some(d) = crate::core::valuation::parse_ymd(window) {
-                    best = Some(d.format("%Y-%m-%d").to_string());
-                    break;
+            // ISO 形态：交给 parse_ymd 校验完整时间后缀，拒绝 2026-11-18Tgarbage。
+            if i + 10 <= bytes.len() && after.is_char_boundary(i + 10) {
+                if let Some(d) = crate::core::valuation::parse_ymd(&after[i..]) {
+                    return Some(d.format("%Y-%m-%d").to_string());
+                }
+                // 标签后的日期可带中文尾注（如「截至2026-11-18中」）；但 T/空格
+                // 开头的时间后缀必须完整，避免把 2026-11-18Tgarbage 当日期。
+                let rest = &after[i + 10..];
+                let time_like = rest.starts_with('T') || rest.starts_with(' ');
+                if !time_like {
+                    if let Ok(d) = chrono::NaiveDate::parse_from_str(&after[i..i + 10], "%Y-%m-%d") {
+                        return Some(d.format("%Y-%m-%d").to_string());
+                    }
                 }
             }
-            // 8 位纯数字形态（前后不得再是数字，避免从长数字串里截段）。
+            // 8 位纯数字形态（前后不得再是数字）。
             if i + 8 <= bytes.len()
-                && trimmed.is_char_boundary(i + 8)
+                && after.is_char_boundary(i + 8)
                 && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit())
             {
                 let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
                 let after_ok = i + 8 >= bytes.len() || !bytes[i + 8].is_ascii_digit();
                 if before_ok && after_ok {
-                    if let Some(d) = crate::core::valuation::parse_ymd(&trimmed[i..i + 8]) {
-                        best = Some(d.format("%Y-%m-%d").to_string());
-                        break;
+                    if let Some(d) = crate::core::valuation::parse_ymd(&after[i..]) {
+                        return Some(d.format("%Y-%m-%d").to_string());
                     }
                 }
             }
             i += 1;
         }
-        if best.is_some() {
-            break;
-        }
     }
-    best
+    None
 }
 
 /// 引号感知切分：`"` 包裹的字段里可以出现分隔符，`""` 表示字面引号。
