@@ -1,0 +1,22 @@
+﻿$ErrorActionPreference = "Stop"
+$nsiPath = Join-Path $PSScriptRoot "setup.nsi"
+$nsi = Get-Content -LiteralPath $nsiPath -Raw -Encoding UTF8
+$failed = 0
+function Fail([string]$m) { Write-Output "SETUP_FLOW_FAIL: $m"; $script:failed++ }
+$payloadAt = $nsi.IndexOf('File "${PRODUCT_PAYLOAD_DIR}')
+$legacyRegAt = $nsi.IndexOf('DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"')
+$shortcutAt = $nsi.IndexOf('CreateShortCut "$SMPROGRAMS')
+$pendingAt = $nsi.IndexOf('write_pending.ps1')
+if ($payloadAt -lt 0 -or $legacyRegAt -lt 0 -or $shortcutAt -lt 0) { Fail "关键锚点缺失" }
+if ($legacyRegAt -lt $payloadAt) { Fail "旧品牌注册项仍在载荷写入前清理" }
+if ($legacyRegAt -lt $shortcutAt) { Fail "旧品牌清理未放到提交成功之后" }
+if ($pendingAt -lt 0 -or $pendingAt -gt $payloadAt) { Fail "pending 未在载荷前建立" }
+$clearAt = $nsi.LastIndexOf("ClearErrors", $payloadAt)
+if ($clearAt -lt 0 -or $payloadAt - $clearAt -gt 200) { Fail "载荷前未清理上一阶段错误标志" }
+if (-not $nsi.Contains("IfErrors install_payload_failed")) { Fail "载荷写入错误未接入 exit 5 分支" }
+if (-not $nsi.Contains("SetErrorLevel 5")) { Fail "载荷失败未设置 exit 5" }
+if (-not $nsi.Contains("SetErrorLevel 3")) { Fail "新卸载入口失败未设置 exit 3" }
+if (-not $nsi.Contains("SetErrorLevel 6")) { Fail "撤销失败未设置 exit 6" }
+if (-not $nsi.Contains("-Stage payload_done") -or -not $nsi.Contains("-Stage retired") -or -not $nsi.Contains("-Stage task_done")) { Fail "pending 阶段更新不完整" }
+if ($failed -gt 0) { Write-Output "SETUP_FLOW_SELFTEST_FAILED"; exit 1 }
+Write-Output "SETUP_FLOW_SELFTEST_OK"

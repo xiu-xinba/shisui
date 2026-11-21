@@ -119,6 +119,10 @@ try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\conflict_selftest.ps1")
     Assert-LastExit "conflict_selftest.ps1"
 
+    Write-Step "安装器阶段/exit 5 防误报自检"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\setup_flow_selftest.ps1")
+    Assert-LastExit "setup_flow_selftest.ps1"
+
     Write-Step "整组发布回滚/备份失败/路径边界自检"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\release_chain_selftest.ps1")
     Assert-LastExit "release_chain_selftest.ps1"

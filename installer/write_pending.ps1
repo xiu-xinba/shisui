@@ -1,0 +1,40 @@
+﻿param(
+    [Parameter(Mandatory = $true)][string]$Root,
+    [Parameter(Mandatory = $true)][string]$Version,
+    [string]$PreviousDir = "",
+    [string]$Stage = "pre_payload"
+)
+$ErrorActionPreference = "Stop"
+function Norm([string]$p) { return [IO.Path]::GetFullPath($p).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) }
+$root = Norm $Root
+$pending = Join-Path $root ".shisui-pending"
+$target = $root
+$prev = if ([string]::IsNullOrWhiteSpace($PreviousDir)) { $root } else { Norm $PreviousDir }
+$old = @{}
+if (Test-Path -LiteralPath $pending -PathType Leaf) {
+    foreach ($line in @(Get-Content -LiteralPath $pending -Encoding UTF8)) {
+        $i = $line.IndexOf('=')
+        if ($i -gt 0) { $old[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+    }
+    if ($old.ContainsKey("target") -and $old["target"] -ne $target) { throw "pending 目标目录不匹配：$($old['target']) != $target" }
+}
+$prevHash = if ($old.ContainsKey("previous_exe_sha256")) { $old["previous_exe_sha256"] } else { "" }
+$prevVer = if ($old.ContainsKey("previous_version")) { $old["previous_version"] } else { "" }
+$exe = Join-Path $root "Shisui.exe"
+if ($Stage -eq "pre_payload" -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    $prevHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $prevVer = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+}
+$lines = @(
+    "version=$Version",
+    "target=$target",
+    "previous_dir=$prev",
+    "previous_exe_sha256=$prevHash",
+    "previous_version=$prevVer",
+    "stage=$Stage"
+)
+$temp = Join-Path $root (".shisui-pending." + [guid]::NewGuid().ToString("N"))
+[IO.File]::WriteAllText($temp, ($lines -join [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))
+Move-Item -LiteralPath $temp -Destination $pending -Force
+Set-ItemProperty -LiteralPath $pending -Name Attributes -Value ([IO.FileAttributes]::Hidden)
+Write-Output "PENDING_OK stage=$Stage"

@@ -260,6 +260,8 @@ fn content_date(text: &str) -> Option<String> {
         // 只解析紧邻标签的前 8/10 个字符，禁止 parse_ymd 从后面“首次买入日期”里扫出日期。
         if starts_iso {
             if !after.is_char_boundary(10) { return None; }
+            // ISO 日期后必须是非数字边界：2026-11-180 不得截成 2026-11-18。
+            if bytes.len() > 10 && bytes[10].is_ascii_digit() { return None; }
             let tail = &after[10..];
             if tail.starts_with('T') || tail.starts_with(' ') {
                 // 只接受完整时间戳；Tgarbage / 半截时间一律未知。
@@ -892,6 +894,7 @@ mod tests {
         assert_eq!(content_date("数据日期：2026-1-1中"), None);
         assert_eq!(content_date("数据日期：2026-11-中"), None);
         assert_eq!(content_date("数据日期：202611180"), None);
+        assert_eq!(content_date("数据日期：2026-11-180"), None);
         assert_eq!(content_date("数据日期：2026-11-18Tgarbage"), None);
         assert_eq!(content_date("数据日期：2026-02-31"), None);
         assert_eq!(content_date("数据日期：2026-11-18 12:30:00"), Some("2026-11-18".to_string()));

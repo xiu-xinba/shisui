@@ -392,18 +392,29 @@ function dataSourcesHtml(m) {
 function renderOverview() {
   const pane = $("#tab-overview");
   if (!pane) return;
-  if (!state.market) {
-    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("总览");
-    else pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
+  if (state.holdingsLoadState === "loading" && !state.rows.length) {
+    pane.innerHTML = `
+      <div class="page-head"><h1>总览</h1></div>
+      <div class="rs-card"><span class="spinner on"></span> 正在读取持仓…</div>
+      <div class="rs-note">持仓读取完成前不显示空仓结论，也不允许保存。</div>`;
     return;
   }
   if (state.holdingsLoadState === "error") {
+    const marketNote = state.marketError && !state.marketLoading
+      ? `<div class="rs-note err">行情也读取失败：${esc(state.marketError)}</div>`
+      : "";
     pane.innerHTML = `
       <div class="page-head"><h1>总览</h1></div>
       <div class="rs-card error" style="white-space:pre-wrap">${esc(state.holdingsError || "持仓读取失败")}</div>
+      ${marketNote}
       <div class="rs-note">读取成功前不会允许添加、导入或保存，避免覆盖磁盘。</div>
       <div class="page-actions" style="margin-top:14px"><button class="btn btn-primary btn-sm" id="btn-overview-retry">重新读取持仓</button></div>`;
     $("#btn-overview-retry")?.addEventListener("click", loadHoldings);
+    return;
+  }
+  if (!state.market) {
+    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("总览");
+    else pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
     return;
   }
   const m = state.market;
@@ -1714,7 +1725,8 @@ async function pickAndParseHoldingsFile() {
     if (prev) prev.innerHTML = "";
     renderImportResult();
   } catch (e) {
-    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
+    // 当前请求失败：即使已有草稿（state.ocr.path 非空）也要显示错误、保留草稿并解除忙碌。
+    if (importCommitPending || state.ocr.runId !== runId) return;
     showImportError(e);
     setOcrSpin(false);
     setOcrStatus("文件解析失败");

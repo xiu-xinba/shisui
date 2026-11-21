@@ -122,7 +122,8 @@ if ((HashOf (Join-Path $regModern "assets\extra.txt")) -ne $before) { Fail "清�
 $payloadList = Join-Path $root "target\release dist 1228-final2\Shisui\install-files.txt"
 $pendingDir = Join-Path $dir "pending-retry"
 New-Item -ItemType Directory -Force -Path $pendingDir | Out-Null
-[IO.File]::WriteAllText((Join-Path $pendingDir ".shisui-pending"), "version=1.2.29", (New-Object Text.UTF8Encoding($false)))
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "write_pending.ps1") -Root $pendingDir -Version "1.2.29" -Stage pre_payload | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "写 pending-retry 失败" }
 [IO.File]::WriteAllText((Join-Path $pendingDir "Shisui.exe"), "PARTIAL", (New-Object Text.UTF8Encoding($false)))
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.2.29" 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "待完成状态载荷清单应允许重试，实际 $LASTEXITCODE：$out" }
@@ -131,6 +132,44 @@ $before = HashOf (Join-Path $pendingDir "user-extra.txt")
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.2.29" 2>&1
 if ($LASTEXITCODE -ne 2) { Fail "待完成状态中的未知用户文件应拒绝，实际 $LASTEXITCODE" }
 if ((HashOf (Join-Path $pendingDir "user-extra.txt")) -ne $before) { Fail "待完成状态冲突改写了用户文件" }
+
+# 13) 空目录占用文件目标 / 文件占用目录目标：修改前拒绝。
+$typeDir = Join-Path $dir "type-conflict"
+New-Item -ItemType Directory -Force -Path $typeDir | Out-Null
+[IO.File]::WriteAllText((Join-Path $typeDir ".shisui-owned"), "owned", (New-Object Text.UTF8Encoding($false)))
+WriteLines (Join-Path $typeDir ".shisui-files") @("README.txt")
+WriteLines (Join-Path $typeDir ".shisui-dirs") @("assets")
+New-Item -ItemType Directory -Force -Path (Join-Path $typeDir "README.txt") | Out-Null
+$r = Run $typeDir 1
+if ($r.Code -ne 2) { Fail "空目录占用文件目标应拒绝，实际 $($r.Code)" }
+Remove-Item (Join-Path $typeDir "README.txt") -Recurse -Force
+[IO.File]::WriteAllText((Join-Path $typeDir "assets"), "FILE", (New-Object Text.UTF8Encoding($false)))
+$r = Run $typeDir 1
+if ($r.Code -ne 2) { Fail "文件占用目录目标应拒绝，实际 $($r.Code)" }
+
+# 14) 陈旧注册路径只有同名 Uninstall.exe：拒绝，不能凭文件名放行。
+$staleUn = Join-Path $dir "stale-uninstall"
+New-Item -ItemType Directory -Force -Path $staleUn | Out-Null
+[IO.File]::WriteAllText((Join-Path $staleUn "Uninstall.exe"), "FOREIGN", (New-Object Text.UTF8Encoding($false)))
+$before = HashOf (Join-Path $staleUn "Uninstall.exe")
+$r = Run $staleUn 1
+if ($r.Code -ne 2) { Fail "陈旧注册路径同名 Uninstall.exe 应拒绝，实际 $($r.Code)" }
+if ((HashOf (Join-Path $staleUn "Uninstall.exe")) -ne $before) { Fail "同名 Uninstall.exe 被改写" }
+
+# 15) 1.2.16 原位中断：记录 pending 后主程序已替换，原址重试仍允许。
+$interrupt = Join-Path $dir "interrupted-1216"
+New-Item -ItemType Directory -Force -Path $interrupt | Out-Null
+Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $interrupt "Shisui.exe") -Force
+[IO.File]::WriteAllText((Join-Path $interrupt ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
+$pendingScript = Join-Path $PSScriptRoot "write_pending.ps1"
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $interrupt -Version "1.2.30" -Stage pre_payload | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "写 pending 失败" }
+[IO.File]::WriteAllText((Join-Path $interrupt "Shisui.exe"), "NEW-PARTIAL", (New-Object Text.UTF8Encoding($false)))
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
+if ($LASTEXITCODE -ne 0) { Fail "1.2.16 原位中断重试应允许，实际 $LASTEXITCODE：$out" }
+[IO.File]::WriteAllText((Join-Path $interrupt "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
+if ($LASTEXITCODE -ne 2) { Fail "中断后新增用户文件应拒绝，实际 $LASTEXITCODE" }
 
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 if (-not $nsi.Contains("check_install_conflict.ps1")) { Fail "setup.nsi 未调用生产冲突助手" }

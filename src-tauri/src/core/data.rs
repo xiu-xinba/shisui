@@ -326,11 +326,10 @@ fn bond_display(series: &[(String, f64)], eval: &str) -> Option<(String, f64)> {
         .map(|(d, _)| normalize_date(d))
         .filter(|d| !d.is_empty() && d.as_str() <= eval)
         .max()?;
-    let vals: std::collections::BTreeSet<String> = series
-        .iter()
-        .filter(|(d, _)| normalize_date(d) == last_date)
-        .map(|(_, v)| format!("{v:.10}"))
-        .collect();
+    let mut vals: Vec<f64> = Vec::new();
+    for (_, v) in series.iter().filter(|(d, _)| normalize_date(d) == last_date) {
+        if !vals.iter().any(|u| (*u - *v).abs() < 1e-9) { vals.push(*v); }
+    }
     if vals.len() != 1 { return None; }
     series
         .iter()
@@ -963,6 +962,65 @@ fn note_stale<T>(cached: &Cached<T>, dates: &mut Vec<String>) {
 }
 
 
+
+struct QuoteFlight {
+    done: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    slot: std::sync::Mutex<Option<Result<Vec<IndexPoint>, String>>>,
+}
+
+static QUOTE_FLIGHTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<QuoteFlight>>>,
+> = std::sync::OnceLock::new();
+
+/// 同一代码/同一缓存键的并发未命中合并：首个调用抓取，等待者复用同一结果。
+fn quote_points_with<F>(key: &str, fetch: F) -> Result<Vec<IndexPoint>, String>
+where
+    F: FnOnce() -> Result<Vec<IndexPoint>, String>,
+{
+    let flights = QUOTE_FLIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let existing = {
+        let map = flights.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key).cloned()
+    };
+    if let Some(flight) = existing {
+        let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = flight.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+        return flight
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| Err("报价并发等待者没有结果".into()));
+    }
+    let flight = std::sync::Arc::new(QuoteFlight {
+        done: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+        slot: std::sync::Mutex::new(None),
+    });
+    {
+        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key.to_string(), flight.clone());
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
+        .unwrap_or_else(|_| Err("报价抓取线程异常退出".into()));
+    {
+        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+    {
+        let mut slot = flight.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(result.clone());
+    }
+    {
+        let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        flight.cv.notify_all();
+    }
+    result
+}
 /// B3.2：桌面与日报共享的权威报价（1 根日线，同一缓存键/同一日期/同一价格）。
 #[derive(Clone, Debug, Serialize)]
 pub struct QuotePoint {
@@ -991,9 +1049,14 @@ pub fn holding_quotes(codes: &[String], force: bool) -> Vec<QuotePoint> {
             });
             continue;
         };
-        match sina_kline_with(&symbol, 1, force) {
-            Ok(c) => {
-                let last = c.value.last();
+        let key = format!("{symbol}|1|{force}");
+        match quote_points_with(&key, || {
+            sina_kline_with(&symbol, 1, force)
+                .map(|c| c.value)
+                .map_err(|e| format!("{e:#}"))
+        }) {
+            Ok(points) => {
+                let last = points.last();
                 let price = last.map(|p| p.close).filter(|p| p.is_finite() && *p > 0.0);
                 out.push(QuotePoint {
                     code: code.to_string(),
@@ -1008,7 +1071,7 @@ pub fn holding_quotes(codes: &[String], force: bool) -> Vec<QuotePoint> {
                 price: None,
                 date: String::new(),
                 source: "新浪K线（1 日）".into(),
-                error: Some(format!("{e:#}")),
+                error: Some(e),
             }),
         }
     }
@@ -1856,8 +1919,52 @@ mod tests {
             ("2026-11-20".to_string(), 2.50000000001),
         ];
         assert_eq!(bond_display(&near_dup, eval), Some(("2026-11-20".to_string(), 2.50)));
+        let near_dup2 = vec![
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-20".to_string(), 2.5000000002),
+        ];
+        assert_eq!(bond_display(&near_dup2, eval), Some(("2026-11-20".to_string(), 2.50)));
         let future_only = vec![("2026-11-22".to_string(), 2.50)];
         assert_eq!(bond_display(&future_only, eval), None);
+    }
+
+    #[test]
+    fn quote_single_flight_reuses_one_successful_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let key = format!("test-flight-{}", std::process::id());
+        let count = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let c1 = count.clone();
+        let s1 = started.clone();
+        let r1 = release.clone();
+        let k1 = key.clone();
+        let first = std::thread::spawn(move || {
+            quote_points_with(&k1, || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                s1.wait();
+                r1.wait();
+                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 5.0, volume: 0.0 }])
+            })
+        });
+        started.wait();
+        let c2 = count.clone();
+        let k2 = key.clone();
+        let second = std::thread::spawn(move || {
+            quote_points_with(&k2, || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 4.0, volume: 0.0 }])
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(count.load(Ordering::SeqCst), 1, "第二个消费者不得再次抓取");
+        release.wait();
+        let a = first.join().unwrap().unwrap();
+        let b = second.join().unwrap().unwrap();
+        assert_eq!(a[0].close, 5.0);
+        assert_eq!(b[0].close, 5.0, "等待者必须复用首个成功结果");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
     /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
     #[test]

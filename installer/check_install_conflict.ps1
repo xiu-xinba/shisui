@@ -7,6 +7,15 @@
 )
 $ErrorActionPreference = "Stop"
 function Norm([string]$p) { return [IO.Path]::GetFullPath($p).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) }
+function Rel-Key([string]$rel) { return $rel.Replace("/", "\").TrimStart("\").ToLowerInvariant() }
+function Test-Rel([string]$rel) {
+    if ([string]::IsNullOrWhiteSpace($rel)) { return $false }
+    if ($rel.IndexOf(':') -ge 0 -or $rel.StartsWith("\") -or $rel.StartsWith("/")) { return $false }
+    foreach ($part in $rel.Split([char[]]@('\','/'))) {
+        if ($part -eq "" -or $part -eq "." -or $part -eq "..") { return $false }
+    }
+    return $true
+}
 $root = Norm $Root
 if (-not (Test-Path -LiteralPath $root -PathType Container)) { Write-Output "OK"; exit 0 }
 $marker = Test-Path -LiteralPath (Join-Path $root ".shisui-owned") -PathType Leaf
@@ -17,15 +26,13 @@ $hasDirs = Test-Path -LiteralPath $dirsManifest -PathType Leaf
 $pending = Join-Path $root ".shisui-pending"
 $pendingOk = $false
 if ((Test-Path -LiteralPath $pending -PathType Leaf) -and $PendingVersion -ne "") {
-    $pendingText = Get-Content -LiteralPath $pending -Raw -Encoding UTF8
-    if ($pendingText -match ("version=" + [regex]::Escape($PendingVersion))) { $pendingOk = $true }
-}
-$payloadAllowed = @{}
-if ($pendingOk -and $PayloadList -ne "" -and (Test-Path -LiteralPath $PayloadList -PathType Leaf)) {
-    foreach ($line in @(Get-Content -LiteralPath $PayloadList -Encoding UTF8)) {
-        $rel = $line.Trim()
-        if ($rel -ne "") { $payloadAllowed[$rel.Replace("/", "\").ToLowerInvariant()] = $true }
+    $pendingFields = @{}
+    foreach ($line in @(Get-Content -LiteralPath $pending -Encoding UTF8)) {
+        $i = $line.IndexOf('=')
+        if ($i -gt 0) { $pendingFields[$line.Substring(0, $i)] = $line.Substring($i + 1) }
     }
+    if ($pendingFields.ContainsKey("version") -and $pendingFields["version"] -eq $PendingVersion -and
+        $pendingFields.ContainsKey("target") -and $pendingFields["target"] -eq $root) { $pendingOk = $true }
 }
 $expected1216Hash = "3e1f0184bccad1ef45a11da237c91f8282b667b05c63336b548cda91c50d3e31"
 $trusted1216 = $false
@@ -36,7 +43,7 @@ if ($marker -and (Test-Path -LiteralPath $shisuiExe -PathType Leaf)) {
     if ($ver -eq "1.2.16" -and $hash -eq $expected1216Hash) { $trusted1216 = $true }
 }
 if ($marker -and (-not $hasFiles -or -not $hasDirs)) {
-    if (-not $trusted1216) { Write-Output "CONFLICT=.shisui-files/.shisui-dirs（现代安装清单缺失或损坏，且非可信 1.2.16）"; exit 2 }
+    if (-not $trusted1216 -and -not $pendingOk) { Write-Output "CONFLICT=.shisui-files/.shisui-dirs（现代安装清单缺失或损坏，且非可信 1.2.16）"; exit 2 }
 }
 if ($Owned -eq 0 -and -not $marker -and -not $pendingOk) {
     $first = Get-ChildItem -LiteralPath $root -Force | Select-Object -First 1
@@ -44,39 +51,59 @@ if ($Owned -eq 0 -and -not $marker -and -not $pendingOk) {
     Write-Output "OK"; exit 0
 }
 $allowed = @{}
-foreach ($fixed in @(".shisui-owned", ".shisui-files", ".shisui-dirs", ".shisui-pending", "Uninstall.exe")) { $allowed[$fixed.ToLowerInvariant()] = $true }
-foreach ($k in $payloadAllowed.Keys) { $allowed[$k] = $true }
-if ($hasFiles) {
-    foreach ($line in @(Get-Content -LiteralPath $filesManifest -Encoding UTF8)) {
+foreach ($fixed in @(".shisui-owned", ".shisui-files", ".shisui-dirs", ".shisui-pending")) { $allowed[$fixed] = $true }
+$fileTargets = New-Object System.Collections.Generic.List[string]
+$dirTargets = New-Object System.Collections.Generic.List[string]
+function Add-FileList([string]$manifest) {
+    foreach ($line in @(Get-Content -LiteralPath $manifest -Encoding UTF8)) {
         $rel = $line.Trim()
         if ($rel -eq "") { continue }
-        if ($rel.IndexOf(':') -ge 0 -or $rel.StartsWith("\") -or $rel.StartsWith("/") -or $rel.Split([char[]]@('\','/')) -contains "..") {
-            Write-Output "CONFLICT=.shisui-files 含非法路径：$rel"; exit 2
-        }
-        $allowed[$rel.Replace("/", "\").ToLowerInvariant()] = $true
+        if (-not (Test-Rel $rel)) { Write-Output "CONFLICT=清单含非法路径：$rel"; exit 2 }
+        $allowed[(Rel-Key $rel)] = $true
+        $script:fileTargets.Add($rel)
     }
-} elseif ($trusted1216) {
-    # 可信 1.2.16：以实际二进制哈希 + 标记 + 该版本归档文件清单授权，不再按目录前缀放行。
+}
+function Add-DirList([string]$manifest) {
+    foreach ($line in @(Get-Content -LiteralPath $manifest -Encoding UTF8)) {
+        $rel = $line.Trim()
+        if ($rel -eq "") { continue }
+        if (-not (Test-Rel $rel)) { Write-Output "CONFLICT=目录清单含非法路径：$rel"; exit 2 }
+        $script:dirTargets.Add($rel)
+    }
+}
+if ($hasFiles) { Add-FileList $filesManifest }
+if ($hasDirs) { Add-DirList $dirsManifest }
+if ($trusted1216) {
     $legacyList = Join-Path $PSScriptRoot "legacy_1216_files.txt"
     if (-not (Test-Path -LiteralPath $legacyList -PathType Leaf)) { Write-Output "CONFLICT=legacy_1216_files.txt 缺失，无法确认 1.2.16 归属"; exit 2 }
-    foreach ($line in @(Get-Content -LiteralPath $legacyList -Encoding UTF8)) {
-        $rel = $line.Trim()
-        if ($rel -ne "") { $allowed[$rel.Replace("/", "\").ToLowerInvariant()] = $true }
-    }
-    # 1.2.16 安装器可能写出的日志/说明文件；升级不删除，允许其存在。
+    Add-FileList $legacyList
     foreach ($extra in @("使用说明.txt", "task_setup.log")) { $allowed[$extra.ToLowerInvariant()] = $true }
-} elseif ($pendingOk) {
-    # 待完成状态：只允许当前版本载荷清单内的路径，未知用户文件仍拒绝。
-} elseif ($LegacyOwned -eq 1) {
-    # 仅旧品牌原位升级：只允许明确已知的旧品牌顶层文件；assets/licenses 不再整目录放行。
+}
+if ($pendingOk) {
+    if ($PayloadList -eq "" -or -not (Test-Path -LiteralPath $PayloadList -PathType Leaf)) { Write-Output "CONFLICT=pending 缺少当前载荷清单"; exit 2 }
+    Add-FileList $PayloadList
+}
+if ($LegacyOwned -eq 1 -and -not $trusted1216) {
+    # 仅旧品牌原位升级：可信 1.2.16 目录中的同名 CangMou.exe 仍按清单外文件拒绝。
     foreach ($known in @("CangMou.exe", "使用说明.txt", "task_setup.log")) { $allowed[$known.ToLowerInvariant()] = $true }
+}
+# Uninstall.exe 只在现代收据、可信旧版、pending 或旧品牌场景允许；陈旧注册路径不能凭文件名放行。
+if ($hasFiles -or $trusted1216 -or $pendingOk -or $LegacyOwned -eq 1) { $allowed["uninstall.exe"] = $true }
+
+# 先校验目标类型：空目录占用文件目标、文件占用目录目标都在修改前拒绝。
+foreach ($rel in $fileTargets) {
+    $full = Join-Path $root $rel
+    if (Test-Path -LiteralPath $full -PathType Container) { Write-Output "CONFLICT=文件目标实际是目录：$rel"; exit 2 }
+}
+foreach ($rel in $dirTargets) {
+    $full = Join-Path $root $rel
+    if (Test-Path -LiteralPath $full -PathType Leaf) { Write-Output "CONFLICT=目录目标实际是文件：$rel"; exit 2 }
 }
 $bad = $null
 foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction Stop)) {
     $rel = $f.FullName.Substring($root.Length).TrimStart("\")
-    $key = $rel.Replace("/", "\").ToLowerInvariant()
+    $key = Rel-Key $rel
     if ($allowed.ContainsKey($key)) { continue }
-    if ($key.StartsWith(".shisui-backup-")) { $bad = $rel; break }
     $bad = $rel; break
 }
 if ($bad) { Write-Output "CONFLICT=$bad"; exit 2 }

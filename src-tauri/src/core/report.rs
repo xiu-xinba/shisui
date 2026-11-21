@@ -731,6 +731,8 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     for s in &snap.sources {
         let cache = if s.stale {
             format!("回退缓存（抓取日 {}）", s.cache_date.as_deref().unwrap_or("—"))
+        } else if s.reason == "NO_VALID_DATE" {
+            "源可用，日期未知".to_string()
         } else if s.reason != "OK" {
             format!("失败/无数据：{}", s.reason)
         } else {

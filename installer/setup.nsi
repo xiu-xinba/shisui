@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.29"
+  !define PRODUCT_VERSION "1.2.30"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.29.0"
+  !define PRODUCT_VERSION4 "1.2.30.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -326,25 +326,18 @@ Section "主程序（必需）" SecMain
   ; 静默安装也要做冲突预检（GUI 已在目录页做过）。
   Call CheckInstallDirConflict
   SetOutPath "$INSTDIR"
-  ; C2.2：受控待完成状态。载荷/退役/任务任一步失败时保留，修复后原址重试可被预检识别。
-  FileOpen $2 "$INSTDIR\.shisui-pending" w
-  FileWrite $2 "version=${PRODUCT_VERSION}"
-  FileClose $2
-  SetFileAttributes "$INSTDIR\.shisui-pending" HIDDEN
+  ; C2.2：受控待完成状态。记录目标目录、候选版本、前代身份与阶段。
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\write_pending.ps1" "write_pending.ps1"
+  ClearErrors
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage pre_payload'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Goto install_payload_failed
+  ${EndIf}
 
-  ; 原位升级：清理旧品牌文件、快捷方式、任务与注册表，避免出现两份安装
-  Delete "$INSTDIR\${LEGACY_EXE}"
-  ; 使用说明.txt / task_setup.log 可能是用户后放入的同名文件，升级不删除。
-  Delete "$DESKTOP\${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
-  Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
-  RMDir "$SMPROGRAMS\${LEGACY_NAME}"
-  ; 只删除旧品牌任务；Shisui Daily Report 可能承载用户当前的启用/禁用选择，升级时保留
-  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+  ClearErrors
   File "${PRODUCT_PAYLOAD_DIR}\${PRODUCT_EXE}"
   File "${PRODUCT_PAYLOAD_DIR}\README.txt"
   File "${PRODUCT_PAYLOAD_DIR}\THIRD_PARTY_NOTICES.md"
@@ -358,10 +351,28 @@ Section "主程序（必需）" SecMain
   SetFileAttributes "$INSTDIR\.shisui-files" HIDDEN
   SetFileAttributes "$INSTDIR\.shisui-dirs" HIDDEN
   IfErrors install_payload_failed
+  ${IfNot} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
+    Goto install_payload_failed
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\.shisui-files"
+    Goto install_payload_failed
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
+    Goto install_payload_failed
+  ${EndIf}
 
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors install_write_failed
+  ${IfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
+    Goto install_write_failed
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage payload_done'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Goto install_write_failed
+  ${EndIf}
 
   ${If} $PreviousShisuiDir != ""
   ${AndIf} $PreviousShisuiDir != "$INSTDIR"
@@ -384,6 +395,12 @@ Section "主程序（必需）" SecMain
       retire_abort_done:
       Quit
     ${EndIf}
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage retired'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      Goto install_write_failed
+    ${EndIf}
   ${EndIf}
 
   ; C2.2：退役成功后才迁移任务；任务失败时把旧卸载入口恢复，保留旧安装可用性。
@@ -395,6 +412,15 @@ Section "主程序（必需）" SecMain
         nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Undo'
         Pop $2
         Pop $3
+        ${If} $2 != 0
+        ${AndIf} $2 != 13
+          SetErrorLevel 6
+          DetailPrint "任务迁移失败且旧卸载入口撤销失败（exit $2）：$3；恢复件保留在 $PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}。"
+          IfSilent undo_abort_done
+          MessageBox MB_OK|MB_ICONSTOP "任务迁移失败，且旧卸载入口撤销失败（exit $2）。恢复件保留在：$PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}。请手动恢复后再试。" /SD IDOK
+          undo_abort_done:
+          Quit
+        ${EndIf}
         DetailPrint "任务迁移失败后的退役回滚（exit $2）：$3"
       ${EndIf}
       SetErrorLevel 4
@@ -406,6 +432,12 @@ Section "主程序（必需）" SecMain
     ${EndIf}
   ${ElseIf} $TaskExists == 2
     DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage task_done'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Goto install_write_failed
   ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
@@ -435,6 +467,20 @@ Section "主程序（必需）" SecMain
   FileWrite $2 "installed by ${PRODUCT_NAME} Setup ${PRODUCT_VERSION}"
   FileClose $2
   SetFileAttributes "$INSTDIR\.shisui-owned" HIDDEN
+
+  ; 旧品牌清理放到新安装提交成功之后；失败/中断不提前删除旧注册项、快捷方式或任务。
+  ClearErrors
+  Delete "$INSTDIR\${LEGACY_EXE}"
+  Delete "$DESKTOP\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
+  Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
+  RMDir "$SMPROGRAMS\${LEGACY_NAME}"
+  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+  ClearErrors
 
   ; 旧版遗留目录：当前安装不在旧目录时，只清理已知旧版文件并尝试删除空目录；
   ; 用户文件、资产与数据一律保留。
