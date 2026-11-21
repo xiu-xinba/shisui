@@ -1741,6 +1741,12 @@ function showImportError(msg) {
   box.innerHTML = `<div class="error">${esc(msg)}</div>`;
 }
 
+function showPreviewFailure(img, detail = "") {
+  if (!img) return;
+  img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。${detail ? `（${esc(detail)}）` : ""}</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image">重新选择截图</button></div></div>`;
+  $("#btn-repick-image")?.addEventListener("click", () => pickAndRecognize());
+}
+
 function renderImportResult() {
   const prev = $("#import-preview");
   if (!prev) return;
@@ -1864,17 +1870,21 @@ function renderImportResult() {
   const img = $("#import-image");
   const raw = $("#import-raw");
   if (!isFile) {
-    try {
-      const src = window.__TAURI__.core.convertFileSrc(state.ocr.path);
-      img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}" alt="持仓截图预览"></div>`;
-      const previewImg = img.querySelector("img.preview-img");
-      previewImg?.addEventListener("error", () => {
-        img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image">重新选择截图</button></div></div>`;
-        $("#btn-repick-image")?.addEventListener("click", () => pickAndRecognize());
-      });
-    } catch (e) {
-      img.innerHTML = "";
-    }
+    const previewPath = state.ocr.path;
+    img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">正在载入预览…</span></div></div>`;
+    // A2：通过 IPC 读回 data URL，不依赖 asset 协议目录作用域；隔离 APPDATA 下也可核对原图。
+    (async () => {
+      try {
+        const dataUrl = await inv("read_ocr_preview", { path: previewPath });
+        if (!img.isConnected || state.ocr.path !== previewPath) return;
+        img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${dataUrl}" alt="持仓截图预览"></div>`;
+        const previewImg = img.querySelector("img.preview-img");
+        previewImg?.addEventListener("error", () => showPreviewFailure(img));
+      } catch (e) {
+        if (!img.isConnected || state.ocr.path !== previewPath) return;
+        showPreviewFailure(img, String(e));
+      }
+    })();
     raw.innerHTML = `<details class="raw"><summary>识别文本（调试）</summary><pre>${state.ocr.lines.map((l) => `[${Math.round(l.bbox[0])},${Math.round(l.bbox[1])}] ${l.score.toFixed(2)} ${esc(l.text)}`).join("\n")}</pre></details>`;
   } else {
     img.innerHTML = "";

@@ -143,6 +143,34 @@ async fn run_ocr(path: String) -> Result<OcrResponse, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// A2：OCR 预览图通过 IPC 读回为 data URL，避免依赖 asset 协议目录作用域。
+#[tauri::command]
+fn read_ocr_preview(path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let root = core::store::data_dir().join("ocr_preview");
+    let root = root.canonicalize().map_err(|e| format!("预览目录不可用：{e}"))?;
+    let file = PathBuf::from(&path)
+        .canonicalize()
+        .map_err(|e| format!("预览图不存在或不可读：{e}"))?;
+    if !file.starts_with(&root) {
+        return Err("预览图不在允许的 OCR 预览目录内，拒绝读取".to_string());
+    }
+    let meta = std::fs::metadata(&file).map_err(|e| format!("读取预览图信息失败：{e}"))?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("预览图超过 20MB 上限".to_string());
+    }
+    let bytes = std::fs::read(&file).map_err(|e| format!("读取预览图失败：{e}"))?;
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "bmp" => "image/bmp",
+        _ => return Err("预览图格式不支持".to_string()),
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
 #[tauri::command]
 fn dev_ocr_test() -> Option<String> {
     std::env::var("OCR_TEST_IMAGE").ok()
@@ -1182,6 +1210,7 @@ fn main() {
             save_holdings,
             compute_signals,
             run_ocr,
+            read_ocr_preview,
             pick_image,
             pick_holdings_file,
             parse_holdings_file,

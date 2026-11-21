@@ -4027,6 +4027,7 @@ name = "shisui"
 version = "1.2.25"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "calamine",
  "chrono",
  "encoding_rs",
