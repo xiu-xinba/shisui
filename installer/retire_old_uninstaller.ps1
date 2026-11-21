@@ -1,9 +1,10 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$NewDir,
     [string]$PreviousDir = "",
     [string]$RegistryInstallDir = "",
     [string]$Version = "1.2.23",
-    [switch]$Apply
+    [switch]$Apply,
+    [switch]$Undo
 )
 $ErrorActionPreference = "Stop"
 function Normalize-Dir([string]$p) {
@@ -12,6 +13,36 @@ function Normalize-Dir([string]$p) {
 }
 $new = Normalize-Dir $NewDir
 $prev = Normalize-Dir $PreviousDir
+if ($Undo) {
+    if ($prev -eq "") { Write-Output "RETIRE_UNDO_SKIP=NO_PREVIOUS"; exit 10 }
+    $retired = Join-Path $prev "Uninstall.exe.retired-$Version"
+    $original = Join-Path $prev "Uninstall.exe"
+    if (-not (Test-Path -LiteralPath $retired -PathType Leaf)) { Write-Output "RETIRE_UNDO_SKIP=NO_RETIRED"; exit 13 }
+    if (Test-Path -LiteralPath $original) { Write-Output "RETIRE_UNDO_SKIP=ORIGINAL_EXISTS"; exit 14 }
+    try {
+        Rename-Item -LiteralPath $retired -NewName "Uninstall.exe" -ErrorAction Stop
+        Write-Output "RETIRE_UNDO_OK=$original"
+        exit 0
+    } catch {
+        Write-Output ("RETIRE_UNDO_FAIL=" + $_.Exception.Message)
+        exit 2
+    }
+}
+if ($Undo) {
+    if ($prev -eq "") { Write-Output "RETIRE_UNDO_SKIP=NO_PREVIOUS"; exit 10 }
+    $retired = Join-Path $prev "Uninstall.exe.retired-$Version"
+    $original = Join-Path $prev "Uninstall.exe"
+    if (-not (Test-Path -LiteralPath $retired -PathType Leaf)) { Write-Output "RETIRE_UNDO_SKIP=NO_RETIRED"; exit 13 }
+    if (Test-Path -LiteralPath $original) { Write-Output "RETIRE_UNDO_SKIP=ORIGINAL_EXISTS"; exit 14 }
+    try {
+        Rename-Item -LiteralPath $retired -NewName "Uninstall.exe" -ErrorAction Stop
+        Write-Output "RETIRE_UNDO_OK=$original"
+        exit 0
+    } catch {
+        Write-Output ("RETIRE_UNDO_FAIL=" + $_.Exception.Message)
+        exit 2
+    }
+}
 if ($prev -eq "" -and -not [string]::IsNullOrWhiteSpace($RegistryInstallDir)) {
     $candidate = Normalize-Dir $RegistryInstallDir
     if (Test-Path -LiteralPath (Join-Path $candidate "Shisui.exe") -PathType Leaf) { $prev = $candidate }

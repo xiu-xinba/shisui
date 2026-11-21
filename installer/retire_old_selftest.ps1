@@ -33,6 +33,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $old "Shisui.exe"))) { Fail "旧程�
 if (-not (Test-Path -LiteralPath (Join-Path $old "用户自建.txt"))) { Fail "旧目录用户文件被误删" }
 if (-not (Test-Path -LiteralPath (Join-Path $new "Shisui.exe"))) { Fail "新安装主程序缺失" }
 
+# 任务迁移失败时可通过 -Undo 恢复旧卸载入口。
+& $helper -NewDir $new -PreviousDir $old -Version "1.2.23" -Undo | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "退役撤销应 exit 0，实际 $LASTEXITCODE" }
+if (-not (Test-Path -LiteralPath (Join-Path $old "Uninstall.exe"))) { Fail "撤销后旧卸载入口未恢复" }
+
 # 未发现前代：PreviousDir 只初始化未赋值时必须明确失败（不能静默通过）。
 $empty = Join-Path $dir "empty-new"
 New-Item -ItemType Directory -Force -Path $empty | Out-Null
@@ -72,10 +77,13 @@ foreach ($need in @("PreviousShisuiDir", "retire_old_uninstaller.ps1", 'StrCpy $
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少生产接线：$need" }
 }
 $retireAt = $nsi.IndexOf("retire_old_uninstaller.ps1")
+$taskAt = $nsi.IndexOf("Call MigrateDailyTask")
 $shortcutAt = $nsi.IndexOf('CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}')
 $registryAt = $nsi.IndexOf('WriteRegStr HKCU "${UNINST_KEY}" "DisplayName"')
 if ($retireAt -lt 0 -or $shortcutAt -lt 0 -or $retireAt -gt $shortcutAt) { Fail "退役未发生在写快捷方式之前" }
 if ($retireAt -lt 0 -or $registryAt -lt 0 -or $retireAt -gt $registryAt) { Fail "退役未发生在写注册项之前" }
+if ($taskAt -lt 0 -or $retireAt -gt $taskAt -or $taskAt -gt $shortcutAt) { Fail "任务迁移未发生在退役之后、快捷方式之前" }
 if (-not $nsi.Contains("SetErrorLevel 2")) { Fail "退役失败未设置非成功退出码" }
+if (-not $nsi.Contains("-Undo")) { Fail "任务失败未接入退役回滚" }
 if ($failed -gt 0) { Write-Output "C2_RETIRE_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_RETIRE_SELFTEST_OK"

@@ -349,21 +349,6 @@ Section "主程序（必需）" SecMain
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors install_write_failed
 
-  ; C2.2：退役与任务迁移是新安装可用性的一部分；失败必须在写入快捷方式/注册项之前退出。
-  ${If} $TaskExists == 1
-    Call MigrateDailyTask
-    ${If} $TaskMigrateFailed == 1
-      SetErrorLevel 4
-      DetailPrint "计划任务迁移失败：保留旧安装、快捷方式与注册项，安装器返回非成功。"
-      IfSilent task_abort_done
-      MessageBox MB_OK|MB_ICONSTOP "计划任务迁移失败。旧安装、快捷方式与注册项已保留；请修复任务后重新运行安装程序。" /SD IDOK
-      task_abort_done:
-      Quit
-    ${EndIf}
-  ${ElseIf} $TaskExists == 2
-    DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
-  ${EndIf}
-
   ${If} $PreviousShisuiDir != ""
   ${AndIf} $PreviousShisuiDir != "$INSTDIR"
     InitPluginsDir
@@ -385,6 +370,28 @@ Section "主程序（必需）" SecMain
       retire_abort_done:
       Quit
     ${EndIf}
+  ${EndIf}
+
+  ; C2.2：退役成功后才迁移任务；任务失败时把旧卸载入口恢复，保留旧安装可用性。
+  ${If} $TaskExists == 1
+    Call MigrateDailyTask
+    ${If} $TaskMigrateFailed == 1
+      ${If} $PreviousShisuiDir != ""
+      ${AndIf} $PreviousShisuiDir != "$INSTDIR"
+        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Undo'
+        Pop $2
+        Pop $3
+        DetailPrint "任务迁移失败后的退役回滚（exit $2）：$3"
+      ${EndIf}
+      SetErrorLevel 4
+      DetailPrint "计划任务迁移失败：已恢复旧卸载入口（如已退役），保留旧安装、快捷方式与注册项，安装器返回非成功。"
+      IfSilent task_abort_done
+      MessageBox MB_OK|MB_ICONSTOP "计划任务迁移失败。已恢复旧卸载入口（如已退役），旧安装、快捷方式与注册项已保留；请修复任务后重新运行安装程序。" /SD IDOK
+      task_abort_done:
+      Quit
+    ${EndIf}
+  ${ElseIf} $TaskExists == 2
+    DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
   ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
