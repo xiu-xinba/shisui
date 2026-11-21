@@ -17,9 +17,11 @@ New-Item -ItemType Directory -Force -Path $new | Out-Null
 [IO.File]::WriteAllText((Join-Path $old "用户自建.txt"), "KEEP", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $new "Shisui.exe"), "NEW-EXE", (New-Object Text.UTF8Encoding($false)))
 
-$oldPackage = Join-Path $root "target\release dist 1216\Shisui-Setup-1.2.16.exe"
+$oldPackage = "C:\Users\31948\AppData\Local\Temp\shisui-dist-1216\Shisui-Setup-1.2.16.exe"
+$expectedOldSha = "004d9b8ed5d34a425b04436ee76373d6659aa9242887adf96bee05e5bcd7493f"
 $oldPackageSha = if (Test-Path -LiteralPath $oldPackage) { (Get-FileHash $oldPackage -Algorithm SHA256).Hash.ToLowerInvariant() } else { "MISSING" }
 Write-Output "C2_RETIRE_SOURCE_PACKAGE_SHA256=$oldPackageSha"
+if ($oldPackageSha -ne "MISSING" -and $oldPackageSha -ne $expectedOldSha) { Fail "旧包哈希与审查记录不一致：$oldPackageSha" }
 
 # 生产助手：从 RegistryInstallDir 发现前代，跨目录时退役。
 & $helper -NewDir $new -RegistryInstallDir $old -Apply | Out-Null
@@ -54,14 +56,26 @@ New-Item -ItemType Directory -Force -Path $badOld | Out-Null
 New-Item -ItemType Directory -Force -Path $badNew | Out-Null
 [IO.File]::WriteAllText((Join-Path $badNew "Shisui.exe"), "NEW", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $badOld "Uninstall.exe"), "LOCKED", (New-Object Text.UTF8Encoding($false)))
-New-Item -ItemType Directory -Force -Path (Join-Path $badOld "Uninstall.exe.retired-1.2.23") | Out-Null
+[IO.File]::WriteAllText((Join-Path $badOld "Uninstall.exe.retired-1.2.23"), "OCCUPIED", (New-Object Text.UTF8Encoding($false)))
+$stateFile = Join-Path $badOld "old-state.json"
+[IO.File]::WriteAllText($stateFile, '{"InstallLocation":"old"}', (New-Object Text.UTF8Encoding($false)))
+$stateBefore = (Get-FileHash $stateFile -Algorithm SHA256).Hash
+$userBefore = (Get-FileHash (Join-Path $badOld "Uninstall.exe") -Algorithm SHA256).Hash
 & $helper -NewDir $badNew -PreviousDir $badOld -Apply | Out-Null
 if ($LASTEXITCODE -ne 2) { Fail "退役失败应 exit 2，实际 $LASTEXITCODE" }
 if (-not (Test-Path -LiteralPath (Join-Path $badOld "Uninstall.exe"))) { Fail "退役失败时旧入口被删除" }
+if ((Get-FileHash $stateFile -Algorithm SHA256).Hash -ne $stateBefore) { Fail "退役失败时共享状态被改写" }
+if ((Get-FileHash (Join-Path $badOld "Uninstall.exe") -Algorithm SHA256).Hash -ne $userBefore) { Fail "退役失败时旧入口内容被改写" }
 
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 foreach ($need in @("PreviousShisuiDir", "retire_old_uninstaller.ps1", 'StrCpy $PreviousShisuiDir $0')) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少生产接线：$need" }
 }
+$retireAt = $nsi.IndexOf("retire_old_uninstaller.ps1")
+$shortcutAt = $nsi.IndexOf('CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}')
+$registryAt = $nsi.IndexOf('WriteRegStr HKCU "${UNINST_KEY}" "DisplayName"')
+if ($retireAt -lt 0 -or $shortcutAt -lt 0 -or $retireAt -gt $shortcutAt) { Fail "退役未发生在写快捷方式之前" }
+if ($retireAt -lt 0 -or $registryAt -lt 0 -or $retireAt -gt $registryAt) { Fail "退役未发生在写注册项之前" }
+if (-not $nsi.Contains("SetErrorLevel 2")) { Fail "退役失败未设置非成功退出码" }
 if ($failed -gt 0) { Write-Output "C2_RETIRE_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_RETIRE_SELFTEST_OK"
