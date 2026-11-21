@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedCommit,
     [string]$Notes = "",
@@ -211,9 +211,13 @@ try {
         [IO.File]::WriteAllText($stagedLatest, ($manifest | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
         if ($FailStage -eq "latest-switch") { throw "（测试钩子）latest-switch：模拟清单替换失败，旧 latest.json 必须保留。" }
         $latestPath = Join-Path $updates "latest.json"
+        if (Test-Path -LiteralPath $latestPath) {
+            if (-not (Test-Path -LiteralPath $latestPath -PathType Leaf)) { throw "latest.json 目标实际是目录，拒绝替换" }
+        }
         if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
             # 同卷原子替换：旧清单保留到替换成功；失败时旧文件仍可读。
-            [IO.File]::Replace($stagedLatest, $latestPath, $null)
+            # Windows PowerShell 5.1 会把字面 $null 绑定成空路径；必须传真正的 null 字符串。
+            [IO.File]::Replace($stagedLatest, $latestPath, [NullString]::Value)
         } else {
             Move-Item -LiteralPath $stagedLatest -Destination $latestPath
         }

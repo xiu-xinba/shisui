@@ -50,7 +50,8 @@ foreach ($rel in @(Get-Content -LiteralPath $FilesManifest -Encoding UTF8 | Wher
     if (Test-Path -LiteralPath $full -PathType Container) { throw "文件清单项实际是目录，拒绝且不删除任何内容：$Rel" }
     $fileTargets += [pscustomobject]@{ Rel = $rel; Full = $full }
 }
-if ($DirsManifest -ne "" -and (Test-Path -LiteralPath $DirsManifest -PathType Leaf)) {
+if ($DirsManifest -ne "") {
+    if (-not (Test-Path -LiteralPath $DirsManifest -PathType Leaf)) { throw "目录清单缺失或不是普通文件，拒绝删除：$DirsManifest" }
     foreach ($rel in @(Get-Content -LiteralPath $DirsManifest -Encoding UTF8 | Where-Object { $_ -ne "" })) {
         $full = Resolve-ManifestPath $rel
         if ($seen.ContainsKey($full.ToLowerInvariant())) { throw "清单重复路径，拒绝：$Rel" }

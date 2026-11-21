@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.25"
+  !define PRODUCT_VERSION "1.2.26"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.25.0"
+  !define PRODUCT_VERSION4 "1.2.26.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -26,6 +26,7 @@ Unicode true
 ; 安装状态变量。用自定义变量而不是 $R8/$R9，避免与 FileFunc 等宏的寄存器用法混淆
 Var UpgradeInstall
 Var TaskExists
+Var TaskMigrateFailed
 Var LegacyDir
 Var PreviousShisuiDir
 Var OwnedInstall
@@ -81,6 +82,7 @@ Function .onInit
   ; $UpgradeInstall=1 表示检测到旧安装（升级）；$TaskExists=1 表示当前已存在拾穗计划任务
   StrCpy $UpgradeInstall 0
   StrCpy $TaskExists 0
+  StrCpy $TaskMigrateFailed 0
   StrCpy $LegacyDir ""
   StrCpy $PreviousShisuiDir ""
 
@@ -260,57 +262,48 @@ FunctionEnd
 ; - 否则若目标目录已有本产品的顶层同名文件或 assets/licenses，则中止，避免覆盖外来文件。
 Function CheckInstallDirConflict
   StrCpy $CheckName ""
-  ; 只有“归属标记 + 安装清单”同时存在才视为已安装目录；单独一个标记不能证明目录内全部文件都属于软件。
+  StrCpy $OwnedInstall 0
   ${If} ${FileExists} "$INSTDIR\.shisui-owned"
   ${AndIf} ${FileExists} "$INSTDIR\.shisui-files"
-    Goto conflict_done
+  ${AndIf} ${FileExists} "$INSTDIR\.shisui-dirs"
+    StrCpy $OwnedInstall 1
   ${EndIf}
   ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
   ${If} $0 == "$INSTDIR"
-    Goto conflict_done
+    StrCpy $OwnedInstall 1
   ${EndIf}
   ReadRegStr $0 HKCU "Software\${PRODUCT_DIR}" "InstallDir"
   ${If} $0 == "$INSTDIR"
-    Goto conflict_done
+    StrCpy $OwnedInstall 1
   ${EndIf}
+  StrCpy $1 0
   ${If} $LegacyDir != ""
   ${AndIf} $LegacyDir == "$INSTDIR"
-    Goto conflict_done
+    StrCpy $1 1
   ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
-    StrCpy $CheckName "${PRODUCT_EXE}"
-  ${ElseIf} ${FileExists} "$INSTDIR\README.txt"
-    StrCpy $CheckName "README.txt"
-  ${ElseIf} ${FileExists} "$INSTDIR\THIRD_PARTY_NOTICES.md"
-    StrCpy $CheckName "THIRD_PARTY_NOTICES.md"
-  ${ElseIf} ${FileExists} "$INSTDIR\daily_report.cmd"
-    StrCpy $CheckName "daily_report.cmd"
-  ${ElseIf} ${FileExists} "$INSTDIR\使用说明.txt"
-    StrCpy $CheckName "使用说明.txt"
-  ${ElseIf} ${FileExists} "$INSTDIR\task_setup.log"
-    StrCpy $CheckName "task_setup.log"
-  ${ElseIf} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
-    StrCpy $CheckName "${LEGACY_EXE}"
-  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-files"
-    StrCpy $CheckName ".shisui-files"
-  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-dirs"
-    StrCpy $CheckName ".shisui-dirs"
-  ${ElseIf} ${FileExists} "$INSTDIR\Uninstall.exe"
-    StrCpy $CheckName "Uninstall.exe"
-  ${ElseIf} ${FileExists} "$INSTDIR\assets\*.*"
-    StrCpy $CheckName "assets 目录"
-  ${ElseIf} ${FileExists} "$INSTDIR\licenses\*.*"
-    StrCpy $CheckName "licenses 目录"
+  ${If} $PreviousShisuiDir != ""
+  ${AndIf} $PreviousShisuiDir == "$INSTDIR"
+    StrCpy $1 1
   ${EndIf}
-  ${If} $CheckName != ""
+
+  ; 逐路径交给生产助手：注册/标记只用于定位前代，不能授权整目录；
+  ; 清单内文件才允许覆盖，清单外文件（含 CangMou.exe）保留并报冲突。
+  InitPluginsDir
+  ${IfNot} ${FileExists} "$PLUGINSDIR\check_install_conflict.ps1"
+    File "/oname=$PLUGINSDIR\check_install_conflict.ps1" "check_install_conflict.ps1"
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    StrCpy $CheckName $1
     IfSilent conflict_silent
-    MessageBox MB_OK|MB_ICONSTOP "目标目录中已存在同名文件或目录：$INSTDIR\$CheckName$\r$\n$\r$\n安装程序不会覆盖不属于本产品的文件。请选择空目录，或先备份并移除冲突项后重试。" /SD IDABORT
+    MessageBox MB_OK|MB_ICONSTOP "目标目录中存在归属不清的文件或安装清单损坏：$CheckName$\r$\n$\r$\n安装程序不会覆盖或删除不属于本次安装的文件。请备份并移除冲突项，或选择空目录后重试。" /SD IDABORT
     Abort
     conflict_silent:
       SetErrorLevel 2
       Abort
   ${EndIf}
-  conflict_done:
 FunctionEnd
 
 Function .onVerifyInstDir
@@ -352,7 +345,47 @@ Section "主程序（必需）" SecMain
   SetFileAttributes "$INSTDIR\.shisui-files" HIDDEN
   SetFileAttributes "$INSTDIR\.shisui-dirs" HIDDEN
 
+  ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors install_write_failed
+
+  ; C2.2：退役与任务迁移是新安装可用性的一部分；失败必须在写入快捷方式/注册项之前退出。
+  ${If} $TaskExists == 1
+    Call MigrateDailyTask
+    ${If} $TaskMigrateFailed == 1
+      SetErrorLevel 4
+      DetailPrint "计划任务迁移失败：保留旧安装、快捷方式与注册项，安装器返回非成功。"
+      IfSilent task_abort_done
+      MessageBox MB_OK|MB_ICONSTOP "计划任务迁移失败。旧安装、快捷方式与注册项已保留；请修复任务后重新运行安装程序。" /SD IDOK
+      task_abort_done:
+      Quit
+    ${EndIf}
+  ${ElseIf} $TaskExists == 2
+    DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
+  ${EndIf}
+
+  ${If} $PreviousShisuiDir != ""
+  ${AndIf} $PreviousShisuiDir != "$INSTDIR"
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\retire_old_uninstaller.ps1" "retire_old_uninstaller.ps1"
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Apply'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      DetailPrint "已退役旧卸载入口：$1；旧目录用户文件保留。"
+    ${ElseIf} $0 == 11
+      DetailPrint "旧安装与新安装是同一目录，无需退役卸载入口。"
+    ${ElseIf} $0 == 13
+      DetailPrint "旧安装没有卸载入口，无需退役。"
+    ${Else}
+      SetErrorLevel 2
+      DetailPrint "旧卸载入口退役失败（exit $0）：$1；旧安装、快捷方式、注册项与任务保留。"
+      IfSilent retire_abort_done
+      MessageBox MB_OK|MB_ICONSTOP "旧版卸载入口退役失败（exit $0）：$1。旧安装、快捷方式、注册项与任务已保留；请手动处理旧卸载入口后重试。" /SD IDOK
+      retire_abort_done:
+      Quit
+    ${EndIf}
+  ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
@@ -400,35 +433,16 @@ Section "主程序（必需）" SecMain
     DetailPrint "已清理旧版遗留目录 $LegacyDir 中的已知旧版文件；用户文件与非空子目录保留。"
   ${EndIf}
 
-  ; C2：已有任务的路径迁移属于升级修复，随主程序（必选）执行，
-  ; 与「新增每日任务」选项分开——否则用户取消勾选每日任务组件时，
-  ; 旧任务会继续指向已被覆盖/删除的旧位置。
-  ${If} $TaskExists == 1
-    Call MigrateDailyTask
-  ${ElseIf} $TaskExists == 2
-    DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
-  ${EndIf}
-  ; C2.2：跨目录升级后退役前代 1.2.16 的危险卸载器。只在新安装主程序已落地后执行；
-  ; 失败时保留旧安装与用户文件，并明确报告，不假装已退役。
-  ${If} $PreviousShisuiDir != ""
-  ${AndIf} $PreviousShisuiDir != "$INSTDIR"
-  ${AndIf} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
-    InitPluginsDir
-    File "/oname=$PLUGINSDIR\retire_old_uninstaller.ps1" "retire_old_uninstaller.ps1"
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Apply'
-    Pop $0
-    Pop $1
-    ${If} $0 == 0
-      DetailPrint "已退役旧卸载入口：$1；旧目录用户文件保留。"
-    ${ElseIf} $0 == 11
-      DetailPrint "旧安装与新安装是同一目录，无需退役卸载入口。"
-    ${Else}
-      DetailPrint "旧卸载入口退役失败（exit $0）：$1；旧安装与用户文件保留。"
-      IfSilent retire_done
-      MessageBox MB_OK|MB_ICONEXCLAMATION "新版本已安装，但旧版卸载入口退役失败（exit $0）：$1。旧安装与用户文件已保留，请手动确认。"
-    ${EndIf}
-    retire_done:
-  ${EndIf}
+  ; 任务迁移与退役已在写入快捷方式/注册项之前完成；失败会 Quit 并保留旧状态。
+  Goto install_done
+  install_write_failed:
+    SetErrorLevel 3
+    DetailPrint "写入新卸载入口失败：保留旧安装、快捷方式、注册项与任务，安装器返回非成功。"
+    IfSilent install_abort_done
+    MessageBox MB_OK|MB_ICONSTOP "写入新卸载入口失败。旧安装、快捷方式、注册项与任务已保留；请检查磁盘权限后重试。" /SD IDOK
+    install_abort_done:
+    Quit
+  install_done:
 SectionEnd
 
 Function un.CloseRunningApps
@@ -483,6 +497,7 @@ FunctionEnd
 ; 不重新创建任务、不产生重复任务；用户禁用的任务保持禁用。
 ; 退出码：0=成功/无需变更；4=查询失败（区别于任务不存在）；其余=迁移失败。
 Function MigrateDailyTask
+  StrCpy $TaskMigrateFailed 0
   InitPluginsDir
   ${IfNot} ${FileExists} "$PLUGINSDIR\task_migrate.ps1"
     File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
@@ -497,9 +512,11 @@ Function MigrateDailyTask
   ${ElseIf} $0 == "6"
     DetailPrint "计划任务已指向当前程序，无需变更。"
   ${ElseIf} $0 == "4"
+    StrCpy $TaskMigrateFailed 1
     ; C2：查询失败与「任务不存在」分开提示，失败原因可见。
     DetailPrint "计划任务查询失败（exit 4）：$1；保留现有任务，未创建覆盖。"
   ${Else}
+    StrCpy $TaskMigrateFailed 1
     DetailPrint "计划任务迁移未完成（exit $0）：$1；请重新运行安装程序或手动更新任务。"
   ${EndIf}
 FunctionEnd
@@ -538,6 +555,11 @@ Section "Uninstall"
   ; C2/C2.4：清单卸载交给 PowerShell 助手做规范化路径、重解析点与 EOF 校验；
   ; 助手失败时停止删除，避免被篡改的清单越界删除。
   ${If} ${FileExists} "$INSTDIR\.shisui-files"
+    ${IfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
+      DetailPrint "现代安装缺少 .shisui-dirs，拒绝走旧版删除分支。"
+      MessageBox MB_OK|MB_ICONSTOP "安装清单不完整（缺少 .shisui-dirs），已停止卸载以避免误删。请修复清单后重试。"
+      Abort
+    ${EndIf}
     InitPluginsDir
     File "/oname=$PLUGINSDIR\uninstall_manifest.ps1" "uninstall_manifest.ps1"
     nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall_manifest.ps1" -Root "$INSTDIR" -FilesManifest "$INSTDIR\.shisui-files" -DirsManifest "$INSTDIR\.shisui-dirs" -Apply'
@@ -550,17 +572,20 @@ Section "Uninstall"
     ${EndIf}
     Delete "$INSTDIR\.shisui-files"
     Delete "$INSTDIR\.shisui-dirs"
+  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-owned"
+    DetailPrint "现代安装标记存在但文件清单缺失，拒绝走旧版删除分支。"
+    MessageBox MB_OK|MB_ICONSTOP "检测到现代安装标记但缺少卸载清单，已停止卸载以避免误删。请修复 .shisui-files/.shisui-dirs 后重试。"
+    Abort
   ${Else}
-    ; 旧版没有清单：只删除明确已知的本程序文件；assets/licenses 只删已知正文，
+    ; 真旧版没有清单：只删除明确已知的本程序文件；assets/licenses 只删已知正文，
     ; 其余内容与目录保留。
     Delete "$INSTDIR\daily_report.cmd"
-    Delete "$INSTDIR\task_setup.log"
     Delete "$INSTDIR\${PRODUCT_EXE}"
     Delete "$INSTDIR\README.txt"
     Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
     Delete "$INSTDIR\Uninstall.exe"
     Delete "$INSTDIR\${LEGACY_EXE}"
-    Delete "$INSTDIR\使用说明.txt"
+    ; 使用说明.txt / task_setup.log 可能是用户同名文件，旧版分支也不删除。
     Delete "$INSTDIR\assets\ocr\onnxruntime.dll"
     Delete "$INSTDIR\assets\ocr\ch_PP-OCRv4_det_infer.onnx"
     Delete "$INSTDIR\assets\ocr\ch_PP-OCRv4_rec_infer.onnx"

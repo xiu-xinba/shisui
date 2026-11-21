@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     本地完整测试：版本一致性 + Rust 单测 + 前端语法 + 持仓模型测试。
@@ -114,6 +114,10 @@ try {
     Write-Step "跨目录升级旧卸载入口退役模拟（合成目录 + 1.2.16 包哈希）"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\retire_old_selftest.ps1")
     Assert-LastExit "retire_old_selftest.ps1"
+
+    Write-Step "安装目录逐路径冲突/归属自检"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\conflict_selftest.ps1")
+    Assert-LastExit "conflict_selftest.ps1"
 
     Write-Step "整组发布回滚/备份失败/路径边界自检"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\release_chain_selftest.ps1")

@@ -100,13 +100,26 @@ try { & $helper -Root $pre2 -FilesManifest (Join-Path $pre2 ".shisui-files") -Di
 if (-not $pre2Rejected) { Fail "目录清单越界未被预校验拒绝" }
 if (-not (Test-Path -LiteralPath (Join-Path $pre2 "Shisui.exe"))) { Fail "目录预校验拒绝前已删除文件" }
 
+# 5d) 现代安装目录清单缺失/是目录：首项零删除。
+$modernBad = Join-Path $dir "modern-missing-dirs"
+New-Item -ItemType Directory -Force -Path $modernBad | Out-Null
+[IO.File]::WriteAllText((Join-Path $modernBad "Shisui.exe"), "KEEP", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $modernBad ".shisui-owned"), "owned", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $modernBad ".shisui-files"), "Shisui.exe", (New-Object Text.UTF8Encoding($false)))
+$badDirs = Join-Path $modernBad ".shisui-dirs"
+New-Item -ItemType Directory -Force -Path $badDirs | Out-Null
+$modernRejected = $false
+try { & $helper -Root $modernBad -FilesManifest (Join-Path $modernBad ".shisui-files") -DirsManifest $badDirs -Apply | Out-Null } catch { $modernRejected = $true }
+if (-not $modernRejected) { Fail "现代目录清单是目录未被拒绝" }
+if (-not (Test-Path -LiteralPath (Join-Path $modernBad "Shisui.exe"))) { Fail "现代目录清单坏时删除了首项" }
+
 # 6) setup.nsi 静态断言：冲突名、退役旧入口、助手调用。
 foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire_old_uninstaller.ps1", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
 if (-not (Get-Content -LiteralPath $helper -Raw -Encoding UTF8).Contains("ReparsePoint")) { Fail "卸载助手未检查重解析点" }
-if ($nsi.Contains('Delete "$INSTDIR使用说明.txt"')) { Fail "升级仍会删除用户同名 使用说明.txt" }
-if ($nsi.Contains('Delete "$INSTDIR	ask_setup.log"')) { Fail "升级仍会删除用户同名 task_setup.log" }
+if ($nsi.Contains('Delete "$INSTDIR\使用说明.txt"')) { Fail "升级仍会删除用户同名 使用说明.txt" }
+if ($nsi.Contains('Delete "$INSTDIR\task_setup.log"')) { Fail "升级仍会删除用户同名 task_setup.log" }
 
 if ($failed -gt 0) { Write-Output "C2_MANIFEST_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_MANIFEST_SELFTEST_OK"

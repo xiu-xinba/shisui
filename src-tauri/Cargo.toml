@@ -1,6 +1,6 @@
 [package]
 name = "shisui"
-version = "1.2.25"
+version = "1.2.26"
 description = "拾穗（持仓参谋）—— A股 ETF 量化分析桌面软件"
 edition = "2021"
 
@@ -28,6 +28,7 @@ calamine = "0.38.0"
 opt-level = 2
 lto = true
 strip = true
+
 
 
 
