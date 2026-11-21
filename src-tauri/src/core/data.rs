@@ -315,15 +315,30 @@ pub fn breadth_em() -> Result<Breadth> {
 
 /// 判断字符串是否已是 YYYY-MM-DD（只校验形状，不校验自然日合法性）。
 fn is_iso_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
+
+/// A5：原始展示与估值共用评估日/取值域/同日去重规则；最新候选无效则不回退。
+fn bond_display(series: &[(String, f64)], eval: &str) -> Option<(String, f64)> {
+    let last_date = series
+        .iter()
+        .map(|(d, _)| normalize_date(d))
+        .filter(|d| !d.is_empty() && d.as_str() <= eval)
+        .max()?;
+    let vals: std::collections::BTreeSet<String> = series
+        .iter()
+        .filter(|(d, _)| normalize_date(d) == last_date)
+        .map(|(_, v)| format!("{v:.10}"))
+        .collect();
+    if vals.len() != 1 { return None; }
+    series
+        .iter()
+        .find(|(d, _)| normalize_date(d) == last_date)
+        .map(|(_, v)| *v)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= crate::core::valuation::YIELD_MAX)
+        .map(|v| (last_date, v))
+}
 /// 把数据源里的常见日期格式统一成 YYYY-MM-DD。
 ///
 /// - `20261111` -> `2026-11-11`
@@ -333,11 +348,17 @@ fn is_iso_date(s: &str) -> bool {
 fn normalize_date(raw: &str) -> String {
     let s = raw.trim();
     if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
-        return format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]);
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y%m%d") {
+            return d.format("%Y-%m-%d").to_string();
+        }
+        return String::new();
     }
     if let Some(head) = s.get(..10) {
         if is_iso_date(head) {
             return head.to_string();
+        }
+        if head.as_bytes().get(4) == Some(&b'-') {
+            return String::new();
         }
     }
     raw.to_string()
@@ -1332,15 +1353,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let bond_series = bond_c.map(|c| c.value);
     // 原始展示也只取“最新日唯一且有效”的值；最新日冲突/缺失时显示未知，
     // 不能把较早值或冲突中的最后一条当作当前收益率。
-    let bond_latest = bond_series.as_ref().and_then(|s| {
-        let last_date = s.last()?.0.clone();
-        let vals: Vec<f64> = s.iter().filter(|(d, _)| *d == last_date).map(|(_, v)| *v).collect();
-        if vals.len() == 1 && vals[0].is_finite() && vals[0] > 0.0 {
-            Some((normalize_date(&last_date), vals[0]))
-        } else {
-            None
-        }
-    });
+    let eval_now = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let bond_latest = bond_series.as_ref().and_then(|s| bond_display(s, &eval_now));
     let bond10 = bond_latest.as_ref().map(|(_, v)| *v);
     let bond_as_of = bond_latest.as_ref().map(|(d, _)| d.clone());
     let margin_err = margin_result.as_ref().err().map(|e| format!("{e:#}"));
@@ -1684,6 +1698,8 @@ mod tests {
         assert_eq!(normalize_date(""), "");
         assert_eq!(normalize_date("not-a-date"), "not-a-date");
         assert_eq!(normalize_date("2026/11/11"), "2026/11/11");
+        assert_eq!(normalize_date("2026-02-31"), "");
+        assert_eq!(normalize_date("99999999"), "");
     }
 
     /// 乐咕页面已不再有“统计日期”，日期在 market-activity-time 的文本里。
@@ -1807,6 +1823,36 @@ mod tests {
             got.push(s.value);
         }
         assert_eq!(got, vec![None, None]);
+    }
+
+    #[test]
+    fn bond_display_rejects_future_out_of_range_duplicate_and_conflict() {
+        let eval = "2026-11-21";
+        let s = vec![
+            ("2026-11-19".to_string(), 2.50),
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-21".to_string(), 51.0),
+            ("2026-11-22".to_string(), 2.80),
+        ];
+        assert_eq!(bond_display(&s, eval), None, "最新候选 51% 越界不得回退到 11-20");
+        let conflict = vec![
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-20".to_string(), 3.50),
+        ];
+        assert_eq!(bond_display(&conflict, eval), None);
+        let null = vec![
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-21".to_string(), -999.0),
+        ];
+        assert_eq!(bond_display(&null, eval), None, "最新日 null 哨兵不得回退");
+        let dup = vec![
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-20".to_string(), 2.50),
+        ];
+        assert_eq!(bond_display(&dup, eval), Some(("2026-11-20".to_string(), 2.50)));
+        let future_only = vec![("2026-11-22".to_string(), 2.50)];
+        assert_eq!(bond_display(&future_only, eval), None);
     }
     /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
     #[test]

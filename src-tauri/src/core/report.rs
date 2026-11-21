@@ -176,7 +176,6 @@ fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
         }
         let price = r
             .price
-            .or_else(|| r.tech.as_ref().map(|s| s.metrics.last_close))
             .filter(|p| p.is_finite() && *p > 0.0);
         let has_cost = r.holding.cost > 0.0;
 
@@ -481,49 +480,43 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             "| --- | --- | --- | --- | --- | --- | --- | --- |"
         );
         for r in results {
-            match &r.tech {
-                Some(v) => {
-                    let m = &v.metrics;
-                    let pnl = if r.holding.cost > 0.0 {
-                        format!(
-                            "{:+.1}%",
-                            (m.last_close / r.holding.cost - 1.0) * 100.0
-                        )
-                    } else {
-                        "—".to_string()
-                    };
-                    let cost = if r.holding.cost > 0.0 {
-                        format!("{:.3}", r.holding.cost)
-                    } else {
-                        "—".to_string()
-                    };
-                    let shares = shares_label(r.holding.shares);
-                    let _ = writeln!(
-                        out,
-                        "| {} | {} | {:.3} | {} | {} | {} | {} | {} 条 |",
-                        v.code,
-                        v.name,
-                        m.last_close,
-                        cost,
-                        shares,
-                        pnl,
-                        tone_label(v.tone),
-                        v.observations.len()
-                    );
-                }
-                None => {
-                    let _ = writeln!(
-                        out,
-                        "| {} | {} | — | — | — | — | 证据不足 | — |",
-                        r.holding.code,
-                        if r.holding.name.trim().is_empty() {
-                            "—"
-                        } else {
-                            &r.holding.name
-                        }
-                    );
-                }
-            }
+            let name = if !r.holding.name.trim().is_empty() {
+                r.holding.name.as_str()
+            } else {
+                r.tech.as_ref().map(|v| v.name.as_str()).unwrap_or("—")
+            };
+            let price = r.price.filter(|p| p.is_finite() && *p > 0.0);
+            let price_text = price.map(|p| format!("{p:.3}")).unwrap_or_else(|| "—".into());
+            let cost = if r.holding.cost > 0.0 {
+                format!("{:.3}", r.holding.cost)
+            } else {
+                "—".to_string()
+            };
+            let shares = shares_label(r.holding.shares);
+            let pnl = match (price, r.holding.cost > 0.0) {
+                (Some(p), true) => format!("{:+.1}%", (p / r.holding.cost - 1.0) * 100.0),
+                _ => "—".to_string(),
+            };
+            let (tone, obs) = match &r.tech {
+                Some(v) => (tone_label(v.tone).to_string(), format!("{} 条", v.observations.len())),
+                None => ("证据不足".to_string(), "—".to_string()),
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                r.holding.code, name, price_text, cost, shares, pnl, tone, obs
+            );
+        }
+        let quote_notes: Vec<String> = results
+            .iter()
+            .filter_map(|r| {
+                let d = r.quote_date.as_deref()?;
+                let s = r.quote_source.as_deref().unwrap_or("报价");
+                Some(format!("{} {}（{}）", r.holding.code, d, s))
+            })
+            .collect();
+        if !quote_notes.is_empty() {
+            let _ = writeln!(out, "\n报价来源：{}。", quote_notes.join("；"));
         }
         let _ = writeln!(out);
 
@@ -628,7 +621,7 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
         let quotes: Vec<(String, f64)> = results
             .iter()
             .filter_map(|r| {
-                let p = r.price.or_else(|| r.tech.as_ref().map(|v| v.metrics.last_close))?;
+                let p = r.price?;
                 (p.is_finite() && p > 0.0).then(|| (r.holding.code.trim().to_string(), p))
             })
             .collect();
@@ -982,6 +975,23 @@ mod tests {
     }
 
     /// 缺 PE + 价格大跌/RSI 超卖：估值仍未知，技术观察照常并列（不同维度）。
+
+    #[test]
+    fn report_table_uses_shared_quote_and_never_tech_fallback() {
+        let results = vec![failed_tech_with_quote("510300", 3.0, 100.0, 5.0)];
+        let md = render(&snapshot_with_review(), &results);
+        assert!(md.contains("| 510300 |"), "明细缺代码：{md}");
+        assert!(md.contains("| 5.000 | 3.000 | 100 | +66.7% |"), "共享报价未进入明细：{md}");
+        assert!(md.contains("报价来源：510300 2026-11-18"), "报价日期/来源未展示：{md}");
+
+        let mut healthy = ok_row("510300", 3.0, 100.0, 4.0, TechTone::Neutral);
+        healthy.price = None;
+        healthy.quote_date = None;
+        healthy.quote_source = None;
+        let md = render(&snapshot_with_review(), &[healthy]);
+        assert!(md.contains("| — | 3.000 | 100 | — |"), "无共享报价时不得暗取技术收盘价：{md}");
+        assert!(!md.contains("+33.3%"), "无共享报价时不得用技术价算浮盈：{md}");
+    }
     #[test]
     fn failed_tech_with_quote_still_counts_market_value() {
         let results = vec![failed_tech_with_quote("510300", 3.5, 100.0, 4.0)];
