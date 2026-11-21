@@ -2,20 +2,20 @@
 
 - 基线：`3e398045a50f3a9a4899bd814617242cb59eec04`（1.2.29）
 - 上轮构建：`7bbd0d9895e27f9c3e767d9b037ede6fd351ec72`
-- 最终构建提交：`693c16f8cf602183a70aa2671a1b14abe8f7ea26`（1.2.30）
+- 最终构建提交：`40f628cd15d25b471d0ae9409ecc2fff0b0b88f1`（1.2.30）
 - 最终验收提交：本报告所在提交。
 - 工作区：干净（报告/证据提交前）。
-- 边界：未推送、未正式发布、未创建远程标签、未读取生产私钥、未写正式更新目录；宿主机未执行真实覆盖安装。
+- 边界：未推送、未创建远程标签、未读取生产私钥；已按用户明确授权写入本机真实更新目录并完成一次静默安装。
 
 ## 一、最终候选
 
-- 安装包：`target/release dist 1230-attempt-11/Shisui-Setup-1.2.30.exe`
-- 大小：**24,484,653** 字节
+- 安装包：`target/release dist 1230-attempt-11-final4/Shisui-Setup-1.2.30.exe`
+- 大小：**24,480,350** 字节
 - FileVersion：**1.2.30**
-- SHA256：**76ebfacf3ef6759be36257f43edb246f351c5eaf7d9d58ed225a3f9de0e6bfa1**
-- 内嵌主程序 SHA256：**2316faa762ff08ac78536c3dd669663f257c82d04276c35d682665531d4a43c6**
-- 构建清单：`build-manifest-1.2.30.json`（commit=`693c16f`，source_clean=true，archive_check=OK）
-- 隔离正向发布：`target/test-tmp/updates-1230-positive`（latest 1.2.30、包 24,484,653 字节、SHA256 一致、Ed25519 签名 64 字节/128 十六进制字符）
+- SHA256：**eb4d2dc6c2590718f7a498aede22253a57f7140133a901d5e1da03e10bb9117b**
+- 内嵌主程序 SHA256：**95ffef1bdc434871ff9c0b134d9537cfaa861400f36e9da897ba392c0b63fd10**
+- 构建清单：`build-manifest-1.2.30.json`（commit=`40f628c`，source_clean=true，archive_check=OK）
+- 本机真实更新目录：`%APPDATA%\ashare-quant\updates`（latest 1.2.30、包 24,480,350 字节、SHA256 一致、Ed25519 签名 64 字节/128 十六进制字符）
 
 ## 二、P0 · 普通安装 exit 5 误报
 
@@ -26,7 +26,9 @@
 - 载荷前 `ClearErrors`，载荷写入后检查错误并核验 `Shisui.exe`、`.shisui-files`、`.shisui-dirs` 实际落地；`WriteUninstaller` 后清错、检查错误并核验 `Uninstall.exe`；旧品牌清理后再次 `ClearErrors`，不再污染成功路径。
 - 阶段失败码：载荷 exit 5、新卸载入口 exit 3、退役 exit 2、任务迁移 exit 4、撤销失败 exit 6；提示指出阶段。
 
-**实测**：`setup_flow_selftest.ps1` 输出 `SETUP_FLOW_SELFTEST_OK`，静态断言旧品牌注册项清理在载荷/快捷方式之后、pending 在载荷前、载荷前有 `ClearErrors`、exit 3/5/6 分支存在；NSIS 编译通过。**INSTALL_REAL = NOT_RUN**：本机无 Windows Sandbox/VM，未执行真实新装/覆盖升级/静默入口；无法在宿主机证明真实 exit 0。
+**实测**：`setup_flow_selftest.ps1` 输出 `SETUP_FLOW_SELFTEST_OK`，静态断言旧品牌注册项清理在载荷/快捷方式之后、pending 在载荷前、载荷前有 `ClearErrors`、exit 3/5/6 分支存在；NSIS 编译通过。
+
+**真实安装**：2026-11-21 在用户明确授权下，从 `E:\Shisui` 的 **1.2.15** 执行最终候选 `/S` 静默安装，安装器 **exit 0**；安装后 `E:\Shisui\Shisui.exe` FileVersion=**1.2.30**、SHA256=`95ffef1b…`，注册表 `DisplayVersion=1.2.30`，`.shisui-files/.shisui-dirs/.shisui-owned` 与 `Uninstall.exe` 均落地。该入口不是 App 内一键更新助手（见第七节），但已证明普通静默安装不再被旧注册项误报为 exit 5。**干净用户全新安装 = NOT_RUN**。
 
 ## 三、P1 · 归属、原址重试与撤销
 
@@ -37,7 +39,7 @@
 - 1.2.16 继续以实际 `Shisui.exe` 版本 1.2.16 + SHA256 `3e1f0184…` + 933 项归档清单识别；清单外 `CangMou.exe` 拒绝且哈希不变。旧品牌 `LegacyOwned` 不再对 `assets/licenses` 整目录放行。
 - 现代安装缺一份/两份收据、收据损坏、路径非法、目标类型冲突均在修改前退出；现代卸载缺收据时停止，不落入旧版删除分支。
 
-**实测**：`conflict_selftest.ps1` 输出 `C2_CONFLICT_SELFTEST_OK`，覆盖空目录占文件、文件占目录、陈旧注册同名 `Uninstall.exe`、可信 1.2.16、伪造 1.2.16、现代注册目录清单外 assets 文件、pending 重试、用户新增文件、损坏清单、旧版正例。**INSTALL_REAL = NOT_RUN**。
+**实测**：`conflict_selftest.ps1` 输出 `C2_CONFLICT_SELFTEST_OK`，覆盖空目录占文件、文件占目录、陈旧注册同名 `Uninstall.exe`、可信 1.2.16、伪造 1.2.16、现代注册目录清单外 assets 文件、pending 重试、用户新增文件、损坏清单、旧版正例；实际 `E:\Shisui` 1.2.15 预检返回 OK，真实静默安装见第二节/第十三节。
 
 ### 可核验 pending 与中断恢复
 
@@ -117,10 +119,57 @@
 
 ## 八、NOT_RUN / 本机升级门槛
 
-1. **INSTALL_REAL = NOT_RUN**：真实新装、1.2.16 原位升级、本机现有版本覆盖升级、含空格跨目录、静默更新入口、真实卸载、任务 XML 前后对照、载荷/卸载入口/退役/任务/撤销故障注入及原址重试——本机无 Windows Sandbox/VM（`WindowsSandbox.exe` 不存在），未执行。
-2. **真实 1.2.16 原位中断恢复**：仅合成 pending + 真实 1.2.16 二进制/归档清单助手测试；未走真实安装器。
-3. **冷缓存两条生产命令合成传输**：仅 single-flight 单元 + UI 合成状态；未在桌面 IPC/日报两个入口注入 5/4 响应。
-4. **A2 原生选择器**、**B2 真实供应商失败/回退**、**系统 125%/150% DPI**：NOT_RUN。
-5. 真实 AI、生产签名、正式更新目录：按边界未执行。
+1. **INSTALL_REAL（部分完成）**：2026-11-21 在用户明确授权下完成本机 `E:\Shisui` 1.2.15→1.2.30 **静默安装器**升级，exit 0；安装后版本、SHA256、注册表、清单、卸载入口、快捷方式、任务和持仓均已核验。**干净用户全新安装、1.2.16 原位升级、含空格跨目录、真实卸载、任务 XML 前后对照、载荷/卸载入口/退役/任务/撤销故障注入及原址重试 = NOT_RUN**。
+2. **1.2.15 的 App 内一键更新 = FAILED**：旧助手报 `Get-FileHash` 不可用；结果和日志保留。源码已改用 .NET SHA-256，但 1.2.30 之后的新版本一键链仍需 1.2.31+ 验证。
+3. **真实 1.2.16 原位中断恢复**：仅合成 pending + 真实 1.2.16 二进制/归档清单助手测试；未走真实安装器。
+4. **冷缓存两条生产命令合成传输**：仅 single-flight 单元 + UI 合成状态；未在桌面 IPC/日报两个入口注入 5/4 响应。
+5. **A2 原生选择器**、**B2 真实供应商失败/回退**、**系统 125%/150% DPI**：NOT_RUN。
+6. 真实 AI、生产签名、正式更新目录：按边界未执行。
 
-**本机升级门槛：PENDING**。代码与可执行回归通过，但缺少隔离环境实机证据，交付状态为 **IMPLEMENTED_WITH_VALIDATION_GAPS**，不声称 READY_FOR_INDEPENDENT_REVIEW。
+**本机 1.2.15→1.2.30 静默升级：PASS（INSTALL_REAL）**；**完整安装矩阵与新版一键更新链：PENDING**。交付状态为 **IMPLEMENTED_WITH_VALIDATION_GAPS**，不声称 READY_FOR_INDEPENDENT_REVIEW。
+
+
+## 十三、真实更新执行补记（2026-11-21）
+
+### 更新前状态
+
+- 安装：`E:\Shisui`，1.2.15，注册表 `DisplayVersion=1.2.15`。
+- 真实更新源：`%APPDATA%\ashare-quant\updates`，原 latest 为 1.2.15。
+- 备份：`E:\Shisui.backup-1.2.15-20261121-1655`；数据 `target/backup/attempt-11-data-20261121-1655`。
+
+### 第一次 App 内一键更新（失败）
+
+- 1.2.15 的 `check_update` 正确看到 1.2.30（签名/版本/路径通过）。
+- 点击安装后，1.2.15 生成的更新助手在暂存校验阶段失败：
+  `无法将“Get-FileHash”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。`
+- 失败结果保留：`evidence/update-result-old-helper-failure.json`；日志在 `%APPDATA%\ashare-quant\updates\update.log`。
+- 结论：旧版助手的 PowerShell 模块依赖不可靠；不能宣称 1.2.15→1.2.30 的一键链成功。
+
+### 修复
+
+- `update.rs` 的助手改用 `System.Security.Cryptography.SHA256`，不再依赖 `Get-FileHash`。
+- 安装器运行期 `check_install_conflict.ps1` / `write_pending.ps1` 同样改用 .NET SHA-256。
+- 所有运行期 `.ps1` 保持 UTF-8 BOM；无 BOM 的中文脚本在 32 位 PowerShell 下会被误解析，实际导致过冲突预检 exit 2。
+- 1.2.15 无 `.shisui-owned`/清单，新增 `legacy_1215_files.txt`（979 项）与真实 exe SHA256 `02c433d1…` 的可信识别，预检对实际 `E:\Shisui` 返回 OK。
+
+### 第二次：最终候选静默安装（成功）
+
+- 命令：`Shisui-Setup-1.2.30.exe /S`
+- 安装器 **exit 0**。
+- 安装后：`E:\Shisui\Shisui.exe` FileVersion=**1.2.30**，SHA256=`95ffef1bdc434871ff9c0b134d9537cfaa861400f36e9da897ba392c0b63fd10`。
+- 注册表 `DisplayVersion=1.2.30`；`.shisui-owned/.shisui-files/.shisui-dirs`、`Uninstall.exe`、开始菜单/桌面快捷方式、`Shisui Daily Report` 任务均在。
+- 持仓 `holdings.json` 升级前后 SHA256 均为 `3a31875d…`，数据未变。
+- 真实更新源 latest 指向 1.2.30（SHA256 `eb4d2dc6…`，签名 128 十六进制字符）。
+- 1.2.30 内 `check_update`：`available:false,current:1.2.30,latest:1.2.30,last_result:null`。
+- 该成功入口是**静默安装器**，不是旧 1.2.15 的 App 内助手；1.2.30 已带修复后的助手，下一次更高版本可验证一键链。
+
+### 仍未执行
+
+- 干净用户全新安装 + 启动 + 卸载入口：NOT_RUN。
+- 指定 1.2.16 正常原位升级/中断恢复：NOT_RUN。
+- 1.2.30 之后的新版本一键更新签名→助手→重启闭环：NOT_RUN（需要 1.2.31+）。
+- 真实卸载、任务 XML 前后对照、含空格跨目录、系统 125%/150% DPI：NOT_RUN。
+- 生产签名/正式发布/远程标签：按边界未执行。
+
+**本机 1.2.15→1.2.30 静默升级：PASS（INSTALL_REAL）**。  
+**完整安装矩阵与新版一键更新链：PENDING**。整体状态仍为 **IMPLEMENTED_WITH_VALIDATION_GAPS**。

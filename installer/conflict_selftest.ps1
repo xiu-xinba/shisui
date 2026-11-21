@@ -172,8 +172,9 @@ $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $inte
 if ($LASTEXITCODE -ne 2) { Fail "中断后新增用户文件应拒绝，实际 $LASTEXITCODE" }
 
 # 16) 本机实际 1.2.15（无标记/清单）：注册路径 + 唯一二进制身份允许，未知文件仍拒绝。
-$real1215 = "E:\Shisui\Shisui.exe"
-if (Test-Path -LiteralPath $real1215 -PathType Leaf) {
+$real1215 = "E:\Shisui.backup-1.2.15-20261121-1655\Shisui.exe"
+if (-not (Test-Path -LiteralPath $real1215 -PathType Leaf)) { $real1215 = "E:\Shisui\Shisui.exe" }
+if ((Test-Path -LiteralPath $real1215 -PathType Leaf) -and ((Get-Item -LiteralPath $real1215).VersionInfo.FileVersion -eq "1.2.15")) {
     $v1215 = Join-Path $dir "installed-1215"
     New-Item -ItemType Directory -Force -Path $v1215 | Out-Null
     Copy-Item $real1215 (Join-Path $v1215 "Shisui.exe") -Force
