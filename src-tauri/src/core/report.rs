@@ -984,6 +984,11 @@ mod tests {
         assert!(md.contains("| 5.000 | 3.000 | 100 | +66.7% |"), "共享报价未进入明细：{md}");
         assert!(md.contains("报价来源：510300 2026-11-18"), "报价日期/来源未展示：{md}");
 
+        let mut shared_wins = ok_row("510300", 3.0, 100.0, 4.0, TechTone::Neutral);
+        shared_wins.price = Some(5.0);
+        let md = render(&snapshot_with_review(), &[shared_wins]);
+        assert!(md.contains("| 5.000 | 3.000 | 100 | +66.7% |"), "共享报价必须压过技术尾价 4：{md}");
+
         let mut healthy = ok_row("510300", 3.0, 100.0, 4.0, TechTone::Neutral);
         healthy.price = None;
         healthy.quote_date = None;
