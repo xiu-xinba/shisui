@@ -242,7 +242,15 @@ fn content_date(text: &str) -> Option<String> {
         let after = after.trim_start_matches(|c: char| {
             c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '=' | '\t')
         });
-        if after.is_empty() || after.starts_with("未知") || after.starts_with("未提供") {
+        if after.is_empty() || after.starts_with("未知") || after.starts_with("未提供") || after.starts_with("未披露") {
+            continue;
+        }
+        // 日期必须紧邻标签：只接受以 8 位数字或 YYYY-MM-DD 开头的内容，
+        // 不能从“未披露，首次买入日期：20260120”里扫出后面的日期。
+        let bytes = after.as_bytes();
+        let starts_iso = bytes.len() >= 10 && bytes.get(4) == Some(&b'-');
+        let starts_8 = bytes.len() >= 8 && bytes[..8].iter().all(|b| b.is_ascii_digit());
+        if !starts_iso && !starts_8 {
             continue;
         }
         if let Some(d) = crate::core::valuation::parse_ymd(after) {
@@ -845,6 +853,11 @@ mod tests {
             content_date("数据日期,未知,首次买入日期,2026-01-20"),
             None,
             "未知数据日期不能借后面的买入日期"
+        );
+        assert_eq!(
+            content_date("数据日期：未披露，首次买入日期：20260120"),
+            None,
+            "未披露数据日期不能借后面的买入日期"
         );
     }
 }

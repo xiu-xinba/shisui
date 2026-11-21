@@ -48,6 +48,7 @@ const state = {
   marketError: null,
   marketLoading: false,
   rows: [],
+  holdingsLoaded: false,
   holdingsError: null,
   // 持仓数据版本：state.rows 每次被替换时递增；信号结果绑定版本，
   // 旧请求的结果不得覆盖新版本的数据。
@@ -461,7 +462,9 @@ function renderOverview() {
     : "—";
   const signalsIncomplete = state.signalsLoading || signalView.stale ||
     state.signalsRev !== state.holdingsRev || cov.observed < state.rows.length;
-  const emptyFocusText = !state.rows.length
+  const emptyFocusText = !state.holdingsLoaded && !state.rows.length
+    ? "正在读取持仓…"
+    : !state.rows.length
     ? "还没有持仓。添加持仓后，这里会列出需要关注的事项。"
     : signalsIncomplete
       ? `技术观察尚未就绪（${cov.observed}/${state.rows.length}）：不据此断言“数据完整、行情未过期”。`
@@ -599,10 +602,16 @@ async function loadHoldings() {
       return { rows: rows.map(normHolding) };
     }, { save: false });
     state.holdingsError = null;
+    state.holdingsLoaded = true;
     if (currentPage === "holdings") renderHoldings();
+    else if (currentPage === "overview") renderOverview();
+    else if (currentPage === "research") renderResearch();
   } catch (e) {
     state.holdingsError = String(e);
+    state.holdingsLoaded = true;
     if (currentPage === "holdings") renderHoldings();
+    else if (currentPage === "overview") renderOverview();
+    else if (currentPage === "research") renderResearch();
   }
 }
 
@@ -945,8 +954,16 @@ function renderHoldings() {
     });
     // A3/UX：列表已更新时，打开的详情模态必须同步当前数据，不能静默显示旧值。
     if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
-      const idx = holdingIndexByCode(state.detailCode);
-      if (idx >= 0) requestAnimationFrame(() => openHoldingDetailSheet(idx));
+      const refreshCode = state.detailCode;
+      const refreshSeq = sheetSeq;
+      const idx = holdingIndexByCode(refreshCode);
+      if (idx >= 0) requestAnimationFrame(() => {
+        // 回调执行时重新核对：原详情、证券代码、弹层代次与当前工作面。
+        if (state.sheetKind !== "detail" || state.detailCode !== refreshCode || sheetSeq !== refreshSeq ||
+            !overlayEl.classList.contains("open")) return;
+        if (holdingIndexByCode(refreshCode) < 0) return;
+        openHoldingDetailSheet(holdingIndexByCode(refreshCode));
+      });
     }
     pane.querySelectorAll("[data-sort]").forEach((el) => {
       const applySort = () => {
@@ -1599,9 +1616,12 @@ function invalidateOcrRun() {
 
 async function pickAndRecognize() {
   if (state.ocr.busy) return;
-  // 文件对话框期间也占位，避免连续点击弹出多个选择框。
+  // 文件对话框期间也占位，避免连续点击弹出多个选择框；先绑定代次，旧对话框返回不得启动 OCR。
   state.ocr.busy = true;
   setPickDisabled(true);
+  const pickSeq = ++ocrRunSeq;
+  state.ocr.runId = pickSeq;
+  state.ocr.path = null;
   let path = null;
   try {
     path = await inv("pick_image");
@@ -1614,7 +1634,7 @@ async function pickAndRecognize() {
     }
   }
   if (!path) return;
-  if (importCommitPending) return;
+  if (importCommitPending || state.ocr.runId !== pickSeq) return;
   await runOcr(path);
 }
 
@@ -1633,8 +1653,8 @@ async function pickAndParseHoldingsFile() {
       setOcrStatus("文件导入优先 · OCR 备用");
       return;
     }
-    // A2：保存期间即使文件对话框/解析晚到，也不得换文件或重启合并。
-    if (importCommitPending) return;
+    // A2：保存期间或已开启新选择/关闭重开时，旧对话框返回不得换文件或重启合并。
+    if (importCommitPending || state.ocr.runId !== runId) return;
     state.ocr.path = path;
     const res = await inv("parse_holdings_file", { path });
     if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
@@ -1809,6 +1829,8 @@ function renderImportResult() {
       const row = state.ocr.preview[+cb.dataset.review];
       if (!row) return;
       row.reviewed = cb.checked === true;
+      // 勾选/取消后立即重算新增/更新/跳过/待核对计数（重绘会保留 checked 状态）。
+      if (!importCommitPending) renderImportResult();
     });
   });
   prev.querySelectorAll("button[data-del]").forEach((btn) => {
@@ -1844,7 +1866,12 @@ function renderImportResult() {
   if (!isFile) {
     try {
       const src = window.__TAURI__.core.convertFileSrc(state.ocr.path);
-      img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}"></div>`;
+      img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${src}" alt="持仓截图预览"></div>`;
+      const previewImg = img.querySelector("img.preview-img");
+      previewImg?.addEventListener("error", () => {
+        img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image">重新选择截图</button></div></div>`;
+        $("#btn-repick-image")?.addEventListener("click", () => pickAndRecognize());
+      });
     } catch (e) {
       img.innerHTML = "";
     }
@@ -1864,7 +1891,7 @@ function setImportControlsDisabled(disabled) {
     if (el && el.isConnected) el.disabled = disabled;
   });
   document
-    .querySelectorAll("#ocr-rows input[data-i]")
+    .querySelectorAll("#ocr-rows input[data-i], #ocr-rows input[data-review]")
     .forEach((inp) => {
       inp.disabled = disabled;
     });
@@ -2289,6 +2316,7 @@ function rsChecklist(model) {
 /* ---------- 资金纪律确认（1.2.14） ---------- */
 let disciplineSeq = 0;
 let disciplineSaveSeq = 0;
+let disciplineLastError = null;
 
 async function loadDiscipline() {
   const body = $("#discipline-body");
@@ -2323,6 +2351,9 @@ async function loadDiscipline() {
       </button>
     </div>`;
   }).join("");
+  if (disciplineLastError) {
+    body.insertAdjacentHTML("beforeend", `<div class="rs-note err">${esc(disciplineLastError.text)}</div>`);
+  }
   body.querySelectorAll("[data-disc]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.disc;
@@ -2335,15 +2366,18 @@ async function loadDiscipline() {
         // 后端是唯一事实源：任何一次保存成功后都从磁盘重读当前页面，
         // 这样 A 挂起、B 成功、A 最后提交时，视图最终显示 A+B。
         // 晚到失败不得覆盖新成功提示（下方 catch 用 saveSeq 守卫）。
-        if (saveSeq !== disciplineSaveSeq && !$("#discipline-body")) return;
+        if (saveSeq !== disciplineSaveSeq && disciplineLastError && disciplineLastError.seq > saveSeq) return;
+        if (saveSeq === disciplineSaveSeq) disciplineLastError = null;
         await loadDiscipline();
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
         const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
         if (allOk && currentPage === "holdings") loadPortfolioReview();
       } catch (e) {
         if (saveSeq === disciplineSaveSeq) {
+          const text = `保存失败：${String(e)}`;
+          disciplineLastError = { seq: saveSeq, text };
           const live = $("#discipline-body");
-          if (live) live.insertAdjacentHTML("beforeend", `<div class="rs-note err">保存失败：${esc(String(e))}</div>`);
+          if (live) live.insertAdjacentHTML("beforeend", `<div class="rs-note err">${esc(text)}</div>`);
         }
       } finally {
         if (saveSeq === disciplineSaveSeq && body.isConnected) {
@@ -3394,6 +3428,7 @@ async function openAiReview() {
   const seq = ++aiReviewSeq;
   // A3：点击 AI 即绑定持仓版本；配置等待、请求前、返回后都校验版本与弹层代次。
   const revAtOpen = state.holdingsRev;
+  let sheetToken = 0;
   const signalsAtOpen = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
   if (signalsAtOpen.stale) {
     openSheet(`${sheetHead("AI 解读")}
@@ -3403,9 +3438,10 @@ async function openAiReview() {
         <span class="spacer"></span>
         <button class="btn btn-ghost" id="ai-close-wait">关闭</button>
       </div>`, { kind: "ai" });
+    sheetToken = sheetSeq;
     $("#ai-retry-signals")?.addEventListener("click", async () => {
       await computeSignals();
-      if (overlayEl.classList.contains("open")) openAiReview();
+      if (seq === aiReviewSeq && sheetToken === sheetSeq && state.sheetKind === "ai") openAiReview();
     });
     $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
     return;
@@ -3425,6 +3461,7 @@ async function openAiReview() {
   openSheet(`${sheetHead("AI 解读")}
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
     <div id="ai-body"></div>`, { wide: true, kind: "ai" });
+  sheetToken = sheetSeq;
   const body = $("#ai-body");
   const loading = $("#ai-loading");
   const gone = () => seq !== aiReviewSeq || !body || !body.isConnected;
@@ -3449,7 +3486,7 @@ async function openAiReview() {
       </div>`;
     $("#ai-retry-signals")?.addEventListener("click", async () => {
       await computeSignals();
-      if (overlayEl.classList.contains("open")) openAiReview();
+      if (seq === aiReviewSeq && sheetToken === sheetSeq && state.sheetKind === "ai") openAiReview();
     });
     $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
   };
