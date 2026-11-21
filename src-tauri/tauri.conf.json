@@ -28,7 +28,9 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$DATA/ashare-quant/ocr_preview/**"
+          "$DATA/ashare-quant/ocr_preview/**",
+          "$APPDATA/../ashare-quant/ocr_preview/**",
+          "$DATA/../ashare-quant/ocr_preview/**"
         ]
       }
     }
