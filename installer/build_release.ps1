@@ -3,6 +3,8 @@ param(
     [string]$DistDir = "",
     [ValidateSet("", "prereq", "cargo", "nsis", "tag", "manifest", "switch")]
     [string]$FailStage = "",
+    [ValidateSet("", "setup", "manifest", "payload")]
+    [string]$RestoreFail = "",
     [switch]$AllowDirty
 )
 
@@ -372,7 +374,7 @@ try {
     Write-Utf8NoBom $tempManifestPath ($buildManifest | ConvertTo-Json)
     if ($FailStage -eq "manifest") { throw "（测试钩子）FailStage=manifest：模拟写清单失败，旧包与旧清单必须保留。" }
 
-    Publish-BuildPair -TempSetup $tempSetupPath -FinalSetup $setupPath -TempManifest $tempManifestPath -FinalManifest $manifestPath -ExpectedSha256 $tempSetupHash -TempPayload $stageDir -FinalPayload $payloadDir -FailStage $FailStage
+    Publish-BuildPair -TempSetup $tempSetupPath -FinalSetup $setupPath -TempManifest $tempManifestPath -FinalManifest $manifestPath -ExpectedSha256 $tempSetupHash -TempPayload $stageDir -FinalPayload $payloadDir -FailStage $FailStage -RestoreFail $RestoreFail
 
     $finalHash = Get-Sha256 $setupPath
     $finalManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json

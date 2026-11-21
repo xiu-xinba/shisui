@@ -77,7 +77,8 @@ function Publish-BuildPair {
         [string]$ExpectedSha256,
         [string]$TempPayload = "",
         [string]$FinalPayload = "",
-        [string]$FailStage = ""
+        [string]$FailStage = "",
+        [string]$RestoreFail = ""
     )
     $parent = Split-Path -Parent $FinalSetup
     $backupDir = Join-Path $parent (".shisui-backup-" + [guid]::NewGuid().ToString("N"))
@@ -88,6 +89,10 @@ function Publish-BuildPair {
     $backupSetup = Join-Path $backupDir "setup.exe"
     $backupManifest = Join-Path $backupDir "manifest.json"
     $backupPayload = Join-Path $backupDir "payload"
+    $oldSetupHash = if ($hadSetup) { (Get-FileHash -LiteralPath $FinalSetup -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
+    $oldManifestHash = if ($hadManifest) { (Get-FileHash -LiteralPath $FinalManifest -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
+    $oldPayloadHash = if ($hadPayload) { (Get-FileHash -LiteralPath (Join-Path $FinalPayload "Shisui.exe") -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
+    $cleanupBackup = $false
     New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
     try {
         if ($FailStage -eq "backup-setup") { throw "（测试钩子）FailStage=backup-setup：第一次备份失败，正式位置不得改变。" }
@@ -123,18 +128,49 @@ function Publish-BuildPair {
             if (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) { throw "提交后正式 payload 缺少 Shisui.exe，回滚" }
             if ([string]$manifest.payload_exe_sha256 -ne (Get-FileHash -LiteralPath $payloadExe -Algorithm SHA256).Hash.ToLowerInvariant()) { throw "提交后正式 payload 哈希与清单不一致，回滚" }
         }
+        $cleanupBackup = $true
     } catch {
+        $original = $_
+        $restoreErrors = @()
         if ($commitStarted) {
-            if ($hasPayload -and (Test-Path -LiteralPath $FinalPayload)) { Remove-Item -LiteralPath $FinalPayload -Recurse -Force -ErrorAction SilentlyContinue }
-            if (Test-Path -LiteralPath $FinalSetup) { Remove-Item -LiteralPath $FinalSetup -Force -ErrorAction SilentlyContinue }
-            if (Test-Path -LiteralPath $FinalManifest) { Remove-Item -LiteralPath $FinalManifest -Force -ErrorAction SilentlyContinue }
-            if ($hadSetup -and (Test-Path -LiteralPath $backupSetup)) { Copy-Item -LiteralPath $backupSetup -Destination $FinalSetup -Force }
-            if ($hadManifest -and (Test-Path -LiteralPath $backupManifest)) { Copy-Item -LiteralPath $backupManifest -Destination $FinalManifest -Force }
-            if ($hadPayload -and (Test-Path -LiteralPath $backupPayload)) { Copy-Item -LiteralPath $backupPayload -Destination $FinalPayload -Recurse -Force }
+            # 删除半成品；即使删除失败也继续尝试恢复，不因第一项异常跳过后续。
+            try { if ($hasPayload -and (Test-Path -LiteralPath $FinalPayload)) { Remove-Item -LiteralPath $FinalPayload -Recurse -Force } } catch { $restoreErrors += "删除新 payload 失败：$($_.Exception.Message)" }
+            try { if (Test-Path -LiteralPath $FinalSetup) { Remove-Item -LiteralPath $FinalSetup -Force } } catch { $restoreErrors += "删除新 setup 失败：$($_.Exception.Message)" }
+            try { if (Test-Path -LiteralPath $FinalManifest) { Remove-Item -LiteralPath $FinalManifest -Force } } catch { $restoreErrors += "删除新 manifest 失败：$($_.Exception.Message)" }
+
+            if ($hadSetup) {
+                if ($RestoreFail -eq "setup") { $restoreErrors += "恢复 setup 失败（测试注入）" }
+                elseif (Test-Path -LiteralPath $backupSetup) {
+                    try { Copy-Item -LiteralPath $backupSetup -Destination $FinalSetup -Force } catch { $restoreErrors += "恢复 setup 失败：$($_.Exception.Message)" }
+                } else { $restoreErrors += "恢复 setup 失败：备份缺失" }
+            }
+            if ($hadManifest) {
+                if ($RestoreFail -eq "manifest") { $restoreErrors += "恢复 manifest 失败（测试注入）" }
+                elseif (Test-Path -LiteralPath $backupManifest) {
+                    try { Copy-Item -LiteralPath $backupManifest -Destination $FinalManifest -Force } catch { $restoreErrors += "恢复 manifest 失败：$($_.Exception.Message)" }
+                } else { $restoreErrors += "恢复 manifest 失败：备份缺失" }
+            }
+            if ($hadPayload) {
+                if ($RestoreFail -eq "payload") { $restoreErrors += "恢复 payload 失败（测试注入）" }
+                elseif (Test-Path -LiteralPath $backupPayload) {
+                    try { Copy-Item -LiteralPath $backupPayload -Destination $FinalPayload -Recurse -Force } catch { $restoreErrors += "恢复 payload 失败：$($_.Exception.Message)" }
+                } else { $restoreErrors += "恢复 payload 失败：备份缺失" }
+            }
+
+            # 恢复后核验三件路径与旧哈希；不完整时保留备份供人工恢复。
+            if ($hadSetup -and (( -not (Test-Path -LiteralPath $FinalSetup -PathType Leaf)) -or ((Get-FileHash -LiteralPath $FinalSetup -Algorithm SHA256).Hash.ToLowerInvariant() -ne $oldSetupHash))) { $restoreErrors += "setup 恢复后哈希/路径不一致" }
+            if ($hadManifest -and (( -not (Test-Path -LiteralPath $FinalManifest -PathType Leaf)) -or ((Get-FileHash -LiteralPath $FinalManifest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $oldManifestHash))) { $restoreErrors += "manifest 恢复后哈希/路径不一致" }
+            if ($hadPayload -and (( -not (Test-Path -LiteralPath (Join-Path $FinalPayload "Shisui.exe") -PathType Leaf)) -or ((Get-FileHash -LiteralPath (Join-Path $FinalPayload "Shisui.exe") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $oldPayloadHash))) { $restoreErrors += "payload 恢复后哈希/路径不一致" }
+
+            if ($restoreErrors.Count -gt 0) {
+                $diag = $restoreErrors -join "；"
+                throw "回滚不完整，已保留完整备份：$backupDir；$diag；原始错误：$($original.Exception.Message)"
+            }
         }
-        throw
+        $cleanupBackup = $true
+        throw $original
     } finally {
-        if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($cleanupBackup -and (Test-Path -LiteralPath $backupDir)) { Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 

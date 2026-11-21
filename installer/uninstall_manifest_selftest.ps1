@@ -79,11 +79,34 @@ try { & $helper -Root $badInst -FilesManifest (Join-Path $badInst ".shisui-files
 if (-not $badRejected) { Fail "越界清单未被拒绝" }
 if (-not (Test-Path -LiteralPath $outside)) { Fail "越界清单删除了安装根外文件" }
 
+# 5b) 预校验先于删除：第一个文件有效、第二个文件项实际是目录 → 零删除。
+$pre = Join-Path $dir "prevalidate-install"
+New-Item -ItemType Directory -Force -Path (Join-Path $pre "assets\ocr") | Out-Null
+[IO.File]::WriteAllText((Join-Path $pre "Shisui.exe"), "KEEP", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $pre ".shisui-files"), ("Shisui.exe" + "`r`n" + "assets\ocr"), (New-Object Text.UTF8Encoding($false)))
+$preRejected = $false
+try { & $helper -Root $pre -FilesManifest (Join-Path $pre ".shisui-files") -Apply | Out-Null } catch { $preRejected = $true }
+if (-not $preRejected) { Fail "文件项为目录未被预校验拒绝" }
+if (-not (Test-Path -LiteralPath (Join-Path $pre "Shisui.exe"))) { Fail "预校验拒绝前已删除第一个文件" }
+
+# 5c) 文件清单合法、目录清单后部越界 → 零删除。
+$pre2 = Join-Path $dir "prevalidate-dirs"
+New-Item -ItemType Directory -Force -Path $pre2 | Out-Null
+[IO.File]::WriteAllText((Join-Path $pre2 "Shisui.exe"), "KEEP", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $pre2 ".shisui-files"), "Shisui.exe", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $pre2 ".shisui-dirs"), ("assets" + "`r`n" + "..\outside"), (New-Object Text.UTF8Encoding($false)))
+$pre2Rejected = $false
+try { & $helper -Root $pre2 -FilesManifest (Join-Path $pre2 ".shisui-files") -DirsManifest (Join-Path $pre2 ".shisui-dirs") -Apply | Out-Null } catch { $pre2Rejected = $true }
+if (-not $pre2Rejected) { Fail "目录清单越界未被预校验拒绝" }
+if (-not (Test-Path -LiteralPath (Join-Path $pre2 "Shisui.exe"))) { Fail "目录预校验拒绝前已删除文件" }
+
 # 6) setup.nsi 静态断言：冲突名、退役旧入口、助手调用。
-foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "Uninstall.exe.retired-", "CheckInstallDirConflict")) {
+foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire_old_uninstaller.ps1", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
 if (-not (Get-Content -LiteralPath $helper -Raw -Encoding UTF8).Contains("ReparsePoint")) { Fail "卸载助手未检查重解析点" }
+if ($nsi.Contains('Delete "$INSTDIR使用说明.txt"')) { Fail "升级仍会删除用户同名 使用说明.txt" }
+if ($nsi.Contains('Delete "$INSTDIR	ask_setup.log"')) { Fail "升级仍会删除用户同名 task_setup.log" }
 
 if ($failed -gt 0) { Write-Output "C2_MANIFEST_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_MANIFEST_SELFTEST_OK"

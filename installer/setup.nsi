@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.22"
+  !define PRODUCT_VERSION "1.2.23"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.22.0"
+  !define PRODUCT_VERSION4 "1.2.23.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -109,12 +109,25 @@ Function .onInit
     IfFileExists "$LOCALAPPDATA\Programs\${LEGACY_DIR}\*.*" 0 +2
       StrCpy $0 "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
   ${EndIf}
+  ; 规范化旧安装目录的末尾分隔符，供跨目录判断与退役使用。
+  ${If} $0 != ""
+    StrCpy $1 $0 1 -1
+    ${If} $1 == "\"
+      StrCpy $0 $0 -1
+    ${EndIf}
+  ${EndIf}
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\*.*"
     ; 仅在用户没有通过 /D 指定自定义目录时沿用旧路径
     ${If} $INSTDIR == "$LOCALAPPDATA\Programs\${PRODUCT_DIR}"
       StrCpy $INSTDIR $0
     ${EndIf}
+  ${EndIf}
+
+  ; C2.2：经归属验证的前代 Shisui 目录（必须在本轮实际赋值，退役分支才可达）。
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\${PRODUCT_EXE}"
+    StrCpy $PreviousShisuiDir $0
   ${EndIf}
 
   ; 记录旧品牌遗留目录（只清理已知旧版文件，不递归删除用户文件）
@@ -247,7 +260,9 @@ FunctionEnd
 ; - 否则若目标目录已有本产品的顶层同名文件或 assets/licenses，则中止，避免覆盖外来文件。
 Function CheckInstallDirConflict
   StrCpy $CheckName ""
+  ; 只有“归属标记 + 安装清单”同时存在才视为已安装目录；单独一个标记不能证明目录内全部文件都属于软件。
   ${If} ${FileExists} "$INSTDIR\.shisui-owned"
+  ${AndIf} ${FileExists} "$INSTDIR\.shisui-files"
     Goto conflict_done
   ${EndIf}
   ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
@@ -274,6 +289,12 @@ Function CheckInstallDirConflict
     StrCpy $CheckName "使用说明.txt"
   ${ElseIf} ${FileExists} "$INSTDIR\task_setup.log"
     StrCpy $CheckName "task_setup.log"
+  ${ElseIf} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
+    StrCpy $CheckName "${LEGACY_EXE}"
+  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-files"
+    StrCpy $CheckName ".shisui-files"
+  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-dirs"
+    StrCpy $CheckName ".shisui-dirs"
   ${ElseIf} ${FileExists} "$INSTDIR\Uninstall.exe"
     StrCpy $CheckName "Uninstall.exe"
   ${ElseIf} ${FileExists} "$INSTDIR\assets\*.*"
@@ -307,8 +328,7 @@ Section "主程序（必需）" SecMain
 
   ; 原位升级：清理旧品牌文件、快捷方式、任务与注册表，避免出现两份安装
   Delete "$INSTDIR\${LEGACY_EXE}"
-  Delete "$INSTDIR\使用说明.txt"
-  Delete "$INSTDIR\task_setup.log"
+  ; 使用说明.txt / task_setup.log 可能是用户后放入的同名文件，升级不删除。
   Delete "$DESKTOP\${LEGACY_NAME}.lnk"
   Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
   Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
@@ -367,8 +387,7 @@ Section "主程序（必需）" SecMain
   ${If} $LegacyDir != ""
   ${AndIf} $LegacyDir != "$INSTDIR"
     Delete "$LegacyDir\${LEGACY_EXE}"
-    Delete "$LegacyDir\使用说明.txt"
-    Delete "$LegacyDir\task_setup.log"
+    ; 只删旧品牌主程序；同名用户文本保留。
     Delete "$DESKTOP\${LEGACY_NAME}.lnk"
     Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
     Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
@@ -394,17 +413,20 @@ Section "主程序（必需）" SecMain
   ${If} $PreviousShisuiDir != ""
   ${AndIf} $PreviousShisuiDir != "$INSTDIR"
   ${AndIf} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
-  ${AndIf} ${FileExists} "$PreviousShisuiDir\Uninstall.exe"
-    ClearErrors
-    Rename "$PreviousShisuiDir\Uninstall.exe" "$PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}"
-    IfErrors retire_failed retire_ok
-    retire_failed:
-      DetailPrint "旧卸载入口退役失败：$PreviousShisuiDir\Uninstall.exe 仍可启动；已保留旧安装与用户文件，请手动确认。"
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\retire_old_uninstaller.ps1" "retire_old_uninstaller.ps1"
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Apply'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      DetailPrint "已退役旧卸载入口：$1；旧目录用户文件保留。"
+    ${ElseIf} $0 == 11
+      DetailPrint "旧安装与新安装是同一目录，无需退役卸载入口。"
+    ${Else}
+      DetailPrint "旧卸载入口退役失败（exit $0）：$1；旧安装与用户文件保留。"
       IfSilent retire_done
-      MessageBox MB_OK|MB_ICONEXCLAMATION "新版本已安装，但旧版卸载入口退役失败：$PreviousShisuiDir\Uninstall.exe。旧安装与用户文件已保留，请手动确认后再删除旧卸载入口。"
-      Goto retire_done
-    retire_ok:
-      DetailPrint "已退役旧卸载入口：$PreviousShisuiDir\Uninstall.exe → Uninstall.exe.retired-${PRODUCT_VERSION}；旧目录用户文件保留。"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "新版本已安装，但旧版卸载入口退役失败（exit $0）：$1。旧安装与用户文件已保留，请手动确认。"
+    ${EndIf}
     retire_done:
   ${EndIf}
 SectionEnd

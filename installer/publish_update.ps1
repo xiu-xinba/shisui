@@ -1,10 +1,12 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedCommit,
     [string]$Notes = "",
     [string]$KeyPath = (Join-Path $env:USERPROFILE ".shisui\update-signing-key.pem"),
     [string]$DistDir = "",
-    [string]$UpdatesDir = ""
+    [string]$UpdatesDir = "",
+    [ValidateSet("", "latest-switch")]
+    [string]$FailStage = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +14,13 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "release_common.ps1")
 
 $dist = Resolve-ReleaseDist $(if ([string]::IsNullOrWhiteSpace($DistDir)) { Join-Path $root "dist" } else { $DistDir })
-$updates = if ([string]::IsNullOrWhiteSpace($UpdatesDir)) { Join-Path $env:APPDATA "ashare-quant\updates" } else { [IO.Path]::GetFullPath($UpdatesDir) }
+$updates = if ([string]::IsNullOrWhiteSpace($UpdatesDir)) { Join-Path $env:APPDATA "ashare-quant\updates" } else {
+    $p = $UpdatesDir
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = Join-Path (Get-Location).ProviderPath $p }
+    [IO.Path]::GetFullPath($p)
+}
+# C3.2：末尾分隔符/大小写/相对写法必须落到同一互斥身份与同一目录。
+$updates = $updates.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
 
 function Get-NormalizedVersion([string]$Value) {
     $m = [regex]::Match($Value.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:\.0)?$')
@@ -201,7 +209,14 @@ try {
             published_at = (Get-Date -Format o)
         }
         [IO.File]::WriteAllText($stagedLatest, ($manifest | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $stagedLatest -Destination (Join-Path $updates "latest.json") -Force
+        if ($FailStage -eq "latest-switch") { throw "（测试钩子）latest-switch：模拟清单替换失败，旧 latest.json 必须保留。" }
+        $latestPath = Join-Path $updates "latest.json"
+        if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
+            # 同卷原子替换：旧清单保留到替换成功；失败时旧文件仍可读。
+            [IO.File]::Replace($stagedLatest, $latestPath, $null)
+        } else {
+            Move-Item -LiteralPath $stagedLatest -Destination $latestPath
+        }
     } catch {
         Remove-Item -LiteralPath $stagedLatest -Force -ErrorAction SilentlyContinue
         if (-not $setupExistedBefore) { Remove-Item -LiteralPath $updatesSetup -Force -ErrorAction SilentlyContinue }

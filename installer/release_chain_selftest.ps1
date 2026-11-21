@@ -58,6 +58,22 @@ foreach ($stage in @("backup-setup", "backup-manifest", "payload", "switch")) {
     if ((Hash (Join-Path $finalPayload "Shisui.exe")) -ne $oldPayloadHash) { Fail "FailStage=$stage 后旧 payload 未保留" }
 }
 
+# 2b) 切换失败后单件恢复 I/O 失败：继续恢复其余项，保留备份并返回非成功。
+foreach ($rf in @("setup", "manifest", "payload")) {
+    $newHashR = Reset-Fixtures
+    $msg = ""
+    try {
+        Publish-BuildPair -TempSetup $tempSetup -FinalSetup $finalSetup -TempManifest $tempManifest -FinalManifest $finalManifest -ExpectedSha256 $newHashR -TempPayload $tempPayload -FinalPayload $finalPayload -FailStage "switch" -RestoreFail $rf | Out-Null
+    } catch { $msg = $_.Exception.Message }
+    if ($msg -notmatch "回滚不完整") { Fail "RestoreFail=$rf 未返回回滚不完整：$msg" }
+    $backups = @(Get-ChildItem -LiteralPath $dir -Directory -Filter ".shisui-backup-*")
+    if ($backups.Count -lt 1) { Fail "RestoreFail=$rf 未保留备份" }
+    $backup = $backups[-1].FullName
+    if ($rf -eq "setup" -and -not (Test-Path -LiteralPath (Join-Path $backup "setup.exe"))) { Fail "RestoreFail=setup 备份缺少 setup" }
+    if ($rf -eq "manifest" -and -not (Test-Path -LiteralPath (Join-Path $backup "manifest.json"))) { Fail "RestoreFail=manifest 备份缺少 manifest" }
+    if ($rf -eq "payload" -and -not (Test-Path -LiteralPath (Join-Path $backup "payload\Shisui.exe"))) { Fail "RestoreFail=payload 备份缺少 payload" }
+}
+
 # 2) 成功整组提交：新包/清单/payload 一致，旧配对已被替换。
 $newHash2 = Reset-Fixtures
 Publish-BuildPair -TempSetup $tempSetup -FinalSetup $finalSetup -TempManifest $tempManifest -FinalManifest $finalManifest -ExpectedSha256 $newHash2 -TempPayload $tempPayload -FinalPayload $finalPayload
