@@ -171,6 +171,21 @@ if ($LASTEXITCODE -ne 0) { Fail "1.2.16 原位中断重试应允许，实际 $LA
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
 if ($LASTEXITCODE -ne 2) { Fail "中断后新增用户文件应拒绝，实际 $LASTEXITCODE" }
 
+# 16) 本机实际 1.2.15（无标记/清单）：注册路径 + 唯一二进制身份允许，未知文件仍拒绝。
+$real1215 = "E:\Shisui\Shisui.exe"
+if (Test-Path -LiteralPath $real1215 -PathType Leaf) {
+    $v1215 = Join-Path $dir "installed-1215"
+    New-Item -ItemType Directory -Force -Path $v1215 | Out-Null
+    Copy-Item $real1215 (Join-Path $v1215 "Shisui.exe") -Force
+    Copy-Item "E:\Shisui\README.txt" (Join-Path $v1215 "README.txt") -Force
+    Copy-Item "E:\Shisui\Uninstall.exe" (Join-Path $v1215 "Uninstall.exe") -Force
+    $r = Run $v1215 1
+    if ($r.Code -ne 0) { Fail "1.2.15 注册安装应允许，实际 $($r.Code)：$($r.Out)" }
+    [IO.File]::WriteAllText((Join-Path $v1215 "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
+    $r = Run $v1215 1
+    if ($r.Code -ne 2) { Fail "1.2.15 目录新增用户文件应拒绝，实际 $($r.Code)" }
+}
+
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 if (-not $nsi.Contains("check_install_conflict.ps1")) { Fail "setup.nsi 未调用生产冲突助手" }
 $fn = $nsi.Substring($nsi.IndexOf("Function CheckInstallDirConflict"))

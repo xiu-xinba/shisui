@@ -296,6 +296,7 @@ Function CheckInstallDirConflict
   ${IfNot} ${FileExists} "$PLUGINSDIR\check_install_conflict.ps1"
     File "/oname=$PLUGINSDIR\check_install_conflict.ps1" "check_install_conflict.ps1"
     File "/oname=$PLUGINSDIR\legacy_1216_files.txt" "legacy_1216_files.txt"
+    File "/oname=$PLUGINSDIR\legacy_1215_files.txt" "legacy_1215_files.txt"
   ${EndIf}
   ${IfNot} ${FileExists} "$PLUGINSDIR\payload-files.txt"
     File "/oname=$PLUGINSDIR\payload-files.txt" "${PRODUCT_PAYLOAD_DIR}\install-files.txt"

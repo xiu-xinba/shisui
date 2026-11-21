@@ -35,15 +35,22 @@ if ((Test-Path -LiteralPath $pending -PathType Leaf) -and $PendingVersion -ne ""
         $pendingFields.ContainsKey("target") -and $pendingFields["target"] -eq $root) { $pendingOk = $true }
 }
 $expected1216Hash = "3e1f0184bccad1ef45a11da237c91f8282b667b05c63336b548cda91c50d3e31"
-$trusted1216 = $false
+$expected1215Hash = "02c433d102f42f312bab6dee6f9e22579320ba9402f50cbdf48936f49ef3b3eb"
+$trustedLegacy = $false
+$legacyListName = ""
 $shisuiExe = Join-Path $root "Shisui.exe"
-if ($marker -and (Test-Path -LiteralPath $shisuiExe -PathType Leaf)) {
+if (Test-Path -LiteralPath $shisuiExe -PathType Leaf) {
     $ver = (Get-Item -LiteralPath $shisuiExe).VersionInfo.FileVersion
     $hash = (Get-FileHash -LiteralPath $shisuiExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($ver -eq "1.2.16" -and $hash -eq $expected1216Hash) { $trusted1216 = $true }
+    if ($marker -and $ver -eq "1.2.16" -and $hash -eq $expected1216Hash) {
+        $trustedLegacy = $true; $legacyListName = "legacy_1216_files.txt"
+    } elseif (-not $marker -and $Owned -eq 1 -and $ver -eq "1.2.15" -and $hash -eq $expected1215Hash) {
+        # 本机实际安装的 1.2.15 没有 .shisui-owned/清单；以注册路径 + 唯一二进制身份识别。
+        $trustedLegacy = $true; $legacyListName = "legacy_1215_files.txt"
+    }
 }
 if ($marker -and (-not $hasFiles -or -not $hasDirs)) {
-    if (-not $trusted1216 -and -not $pendingOk) { Write-Output "CONFLICT=.shisui-files/.shisui-dirs（现代安装清单缺失或损坏，且非可信 1.2.16）"; exit 2 }
+    if (-not $trustedLegacy -and -not $pendingOk) { Write-Output "CONFLICT=.shisui-files/.shisui-dirs（现代安装清单缺失或损坏，且非可信旧版）"; exit 2 }
 }
 if ($Owned -eq 0 -and -not $marker -and -not $pendingOk) {
     $first = Get-ChildItem -LiteralPath $root -Force | Select-Object -First 1
@@ -73,9 +80,9 @@ function Add-DirList([string]$manifest) {
 }
 if ($hasFiles) { Add-FileList $filesManifest }
 if ($hasDirs) { Add-DirList $dirsManifest }
-if ($trusted1216) {
-    $legacyList = Join-Path $PSScriptRoot "legacy_1216_files.txt"
-    if (-not (Test-Path -LiteralPath $legacyList -PathType Leaf)) { Write-Output "CONFLICT=legacy_1216_files.txt 缺失，无法确认 1.2.16 归属"; exit 2 }
+if ($trustedLegacy) {
+    $legacyList = Join-Path $PSScriptRoot $legacyListName
+    if (-not (Test-Path -LiteralPath $legacyList -PathType Leaf)) { Write-Output "CONFLICT=$legacyListName 缺失，无法确认旧版归属"; exit 2 }
     Add-FileList $legacyList
     foreach ($extra in @("使用说明.txt", "task_setup.log")) { $allowed[$extra.ToLowerInvariant()] = $true }
 }
@@ -83,12 +90,12 @@ if ($pendingOk) {
     if ($PayloadList -eq "" -or -not (Test-Path -LiteralPath $PayloadList -PathType Leaf)) { Write-Output "CONFLICT=pending 缺少当前载荷清单"; exit 2 }
     Add-FileList $PayloadList
 }
-if ($LegacyOwned -eq 1 -and -not $trusted1216) {
+if ($LegacyOwned -eq 1 -and -not $trustedLegacy) {
     # 仅旧品牌原位升级：可信 1.2.16 目录中的同名 CangMou.exe 仍按清单外文件拒绝。
     foreach ($known in @("CangMou.exe", "使用说明.txt", "task_setup.log")) { $allowed[$known.ToLowerInvariant()] = $true }
 }
 # Uninstall.exe 只在现代收据、可信旧版、pending 或旧品牌场景允许；陈旧注册路径不能凭文件名放行。
-if ($hasFiles -or $trusted1216 -or $pendingOk -or $LegacyOwned -eq 1) { $allowed["uninstall.exe"] = $true }
+if ($hasFiles -or $trustedLegacy -or $pendingOk -or $LegacyOwned -eq 1) { $allowed["uninstall.exe"] = $true }
 
 # 先校验目标类型：空目录占用文件目标、文件占用目录目标都在修改前拒绝。
 foreach ($rel in $fileTargets) {
