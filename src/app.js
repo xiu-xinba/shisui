@@ -76,6 +76,7 @@ const state = {
   appStatus: null,
   settingsSection: "appearance",
   aiDirty: false,
+  researchWorkbench: { scope: "market", snapshot: null, bundle: null, status: "", financial: null, metrics: null, financialText: "", financialFormat: "json", busy: false },
   updateInfo: null,
   updateChecking: false,
   updateInstalling: false,
@@ -2046,6 +2047,77 @@ const RESEARCH_TABS = [
   ["checklist", "观察清单"],
 ];
 
+function researchWorkbenchHtml() {
+  const w = state.researchWorkbench;
+  const scopes = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
+  let h = '<div class="card rw-card" id="research-workbench"><div class="rw-head"><b>研报工作台</b><span class="rw-sub">先冻结证据，再生成/复核/保存</span></div><div class="rw-scopes">';
+  h += scopes.map(([k, l]) => '<button class="btn btn-sm ' + (w.scope === k ? "btn-primary" : "btn-ghost") + '" data-rw-scope="' + k + '">' + l + '</button>').join("");
+  h += '<span class="spacer"></span><button class="btn btn-primary btn-sm" id="rw-build">构建快照</button>';
+  h += '<button class="btn btn-ghost btn-sm" id="rw-generate" ' + (w.snapshot ? "" : "disabled") + '>生成研报</button>';
+  h += '<button class="btn btn-ghost btn-sm" id="rw-save" ' + (w.bundle ? "" : "disabled") + '>保存</button>';
+  h += '<button class="btn btn-ghost btn-sm" id="rw-export" ' + (w.bundle ? "" : "disabled") + '>导出</button>';
+  h += '<button class="btn btn-ghost btn-sm" id="rw-pack" ' + (w.snapshot ? "" : "disabled") + '>证据包</button>';
+  h += '<button class="btn btn-ghost btn-sm" id="rw-import">导入研报</button><input type="file" id="rw-import-file" accept=".json,application/json" hidden></div>';
+  h += '<div class="rw-status" id="rw-status">' + esc(w.status || "") + '</div>';
+  if (w.scope === "stock") {
+    h += '<div class="rw-fin"><div class="rw-fin-head">个股财报首版 · JSON/CSV <select id="rw-fin-format"><option value="json">JSON</option><option value="csv">CSV</option></select> <button class="btn btn-ghost btn-sm" id="rw-fin-parse">解析并核对</button> <button class="btn btn-ghost btn-sm" id="rw-fin-save">保存财报</button></div>';
+    h += '<textarea id="rw-fin-text" spellcheck="false" placeholder=\'{"code":"600000","market":"SH","company":"示例","period":"2025-12-31","disclosed_at":"2026-03-01","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"revenue":{"value":100},"prev_revenue":{"value":80},"net_profit":{"value":10},"prev_net_profit":{"value":8},"total_assets":{"value":500},"total_liabilities":{"value":200},"operating_cash_flow":{"value":15}}}\'>' + esc(w.financialText) + '</textarea>';
+    if (w.financial) h += '<div class="rs-note">已解析：' + esc(w.financial.company) + ' ' + esc(w.financial.period) + ' · ' + esc(w.financial.unit) + ' · ' + esc(w.financial.scope) + '</div>';
+    h += '</div>';
+  }
+  if (w.snapshot) {
+    h += '<div class="rw-evidence">' + w.snapshot.items.map((i) => '<div class="rw-ev" data-ev-id="' + esc(i.id) + '"><span class="rw-ev-id">' + esc(i.id) + '</span> <span class="rw-ev-label">' + esc(i.label) + '</span> <span class="num">' + esc(i.value == null ? "—" : i.value) + ' ' + esc(i.unit) + '</span><div class="rw-ev-meta">' + esc(i.as_of || "日期未知") + ' · ' + esc(i.source) + ' · ' + esc(i.status) + (i.reason ? " · " + esc(i.reason) : "") + '</div></div>').join("") + '</div>';
+  } else {
+    h += '<div class="rs-note">尚未构建证据快照。先选择范围，再点击「构建快照」。</div>';
+  }
+  if (w.bundle) {
+    h += '<div class="rw-report"><div class="rw-report-head"><b>' + esc(w.bundle.report.title) + '</b><span class="rw-mode">' + esc(w.bundle.report.mode) + '</span></div><p>' + esc(w.bundle.report.overview) + '</p><ul>' + w.bundle.report.findings.map((f) => '<li>' + esc(f.text) + ' <span class="rw-ref">' + esc(f.evidence_ids.join(", ")) + '</span></li>').join("") + '</ul>';
+    if (w.bundle.report.gaps.length) h += '<div class="rs-note">缺口：' + esc(w.bundle.report.gaps.join("；")) + '</div>';
+    if (w.bundle.report.validation_errors.length) h += '<div class="rs-note err">校验：' + esc(w.bundle.report.validation_errors.join("；")) + '</div>';
+    h += '<div class="rs-note">' + esc(w.bundle.report.disclaimer) + '</div></div>';
+  }
+  return h + '</div>';
+}
+
+function rwStatus(text, isErr) {
+  const el = $("#rw-status");
+  if (el) { el.textContent = text; el.className = "rw-status" + (isErr ? " err" : ""); }
+}
+
+function wireResearchWorkbench() {
+  const w = state.researchWorkbench;
+  document.querySelectorAll("[data-rw-scope]").forEach((b) => b.addEventListener("click", () => {
+    w.scope = b.dataset.rwScope; w.snapshot = null; w.bundle = null; w.status = ""; renderResearch();
+  }));
+  $("#rw-build")?.addEventListener("click", async () => {
+    try {
+      w.status = "构建证据快照…"; rwStatus(w.status);
+      w.snapshot = await inv("build_research_snapshot", { scope: w.scope, market: state.market || null, holdings: w.scope === "portfolio" ? state.signals : [], financial: w.scope === "stock" ? w.financial : null });
+      w.bundle = null; w.status = "快照 " + w.snapshot.id + " · 可用 " + w.snapshot.coverage.available + " / 缺口 " + w.snapshot.gaps.length; renderResearch();
+    } catch (e) { w.status = "构建失败：" + e; renderResearch(); }
+  });
+  $("#rw-generate")?.addEventListener("click", async () => {
+    if (!w.snapshot) return;
+    try { w.status = "生成研报…"; rwStatus(w.status); w.bundle = await inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }); w.status = "已生成：" + w.bundle.report.mode; renderResearch(); }
+    catch (e) { w.status = "生成失败：" + e; renderResearch(); }
+  });
+  $("#rw-save")?.addEventListener("click", async () => { if (!w.bundle) return; try { w.status = "已保存：" + await inv("save_research_bundle", { bundle: w.bundle }); renderResearch(); } catch (e) { w.status = "保存失败：" + e; renderResearch(); } });
+  $("#rw-export")?.addEventListener("click", async () => { if (!w.bundle) return; try { w.status = "已导出：" + (await inv("export_research_bundle", { bundle: w.bundle })).join(" · "); renderResearch(); } catch (e) { w.status = "导出失败：" + e; renderResearch(); } });
+  $("#rw-pack")?.addEventListener("click", async () => { if (!w.snapshot) return; try { w.status = "证据包：" + await inv("export_evidence_pack", { snapshot: w.snapshot }); renderResearch(); } catch (e) { w.status = "导出失败：" + e; renderResearch(); } });
+  $("#rw-import")?.addEventListener("click", () => $("#rw-import-file")?.click());
+  $("#rw-import-file")?.addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0]; if (!file) return;
+    try { const text = await file.text(); w.bundle = await inv("import_research_bundle", { text }); w.snapshot = w.bundle.snapshot; w.status = "已导入并校验：" + w.bundle.report.title; renderResearch(); }
+    catch (e) { w.status = "导入失败：" + e; renderResearch(); }
+  });
+  $("#rw-fin-parse")?.addEventListener("click", async () => {
+    try { const text = $("#rw-fin-text")?.value || ""; const format = $("#rw-fin-format")?.value || "json"; const res = await inv("parse_financial_text", { text, format }); w.financial = res.report; w.metrics = res.metrics; w.financialText = text; w.financialFormat = format; w.status = "财报已解析：" + res.report.company + " " + res.report.period; renderResearch(); }
+    catch (e) { w.status = "财报解析失败：" + e; renderResearch(); }
+  });
+  $("#rw-fin-save")?.addEventListener("click", async () => { if (!w.financial) { w.status = "请先解析财报"; renderResearch(); return; } try { w.status = "财报已保存：" + await inv("save_financial_report", { report: w.financial }); renderResearch(); } catch (e) { w.status = "保存财报失败：" + e; renderResearch(); } });
+  const ta = $("#rw-fin-text"); if (ta) ta.addEventListener("input", () => { w.financialText = ta.value; });
+}
+
 function renderResearch() {
   const pane = $("#tab-research");
   if (!pane) return;
@@ -2087,6 +2159,8 @@ function renderResearch() {
       <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
     </div>
 
+    ${researchWorkbenchHtml()}
+
     <div class="research-tabs-wrap">
       <div class="research-tabs" role="tablist" aria-label="研判分区" aria-orientation="horizontal">
         ${RESEARCH_TABS.map(([k, label]) => `<button type="button" role="tab" id="rtab-${k}" data-rtab="${k}" aria-controls="rs-body" aria-selected="${k === tab}" tabindex="${k === tab ? 0 : -1}" class="${k === tab ? "active" : ""}">${label}</button>`).join("")}
@@ -2101,6 +2175,7 @@ function renderResearch() {
     return;
   }
 
+  wireResearchWorkbench();
   if (tab === "checklist") loadDiscipline();
   const tabs = [...pane.querySelectorAll("[data-rtab]")];
   const activateTab = (key, focus) => {

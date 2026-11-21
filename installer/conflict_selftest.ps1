@@ -177,6 +177,8 @@ $pendingScript = Join-Path $PSScriptRoot "write_pending.ps1"
 & powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $interrupt -Version "1.2.30" -Stage pre_payload | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "写 pending 失败" }
 [IO.File]::WriteAllText((Join-Path $interrupt "Shisui.exe"), "NEW-PARTIAL", (New-Object Text.UTF8Encoding($false)))
+New-Item -ItemType Directory -Force -Path (Join-Path $interrupt "assets\ocr") | Out-Null
+[IO.File]::WriteAllText((Join-Path $interrupt "assets\ocr\ch_ppocr_mobile_v2.0_cls_infer.onnx"), "OLD", (New-Object Text.UTF8Encoding($false)))
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "1.2.16 原位中断重试应允许，实际 $LASTEXITCODE：$out" }
 [IO.File]::WriteAllText((Join-Path $interrupt "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))

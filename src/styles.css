@@ -592,3 +592,25 @@ details.raw pre {
   .struct-row .sr-price { display: none; }
   .ck-d { display: none; }
 }
+
+/* v1.3.0 研报工作台 */
+.rw-card { margin-bottom: 16px; }
+.rw-head { display:flex; align-items:baseline; gap:10px; margin-bottom:10px; }
+.rw-sub { color: var(--label-2); font-size: 12px; }
+.rw-scopes { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+.rw-scopes .spacer { flex:1; }
+.rw-status { font-size:12px; color:var(--label-2); margin:6px 0; white-space:pre-wrap; }
+.rw-status.err { color: var(--red); }
+.rw-evidence { display:grid; gap:6px; margin-top:8px; max-height:300px; overflow:auto; }
+.rw-ev { border:1px solid var(--line); border-radius:8px; padding:6px 8px; font-size:12px; }
+.rw-ev-id { color:var(--label-3); font-family:ui-monospace,monospace; margin-right:6px; }
+.rw-ev-label { font-weight:600; margin-right:6px; }
+.rw-ev-meta { color:var(--label-2); margin-top:2px; }
+.rw-report { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
+.rw-report-head { display:flex; gap:8px; align-items:baseline; }
+.rw-mode { font-size:11px; color:var(--label-2); }
+.rw-ref { font-family:ui-monospace,monospace; color:var(--label-2); font-size:11px; }
+.rw-fin { margin:8px 0; }
+.rw-fin-head { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; margin-bottom:6px; }
+.rw-fin textarea { width:100%; min-height:150px; font-family:ui-monospace,monospace; font-size:12px; }
+

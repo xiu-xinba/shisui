@@ -754,7 +754,7 @@ fn clear_data_cache() {
 
 /// 读取 AI 配置：不存在视为未配置；存在但解析失败时报错并说明已回退为空，
 /// 不把「损坏」与「不存在」混为一谈（前端会显示可重新填写的提示）。
-fn load_ai_config_blocking() -> Result<AiConfig, String> {
+pub(crate) fn load_ai_config_blocking() -> Result<AiConfig, String> {
     let path = ai_config_path();
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<AiConfig>(&text).map_err(|e| {
@@ -800,7 +800,7 @@ fn ai_session_id() -> String {
     format!("{:032x}", mix)
 }
 
-fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
+pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
     let url = format!("{}/chat/completions", base_url.trim().trim_end_matches('/'));
     let body = serde_json::json!({
         "model": model,
@@ -1245,6 +1245,17 @@ fn main() {
             get_portfolio_review,
             get_etf_metrics,
             get_discipline,
+            core::research_cmd::build_research_snapshot,
+            core::research_cmd::generate_research_report,
+            core::research_cmd::save_research_bundle,
+            core::research_cmd::list_research_reports,
+            core::research_cmd::load_research_bundle,
+            core::research_cmd::export_research_bundle,
+            core::research_cmd::export_evidence_pack,
+            core::research_cmd::import_research_bundle,
+            core::research_cmd::parse_financial_text,
+            core::research_cmd::save_financial_report,
+            core::research_cmd::list_financial_reports,
             save_discipline,
             get_close_pref,
             save_close_pref,

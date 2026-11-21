@@ -107,6 +107,14 @@ if ($trustedLegacy) {
 if ($pendingOk) {
     if ($PayloadList -eq "" -or -not (Test-Path -LiteralPath $PayloadList -PathType Leaf)) { Write-Output "CONFLICT=pending 缺少当前载荷清单"; exit 2 }
     Add-FileList $PayloadList
+    # pending 记录的前代哈希必须匹配可信旧版，才允许其旧独有文件继续存在。
+    $pendingPrev = if ($pendingFields.ContainsKey("previous_exe_sha256")) { $pendingFields["previous_exe_sha256"] } else { "" }
+    if ($pendingPrev -eq $expected1216Hash -or $pendingPrev -eq $expected1215Hash) {
+        foreach ($legacyName in @("legacy_1215_files.txt", "legacy_1216_files.txt")) {
+            $legacyPath = Join-Path $PSScriptRoot $legacyName
+            if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { Add-FileList $legacyPath }
+        }
+    }
 }
 # 旧品牌权限只授予“无现代标记/收据”的旧品牌目录；现代拾穗即使被传入 LegacyOwned=1 也不得放行同名文件。
 $legacyBrand = ($LegacyOwned -eq 1 -and -not $marker -and -not $hasFiles -and -not $hasDirs -and -not $trustedLegacy)

@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.31"
+  !define PRODUCT_VERSION "1.3.0"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.31.0"
+  !define PRODUCT_VERSION4 "1.3.0.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -132,12 +132,17 @@ Function .onInit
     StrCpy $PreviousShisuiDir $0
   ${EndIf}
 
-  ; 记录旧品牌遗留目录（只清理已知旧版文件，不递归删除用户文件）
+  ; 记录旧品牌遗留目录：必须有旧品牌注册路径，不能仅凭同名 CangMou.exe 认定。
+  ReadRegStr $2 HKCU "Software\${LEGACY_DIR}" "InstallDir"
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\${LEGACY_EXE}"
   ${AndIfNot} ${FileExists} "$0\.shisui-owned"
   ${AndIfNot} ${FileExists} "$0\${PRODUCT_EXE}"
+  ${If} $2 == "$0"
+  ${OrIf} $3 == "$0"
     StrCpy $LegacyDir $0
+  ${EndIf}
   ${ElseIf} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${LEGACY_EXE}"
   ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\.shisui-owned"
   ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${PRODUCT_EXE}"

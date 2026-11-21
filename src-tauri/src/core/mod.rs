@@ -7,6 +7,8 @@ pub mod ocr;
 pub mod portfolio;
 pub mod quota;
 pub mod report;
+pub mod research;
+pub mod research_cmd;
 pub mod signals;
 pub mod store;
 pub mod update;
