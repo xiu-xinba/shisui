@@ -63,6 +63,8 @@ if ($hasFiles) {
         $rel = $line.Trim()
         if ($rel -ne "") { $allowed[$rel.Replace("/", "\").ToLowerInvariant()] = $true }
     }
+    # 1.2.16 安装器可能写出的日志/说明文件；升级不删除，允许其存在。
+    foreach ($extra in @("使用说明.txt", "task_setup.log")) { $allowed[$extra.ToLowerInvariant()] = $true }
 } elseif ($pendingOk) {
     # 待完成状态：只允许当前版本载荷清单内的路径，未知用户文件仍拒绝。
 } elseif ($LegacyOwned -eq 1) {
