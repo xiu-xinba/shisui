@@ -60,7 +60,7 @@ fn ai_report(text: &str, snapshot: &R::EvidenceSnapshot) -> Option<R::ResearchRe
         contradictions: strings("contradictions"),
         gaps: { let mut g = strings("gaps"); g.extend(snapshot.gaps.clone()); g.sort(); g.dedup(); g },
         checklist: strings("checklist"),
-        disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供买卖点、目标价或收益预测。".into(),
+        disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供交易指令、价位或收益承诺。".into(),
         validation_errors: vec![],
     };
     R::validate_report(&mut report, snapshot);

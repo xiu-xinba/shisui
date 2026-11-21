@@ -145,9 +145,10 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
     let eval = review.get("eval_date").and_then(|x| x.as_str()).unwrap_or("");
     if let Some(pe) = review.get("pe").and_then(|x| x.as_array()) {
         for p in pe {
-            let code = p.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            let code = p.get("index_code").and_then(|x| x.as_str()).unwrap_or("");
             let name = p.get("name").and_then(|x| x.as_str()).unwrap_or(code);
             let pct = p.get("pct").and_then(|x| x.as_f64());
+            let pe = p.get("pe").and_then(|x| x.as_f64());
             let status = status_of(p);
             let mut it = item(
                 &format!("pe:{code}"), "valuation", format!("{name} PE 历史分位"),
@@ -155,9 +156,11 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
                 "中证指数官网", &status, &reason_of(p),
             );
             it.sample = p.get("sample").and_then(|x| x.as_u64()).map(|x| x as usize);
-            it.window = Some("近 5 个自然年".into());
-            if status != "available" { gaps.push(format!("{} PE：{}", name, reason_of(p))); }
+            it.window = Some(format!("{} 至 {}", p.get("window_start").and_then(|x| x.as_str()).unwrap_or("—"), p.get("window_end").and_then(|x| x.as_str()).unwrap_or("—")));
             items.push(it);
+            items.push(item(&format!("pe:{code}:value"), "valuation", format!("{name} PE 当前值"),
+                pe.map(|x| format!("{x:.2}")), "times", as_of_of(p), "中证指数官网", &status, &reason_of(p)));
+            if status != "available" { gaps.push(format!("{} PE：{}", name, reason_of(p))); }
         }
     }
     for (key, label, unit) in [
@@ -196,9 +199,25 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
         }
     }
     if let Some(s) = market.get("spread20").and_then(|x| x.as_f64()) {
-        items.push(item("structure:spread20", "structure", "上证50 − 创业板50 20 日收益差", Some(format!("{s:+.2}%")), "percent", Some(eval.into()), "新浪", "available", "OK"));
+        items.push(item("structure:spread20", "structure", "上证50 − 创业板50 20 日收益差",
+            Some(format!("{:+.2}", s * 100.0)), "percentage_point", None, "新浪", "available", "OK"));
     } else {
         gaps.push("结构分化：两侧日线不足或不可比".into());
+    }
+    if let Some(src) = market.get("sources").and_then(|x| x.as_array()) {
+        for s in src {
+            let key = s.get("key").and_then(|x| x.as_str()).unwrap_or("unknown");
+            let label = s.get("label").and_then(|x| x.as_str()).unwrap_or(key);
+            let stale = s.get("stale").and_then(|x| x.as_bool()).unwrap_or(false);
+            let data_date = s.get("data_date").and_then(|x| x.as_str()).unwrap_or("");
+            let reason = s.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+            let status = if stale { "stale" } else if data_date.is_empty() && reason != "OK" { "missing" } else { "available" };
+            let mut it = item(&format!("source:{key}"), "source", format!("来源：{label}"),
+                if data_date.is_empty() { None } else { Some(data_date.to_string()) }, "date", Some(data_date.into()),
+                s.get("source").and_then(|x| x.as_str()).unwrap_or("公开接口"), status, reason);
+            it.window = s.get("cache_date").and_then(|x| x.as_str()).map(|x| format!("缓存抓取 {x}"));
+            items.push(it);
+        }
     }
     if let Some(src) = market.get("sources").and_then(|x| x.as_array()) {
         let missing = src.iter().filter(|s| status_of(s) == "missing").count();
@@ -217,12 +236,11 @@ fn build_holding_items(holdings: &[serde_json::Value], items: &mut Vec<EvidenceI
                 q.get("source").and_then(|x| x.as_str()).unwrap_or("新浪K线"),
                 if price.is_some() { "available" } else { "missing" }, q.get("error").and_then(|x| x.as_str()).unwrap_or("")));
         }
-        if let Some(t) = h.get("tech") {
+        if let Some(t) = h.get("tech").filter(|t| t.is_object()) {
             let tone = t.get("tone").and_then(|x| x.as_str()).unwrap_or("neutral");
             items.push(item(&format!("tech:{code}"), "technical", format!("{name} 技术观察"),
                 Some(tone.to_string()), "tone", None, "新浪K线/拾穗实验参数", "available", "OK"));
-        }
-        if h.get("tech").is_none() { gaps.push(format!("{name} 技术观察不可用")); }
+        } else { gaps.push(format!("{name} 技术观察不可用")); }
     }
 }
 
@@ -256,8 +274,13 @@ pub fn build_snapshot(
                 "revenue_yoy" => metrics.revenue_yoy, "profit_yoy" => metrics.profit_yoy,
                 "debt_ratio" => metrics.debt_ratio, _ => metrics.cash_profit_ratio,
             };
+            let (value, unit) = if key == "cash_profit_ratio" {
+                (v.map(|x| format!("{x:.2}")), "times")
+            } else {
+                (v.map(|x| format!("{x:+.2}%")), "percent")
+            };
             items.push(item(&format!("fin:{key}"), "financial", format!("{} {}", f.company, label),
-                v.map(|x| format!("{x:+.2}%")), "percent", Some(f.period.clone()), "本地计算", if v.is_some() { "available" } else { "missing" },
+                value, unit, Some(f.period.clone()), "本地计算", if v.is_some() { "available" } else { "missing" },
                 metrics.reasons.first().map(|s| s.as_str()).unwrap_or("")));
         }
         gaps.extend(metrics.reasons.clone());
@@ -281,23 +304,19 @@ pub fn build_snapshot(
 pub fn compute_financials(f: &FinancialReport) -> FinancialMetrics {
     let mut out = FinancialMetrics::default();
     let get = |k: &str| f.fields.get(k).and_then(|v| v.value);
-    let (Some(rev), Some(profit)) = (get("revenue"), get("net_profit")) else {
-        out.reasons.push("缺少营收或归母净利润，无法计算同比".into()); return out;
-    };
-    let _ = (rev, profit);
-    // 同比需要上期同口径字段；首版模板用 prev_revenue/prev_net_profit 明确提供。
-    if let Some(prev) = get("prev_revenue") {
+    // 各指标独立计算：缺营收不应阻断已有资产的负债率。
+    if let (Some(rev), Some(prev)) = (get("revenue"), get("prev_revenue")) {
         if prev > 0.0 { out.revenue_yoy = Some((rev / prev - 1.0) * 100.0); }
         else { out.reasons.push("上期营收为零或负，同比不适用".into()); }
-    } else { out.reasons.push("缺少上期营收，同比不计算".into()); }
-    if let Some(prev) = get("prev_net_profit") {
+    } else { out.reasons.push("缺少营收或上期营收，营收同比不计算".into()); }
+    if let (Some(profit), Some(prev)) = (get("net_profit"), get("prev_net_profit")) {
         if prev > 0.0 { out.profit_yoy = Some((profit / prev - 1.0) * 100.0); }
         else { out.reasons.push("上期归母净利为零或负，同比不适用".into()); }
-    } else { out.reasons.push("缺少上期归母净利，同比不计算".into()); }
+    } else { out.reasons.push("缺少归母净利或上期归母净利，净利同比不计算".into()); }
     if let (Some(a), Some(l)) = (get("total_assets"), get("total_liabilities")) {
         if a > 0.0 { out.debt_ratio = Some(l / a * 100.0); } else { out.reasons.push("总资产为零，负债率不适用".into()); }
     }
-    if let (Some(cf), Some(p)) = (get("operating_cash_flow"), Some(profit)) {
+    if let (Some(cf), Some(p)) = (get("operating_cash_flow"), get("net_profit")) {
         if p != 0.0 { out.cash_profit_ratio = Some(cf / p); } else { out.reasons.push("归母净利为零，现金利润匹配不适用".into()); }
     }
     if let Some(cf) = get("operating_cash_flow") {
@@ -321,7 +340,7 @@ pub fn deterministic_report(s: &EvidenceSnapshot) -> ResearchReport {
         overview: format!("本报告基于 {} 条证据，可用 {} 条，缺口 {} 条。", s.items.len(), s.coverage.available, s.gaps.len()),
         findings, references: refs, contradictions: vec![], gaps: s.gaps.clone(),
         checklist: vec!["核对数据日期与来源".into(), "确认缺口是否影响结论".into(), "复核组合暴露与资金纪律".into()],
-        disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供买卖点、目标价或收益预测。".into(),
+        disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供交易指令、价位或收益承诺。".into(),
         validation_errors: vec![],
     }
 }
@@ -378,7 +397,12 @@ pub fn parse_financial_csv(text: &str) -> Result<FinancialReport, String> {
 
 fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if f.code.len() != 6 || !f.code.chars().all(|c| c.is_ascii_digit()) { return Err("证券代码必须是 6 位数字".into()); }
-    if f.period.len() != 10 { return Err("报告期末必须是 YYYY-MM-DD".into()); }
+    let period = chrono::NaiveDate::parse_from_str(&f.period, "%Y-%m-%d").map_err(|_| "报告期末必须是合法 YYYY-MM-DD".to_string())?;
+    if !f.disclosed_at.is_empty() {
+        let disclosed = chrono::NaiveDate::parse_from_str(&f.disclosed_at, "%Y-%m-%d").map_err(|_| "披露时间必须是合法 YYYY-MM-DD".to_string())?;
+        if disclosed < period { return Err("披露时间不得早于报告期末".into()); }
+    }
+    if !f.market.is_empty() && !["SH", "SZ", "BJ"].contains(&f.market.as_str()) { return Err("市场必须是 SH/SZ/BJ".into()); }
     if !["CNY"].contains(&f.currency.as_str()) { return Err("首版只支持 CNY".into()); }
     let mult = match f.unit.as_str() { "元" => 1.0, "万元" => 10_000.0, "亿元" => 100_000_000.0, _ => return Err("单位必须是 元/万元/亿元".into()) };
     for v in f.fields.values_mut() {
@@ -408,7 +432,7 @@ mod tests {
 
     fn snap() -> EvidenceSnapshot {
         build_snapshot("market", Some(serde_json::json!({
-            "review": {"eval_date":"2026-11-20","pe":[{"code":"000300","name":"沪深300","pct":0.25,"status":"available","reason":"OK","as_of":"2026-11-20"}],"dividend_spread":{"value":0.5,"status":"available","reason":"OK","as_of":"2026-11-20"},"earnings_spread":{"value":7.5,"status":"available","reason":"OK","as_of":"2026-11-20"}},
+            "review": {"eval_date":"2026-11-20","pe":[{"index_code":"000300","name":"沪深300","pe":12.5,"pct":0.25,"status":"available","reason":"OK","as_of":"2026-11-20","sample":500,"window_start":"2021-11-20","window_end":"2026-11-20"}],"dividend_spread":{"value":0.5,"status":"available","reason":"OK","as_of":"2026-11-20"},"earnings_spread":{"value":7.5,"status":"available","reason":"OK","as_of":"2026-11-20"}},
             "temperature": 50.0, "adv": 2000, "dec": 2000, "vol_pct": 0.5, "spread20": 0.01
         })), vec![], None).unwrap()
     }
@@ -438,6 +462,20 @@ mod tests {
         assert!((m.debt_ratio.unwrap() - 40.0).abs() < 1e-9);
     }
 
+
+    #[test]
+    fn financial_metrics_are_independent_and_cash_ratio_is_times() {
+        let text = r#"{"code":"600001","market":"SH","company":"示例","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"total_assets":{"value":500},"total_liabilities":{"value":200},"operating_cash_flow":{"value":150},"net_profit":{"value":100}}}"#;
+        let f = parse_financial_json(text).unwrap();
+        let m = compute_financials(&f);
+        assert!(m.revenue_yoy.is_none());
+        assert!((m.debt_ratio.unwrap() - 40.0).abs() < 1e-9);
+        assert!((m.cash_profit_ratio.unwrap() - 1.5).abs() < 1e-9);
+        let s = build_snapshot("stock", None, vec![], Some(f)).unwrap();
+        let cash = s.items.iter().find(|i| i.id == "fin:cash_profit_ratio").unwrap();
+        assert_eq!(cash.unit, "times");
+        assert_eq!(cash.value.as_deref(), Some("1.50"));
+    }
     #[test]
     fn report_validation_drops_unknown_refs_and_bans_advice() {
         let s = snap(); let mut r = deterministic_report(&s);

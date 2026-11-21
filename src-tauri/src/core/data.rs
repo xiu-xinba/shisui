@@ -1034,7 +1034,7 @@ where
     result
 }
 /// B3.2：桌面与日报共享的权威报价（1 根日线，同一缓存键/同一日期/同一价格）。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct QuotePoint {
     pub code: String,
     pub price: Option<f64>,

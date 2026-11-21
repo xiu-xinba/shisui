@@ -51,17 +51,34 @@ fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
     core::store::save_holdings(&holdings).map_err(|e| format!("{e:#}"))
 }
 
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct QuoteSnapshot {
+    id: String,
+    created_at: String,
+    quotes: Vec<core::data::QuotePoint>,
+}
+
 #[tauri::command]
-async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, String> {
+async fn get_quote_snapshot(holdings: Vec<Holding>) -> Result<QuoteSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
+        let quotes = core::data::holding_quotes(&codes, false);
+        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f").to_string();
+        Ok(QuoteSnapshot { id: format!("q-{stamp}"), created_at: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(), quotes })
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn compute_signals(holdings: Vec<Holding>, quotes: Option<Vec<core::data::QuotePoint>>) -> Result<Vec<SignalView>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // 约定（与前端/报告一致）：每一条输入持仓都返回一条结果，按输入顺序输出。
         // 代码为空的行返回「代码为空」错误，而不是被静默跳过——单只无效持仓
         // 不能让其他持仓消失，也不能引发越界。每个下标都会被写满。
         let mut built: Vec<Option<SignalView>> = (0..holdings.len()).map(|_| None).collect();
         let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
+        let quote_list = quotes.unwrap_or_else(|| core::data::holding_quotes(&codes, false));
         let quote_map = std::sync::Arc::new(
-            core::data::holding_quotes(&codes, false)
-                .into_iter()
+            quote_list.into_iter()
                 .map(|q| (q.code.clone(), q))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         );
@@ -289,12 +306,13 @@ fn create_tray(app: &tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn get_portfolio_review(
     holdings: Vec<Holding>,
+    quotes: Option<Vec<core::data::QuotePoint>>,
 ) -> Result<core::portfolio::PortfolioReview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        // B3.2：与日报共用 holding_quotes（同一 1 日缓存键、日期与价格口径）。
+        // B3.2：优先消费同一次刷新已冻结的报价快照；没有时才自行取价。
         let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
-        let quotes: Vec<(String, f64)> = core::data::holding_quotes(&codes, false)
-            .into_iter()
+        let quote_list = quotes.unwrap_or_else(|| core::data::holding_quotes(&codes, false));
+        let quotes: Vec<(String, f64)> = quote_list.into_iter()
             .filter_map(|q| q.price.map(|p| (q.code, p)))
             .collect();
         // B3：每只持仓用其绑定指数估值——对持仓实际绑定的指数逐个评估可用性。
@@ -1220,6 +1238,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             fetch_market,
+            get_quote_snapshot,
             load_holdings,
             save_holdings,
             compute_signals,

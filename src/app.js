@@ -58,6 +58,9 @@ const state = {
   signalsError: null,
   signalsRev: -1,
   signalsLoading: false,
+  quoteSnapshot: null,
+  quoteSnapshotRev: -1,
+  quoteSnapshotPromise: null,
   ocr: {
     kind: null,
     path: null,
@@ -76,7 +79,7 @@ const state = {
   appStatus: null,
   settingsSection: "appearance",
   aiDirty: false,
-  researchWorkbench: { scope: "market", snapshot: null, bundle: null, status: "", financial: null, metrics: null, financialText: "", financialFormat: "json", busy: false },
+  researchWorkbench: { scope: "market", snapshot: null, bundle: null, status: "", financial: null, metrics: null, financialText: "", financialFormat: "json", busy: false, seq: 0 },
   updateInfo: null,
   updateChecking: false,
   updateInstalling: false,
@@ -799,12 +802,27 @@ function renderHoldingsRows(sigByCode) {
 /* ---------- 组合审阅（1.2.14）：映射绑定 / 同指数暴露 / 研究优先 ---------- */
 let pfReviewSeq = 0;
 
+async function ensureQuoteSnapshot(rev) {
+  if (state.quoteSnapshot && state.quoteSnapshotRev === rev) return state.quoteSnapshot;
+  if (state.quoteSnapshotPromise) return state.quoteSnapshotPromise;
+  const p = (async () => {
+    const snap = await inv("get_quote_snapshot", { holdings: state.rows });
+    if (state.holdingsRev !== rev) return null;
+    state.quoteSnapshot = snap;
+    state.quoteSnapshotRev = rev;
+    return snap;
+  })().finally(() => { state.quoteSnapshotPromise = null; });
+  state.quoteSnapshotPromise = p;
+  return p;
+}
+
 async function loadPortfolioReview() {
   const seq = ++pfReviewSeq;
   const body = $("#pf-review-body");
   if (!body) return;
   try {
-    const review = await inv("get_portfolio_review", { holdings: state.rows });
+    await ensureQuoteSnapshot(state.holdingsRev);
+    const review = await inv("get_portfolio_review", { holdings: state.rows, quotes: state.quoteSnapshot?.quotes || null });
     if (seq !== pfReviewSeq || !body.isConnected) return;
     renderPortfolioReview(review);
   } catch (e) {
@@ -1033,7 +1051,9 @@ async function computeSignals() {
   const req = signalGate.next(state.holdingsRev);
   state.signalsLoading = true;
   try {
-    const result = await inv("compute_signals", { holdings: state.rows });
+    const snap = await ensureQuoteSnapshot(req.rev);
+    if (!snap || !signalGate.accept(req, state.holdingsRev)) return;
+    const result = await inv("compute_signals", { holdings: state.rows, quotes: snap.quotes });
     // 持仓版本已变或已有更新的请求：丢弃本结果，不覆盖新版本的成功结果。
     if (!signalGate.accept(req, state.holdingsRev)) return;
     state.signals = result;
@@ -2087,18 +2107,20 @@ function rwStatus(text, isErr) {
 function wireResearchWorkbench() {
   const w = state.researchWorkbench;
   document.querySelectorAll("[data-rw-scope]").forEach((b) => b.addEventListener("click", () => {
-    w.scope = b.dataset.rwScope; w.snapshot = null; w.bundle = null; w.status = ""; renderResearch();
+    w.seq += 1; w.scope = b.dataset.rwScope; w.snapshot = null; w.bundle = null; w.status = ""; renderResearch();
   }));
   $("#rw-build")?.addEventListener("click", async () => {
     try {
-      w.status = "构建证据快照…"; rwStatus(w.status);
-      w.snapshot = await inv("build_research_snapshot", { scope: w.scope, market: state.market || null, holdings: w.scope === "portfolio" ? state.signals : [], financial: w.scope === "stock" ? w.financial : null });
+      const seq = ++w.seq; w.status = "构建证据快照…"; rwStatus(w.status);
+      const snap = await inv("build_research_snapshot", { scope: w.scope, market: state.market || null, holdings: w.scope === "portfolio" ? state.signals : [], financial: w.scope === "stock" ? w.financial : null });
+      if (seq !== w.seq) return;
+      w.snapshot = snap;
       w.bundle = null; w.status = "快照 " + w.snapshot.id + " · 可用 " + w.snapshot.coverage.available + " / 缺口 " + w.snapshot.gaps.length; renderResearch();
     } catch (e) { w.status = "构建失败：" + e; renderResearch(); }
   });
   $("#rw-generate")?.addEventListener("click", async () => {
     if (!w.snapshot) return;
-    try { w.status = "生成研报…"; rwStatus(w.status); w.bundle = await inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }); w.status = "已生成：" + w.bundle.report.mode; renderResearch(); }
+    try { const seq = ++w.seq; w.status = "生成研报…"; rwStatus(w.status); const bundle = await inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }); if (seq !== w.seq) return; w.bundle = bundle; w.status = "已生成：" + w.bundle.report.mode; renderResearch(); }
     catch (e) { w.status = "生成失败：" + e; renderResearch(); }
   });
   $("#rw-save")?.addEventListener("click", async () => { if (!w.bundle) return; try { w.status = "已保存：" + await inv("save_research_bundle", { bundle: w.bundle }); renderResearch(); } catch (e) { w.status = "保存失败：" + e; renderResearch(); } });
@@ -2107,11 +2129,11 @@ function wireResearchWorkbench() {
   $("#rw-import")?.addEventListener("click", () => $("#rw-import-file")?.click());
   $("#rw-import-file")?.addEventListener("change", async (ev) => {
     const file = ev.target.files && ev.target.files[0]; if (!file) return;
-    try { const text = await file.text(); w.bundle = await inv("import_research_bundle", { text }); w.snapshot = w.bundle.snapshot; w.status = "已导入并校验：" + w.bundle.report.title; renderResearch(); }
+    try { const seq = ++w.seq; const text = await file.text(); const bundle = await inv("import_research_bundle", { text }); if (seq !== w.seq) return; w.bundle = bundle; w.snapshot = w.bundle.snapshot; w.status = "已导入并校验：" + w.bundle.report.title; renderResearch(); }
     catch (e) { w.status = "导入失败：" + e; renderResearch(); }
   });
   $("#rw-fin-parse")?.addEventListener("click", async () => {
-    try { const text = $("#rw-fin-text")?.value || ""; const format = $("#rw-fin-format")?.value || "json"; const res = await inv("parse_financial_text", { text, format }); w.financial = res.report; w.metrics = res.metrics; w.financialText = text; w.financialFormat = format; w.status = "财报已解析：" + res.report.company + " " + res.report.period; renderResearch(); }
+    try { const seq = ++w.seq; const text = $("#rw-fin-text")?.value || ""; const format = $("#rw-fin-format")?.value || "json"; const res = await inv("parse_financial_text", { text, format }); if (seq !== w.seq) return; w.financial = res.report; w.metrics = res.metrics; w.financialText = text; w.financialFormat = format; w.status = "财报已解析：" + res.report.company + " " + res.report.period; renderResearch(); }
     catch (e) { w.status = "财报解析失败：" + e; renderResearch(); }
   });
   $("#rw-fin-save")?.addEventListener("click", async () => { if (!w.financial) { w.status = "请先解析财报"; renderResearch(); return; } try { w.status = "财报已保存：" + await inv("save_financial_report", { report: w.financial }); renderResearch(); } catch (e) { w.status = "保存财报失败：" + e; renderResearch(); } });
