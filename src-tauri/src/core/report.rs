@@ -18,6 +18,8 @@ struct HoldingResult {
     tech: Option<TechView>,
     /// 独立于技术观察的报价：30 条行情不足以算技术指标时，仍可用于组合市值。
     price: Option<f64>,
+    quote_date: Option<String>,
+    quote_source: Option<String>,
     error: Option<String>,
 }
 
@@ -65,6 +67,8 @@ pub fn generate_daily_report() -> Result<PathBuf> {
                 holding: h,
                 tech: None,
                 price: None,
+                quote_date: None,
+                quote_source: None,
                 error: Some("代码为空，未计算技术观察".into()),
             });
             continue;
@@ -74,6 +78,8 @@ pub fn generate_daily_report() -> Result<PathBuf> {
                 holding: h,
                 tech: None,
                 price: None,
+                quote_date: None,
+                quote_source: None,
                 error: Some("代码格式无效（需 6 位数字）".into()),
             });
             continue;
@@ -95,17 +101,34 @@ pub fn generate_daily_report() -> Result<PathBuf> {
                 holding: h,
                 tech: Some(tech),
                 price,
+                quote_date: None,
+                quote_source: None,
                 error: None,
             }),
             Err(e) => results.push(HoldingResult {
                 holding: h,
                 tech: None,
                 price,
+                quote_date: None,
+                quote_source: None,
                 error: Some(e),
             }),
         }
     }
 
+    // B3.2：日报与桌面共用 holding_quotes；技术观察的 250 条只用于指标。
+    let codes: Vec<String> = results.iter().map(|r| r.holding.code.trim().to_string()).collect();
+    let quote_map: std::collections::BTreeMap<String, data::QuotePoint> = data::holding_quotes(&codes, false)
+        .into_iter()
+        .map(|q| (q.code.clone(), q))
+        .collect();
+    for r in &mut results {
+        if let Some(q) = quote_map.get(r.holding.code.trim()) {
+            r.price = q.price;
+            r.quote_date = if q.date.is_empty() { None } else { Some(q.date.clone()) };
+            r.quote_source = Some(if let Some(e) = &q.error { format!("{}：{e}", q.source) } else { q.source.clone() });
+        }
+    }
     let md = render(&snap, &results);
     let dir = store::data_dir().join("reports");
     std::fs::create_dir_all(&dir).context("创建 reports 目录失败")?;
@@ -811,6 +834,8 @@ mod tests {
             holding: holding(code, cost, shares),
             tech: Some(tech(price, tone)),
             price: Some(price),
+            quote_date: Some("2026-11-18".into()),
+            quote_source: Some("新浪K线（1 日）".into()),
             error: None,
         }
     }
@@ -820,6 +845,8 @@ mod tests {
             holding: holding(code, cost, shares),
             tech: None,
             price: None,
+            quote_date: None,
+            quote_source: None,
             error: Some("行情拉取失败".to_string()),
         }
     }
@@ -829,6 +856,8 @@ mod tests {
             holding: holding(code, cost, shares),
             tech: None,
             price: Some(price),
+            quote_date: Some("2026-11-18".into()),
+            quote_source: Some("新浪K线（1 日）".into()),
             error: Some("技术观察样本不足（30 条）".to_string()),
         }
     }

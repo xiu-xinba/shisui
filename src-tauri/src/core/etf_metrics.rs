@@ -423,10 +423,44 @@ pub const TRACKING_MAX_GAP_DAYS: i64 = 14;
 /// - 共同日期最大间隔 ≤14 天（序列断档守卫）；
 /// - 采样对应相邻交易日：中位间隔 ≤4 天，且共同日期之间没有指数交易日被跳过；
 /// - 窗口内无基金分红（未复权净值跳减会让日差不可比，停止输出伪日频误差）。
+#[allow(dead_code)]
 pub fn tracking_assess(
     nav_series: &[NavRow],
     index_series: &[(NaiveDate, f64)],
     eval: NaiveDate,
+) -> TrackingAssess {
+    tracking_assess_with_dividends(nav_series, index_series, eval, &[])
+}
+
+/// B3：分红日可从完整原始响应独立提取；即使除息日净值缺失/非法，也不能丢掉分红事件。
+pub fn parse_dividend_dates(js: &str) -> Vec<NaiveDate> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(start) = js.find("Data_netWorthTrend") else { return Vec::new() };
+    let Some(open_rel) = js[start..].find('[') else { return Vec::new() };
+    let open = start + open_rel;
+    let Some(close_rel) = js[open..].find("];") else { return Vec::new() };
+    let raw = &js[open + 1..open + close_rel];
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&format!("[{raw}]")) else { return Vec::new() };
+    let cst = FixedOffset::east_opt(8 * 3600).unwrap();
+    for v in values {
+        let Some(x) = v["x"].as_i64() else { continue };
+        if x <= 0 { continue }
+        let Some(dt) = chrono::DateTime::from_timestamp_millis(x) else { continue };
+        let date = dt.with_timezone(&cst).date_naive();
+        if !(1990..=2100).contains(&date.year()) { continue }
+        let unit_money = v["unitMoney"].as_str().unwrap_or("").trim();
+        if !unit_money.is_empty() && unit_money != "0.00" {
+            out.insert(date);
+        }
+    }
+    out.into_iter().collect()
+}
+
+pub fn tracking_assess_with_dividends(
+    nav_series: &[NavRow],
+    index_series: &[(NaiveDate, f64)],
+    eval: NaiveDate,
+    extra_dividend_dates: &[NaiveDate],
 ) -> TrackingAssess {
     let idx_map: BTreeMap<NaiveDate, f64> = index_series
         .iter()
@@ -450,7 +484,17 @@ pub fn tracking_assess(
     // 分红事件按完整净值窗口判断：指数除息日缺行情时，分红日不会进入 common，
     // 但仍必须阻止把未复权净值跳减误算成跟踪误差。
     let dividends_in_nav_window = match (common_start, common_end) {
-        (Some(s), Some(e)) => nav_series.iter().filter(|(d, _, div)| *div && *d >= s && *d <= e).count(),
+        (Some(s), Some(e)) => {
+            let mut dates: std::collections::BTreeSet<NaiveDate> = nav_series
+                .iter()
+                .filter(|(d, _, div)| *div && *d >= s && *d <= e)
+                .map(|(d, _, _)| *d)
+                .collect();
+            for d in extra_dividend_dates {
+                if *d >= s && *d <= e { dates.insert(*d); }
+            }
+            dates.len()
+        }
         _ => 0,
     };
     let base = TrackingAssess {
@@ -514,7 +558,17 @@ pub fn tracking_assess(
     let window_start = window.first().map(|(d, _, _, _)| *d);
     let window_end = window.last().map(|(d, _, _, _)| *d);
     let dividends_in_window = match (window_start, window_end) {
-        (Some(s), Some(e)) => nav_series.iter().filter(|(d, _, div)| *div && *d >= s && *d <= e).count(),
+        (Some(s), Some(e)) => {
+            let mut dates: std::collections::BTreeSet<NaiveDate> = nav_series
+                .iter()
+                .filter(|(d, _, div)| *div && *d >= s && *d <= e)
+                .map(|(d, _, _)| *d)
+                .collect();
+            for d in extra_dividend_dates {
+                if *d >= s && *d <= e { dates.insert(*d); }
+            }
+            dates.len()
+        }
         _ => 0,
     };
     let start = window.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
@@ -622,6 +676,35 @@ mod tests {
         assert!(t.dividend_events >= 1);
     }
 
+
+    /// B3：除息日净值 null 时，分红日仍从原始响应独立保留并阻止年化。
+    #[test]
+    fn dividend_date_survives_null_nav_and_blocks_error() {
+        use chrono::TimeZone;
+        let eval = date(2026, 11, 18);
+        let cst = FixedOffset::east_opt(8 * 3600).unwrap();
+        let ms = |d: NaiveDate| cst.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).unwrap().timestamp_millis();
+        let rows: Vec<String> = (0..80).map(|i| {
+            let d = eval - chrono::Duration::days((79 - i) as i64);
+            if i == 40 {
+                format!("{{\"x\":{},\"y\":null,\"unitMoney\":\"0.20\"}}", ms(d))
+            } else {
+                format!("{{\"x\":{},\"y\":{},\"unitMoney\":\"\"}}", ms(d), 4.0 + i as f64 * 0.001)
+            }
+        }).collect();
+        let js = format!(
+            "var fS_name = \"测试\";var fS_code = \"510300\";var Data_netWorthTrend = [{}];",
+            rows.join(",")
+        );
+        let divs = parse_dividend_dates(&js);
+        assert_eq!(divs, vec![eval - chrono::Duration::days(39)]);
+        let nav = parse_nav_series(&js).expect("有效净值行");
+        assert_eq!(nav.len(), 79, "null 净值不进入可计算序列");
+        let idx = series(80, 4000.0, eval);
+        let t = tracking_assess_with_dividends(&nav, &idx, eval, &divs);
+        assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT", "{}", t.detail);
+        assert!(t.error_annualized.is_none());
+    }
     /// B3：写缓存前拒绝未来净值与极小净值；正常同日净值通过。
     #[test]
     fn validate_nav_response_rejects_future_and_tiny_values() {

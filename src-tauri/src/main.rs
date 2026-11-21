@@ -249,20 +249,12 @@ async fn get_portfolio_review(
     holdings: Vec<Holding>,
 ) -> Result<core::portfolio::PortfolioReview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut quotes: Vec<(String, f64)> = Vec::new();
-        for h in &holdings {
-            let code = h.code.trim();
-            if code.is_empty() || quotes.iter().any(|(k, _)| k == code) {
-                continue;
-            }
-            if let Some(symbol) = core::store::sina_symbol(code) {
-                if let Ok(c) = core::data::sina_kline(&symbol, 1) {
-                    if let Some(p) = c.value.last().map(|p| p.close).filter(|p| *p > 0.0) {
-                        quotes.push((code.to_string(), p));
-                    }
-                }
-            }
-        }
+        // B3.2：与日报共用 holding_quotes（同一 1 日缓存键、日期与价格口径）。
+        let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
+        let quotes: Vec<(String, f64)> = core::data::holding_quotes(&codes, false)
+            .into_iter()
+            .filter_map(|q| q.price.map(|p| (q.code, p)))
+            .collect();
         // B3：每只持仓用其绑定指数估值——对持仓实际绑定的指数逐个评估可用性。
         let mut bound_indexes: Vec<String> = Vec::new();
         for h in &holdings {
@@ -354,6 +346,10 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
                 Ok(raw)
             },
         );
+        let dividend_dates = match &nav_cached {
+            Ok(c) => core::etf_metrics::parse_dividend_dates(&c.value),
+            Err(_) => Vec::new(),
+        };
         let (nav_series, nav_source, nav_error) = match &nav_cached {
             Ok(c) => {
                 let rows = core::etf_metrics::parse_nav_response(&c.value, &code).unwrap_or_default();
@@ -475,7 +471,7 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
                 "指数行情不可用，跟踪指标未知；静态档案与折溢价不受影响。",
             )
         } else {
-            core::etf_metrics::tracking_assess(&nav_series, &index_series, eval)
+            core::etf_metrics::tracking_assess_with_dividends(&nav_series, &index_series, eval, &dividend_dates)
         };
         let nav_as_of = nav_series
             .last()

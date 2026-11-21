@@ -703,11 +703,13 @@ pub(crate) fn parse_bond10_payload(text: &str) -> Result<Vec<(String, f64)>> {
             let Some(date) = r["SOLAR_DATE"].as_str().and_then(normalize_supplier_date) else {
                 continue;
             };
-            if let Some(y) = r["EMM00166466"].as_f64() {
-                if y.is_finite() {
-                    out.push((date, y));
-                }
-            }
+            // 日期合法但收益率缺失/非法时保留该日候选（-999 哨兵），
+            // 不能让上游抹掉最新日、把较早价差当成当期结论。
+            let value = match r["EMM00166466"].as_f64() {
+                Some(y) if y.is_finite() => y,
+                _ => -999.0,
+            };
+            out.push((date, value));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -939,6 +941,58 @@ fn note_stale<T>(cached: &Cached<T>, dates: &mut Vec<String>) {
     }
 }
 
+
+/// B3.2：桌面与日报共享的权威报价（1 根日线，同一缓存键/同一日期/同一价格）。
+#[derive(Clone, Debug, Serialize)]
+pub struct QuotePoint {
+    pub code: String,
+    pub price: Option<f64>,
+    pub date: String,
+    pub source: String,
+    pub error: Option<String>,
+}
+
+pub fn holding_quotes(codes: &[String], force: bool) -> Vec<QuotePoint> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for code in codes {
+        let code = code.trim();
+        if code.is_empty() || !seen.insert(code.to_string()) {
+            continue;
+        }
+        let Some(symbol) = crate::core::store::sina_symbol(code) else {
+            out.push(QuotePoint {
+                code: code.to_string(),
+                price: None,
+                date: String::new(),
+                source: "新浪K线".into(),
+                error: Some("代码格式无效（需 6 位数字）".into()),
+            });
+            continue;
+        };
+        match sina_kline_with(&symbol, 1, force) {
+            Ok(c) => {
+                let last = c.value.last();
+                let price = last.map(|p| p.close).filter(|p| p.is_finite() && *p > 0.0);
+                out.push(QuotePoint {
+                    code: code.to_string(),
+                    price,
+                    date: last.map(|p| normalize_date(&p.date)).unwrap_or_default(),
+                    source: "新浪K线（1 日）".into(),
+                    error: if price.is_none() { Some("报价无有效收盘价".into()) } else { None },
+                });
+            }
+            Err(e) => out.push(QuotePoint {
+                code: code.to_string(),
+                price: None,
+                date: String::new(),
+                source: "新浪K线（1 日）".into(),
+                error: Some(format!("{e:#}")),
+            }),
+        }
+    }
+    out
+}
 /// B2：构造逐数据源状态（数据日期、缓存日期、是否回退、来源）。
 fn source_status<T>(
     key: &str,
@@ -947,6 +1001,7 @@ fn source_status<T>(
     cached: &Cached<T>,
     source: &str,
 ) -> SourceStatus {
+    let no_date = data_date.is_empty();
     SourceStatus {
         key: key.to_string(),
         label: label.to_string(),
@@ -954,7 +1009,7 @@ fn source_status<T>(
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
         stale: cached.stale,
         source: source.to_string(),
-        reason: if cached.stale { "CACHE_FALLBACK".into() } else { "OK".into() },
+        reason: if cached.stale { "CACHE_FALLBACK".into() } else if no_date { "NO_VALID_DATE".into() } else { "OK".into() },
     }
 }
 
@@ -1144,38 +1199,31 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             None
         }
     };
-    let spread20 = match (&spread_a_result, &spread_b_result) {
-        (Ok(a), Ok(b)) => {
+    // B2：结构分化的两条日线分别登记；一侧失败/回退不影响另一侧来源记录。
+    let mut spread_a_points: Option<Vec<IndexPoint>> = None;
+    let mut spread_b_points: Option<Vec<IndexPoint>> = None;
+    match &spread_a_result {
+        Ok(a) => {
             note_stale(a, &mut stale_dates);
+            sources.push(source_status("kline_sh000016_30", "上证50日线", a.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(), a, "新浪K线"));
+            spread_a_points = Some(a.value.clone());
+        }
+        Err(e) => sources.push(failed_source("kline_sh000016_30", "上证50日线", "新浪K线", &format!("SPREAD_A_FETCH_FAILED: {e:#}"))),
+    }
+    match &spread_b_result {
+        Ok(b) => {
             note_stale(b, &mut stale_dates);
-            sources.push(source_status(
-                "kline_sh000016_30",
-                "上证50日线",
-                a.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
-                a,
-                "新浪K线",
-            ));
-            sources.push(source_status(
-                "kline_sz399673_30",
-                "创业板50日线",
-                b.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
-                b,
-                "新浪K线",
-            ));
-            match (ret20(&a.value), ret20(&b.value)) {
-                (Some(ra), Some(rb)) => Some(ra - rb),
-                _ => None,
-            }
+            sources.push(source_status("kline_sz399673_30", "创业板50日线", b.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(), b, "新浪K线"));
+            spread_b_points = Some(b.value.clone());
         }
-        _ => {
-            if let Err(e) = &spread_a_result {
-                sources.push(failed_source("kline_sh000016_30", "上证50日线", "新浪K线", &format!("SPREAD_A_FETCH_FAILED: {e:#}")));
-            }
-            if let Err(e) = &spread_b_result {
-                sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}")));
-            }
-            None
-        }
+        Err(e) => sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}"))),
+    }
+    let spread20 = match (spread_a_points.as_deref(), spread_b_points.as_deref()) {
+        (Some(a), Some(b)) => match (ret20(a), ret20(b)) {
+            (Some(ra), Some(rb)) => Some(ra - rb),
+            _ => None,
+        },
+        _ => None,
     };
 
     // 量能分位：上证指数成交量 120 日分位
@@ -1200,7 +1248,15 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
                     ));
                     Some(&c.value)
                 }
-                Err(_) => None,
+                Err(e) => {
+                    sources.push(failed_source(
+                        &format!("kline_{}_2500", VALUATION_SYMBOLS[index].0),
+                        &format!("{name}日线"),
+                        "新浪K线",
+                        &format!("LONG_HISTORY_FETCH_FAILED: {e:#}"),
+                    ));
+                    None
+                }
             }
         };
         let Some(points) = points_ref else { continue };
@@ -1274,12 +1330,19 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         }
     }
     let bond_series = bond_c.map(|c| c.value);
-    let bond10 = bond_series.as_ref().and_then(|s| s.last().map(|x| x.1));
-    let bond_as_of = bond_series
-        .as_ref()
-        .and_then(|s| s.last())
-        .map(|(d, _)| normalize_date(d))
-        .filter(|d| !d.is_empty());
+    // 原始展示也只取“最新日唯一且有效”的值；最新日冲突/缺失时显示未知，
+    // 不能把较早值或冲突中的最后一条当作当前收益率。
+    let bond_latest = bond_series.as_ref().and_then(|s| {
+        let last_date = s.last()?.0.clone();
+        let vals: Vec<f64> = s.iter().filter(|(d, _)| *d == last_date).map(|(_, v)| *v).collect();
+        if vals.len() == 1 && vals[0].is_finite() && vals[0] > 0.0 {
+            Some((normalize_date(&last_date), vals[0]))
+        } else {
+            None
+        }
+    });
+    let bond10 = bond_latest.as_ref().map(|(_, v)| *v);
+    let bond_as_of = bond_latest.as_ref().map(|(d, _)| d.clone());
     let margin_err = margin_result.as_ref().err().map(|e| format!("{e:#}"));
     let margin_c = margin_result.ok();
     if let Some(c) = &margin_c {
@@ -1703,6 +1766,47 @@ mod tests {
         ]}}).to_string();
         let series = parse_bond10_payload(&payload).expect("应保留合法行");
         assert_eq!(series, vec![("20261117".to_string(), 2.6)]);
+    }
+
+    /// A5：国债最新日 null 不能抹掉候选；当期价差不可用，较早值只作历史参考。
+    #[test]
+    fn bond_latest_null_keeps_candidate_and_history_reference() {
+        use chrono::NaiveDate;
+        let eval = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+        let bond = parse_bond10_payload(&serde_json::json!({"result": {"data": [
+            {"SOLAR_DATE": "2026-11-20", "EMM00166466": 2.50},
+            {"SOLAR_DATE": "2026-11-21", "EMM00166466": null}
+        ]}}).to_string()).unwrap();
+        assert_eq!(bond.last().map(|x| x.1), Some(-999.0));
+        let div = vec![("20261120".to_string(), 3.0), ("20261121".to_string(), 3.0)];
+        let s = crate::core::valuation::spread_assess(&div, &bond, eval, |a, b| a - b, 0.0, true, 100.0, "SPREAD_INPUT_MISSING", "股息率差");
+        assert_ne!(s.status, crate::core::valuation::Status::Available);
+        assert!(s.value.is_none(), "最新候选不可用时当期值必须为空");
+        assert!(s.reason.contains("LATEST_INVALID"), "reason={}", s.reason);
+        assert!((s.history_value.unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(s.history_as_of.as_deref(), Some("2026-11-20"));
+    }
+
+    /// A5：同日国债冲突不按最后一条取胜；交换顺序结果一致。
+    #[test]
+    fn bond_same_day_conflict_is_unavailable_order_independent() {
+        use chrono::NaiveDate;
+        let eval = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+        let rows_a = vec![
+            serde_json::json!({"SOLAR_DATE": "2026-11-21", "EMM00166466": 2.50}),
+            serde_json::json!({"SOLAR_DATE": "2026-11-21", "EMM00166466": 3.50}),
+        ];
+        let rows_b = vec![rows_a[1].clone(), rows_a[0].clone()];
+        let mut got = Vec::new();
+        for rows in [rows_a, rows_b] {
+            let bond = parse_bond10_payload(&serde_json::json!({"result": {"data": rows}}).to_string()).unwrap();
+            let div = vec![("20261121".to_string(), 3.0)];
+            let s = crate::core::valuation::spread_assess(&div, &bond, eval, |a, b| a - b, 0.0, true, 100.0, "SPREAD_INPUT_MISSING", "股息率差");
+            assert_ne!(s.status, crate::core::valuation::Status::Available);
+            assert!(s.reason.contains("CONFLICT"), "reason={}", s.reason);
+            got.push(s.value);
+        }
+        assert_eq!(got, vec![None, None]);
     }
     /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
     #[test]

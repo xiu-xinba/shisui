@@ -525,7 +525,7 @@ fn common_dates(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spread_assess(
+pub(crate) fn spread_assess(
     raw_a: &[(String, f64)],
     raw_b: &[(String, f64)],
     eval: NaiveDate,
@@ -542,6 +542,14 @@ fn spread_assess(
     let (a, drop_a_date, drop_a_value) = (&sa.rows, sa.dropped_dates(), sa.dropped_value);
     let (b, drop_b_date, drop_b_value) = (&sb.rows, sb.dropped_dates(), sb.dropped_value);
     if a.is_empty() || b.is_empty() {
+        // 同日冲突可能把某一列全部剔除；此时必须保留“冲突”语义，不能退化成输入缺失。
+        if !sa.conflict_dates.is_empty() || !sb.conflict_dates.is_empty() {
+            return SpreadAssess {
+                reason: "SPREAD_DATE_CONFLICT".to_string(),
+                detail: "最新共同候选日存在冲突值，本期价差不可用；不得按最后一条取值。".into(),
+                ..empty_spread("SPREAD_DATE_CONFLICT")
+            };
+        }
         // 「空序列」与「域外数值被过滤」分别说明，原因可辨（真零/单位误填 ≠ 缺失）。
         let mut parts: Vec<String> = Vec::new();
         if drop_a_date + drop_b_date > 0 {
