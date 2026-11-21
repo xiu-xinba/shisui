@@ -8,6 +8,16 @@
 $ErrorActionPreference = "Stop"
 function Norm([string]$p) { return [IO.Path]::GetFullPath($p).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) }
 function Rel-Key([string]$rel) { return $rel.Replace("/", "\").TrimStart("\").ToLowerInvariant() }
+function Get-Sha256([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $bytes = $sha.ComputeHash($stream) } finally { $sha.Dispose() }
+        return ([BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
+}
 function Test-Rel([string]$rel) {
     if ([string]::IsNullOrWhiteSpace($rel)) { return $false }
     if ($rel.IndexOf(':') -ge 0 -or $rel.StartsWith("\") -or $rel.StartsWith("/")) { return $false }
@@ -41,7 +51,7 @@ $legacyListName = ""
 $shisuiExe = Join-Path $root "Shisui.exe"
 if (Test-Path -LiteralPath $shisuiExe -PathType Leaf) {
     $ver = (Get-Item -LiteralPath $shisuiExe).VersionInfo.FileVersion
-    $hash = (Get-FileHash -LiteralPath $shisuiExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-Sha256 $shisuiExe
     if ($marker -and $ver -eq "1.2.16" -and $hash -eq $expected1216Hash) {
         $trustedLegacy = $true; $legacyListName = "legacy_1216_files.txt"
     } elseif (-not $marker -and $Owned -eq 1 -and $ver -eq "1.2.15" -and $hash -eq $expected1215Hash) {

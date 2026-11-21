@@ -22,7 +22,14 @@ $prevHash = if ($old.ContainsKey("previous_exe_sha256")) { $old["previous_exe_sh
 $prevVer = if ($old.ContainsKey("previous_version")) { $old["previous_version"] } else { "" }
 $exe = Join-Path $root "Shisui.exe"
 if ($Stage -eq "pre_payload" -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    $prevHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $stream = [IO.File]::OpenRead($exe)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $bytes = $sha.ComputeHash($stream) } finally { $sha.Dispose() }
+        $prevHash = ([BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
     $prevVer = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
 }
 $lines = @(
