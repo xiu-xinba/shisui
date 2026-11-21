@@ -125,8 +125,8 @@
 
   /**
    * 组合统计（纯算术）：市值/成本/浮盈各自覆盖有效字段；缺成本不当 0 成本。
-   * signals 为后端技术观察（v.tech）；覆盖率只统计有技术观察的持仓，
-   * 不再产生评分或均分。
+   * 现价/市值统一使用后端共享报价（v.quote.price）；技术观察只用于覆盖率，
+   * 不再用技术尾价充当现价，也不产生评分或均分。
    */
   function portfolioStats(rows, signals) {
     // A3：使用端版本校验——只统计当前 rows 里存在的代码，已删除持仓的
@@ -135,8 +135,8 @@
     const price = {};
     (signals || []).forEach((v) => {
       if (!codes.has(String(v.holding.code).trim())) return;
-      if (v.tech && v.tech.metrics && v.tech.metrics.last_close > 0) {
-        price[String(v.holding.code).trim()] = v.tech.metrics.last_close;
+      if (v.quote && Number(v.quote.price) > 0) {
+        price[String(v.holding.code).trim()] = Number(v.quote.price);
       }
     });
     let mv = 0;

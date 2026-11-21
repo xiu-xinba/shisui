@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedCommit,
     [string]$Notes = "",
@@ -175,6 +175,9 @@ try {
         $lockTaken = $publishMutex.WaitOne([TimeSpan]::FromMinutes(2))
         if (-not $lockTaken) { throw "等待发布互斥锁超时：$updates" }
     $updatesSetup = Join-Path $updates $setup.Name
+    if (Test-Path -LiteralPath $updatesSetup) {
+        if (-not (Test-Path -LiteralPath $updatesSetup -PathType Leaf)) { throw "安装包最终路径实际是目录，拒绝发布：$updatesSetup" }
+    }
     $setupExistedBefore = Test-Path -LiteralPath $updatesSetup -PathType Leaf
     if ($setupExistedBefore) {
         $existingHash = Get-Sha256 $updatesSetup
@@ -195,6 +198,11 @@ try {
             throw
         }
     }
+
+    if (-not (Test-Path -LiteralPath $updatesSetup -PathType Leaf)) { throw "安装包最终路径不是普通文件：$updatesSetup" }
+    $finalSetup = Get-Item -LiteralPath $updatesSetup
+    if ($finalSetup.Length -ne $setup.Length) { throw "安装包最终大小不一致：$($finalSetup.Length) != $($setup.Length)" }
+    if ((Get-Sha256 $updatesSetup) -ne $hash) { throw "安装包最终 SHA256 不一致，拒绝切换 latest.json" }
 
     $stagedLatest = Join-Path $updates ("latest.json.staging-" + [guid]::NewGuid().ToString("N"))
     try {

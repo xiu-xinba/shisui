@@ -18,6 +18,8 @@ use core::store::Holding;
 struct SignalView {
     holding: Holding,
     tech: Option<TechView>,
+    /// B3.2：桌面可见现价/日期/来源/回退状态，与日报共用 holding_quotes。
+    quote: Option<core::data::QuotePoint>,
     error: Option<String>,
     closes: Vec<f64>,
     dates: Vec<String>,
@@ -56,6 +58,13 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
         // 代码为空的行返回「代码为空」错误，而不是被静默跳过——单只无效持仓
         // 不能让其他持仓消失，也不能引发越界。每个下标都会被写满。
         let mut built: Vec<Option<SignalView>> = (0..holdings.len()).map(|_| None).collect();
+        let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
+        let quote_map = std::sync::Arc::new(
+            core::data::holding_quotes(&codes, false)
+                .into_iter()
+                .map(|q| (q.code.clone(), q))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        );
 
         // 每批 8 个，限制并发；单只持仓错误仍隔离到 error 字段。
         for (start, batch) in holdings.chunks(8).enumerate() {
@@ -64,11 +73,14 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                     .iter()
                     .map(|holding| {
                         let holding = holding.clone();
+                        let quote_map = quote_map.clone();
                         s.spawn(move || -> Result<SignalView, String> {
+                            let quote = quote_map.get(holding.code.trim()).cloned();
                             if holding.code.trim().is_empty() {
                                 return Ok(SignalView {
                                     holding,
                                     tech: None,
+                                    quote: None,
                                     error: Some("代码为空，未计算技术观察".to_string()),
                                     closes: vec![],
                                     dates: vec![],
@@ -91,6 +103,7 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                             Ok(SignalView {
                                 holding,
                                 tech: Some(tech),
+                                quote,
                                 error: None,
                                 closes,
                                 dates,
@@ -111,6 +124,7 @@ async fn compute_signals(holdings: Vec<Holding>) -> Result<Vec<SignalView>, Stri
                 let view = result.unwrap_or_else(|e| SignalView {
                     holding: holding.clone(),
                     tech: None,
+                    quote: quote_map.get(holding.code.trim()).cloned(),
                     error: Some(e),
                     closes: vec![],
                     dates: vec![],

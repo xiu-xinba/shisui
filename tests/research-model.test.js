@@ -162,9 +162,9 @@ test("portfolioStats counts arithmetic and tech coverage without scores", () => 
     { code: "510800", shares: 10, cost: 2 },
   ];
   const signals = [
-    { holding: { code: "510300" }, tech: { tone: "strong", metrics: { last_close: 4 } } },
-    { holding: { code: "510500" }, tech: { tone: "weak", metrics: { last_close: 2 } } },
-    { holding: { code: "510900" }, tech: null, error: "行情失败" },
+    { holding: { code: "510300" }, quote: { price: 4 }, tech: { tone: "strong", metrics: { last_close: 99 } } },
+    { holding: { code: "510500" }, quote: { price: 2 }, tech: { tone: "weak", metrics: { last_close: 99 } } },
+    { holding: { code: "510900" }, quote: { price: null, error: "无报价" }, tech: null, error: "行情失败" },
   ];
   const stats = RM.portfolioStats(rows, signals);
   assert.equal(stats.mv, 420);
@@ -181,6 +181,15 @@ test("portfolioStats counts arithmetic and tech coverage without scores", () => 
   assert.equal(stats.coverage.weak, 1);
   assert.equal(stats.coverage.neutral, 0);
   assert.ok(!("avg" in stats) && !("scoreN" in stats), "不得再输出评分/均分");
+});
+
+test("portfolioStats never uses technical last_close as price", () => {
+  const rows = [{ code: "510300", shares: 100, cost: 3 }];
+  const signals = [{ holding: { code: "510300" }, quote: { price: null, error: "无报价" }, tech: { tone: "neutral", metrics: { last_close: 5 } } }];
+  const stats = RM.portfolioStats(rows, signals);
+  assert.equal(stats.mv, 0, "无共享报价时市值不得用技术尾价");
+  assert.equal(stats.missingPrice, 1);
+  assert.equal(stats.pnl, 0);
 });
 
 /** 最低验收：任何输出都不得出现加减仓/仓位比例。 */

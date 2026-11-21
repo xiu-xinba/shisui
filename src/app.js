@@ -378,9 +378,11 @@ function dataSourcesHtml(m) {
   if (!list.length) return "";
   const rows = list.map((s) => {
     const dataDate = s.data_date ? `数据日期 ${esc(s.data_date)}` : "数据日期未知";
-    const failed = s.reason && s.reason !== "OK" && s.reason !== "CACHE_FALLBACK";
+    const noDate = s.reason === "NO_VALID_DATE";
+    const failed = s.reason && s.reason !== "OK" && s.reason !== "CACHE_FALLBACK" && !noDate;
     const cache = s.stale
       ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
+      : noDate ? " · 源可用，日期未知"
       : failed ? ` · 失败/无数据：${esc(s.reason)}` : " · 本次/当日缓存";
     return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${cache} · ${esc(s.source || "—")}</span></div>`;
   }).join("");
@@ -393,6 +395,15 @@ function renderOverview() {
   if (!state.market) {
     if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("总览");
     else pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
+    return;
+  }
+  if (state.holdingsLoadState === "error") {
+    pane.innerHTML = `
+      <div class="page-head"><h1>总览</h1></div>
+      <div class="rs-card error" style="white-space:pre-wrap">${esc(state.holdingsError || "持仓读取失败")}</div>
+      <div class="rs-note">读取成功前不会允许添加、导入或保存，避免覆盖磁盘。</div>
+      <div class="page-actions" style="margin-top:14px"><button class="btn btn-primary btn-sm" id="btn-overview-retry">重新读取持仓</button></div>`;
+    $("#btn-overview-retry")?.addEventListener("click", loadHoldings);
     return;
   }
   const m = state.market;
@@ -671,6 +682,7 @@ function holdingsItems(sigByCode) {
     row,
     index,
     tech: sigByCode[String(row.code).trim()]?.tech || null,
+    quote: sigByCode[String(row.code).trim()]?.quote || null,
     techError: sigByCode[String(row.code).trim()]?.error || "",
   }));
 }
@@ -689,15 +701,16 @@ function sortedHoldingsItems(items) {
   const factor = dir === "desc" ? -1 : 1;
   const toneRank = (t) => (t === "strong" ? 1 : t === "weak" ? -1 : 0);
   const value = (item) => {
-    const { row, tech } = item;
+    const { row, tech, quote } = item;
+    const quotePrice = Number.isFinite(quote?.price) && quote.price > 0 ? quote.price : null;
     switch (key) {
       case "name": return row.name || row.code || "";
       case "code": return row.code || "";
-      case "price": return tech?.metrics?.last_close ?? -Infinity;
+      case "price": return quotePrice ?? -Infinity;
       case "cost": return Number.isFinite(row.cost) ? row.cost : -Infinity;
       case "pnl":
-        return tech && row.cost > 0
-          ? tech.metrics.last_close / row.cost - 1
+        return quotePrice != null && row.cost > 0
+          ? quotePrice / row.cost - 1
           : -Infinity;
       case "ret20": return tech?.metrics?.ret20 ?? -Infinity;
       case "signal": return tech ? toneRank(tech.tone) : -Infinity;
@@ -716,16 +729,17 @@ function sortedHoldingsItems(items) {
 }
 
 function holdingsRowHtml(item) {
-  const { row, index, tech, techError } = item;
+  const { row, index, tech, quote, techError } = item;
   const cost = Number(row.cost);
-  const pnl = tech && cost > 0 ? tech.metrics.last_close / cost - 1 : null;
-  const pnlText = tech ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
+  const quotePrice = Number.isFinite(quote?.price) && quote.price > 0 ? quote.price : null;
+  const pnl = quotePrice != null && cost > 0 ? quotePrice / cost - 1 : null;
+  const pnlText = quotePrice != null ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
   const pnlTitle = tech && cost <= 0 ? "成本不大于 0，收益率不适用（成本与份额仍如实展示）" : "";
   const meta = row.source
     ? (row.as_of ? `${row.source} · 截至 ${row.as_of}` : `${row.source} · 数据日期未知`)
     : "";
   const name = row.name || tech?.name || "未命名";
-  const priceText = tech ? tech.metrics.last_close.toFixed(3) : "—";
+  const priceText = quotePrice != null ? quotePrice.toFixed(3) : "—";
   const costText = Number.isFinite(cost) ? cost.toFixed(3) : "—";
   // 技术语气 chip：偏强/偏弱/中性（事实描述，不含加减仓指令）。
   const toneHtml = tech
@@ -1298,6 +1312,11 @@ function holdingDetailBody(index) {
   const v = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev)
     .signals.find((x) => x.holding.code.trim() === String(r.code).trim());
   const s = v?.tech;
+  const q = v?.quote || null;
+  const quotePrice = Number.isFinite(q?.price) && q.price > 0 ? q.price : null;
+  const quoteMeta = q
+    ? `${q.date ? `报价截至 ${q.date}` : "报价日期未知"} · ${q.source || "共享报价"}${q.error ? ` · ${q.error}` : ""}`
+    : "共享报价缺失";
   const techError = v?.error || state.signalsError || "";
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
   const marketDate = state.market?.trade_date || "";
@@ -1306,19 +1325,22 @@ function holdingDetailBody(index) {
     ["份额", fmtShares(r.shares), ""],
     ["成本", Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—", ""],
   ];
-  const metrics = s ? [
+  const metrics = [
     ...holdingMetrics,
-    ["现价", s.metrics.last_close.toFixed(3), ""],
-    ["20 日动量", fmtPct(s.metrics.ret20), pctClass(s.metrics.ret20)],
-    ["RSI (14)", s.metrics.rsi14.toFixed(0), ""],
-    ["年化波动", `${(s.metrics.ann_vol * 100).toFixed(0)}%`, ""],
-    ["距 60 日高点", `${(s.metrics.dd60 * 100).toFixed(1)}%`, ""],
-  ] : holdingMetrics;
+    ["现价", quotePrice != null ? quotePrice.toFixed(3) : "—", ""],
+    ...(s ? [
+      ["20 日动量", fmtPct(s.metrics.ret20), pctClass(s.metrics.ret20)],
+      ["RSI (14)", s.metrics.rsi14.toFixed(0), ""],
+      ["年化波动", `${(s.metrics.ann_vol * 100).toFixed(0)}%`, ""],
+      ["距 60 日高点", `${(s.metrics.dd60 * 100).toFixed(1)}%`, ""],
+    ] : []),
+  ];
 
   const html = `
     <div class="detail-code">${esc(r.code)}${s ? ` · 技术语气 ${RM.toneLabel(s.tone)}` : ""}</div>
     ${r.source || r.as_of ? `<div class="detail-code">来源 ${esc(r.source || "—")}${r.as_of ? ` · 数据截至 ${esc(r.as_of)}` : " · 数据日期未知"}</div>` : ""}
     <div class="metrics">${metrics.map(([k, val, cls]) => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${val}</div></div>`).join("")}</div>
+    <div class="detail-code" style="margin-top:8px">${esc(quoteMeta)}</div>
     ${s ? `
       <div class="detail-code" style="margin-top:10px">技术观察行情截至 ${esc(lastDate || "—")}</div>
       ${staleSignal ? `<div class="error" style="margin-top:6px">技术观察行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}

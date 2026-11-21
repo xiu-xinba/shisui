@@ -321,7 +321,7 @@ fn sanitize_series(
         }
         latest_evidence = Some(latest_evidence.map_or(date, |d| d.max(date)));
         match seen.get(&date) {
-            Some(prev) if *prev == *v => {} // 完全重复：去重，无需记录
+            Some(prev) if (*prev - *v).abs() < 1e-9 => {} // 数值等价重复：去重
             Some(_) => {
                 conflict.insert(date); // 冲突：剔除该日期，两条值都不采用
                 latest_evidence = Some(latest_evidence.map_or(date, |d| d.max(date)));

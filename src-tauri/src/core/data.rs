@@ -1851,6 +1851,11 @@ mod tests {
             ("2026-11-20".to_string(), 2.50),
         ];
         assert_eq!(bond_display(&dup, eval), Some(("2026-11-20".to_string(), 2.50)));
+        let near_dup = vec![
+            ("2026-11-20".to_string(), 2.50),
+            ("2026-11-20".to_string(), 2.50000000001),
+        ];
+        assert_eq!(bond_display(&near_dup, eval), Some(("2026-11-20".to_string(), 2.50)));
         let future_only = vec![("2026-11-22".to_string(), 2.50)];
         assert_eq!(bond_display(&future_only, eval), None);
     }

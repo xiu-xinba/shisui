@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.28"
+  !define PRODUCT_VERSION "1.2.29"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.28.0"
+  !define PRODUCT_VERSION4 "1.2.29.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -135,8 +135,12 @@ Function .onInit
   ; 记录旧品牌遗留目录（只清理已知旧版文件，不递归删除用户文件）
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\${LEGACY_EXE}"
+  ${AndIfNot} ${FileExists} "$0\.shisui-owned"
+  ${AndIfNot} ${FileExists} "$0\${PRODUCT_EXE}"
     StrCpy $LegacyDir $0
   ${ElseIf} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${LEGACY_EXE}"
+  ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\.shisui-owned"
+  ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${PRODUCT_EXE}"
     StrCpy $LegacyDir "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
   ${EndIf}
 
@@ -291,8 +295,12 @@ Function CheckInstallDirConflict
   InitPluginsDir
   ${IfNot} ${FileExists} "$PLUGINSDIR\check_install_conflict.ps1"
     File "/oname=$PLUGINSDIR\check_install_conflict.ps1" "check_install_conflict.ps1"
+    File "/oname=$PLUGINSDIR\legacy_1216_files.txt" "legacy_1216_files.txt"
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1'
+  ${IfNot} ${FileExists} "$PLUGINSDIR\payload-files.txt"
+    File "/oname=$PLUGINSDIR\payload-files.txt" "${PRODUCT_PAYLOAD_DIR}\install-files.txt"
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1 -PayloadList "$PLUGINSDIR\payload-files.txt" -PendingVersion "${PRODUCT_VERSION}"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -318,6 +326,11 @@ Section "主程序（必需）" SecMain
   ; 静默安装也要做冲突预检（GUI 已在目录页做过）。
   Call CheckInstallDirConflict
   SetOutPath "$INSTDIR"
+  ; C2.2：受控待完成状态。载荷/退役/任务任一步失败时保留，修复后原址重试可被预检识别。
+  FileOpen $2 "$INSTDIR\.shisui-pending" w
+  FileWrite $2 "version=${PRODUCT_VERSION}"
+  FileClose $2
+  SetFileAttributes "$INSTDIR\.shisui-pending" HIDDEN
 
   ; 原位升级：清理旧品牌文件、快捷方式、任务与注册表，避免出现两份安装
   Delete "$INSTDIR\${LEGACY_EXE}"
@@ -344,6 +357,7 @@ Section "主程序（必需）" SecMain
   File /oname=.shisui-dirs "${PRODUCT_PAYLOAD_DIR}\install-dirs.txt"
   SetFileAttributes "$INSTDIR\.shisui-files" HIDDEN
   SetFileAttributes "$INSTDIR\.shisui-dirs" HIDDEN
+  IfErrors install_payload_failed
 
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -441,7 +455,15 @@ Section "主程序（必需）" SecMain
   ${EndIf}
 
   ; 任务迁移与退役已在写入快捷方式/注册项之前完成；失败会 Quit 并保留旧状态。
+  Delete "$INSTDIR\.shisui-pending"
   Goto install_done
+  install_payload_failed:
+    SetErrorLevel 5
+    DetailPrint "写入安装载荷失败：保留 .shisui-pending 与已确认归属文件，修复磁盘/权限后可在原目录重试。"
+    IfSilent install_payload_abort_done
+    MessageBox MB_OK|MB_ICONSTOP "写入安装载荷失败。已保留待完成状态，修复磁盘/权限后可在同一目录重试。" /SD IDOK
+    install_payload_abort_done:
+    Quit
   install_write_failed:
     SetErrorLevel 3
     DetailPrint "写入新卸载入口失败：保留旧安装、快捷方式、注册项与任务，安装器返回非成功。"

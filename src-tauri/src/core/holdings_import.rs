@@ -250,10 +250,27 @@ fn content_date(text: &str) -> Option<String> {
         let bytes = after.as_bytes();
         let starts_iso = bytes.len() >= 10 && bytes.get(4) == Some(&b'-');
         let starts_8 = bytes.len() >= 8 && bytes[..8].iter().all(|b| b.is_ascii_digit());
+        // 短横线形状但长度不足/日历非法：直接未知，不能继续扫后面的标签。
         if !starts_iso && !starts_8 {
+            if bytes.len() >= 5 && bytes.get(4) == Some(&b'-') { return None; }
             continue;
         }
+        // 8 位日期必须是完整 token，202611180 不得截成 2026-11-18。
+        if starts_8 && bytes.len() > 8 && bytes[8].is_ascii_digit() { return None; }
         // 只解析紧邻标签的前 8/10 个字符，禁止 parse_ymd 从后面“首次买入日期”里扫出日期。
+        if starts_iso {
+            if !after.is_char_boundary(10) { return None; }
+            let tail = &after[10..];
+            if tail.starts_with('T') || tail.starts_with(' ') {
+                // 只接受完整时间戳；Tgarbage / 半截时间一律未知。
+                for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+                    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(after, fmt) {
+                        return Some(dt.date().format("%Y-%m-%d").to_string());
+                    }
+                }
+                return None;
+            }
+        }
         let date_head = if starts_8 { &after[..8] } else { &after[..10] };
         if let Some(d) = crate::core::valuation::parse_ymd(date_head) {
             return Some(d.format("%Y-%m-%d").to_string());
@@ -871,5 +888,14 @@ mod tests {
             None,
             "无效日期形状不能借后面的买入日期"
         );
+
+        assert_eq!(content_date("数据日期：2026-1-1中"), None);
+        assert_eq!(content_date("数据日期：2026-11-中"), None);
+        assert_eq!(content_date("数据日期：202611180"), None);
+        assert_eq!(content_date("数据日期：2026-11-18Tgarbage"), None);
+        assert_eq!(content_date("数据日期：2026-02-31"), None);
+        assert_eq!(content_date("数据日期：2026-11-18 12:30:00"), Some("2026-11-18".to_string()));
+        assert_eq!(content_date("数据日期：20261118导出"), Some("2026-11-18".to_string()));
+
     }
 }
