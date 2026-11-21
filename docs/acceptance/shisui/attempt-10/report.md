@@ -3,20 +3,20 @@
 - 验收基线：`042a429f28b1c87186b9423585b20dc630fe27fc`（1.2.28）
 - 上一轮构建：`912cd18e3b47e7f01aad33f559c23205b736ef4f`
 - 本轮起点 HEAD：`042a429`；工作区干净；attempt-09 报告、旧包、正负例目录保留。
-- 最终构建提交：`b520f101aff5df1ca3345dcb7687a1b64780e5d5`（1.2.29）
+- 最终构建提交：`7bbd0d9895e27f9c3e767d9b037ede6fd351ec72`（1.2.29）
 - 最终验收提交：本报告所在提交。
 - 边界：未推送、未正式发布、未创建远程标签、未读取生产私钥、未写正式更新目录；真实安装/升级/卸载/任务写入未在本机执行。
 
 ## 一、版本与构建
 
 - 版本同步：`Cargo.toml`、`Cargo.lock` 的 `shisui` 条目、`tauri.conf.json`、`setup.nsi` fallback/4-part 均为 1.2.29 / 1.2.29.0；`check_versions.ps1` 通过。
-- 最终安装包：`target/release dist 1229-attempt-10/Shisui-Setup-1.2.29.exe`
-- 大小：**24,463,479** 字节
+- 最终安装包：`target/release dist 1229-attempt-10-final2/Shisui-Setup-1.2.29.exe`
+- 大小：**24,464,419** 字节
 - FileVersion：**1.2.29**
-- SHA256：**024a1708804e1d5e9ce20cecf643f1c8d05d28e04483adddc19e80f642355161**
-- 内嵌主程序 SHA256：**738c6d764c37abb346360e8b2f1f8aedfcfb64b8b2896d73613e25056561ecd6**
-- 构建清单：`build-manifest-1.2.29.json`（commit=`b520f10`，source_clean=true，archive_check=OK）
-- 隔离正向发布目录：`target/test-tmp/updates-1229-positive`（latest 1.2.29、包 24,463,479 字节、SHA256 一致、Ed25519 签名 64 字节/128 个十六进制字符）
+- SHA256：**38d5a09145cda82aaa29795d35ac06832ebaccd0f8036b8eded155b82be88a05**
+- 内嵌主程序 SHA256：**279839a8800eb794efc6ebf8979fdbb4dec46ef506274e43c4409cf3f445a060**
+- 构建清单：`build-manifest-1.2.29.json`（commit=`7bbd0d9`，source_clean=true，archive_check=OK）
+- 隔离正向发布目录：`target/test-tmp/updates-1229-final2`（latest 1.2.29、包 24,464,419 字节、SHA256 一致、Ed25519 签名 64 字节/128 个十六进制字符）
 
 ## 二、C2.1 安装归属与 1.2.16 兼容
 
@@ -104,10 +104,10 @@
 **修复**：`publish_update.ps1` 在复制前拒绝安装包最终路径为目录；切换 latest 前核对最终文件为普通文件、大小与 SHA256；保留 `File.Replace` 原子切换、互斥、同版本不可变。
 
 **实测（Windows PowerShell 5.1，隔离目录）**：
-- 1.2.28→1.2.29 后继发布 exit 0，latest 从 `0d371284…` 变为 `024a1708…`，签名 128 十六进制字符。
+- 1.2.28→1.2.29 后继发布 exit 0，latest 从 `0d371284…` 变为 `38d5a091…`（最终构建），签名 128 十六进制字符。
 - 同包重发 exit 0，进入已有清单替换分支。
 - 同版本不同哈希拒绝；安装包最终路径为目录拒绝；latest 为目录拒绝；真实锁定 latest 替换失败后旧清单保留、包 SHA256 相符。
-- 正向目录 `updates-1229-positive` 未用于负例。
+- 正向目录 `updates-1229-final2` 未用于负例；早期 `updates-1229-positive` 保留为前一次构建试发。
 - **正式更新目录/生产签名 = NOT_RUN**（边界）。
 
 ## 九、统一验证
