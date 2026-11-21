@@ -393,8 +393,14 @@ try {
         $fs.Write($bytes, 0, $bytes.Length)
         $fs.Flush()
         $fs.Seek(0, [IO.SeekOrigin]::Begin) | Out-Null
-        $sha = Get-FileHash -InputStream $fs -Algorithm SHA256
-        if ($sha.Hash.ToLowerInvariant() -ne $expectedSha) {
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashBytes = $hasher.ComputeHash($fs)
+        } finally {
+            $hasher.Dispose()
+        }
+        $hashHex = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+        if ($hashHex -ne $expectedSha) {
             throw "安装包校验失败（暂存副本 SHA-256 与更新清单不一致），已拒绝执行"
         }
     } finally {
@@ -657,7 +663,7 @@ mod tests {
         assert!(script.contains(r"$targetVersion = '1.2.4'"));
         // C6：暂存副本 + 副本哈希校验 + 独占读句柄。
         assert!(script.contains("Shisui-Setup-"));
-        assert!(script.contains("Get-FileHash -InputStream $fs"));
+        assert!(script.contains("[System.Security.Cryptography.SHA256]::Create()"));
         assert!(script.contains("暂存副本 SHA-256 与更新清单不一致"));
         assert!(script.contains("[IO.FileShare]::Read -bor [IO.FileShare]::Delete"));
         assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru"#));
