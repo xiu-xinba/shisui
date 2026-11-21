@@ -287,6 +287,21 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn shared_quote_drives_market_value_500() {
+        let holdings = vec![h("510300", "A", 3.0, 100.0)];
+        let q = quotes(&[("510300", 5.0)]);
+        let r = review(&PortfolioInput {
+            holdings: &holdings,
+            quotes: &q,
+            available_valuation_indexes: Vec::new(),
+            discipline_open_items: Vec::new(),
+            risk_note: String::new(),
+        });
+        assert!((r.quoted_market_value - 500.0).abs() < 1e-9, "共享报价 5 元×100 份应为 500");
+        assert_eq!(r.unquoted_count, 0);
+    }
     /// B3 两只同指数基金生产聚合验证：510300 与 159919 同挂 000300，
     /// 聚合市值与权重合并；未核验/品类不适用仍排除；缺价 → 部分覆盖；
     /// 纪律未确认 → 复核项；短期涨跌变化不得切换状态。
