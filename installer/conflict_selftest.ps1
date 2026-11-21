@@ -51,6 +51,10 @@ $before = HashOf (Join-Path $modern "CangMou.exe")
 $r = Run $modern 1
 if ($r.Code -ne 2) { Fail "现代目录中的 CangMou.exe 应冲突，实际 $($r.Code)" }
 if ((HashOf (Join-Path $modern "CangMou.exe")) -ne $before) { Fail "CangMou.exe 冲突时被改写" }
+# 生产旧逻辑会把 PreviousShisuiDir==INSTDIR 传成 LegacyOwned=1；现代收据仍不得放行。
+$r = Run $modern 1 1
+if ($r.Code -ne 2) { Fail "现代收据 + LegacyOwned=1 仍应冲突，实际 $($r.Code)" }
+if ((HashOf (Join-Path $modern "CangMou.exe")) -ne $before) { Fail "LegacyOwned=1 时 CangMou.exe 被改写" }
 Remove-Item -LiteralPath (Join-Path $modern "CangMou.exe") -Force
 
 $single = Join-Path $dir "single-marker"
@@ -186,6 +190,22 @@ if ((Test-Path -LiteralPath $real1215 -PathType Leaf) -and ((Get-Item -LiteralPa
     $r = Run $v1215 1
     if ($r.Code -ne 2) { Fail "1.2.15 目录新增用户文件应拒绝，实际 $($r.Code)" }
 }
+
+# 17) 重试不得用新主程序覆盖首次前代身份；跨目录从实际前代目录取哈希。
+$identity = Join-Path $dir "pending-identity"
+New-Item -ItemType Directory -Force -Path $identity | Out-Null
+Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $identity "Shisui.exe") -Force
+$oldHash = (Get-FileHash (Join-Path $identity "Shisui.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.2.31" -Stage pre_payload | Out-Null
+[IO.File]::WriteAllText((Join-Path $identity "Shisui.exe"), "NEW", (New-Object Text.UTF8Encoding($false)))
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.2.31" -Stage payload_done | Out-Null
+$pendingText = Get-Content (Join-Path $identity ".shisui-pending") -Raw
+if ($pendingText -notmatch ("previous_exe_sha256=" + [regex]::Escape($oldHash))) { Fail "重试覆盖了首次前代哈希" }
+$cross = Join-Path $dir "pending-cross"
+New-Item -ItemType Directory -Force -Path $cross | Out-Null
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $cross -Version "1.2.31" -PreviousDir $identity -Stage pre_payload | Out-Null
+$crossText = Get-Content (Join-Path $cross ".shisui-pending") -Raw
+if ($crossText -notmatch ("previous_dir=" + [regex]::Escape($identity))) { Fail "跨目录 pending 未记录前代目录" }
 
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 if (-not $nsi.Contains("check_install_conflict.ps1")) { Fail "setup.nsi 未调用生产冲突助手" }

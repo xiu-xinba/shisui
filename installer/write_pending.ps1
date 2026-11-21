@@ -20,8 +20,11 @@ if (Test-Path -LiteralPath $pending -PathType Leaf) {
 }
 $prevHash = if ($old.ContainsKey("previous_exe_sha256")) { $old["previous_exe_sha256"] } else { "" }
 $prevVer = if ($old.ContainsKey("previous_version")) { $old["previous_version"] } else { "" }
-$exe = Join-Path $root "Shisui.exe"
-if ($Stage -eq "pre_payload" -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+if ($old.ContainsKey("previous_dir") -and $old["previous_dir"] -ne "") { $prev = Norm $old["previous_dir"] }
+# 只在首次 pre_payload 且尚无身份时采集；重试/后续阶段必须保留首次前代身份。
+$exe = Join-Path $prev "Shisui.exe"
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { $exe = Join-Path $root "Shisui.exe" }
+if ($Stage -eq "pre_payload" -and $prevHash -eq "" -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
     $stream = [IO.File]::OpenRead($exe)
     try {
         $sha = [System.Security.Cryptography.SHA256]::Create()

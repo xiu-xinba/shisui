@@ -1895,7 +1895,11 @@ function renderImportResult({ keepPreview = false } = {}) {
   });
   $("#btn-merge")?.addEventListener("click", mergePreview);
   $("#btn-clear-ocr")?.addEventListener("click", () => {
-    // 只清结果，保留 runId / busy（清空不打断进行中的识别）。
+    // 清空即作废已启动的选择/解析/OCR；迟到的成功或失败不得回填。
+    state.ocr.runId = ++ocrRunSeq;
+    state.ocr.busy = false;
+    setPickDisabled(false);
+    setOcrSpin(false);
     state.ocr.kind = null;
     state.ocr.path = null;
     state.ocr.preview = [];

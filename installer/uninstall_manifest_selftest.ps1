@@ -118,6 +118,8 @@ foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.lo
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
 if (-not (Get-Content -LiteralPath $helper -Raw -Encoding UTF8).Contains("ReparsePoint")) { Fail "卸载助手未检查重解析点" }
+if (-not $nsi.Contains("只有 .shisui-dirs")) { Fail "setup.nsi 未拒绝只有目录收据的现代卸载" }
+if (-not $nsi.Contains("两份卸载清单均缺失")) { Fail "setup.nsi 未拒绝标记存在但两份收据均缺失的卸载" }
 if ($nsi.Contains('Delete "$INSTDIR\使用说明.txt"')) { Fail "升级仍会删除用户同名 使用说明.txt" }
 if ($nsi.Contains('Delete "$INSTDIR\task_setup.log"')) { Fail "升级仍会删除用户同名 task_setup.log" }
 

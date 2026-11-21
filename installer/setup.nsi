@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.2.30"
+  !define PRODUCT_VERSION "1.2.31"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.2.30.0"
+  !define PRODUCT_VERSION4 "1.2.31.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -280,13 +280,10 @@ Function CheckInstallDirConflict
   ${If} $0 == "$INSTDIR"
     StrCpy $OwnedInstall 1
   ${EndIf}
+  ; 旧品牌归属只来自实际旧品牌目录；现代拾穗原位升级不得因 PreviousShisuiDir==INSTDIR 获得清理权限。
   StrCpy $1 0
   ${If} $LegacyDir != ""
   ${AndIf} $LegacyDir == "$INSTDIR"
-    StrCpy $1 1
-  ${EndIf}
-  ${If} $PreviousShisuiDir != ""
-  ${AndIf} $PreviousShisuiDir == "$INSTDIR"
     StrCpy $1 1
   ${EndIf}
 
@@ -372,7 +369,7 @@ Section "主程序（必需）" SecMain
   Pop $0
   Pop $1
   ${If} $0 != 0
-    Goto install_write_failed
+    Goto install_stage_failed
   ${EndIf}
 
   ${If} $PreviousShisuiDir != ""
@@ -400,7 +397,7 @@ Section "主程序（必需）" SecMain
     Pop $0
     Pop $1
     ${If} $0 != 0
-      Goto install_write_failed
+      Goto install_stage_failed
     ${EndIf}
   ${EndIf}
 
@@ -438,7 +435,7 @@ Section "主程序（必需）" SecMain
   Pop $0
   Pop $1
   ${If} $0 != 0
-    Goto install_write_failed
+    Goto install_stage_failed
   ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
@@ -469,8 +466,24 @@ Section "主程序（必需）" SecMain
   FileClose $2
   SetFileAttributes "$INSTDIR\.shisui-owned" HIDDEN
 
-  ; 旧品牌清理放到新安装提交成功之后；失败/中断不提前删除旧注册项、快捷方式或任务。
+  ; 提交条件核验：快捷方式、注册项、归属标记必须实际落地，否则不得进入旧品牌清理。
+  ${IfNot} ${FileExists} "$DESKTOP\${PRODUCT_NAME}.lnk"
+    Goto install_commit_failed
+  ${EndIf}
+  ${IfNot} ${FileExists} "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
+    Goto install_commit_failed
+  ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\.shisui-owned"
+    Goto install_commit_failed
+  ${EndIf}
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "DisplayVersion"
+  ${If} $0 != "${PRODUCT_VERSION}"
+    Goto install_commit_failed
+  ${EndIf}
+
+  ; 旧品牌清理放到新安装提交成功之后；仅当本目录确属旧品牌时执行。
   ClearErrors
+  ${If} $LegacyDir == "$INSTDIR"
   Delete "$INSTDIR\${LEGACY_EXE}"
   Delete "$DESKTOP\${LEGACY_NAME}.lnk"
   Delete "$SMPROGRAMS\${LEGACY_NAME}\${LEGACY_NAME}.lnk"
@@ -481,6 +494,7 @@ Section "主程序（必需）" SecMain
   RMDir "$SMPROGRAMS\${LEGACY_NAME}"
   nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
+  ${EndIf}
   ClearErrors
 
   ; 旧版遗留目录：当前安装不在旧目录时，只清理已知旧版文件并尝试删除空目录；
@@ -510,6 +524,20 @@ Section "主程序（必需）" SecMain
     IfSilent install_payload_abort_done
     MessageBox MB_OK|MB_ICONSTOP "写入安装载荷失败。已保留待完成状态，修复磁盘/权限后可在同一目录重试。" /SD IDOK
     install_payload_abort_done:
+    Quit
+  install_commit_failed:
+    SetErrorLevel 8
+    DetailPrint "安装提交核验失败：快捷方式、注册项或归属标记未落地，旧品牌清理未执行。"
+    IfSilent install_commit_abort_done
+    MessageBox MB_OK|MB_ICONSTOP "安装提交核验失败。快捷方式、注册项或归属标记未全部落地；旧品牌清理已跳过，请检查权限后重试。" /SD IDOK
+    install_commit_abort_done:
+    Quit
+  install_stage_failed:
+    SetErrorLevel 7
+    DetailPrint "写入安装阶段记录失败：保留 .shisui-pending 与已发生的副作用，请检查磁盘/权限后按提示恢复。"
+    IfSilent install_stage_abort_done
+    MessageBox MB_OK|MB_ICONSTOP "写入安装阶段记录失败。已保留待完成状态；如旧卸载入口已退役，请检查旧目录恢复件后再重试。" /SD IDOK
+    install_stage_abort_done:
     Quit
   install_write_failed:
     SetErrorLevel 3
@@ -630,6 +658,17 @@ Section "Uninstall"
 
   ; C2/C2.4：清单卸载交给 PowerShell 助手做规范化路径、重解析点与 EOF 校验；
   ; 助手失败时停止删除，避免被篡改的清单越界删除。
+  ${If} ${FileExists} "$INSTDIR\.shisui-dirs"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.shisui-files"
+    MessageBox MB_OK|MB_ICONSTOP "安装清单不完整（只有 .shisui-dirs，缺少 .shisui-files），已停止卸载以避免误删。" /SD IDOK
+    Abort
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\.shisui-owned"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.shisui-files"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
+    MessageBox MB_OK|MB_ICONSTOP "检测到现代安装标记但两份卸载清单均缺失，已停止卸载以避免误删。" /SD IDOK
+    Abort
+  ${EndIf}
   ${If} ${FileExists} "$INSTDIR\.shisui-files"
     ${IfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
       DetailPrint "现代安装缺少 .shisui-dirs，拒绝走旧版删除分支。"

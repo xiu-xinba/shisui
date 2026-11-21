@@ -100,12 +100,13 @@ if ($pendingOk) {
     if ($PayloadList -eq "" -or -not (Test-Path -LiteralPath $PayloadList -PathType Leaf)) { Write-Output "CONFLICT=pending 缺少当前载荷清单"; exit 2 }
     Add-FileList $PayloadList
 }
-if ($LegacyOwned -eq 1 -and -not $trustedLegacy) {
-    # 仅旧品牌原位升级：可信 1.2.16 目录中的同名 CangMou.exe 仍按清单外文件拒绝。
+# 旧品牌权限只授予“无现代标记/收据”的旧品牌目录；现代拾穗即使被传入 LegacyOwned=1 也不得放行同名文件。
+$legacyBrand = ($LegacyOwned -eq 1 -and -not $marker -and -not $hasFiles -and -not $hasDirs -and -not $trustedLegacy)
+if ($legacyBrand) {
     foreach ($known in @("CangMou.exe", "使用说明.txt", "task_setup.log")) { $allowed[$known.ToLowerInvariant()] = $true }
 }
 # Uninstall.exe 只在现代收据、可信旧版、pending 或旧品牌场景允许；陈旧注册路径不能凭文件名放行。
-if ($hasFiles -or $trustedLegacy -or $pendingOk -or $LegacyOwned -eq 1) { $allowed["uninstall.exe"] = $true }
+if ($hasFiles -or $trustedLegacy -or $pendingOk -or $legacyBrand) { $allowed["uninstall.exe"] = $true }
 
 # 先校验目标类型：空目录占用文件目标、文件占用目录目标都在修改前拒绝。
 foreach ($rel in $fileTargets) {

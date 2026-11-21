@@ -17,6 +17,15 @@ if (-not $nsi.Contains("IfErrors install_payload_failed")) { Fail "载荷写入�
 if (-not $nsi.Contains("SetErrorLevel 5")) { Fail "载荷失败未设置 exit 5" }
 if (-not $nsi.Contains("SetErrorLevel 3")) { Fail "新卸载入口失败未设置 exit 3" }
 if (-not $nsi.Contains("SetErrorLevel 6")) { Fail "撤销失败未设置 exit 6" }
+if (-not $nsi.Contains("SetErrorLevel 7")) { Fail "阶段记录失败未设置 exit 7" }
+if (-not $nsi.Contains("SetErrorLevel 8")) { Fail "提交核验失败未设置 exit 8" }
+if (-not $nsi.Contains("install_commit_failed")) { Fail "缺少提交核验失败分支" }
 if (-not $nsi.Contains("-Stage payload_done") -or -not $nsi.Contains("-Stage retired") -or -not $nsi.Contains("-Stage task_done")) { Fail "pending 阶段更新不完整" }
+$ownedStart = $nsi.IndexOf('StrCpy $1 0')
+$ownedBlock = $nsi.Substring($ownedStart, 500)
+if ($ownedBlock -match "PreviousShisuiDir") { Fail "PreviousShisuiDir 仍在授予旧品牌清理权限" }
+$cleanupGuard = $nsi.IndexOf('$' + '{If} $LegacyDir == "$INSTDIR"')
+$legacyDelete = $nsi.IndexOf('Delete "$INSTDIR\$' + '{LEGACY_EXE}"')
+if ($cleanupGuard -lt 0 -or $legacyDelete -lt 0 -or $cleanupGuard -gt $legacyDelete) { Fail "旧品牌清理未按 LegacyDir 守卫" }
 if ($failed -gt 0) { Write-Output "SETUP_FLOW_SELFTEST_FAILED"; exit 1 }
 Write-Output "SETUP_FLOW_SELFTEST_OK"

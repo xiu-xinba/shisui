@@ -359,8 +359,13 @@ fn normalize_date(raw: &str) -> String {
         if head.as_bytes().get(4) == Some(&b'-') {
             return String::new();
         }
+        let normalized = head.replace(['/', '.'], "-");
+        if is_iso_date(&normalized) {
+            return normalized;
+        }
     }
-    raw.to_string()
+    // 只保留能按已知供应商格式解析的日期；not-a-date 等标签不得冒充数据日期。
+    String::new()
 }
 
 /// 从乐咕涨跌家数页面提取截至日期。
@@ -979,11 +984,22 @@ where
     F: FnOnce() -> Result<Vec<IndexPoint>, String>,
 {
     let flights = QUOTE_FLIGHTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let existing = {
-        let map = flights.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(key).cloned()
+    // 查找与登记必须在同一次加锁内完成；否则两个冷缓存调用会同时成为抓取方。
+    let (flight, owner) = {
+        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(key).cloned() {
+            (existing, false)
+        } else {
+            let created = std::sync::Arc::new(QuoteFlight {
+                done: std::sync::Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+                slot: std::sync::Mutex::new(None),
+            });
+            map.insert(key.to_string(), created.clone());
+            (created, true)
+        }
     };
-    if let Some(flight) = existing {
+    if !owner {
         let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             done = flight.cv.wait(done).unwrap_or_else(|e| e.into_inner());
@@ -995,21 +1011,8 @@ where
             .clone()
             .unwrap_or_else(|| Err("报价并发等待者没有结果".into()));
     }
-    let flight = std::sync::Arc::new(QuoteFlight {
-        done: std::sync::Mutex::new(false),
-        cv: std::sync::Condvar::new(),
-        slot: std::sync::Mutex::new(None),
-    });
-    {
-        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key.to_string(), flight.clone());
-    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
         .unwrap_or_else(|_| Err("报价抓取线程异常退出".into()));
-    {
-        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(key);
-    }
     {
         let mut slot = flight.slot.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(result.clone());
@@ -1018,6 +1021,15 @@ where
         let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
         flight.cv.notify_all();
+    }
+    // 发布后再退出票据；只删除自己登记的记录，避免过期抓取方清掉新请求。
+    {
+        let mut map = flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = map.get(key) {
+            if std::sync::Arc::ptr_eq(current, &flight) {
+                map.remove(key);
+            }
+        }
     }
     result
 }
@@ -1759,8 +1771,8 @@ mod tests {
         assert_eq!(normalize_date("2026-11-12 00:00:00"), "2026-11-12");
         assert_eq!(normalize_date("2026-11-11"), "2026-11-11");
         assert_eq!(normalize_date(""), "");
-        assert_eq!(normalize_date("not-a-date"), "not-a-date");
-        assert_eq!(normalize_date("2026/11/11"), "2026/11/11");
+        assert_eq!(normalize_date("not-a-date"), "");
+        assert_eq!(normalize_date("2026/11/11"), "2026-11-11");
         assert_eq!(normalize_date("2026-02-31"), "");
         assert_eq!(normalize_date("99999999"), "");
     }
@@ -1965,6 +1977,40 @@ mod tests {
         assert_eq!(a[0].close, 5.0);
         assert_eq!(b[0].close, 5.0, "等待者必须复用首个成功结果");
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn quote_single_flight_atomic_find_or_insert_race() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let key = format!("test-flight-race-{}", std::process::id());
+        let count = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(3));
+        let release = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let c = count.clone();
+            let s = start.clone();
+            let r = release.clone();
+            let k = key.clone();
+            handles.push(std::thread::spawn(move || {
+                s.wait();
+                quote_points_with(&k, || {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    r.wait();
+                    let close = if n == 0 { 5.0 } else { 4.0 };
+                    Ok(vec![IndexPoint { date: "2026-11-20".into(), close, volume: 0.0 }])
+                })
+            }));
+        }
+        start.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release.wait();
+        let a = handles.remove(0).join().unwrap().unwrap();
+        let b = handles.remove(0).join().unwrap().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "冷缓存同键只能抓取一次");
+        assert_eq!(a[0].close, 5.0);
+        assert_eq!(b[0].close, 5.0, "同一次刷新两端必须复用 5 元");
     }
     /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
     #[test]
