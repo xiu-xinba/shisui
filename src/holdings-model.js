@@ -148,7 +148,7 @@
      - save=true 时调用 invoke("save_holdings")，成功后才 setRows + onChanged；
      - 保存失败：磁盘与内存不变，后续操作继续，调用方可重试；
      - 测试与生产共用同一实现（Node 下 module.exports）。 */
-  function createCommitQueue({ invoke, getRows, setRows, onChanged }) {
+  function createCommitQueue({ invoke, getRows, setRows, onChanged, canSave }) {
     let busy = false;
     const queue = [];
 
@@ -165,6 +165,11 @@
               continue;
             }
             if (item.save) {
+              // P1：持仓尚未成功读取/确认空表时，禁止用内存里的未确认数组覆盖磁盘。
+              if (typeof canSave === "function" && !canSave()) {
+                item.reject(new Error("持仓尚未成功读取，已拒绝提交；请先重新读取持仓。"));
+                continue;
+              }
               // 断言点：测试用 fake invoke 记录这里真正送给后端的内容。
               await invoke("save_holdings", { holdings: res.rows });
             }

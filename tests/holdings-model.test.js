@@ -424,6 +424,28 @@ test("commitQueue validate errors reject without touching save_holdings", async 
   assert.equal(rows.length, 1);
 });
 
+test("P1 持仓未成功读取时拒绝保存，不用空数组覆盖磁盘", async () => {
+  const calls = [];
+  let rows = [];
+  let ready = false;
+  const q = HM.createCommitQueue({
+    invoke: async (cmd, args) => { calls.push({ cmd, args }); },
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+    canSave: () => ready,
+  });
+  await assert.rejects(
+    q.commit(() => ({ rows: [{ code: "510300", name: "甲", cost: 3, shares: 100 }] })),
+    /尚未成功读取/
+  );
+  assert.equal(calls.length, 0, "未确认加载时不得调用 save_holdings");
+  assert.deepEqual(rows, []);
+  ready = true;
+  await q.commit(() => ({ rows: [{ code: "510300", name: "甲", cost: 3, shares: 100 }] }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "save_holdings");
+  assert.equal(calls[0].args.holdings.length, 1);
+});
 test("commitQueue isBusy and pendingCount reflect the in-flight op", async () => {
   let release;
   const gate = new Promise((r) => { release = r; });

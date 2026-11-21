@@ -49,6 +49,7 @@ const state = {
   marketLoading: false,
   rows: [],
   holdingsLoaded: false,
+  holdingsLoadState: "loading",
   holdingsError: null,
   // 持仓数据版本：state.rows 每次被替换时递增；信号结果绑定版本，
   // 旧请求的结果不得覆盖新版本的数据。
@@ -596,6 +597,8 @@ function peEvidenceRow(p) {
 /* ---------- 持仓 ---------- */
 async function loadHoldings() {
   // 重新读取也走提交队列（save=false）：避免读取与进行中的保存互相覆盖。
+  state.holdingsLoadState = "loading";
+  state.holdingsError = null;
   try {
     await commitHoldings(async () => {
       const rows = await inv("load_holdings");
@@ -603,12 +606,14 @@ async function loadHoldings() {
     }, { save: false });
     state.holdingsError = null;
     state.holdingsLoaded = true;
+    state.holdingsLoadState = "ready";
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
   } catch (e) {
     state.holdingsError = String(e);
     state.holdingsLoaded = true;
+    state.holdingsLoadState = "error";
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
@@ -634,6 +639,7 @@ function normHolding(x) {
 const commitQueue = HM.createCommitQueue({
   invoke: (cmd, args) => inv(cmd, args),
   getRows: () => state.rows,
+  canSave: () => state.holdingsLoadState === "ready",
   setRows: (rows) => {
     state.rows = rows;
     bumpHoldingsRev();
@@ -815,6 +821,13 @@ function renderPortfolioReview(rv) {
 function renderHoldings() {
   const pane = $("#tab-holdings");
   if (!pane) return;
+  if (state.holdingsLoadState === "loading" && !state.rows.length) {
+    pane.innerHTML = `
+      <div class="page-head"><h1>持仓</h1></div>
+      <div class="rs-card"><span class="spinner on"></span> 正在读取持仓…</div>
+      <div class="rs-note">读取完成前不会允许添加、导入或保存，避免用未确认的空表覆盖磁盘。</div>`;
+    return;
+  }
   if (state.holdingsError) {
     pane.innerHTML = `
       <div class="page-head">
@@ -1615,7 +1628,7 @@ function invalidateOcrRun() {
 }
 
 async function pickAndRecognize() {
-  if (state.ocr.busy) return;
+  if (state.ocr.busy || importCommitPending) return;
   // 文件对话框期间也占位，避免连续点击弹出多个选择框；先绑定代次，旧对话框返回不得启动 OCR。
   state.ocr.busy = true;
   setPickDisabled(true);
@@ -1626,9 +1639,9 @@ async function pickAndRecognize() {
   try {
     path = await inv("pick_image");
   } catch (e) {
-    showImportError("选择/准备预览图失败：" + e);
+    if (!importCommitPending && state.ocr.runId === pickSeq) showImportError("选择/准备预览图失败：" + e);
   } finally {
-    if (!path) {
+    if (!path && !importCommitPending && state.ocr.runId === pickSeq) {
       state.ocr.busy = false;
       setPickDisabled(false);
     }
@@ -1639,7 +1652,7 @@ async function pickAndRecognize() {
 }
 
 async function pickAndParseHoldingsFile() {
-  if (state.ocr.busy) return;
+  if (state.ocr.busy || importCommitPending) return;
   state.ocr.busy = true;
   setPickDisabled(true);
   setOcrSpin(false);
@@ -1650,7 +1663,7 @@ async function pickAndParseHoldingsFile() {
   try {
     path = await inv("pick_holdings_file");
     if (!path) {
-      setOcrStatus("文件导入优先 · OCR 备用");
+      if (!importCommitPending && state.ocr.runId === runId) setOcrStatus("文件导入优先 · OCR 备用");
       return;
     }
     // A2：保存期间或已开启新选择/关闭重开时，旧对话框返回不得换文件或重启合并。
@@ -1743,11 +1756,12 @@ function showImportError(msg) {
 
 function showPreviewFailure(img, detail = "") {
   if (!img) return;
-  img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。${detail ? `（${esc(detail)}）` : ""}</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image">重新选择截图</button></div></div>`;
-  $("#btn-repick-image")?.addEventListener("click", () => pickAndRecognize());
+  const disabled = importCommitPending ? " disabled" : "";
+  img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。${detail ? `（${esc(detail)}）` : ""}</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image"${disabled}>重新选择截图</button></div></div>`;
+  $("#btn-repick-image")?.addEventListener("click", () => { if (!importCommitPending) pickAndRecognize(); });
 }
 
-function renderImportResult() {
+function renderImportResult({ keepPreview = false } = {}) {
   const prev = $("#import-preview");
   if (!prev) return;
   const isFile = state.ocr.kind === "file";
@@ -1836,7 +1850,7 @@ function renderImportResult() {
       if (!row) return;
       row.reviewed = cb.checked === true;
       // 勾选/取消后立即重算新增/更新/跳过/待核对计数（重绘会保留 checked 状态）。
-      if (!importCommitPending) renderImportResult();
+      if (!importCommitPending) renderImportResult({ keepPreview: true });
     });
   });
   prev.querySelectorAll("button[data-del]").forEach((btn) => {
@@ -1871,6 +1885,7 @@ function renderImportResult() {
   const raw = $("#import-raw");
   if (!isFile) {
     const previewPath = state.ocr.path;
+    if (!(keepPreview && img.querySelector("img.preview-img"))) {
     img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">正在载入预览…</span></div></div>`;
     // A2：通过 IPC 读回 data URL，不依赖 asset 协议目录作用域；隔离 APPDATA 下也可核对原图。
     (async () => {
@@ -1885,6 +1900,7 @@ function renderImportResult() {
         showPreviewFailure(img, String(e));
       }
     })();
+    }
     raw.innerHTML = `<details class="raw"><summary>识别文本（调试）</summary><pre>${state.ocr.lines.map((l) => `[${Math.round(l.bbox[0])},${Math.round(l.bbox[1])}] ${l.score.toFixed(2)} ${esc(l.text)}`).join("\n")}</pre></details>`;
   } else {
     img.innerHTML = "";
@@ -2376,7 +2392,7 @@ async function loadDiscipline() {
         // 后端是唯一事实源：任何一次保存成功后都从磁盘重读当前页面，
         // 这样 A 挂起、B 成功、A 最后提交时，视图最终显示 A+B。
         // 晚到失败不得覆盖新成功提示（下方 catch 用 saveSeq 守卫）。
-        if (saveSeq !== disciplineSaveSeq && disciplineLastError && disciplineLastError.seq > saveSeq) return;
+        // 数据重读与错误提示分开：旧成功也重读持久化状态，但不清除较新的失败提示。
         if (saveSeq === disciplineSaveSeq) disciplineLastError = null;
         await loadDiscipline();
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。

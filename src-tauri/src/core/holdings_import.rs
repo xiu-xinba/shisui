@@ -253,8 +253,13 @@ fn content_date(text: &str) -> Option<String> {
         if !starts_iso && !starts_8 {
             continue;
         }
-        if let Some(d) = crate::core::valuation::parse_ymd(after) {
+        // 只解析紧邻标签的前 8/10 个字符，禁止 parse_ymd 从后面“首次买入日期”里扫出日期。
+        let date_head = if starts_8 { &after[..8] } else { &after[..10] };
+        if let Some(d) = crate::core::valuation::parse_ymd(date_head) {
             return Some(d.format("%Y-%m-%d").to_string());
+        }
+        if starts_8 {
+            return None;
         }
         // ISO 日期可带中文尾注，但 T/空格 开头的时间后缀必须完整。
         let bytes = after.as_bytes();
@@ -267,6 +272,8 @@ fn content_date(text: &str) -> Option<String> {
                 }
             }
         }
+        // 日期形状开头但完全无效：未知，不得继续扫后续标签。
+        return None;
     }
     None
 }
@@ -858,6 +865,11 @@ mod tests {
             content_date("数据日期：未披露，首次买入日期：20260120"),
             None,
             "未披露数据日期不能借后面的买入日期"
+        );
+        assert_eq!(
+            content_date("数据日期：99999999，首次买入日期：20260120"),
+            None,
+            "无效日期形状不能借后面的买入日期"
         );
     }
 }
