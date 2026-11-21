@@ -89,6 +89,14 @@ function Add-DirList([string]$manifest) {
     }
 }
 if ($hasFiles) { Add-FileList $filesManifest }
+if ($hasFiles -and $marker) {
+    # 现代目录中可能残留 1.2.15/1.2.16 的旧产品文件（旧 OCR 模型、旧许可证副本等）。
+    # 只按已核验的旧版清单允许其存在，不删除、不覆盖；用户新增路径仍冲突。
+    foreach ($legacyName in @("legacy_1215_files.txt", "legacy_1216_files.txt")) {
+        $legacyPath = Join-Path $PSScriptRoot $legacyName
+        if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { Add-FileList $legacyPath }
+    }
+}
 if ($hasDirs) { Add-DirList $dirsManifest }
 if ($trustedLegacy) {
     $legacyList = Join-Path $PSScriptRoot $legacyListName

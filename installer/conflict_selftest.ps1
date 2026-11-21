@@ -56,6 +56,14 @@ $r = Run $modern 1 1
 if ($r.Code -ne 2) { Fail "现代收据 + LegacyOwned=1 仍应冲突，实际 $($r.Code)" }
 if ((HashOf (Join-Path $modern "CangMou.exe")) -ne $before) { Fail "LegacyOwned=1 时 CangMou.exe 被改写" }
 Remove-Item -LiteralPath (Join-Path $modern "CangMou.exe") -Force
+# 1.2.30 真实目录遗留的旧 OCR 模型：允许存在且保持原样。
+New-Item -ItemType Directory -Force -Path (Join-Path $modern "assets\ocr") | Out-Null
+$oldAsset = Join-Path $modern "assets\ocr\ch_ppocr_mobile_v2.0_cls_infer.onnx"
+[IO.File]::WriteAllText($oldAsset, "OLD-OCR", (New-Object Text.UTF8Encoding($false)))
+$oldAssetHash = HashOf $oldAsset
+$r = Run $modern 1
+if ($r.Code -ne 0) { Fail "现代目录遗留旧 OCR 模型应允许，实际 $($r.Code)：$($r.Out)" }
+if ((HashOf $oldAsset) -ne $oldAssetHash) { Fail "旧 OCR 模型被改写" }
 
 $single = Join-Path $dir "single-marker"
 New-Item -ItemType Directory -Force -Path $single | Out-Null
