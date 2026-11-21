@@ -2,7 +2,7 @@
 
 - 验收基线：`4f07dc86beb47e3508b2c900fc054aaedfebef55`（1.2.25，构建 `96cebfc`）
 - 本轮起点 HEAD：`4f07dc86beb47e3508b2c900fc054aaedfebef55`；工作区干净；旧 attempt-07/08 报告、旧包、旧正负例目录保留。
-- 最终构建提交：`e52ba535e7d51368444fd6e9bac7ae013bc67feb`（1.2.28）
+- 最终构建提交：`912cd18e3b47e7f01aad33f559c23205b736ef4f`（1.2.28）
 - 最终验收提交：本报告所在提交。
 - 边界：未推送、未正式发布、未创建远程标签、未读取生产私钥、未写正式更新目录；真实安装/升级/卸载/任务写入未在本机执行。
 
@@ -14,6 +14,7 @@
 | `0d6954d` | 1.2.27 | 国债展示复用评估域、日报只消费共享报价、无效日历日期 |
 | `7c7e743` | 1.2.28 | 持仓加载门、动态重选冻结、选择器代次、B4 提示、B1 日期、OCR 预览不重载 |
 | `e52ba53` | 1.2.28 | 退役自检绑定 1.2.16 包 `004d9b`、失败状态保留与顺序断言 |
+| `912cd18` | 1.2.28 | 退役先于任务迁移；任务失败用 `-Undo` 恢复旧卸载入口（最终构建） |
 | `e1c1e82` | 1.2.28 | PowerShell 5.1 BOM 保持（发布脚本） |
 
 版本同步：`Cargo.toml`、`Cargo.lock` 的 `shisui` 条目、`tauri.conf.json`、`setup.nsi` fallback/4-part 均为 1.2.28 / 1.2.28.0；`check_versions.ps1` 通过。
@@ -31,7 +32,7 @@
 ### C2.2 · P0 退役纳入跨目录升级的提交条件
 
 - **原反例**：新快捷方式、注册项、任务迁移先写，最后才退役；助手 exit 2 时静默分支只记日志，安装器仍成功。
-- **修复**：`setup.nsi:348-388` 在写快捷方式/注册项之前完成 `WriteUninstaller`、任务迁移和退役；`WriteUninstaller` 失败 exit 3，任务迁移失败 exit 4，退役失败 exit 2，均 `Quit` 并保留旧注册/快捷方式/任务；同目录 exit 11、旧入口不存在 exit 13 视为无需退役。退役助手支持 `-Version`，失败保留旧入口与用户文件。
+- **修复**：`setup.nsi:348-410` 在写快捷方式/注册项之前完成 `WriteUninstaller`、退役、任务迁移；`WriteUninstaller` 失败 exit 3，退役失败 exit 2，任务迁移失败 exit 4，均 `Quit`；退役失败时任务尚未迁移，旧注册/快捷方式/任务保持原状；任务迁移失败时调用退役助手 `-Undo` 把旧卸载入口恢复，再 exit 4。同目录 exit 11、旧入口不存在 exit 13 视为无需退役。
 - **实测**：`retire_old_selftest.ps1` 使用真实 attempt-05 原包 `C:\Users\31948\AppData\Local\Temp\shisui-dist-1216\Shisui-Setup-1.2.16.exe`（构建 `ed2975b6e2719b0fff3a8b5cfbf4ebfc549027b8`，SHA256 `004d9b8ed5d34a425b04436ee76373d6659aa9242887adf96bee05e5bcd7493f`），输出 `C2_RETIRE_SELFTEST_OK`；覆盖成功退役、空前代 exit10、同目录 exit11、目标名被占用 exit2 且旧入口/旧状态哈希不变；静态断言退役发生在写快捷方式和注册项之前。此前 `949c0735…` 包边车声称 `cda933a`、归档含该源码未打包清单的差异继续保留，不作为旧卸载行为已核对原包。
 - **证据级别**：STATIC + UNIT（生产助手/顺序接线）。**INSTALL_REAL = NOT_RUN**：真实跨目录/原位/静默升级、新卸载入口写入失败、任务迁移失败注入均需隔离 VM。
 
@@ -47,13 +48,13 @@
 - **原反例**：Windows PowerShell 5.1 将 `File.Replace` 第三参数字面 `$null` 绑定为空路径，已有清单再发布报 “The path is not of a legal form”。
 - **修复**：`publish_update.ps1:220` 改传 `[NullString]::Value`；新增 `latest.json` 实际为目录时拒绝替换；保留同版本不同哈希拒绝、同包幂等、互斥路径规范化和原子替换。
 - **实测（Windows PowerShell 5.1）**：
-  - 先复制 1.2.25 正向目录，再发布 1.2.28：`SUCCESSOR_EXIT=0`，latest 从 `efd90205…` 变为 `21823553…`。
+  - 先复制 1.2.25 正向目录，再发布最终 1.2.28：`SUCCESSOR_EXIT=0`，latest 从 `efd90205…` 变为 `0d371284…`（`updates-1228-successor`）。
   - 同包重发：`REPUBLISH_EXIT=0`，进入已有清单替换分支，签名 128 位。
   - `-FailStage latest-switch`：exit 1，旧 latest 哈希不变。
   - 真实锁定 latest 后替换：exit 1，旧 latest 可读、签名 128 位、包 SHA256 匹配。
   - `latest.json` 实际为目录：exit 1，仍为目录。
   - 同版本不同哈希：拒绝覆盖，原有包不变。
-- **正向目录**：`target/test-tmp/updates-1228-positive`，单独保留；独立读回 `Shisui-Setup-1.2.28.exe` 24,452,636 字节、SHA256 `21823553…`、签名 128 位、构建提交 `e52ba53`。
+- **正向目录**：`target/test-tmp/updates-1228-final`，单独保留；独立读回 `Shisui-Setup-1.2.28.exe` 24,450,337 字节、SHA256 `0d371284…`、签名 128 位、构建提交 `912cd18`。
 - **证据级别**：INTEGRATION（真实发布脚本/隔离目录）。正式更新目录 = NOT_RUN。
 
 ### B3.2 · P1 统一报价覆盖、现价、盈亏和缺失口径
@@ -122,13 +123,13 @@
 
 ## 四、最终产物
 
-- 安装包：`target/release dist 1228-final/Shisui-Setup-1.2.28.exe`
-- 大小：**24,452,636** 字节
+- 安装包：`target/release dist 1228-final2/Shisui-Setup-1.2.28.exe`
+- 大小：**24,450,337** 字节
 - FileVersion：**1.2.28**
-- SHA256：**218235534c4109cfeb7731ff4b9ab2752de721d3f6debbe68c4b4083bf238f01**
-- 内嵌主程序 SHA256：**8341b08792364a844c8d83ea4a7b2fb945118152b5d19a997a9c1420535ead58**
-- 构建清单：`build-manifest-1.2.28.json`（commit=`e52ba53`，source_clean=true，archive_check=OK）
-- 隔离正向发布目录：`target/test-tmp/updates-1228-positive`（latest 1.2.28、包 24,452,636 字节、SHA256 一致、签名 128 位）
+- SHA256：**0d37128412e8748ca8ed07ac295f2ca4e7e7d71064b3fecf34d471ec518cc3d5**
+- 内嵌主程序 SHA256：**739e2c25814efadf3e3c89312a656f90241635cfdcdf7d3b1b12de884a6b0e2f**
+- 构建清单：`build-manifest-1.2.28.json`（commit=`912cd18`，source_clean=true，archive_check=OK）
+- 隔离正向发布目录：`target/test-tmp/updates-1228-final`（latest 1.2.28、包 24,450,337 字节、SHA256 一致、签名 128 位）
 - 负例目录：`updates-1228-neg`、`updates-1228-hashneg`、`updates-1228-latestdir` 等单独保留。
 
 ## 五、NOT_RUN / 未关闭
