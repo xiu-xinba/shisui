@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.3.1"
+  !define PRODUCT_VERSION "1.3.2"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.3.1.0"
+  !define PRODUCT_VERSION4 "1.3.2.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -146,7 +146,12 @@ Function .onInit
   ${ElseIf} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${LEGACY_EXE}"
   ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\.shisui-owned"
   ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${PRODUCT_EXE}"
-    StrCpy $LegacyDir "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+    ReadRegStr $2 HKCU "Software\${LEGACY_DIR}" "InstallDir"
+    ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
+    ${If} $2 == "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+    ${OrIf} $3 == "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+      StrCpy $LegacyDir "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
+    ${EndIf}
   ${EndIf}
 
   ; 判断是否升级：注册表旧目录中仍有旧版 exe、旧默认目录或当前默认目录已有程序

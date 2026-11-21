@@ -785,16 +785,32 @@ pub(crate) fn load_ai_config_blocking() -> Result<AiConfig, String> {
     }
 }
 
-#[tauri::command]
-async fn get_ai_config() -> Result<AiConfig, String> {
-    tauri::async_runtime::spawn_blocking(load_ai_config_blocking)
-        .await
-        .map_err(|e| format!("读取 AI 配置线程异常退出：{e}"))?
+#[derive(Serialize)]
+struct AiConfigView {
+    configured: bool,
+    base_url: String,
+    model: String,
 }
 
 #[tauri::command]
-async fn save_ai_config(cfg: AiConfig) -> Result<(), String> {
+async fn get_ai_config() -> Result<AiConfigView, String> {
+    let cfg = tauri::async_runtime::spawn_blocking(load_ai_config_blocking)
+        .await
+        .map_err(|e| format!("读取 AI 配置线程异常退出：{e}"))??;
+    Ok(AiConfigView {
+        configured: !cfg.api_key.trim().is_empty(),
+        base_url: cfg.base_url,
+        model: cfg.model,
+    })
+}
+
+#[tauri::command]
+async fn save_ai_config(mut cfg: AiConfig) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 前端只在新填写 Key 时替换；留空表示保留后端已存 Key。
+        if cfg.api_key.trim().is_empty() {
+            if let Ok(old) = load_ai_config_blocking() { cfg.api_key = old.api_key; }
+        }
         let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         core::store::write_atomic(&ai_config_path(), text.as_bytes())
             .map_err(|e| format!("写入 ai_config.json 失败：{e:#}"))
@@ -853,7 +869,11 @@ pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &st
 
 #[tauri::command(rename_all = "snake_case")]
 async fn ai_chat(prompt: String, base_url: String, api_key: String, model: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || ai_request(&prompt, &base_url, &api_key, &model))
+    let cfg = load_ai_config_blocking().unwrap_or_default();
+    let base = if base_url.trim().is_empty() { cfg.base_url } else { base_url };
+    let key = if api_key.trim().is_empty() { cfg.api_key } else { api_key };
+    let model = if model.trim().is_empty() { cfg.model } else { model };
+    tauri::async_runtime::spawn_blocking(move || ai_request(&prompt, &base, &key, &model))
         .await
         .map_err(|e| e.to_string())?
 }

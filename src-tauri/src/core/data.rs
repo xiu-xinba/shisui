@@ -104,6 +104,9 @@ pub struct SourceStatus {
     pub source: String,
     /// 成功/回退/失败原因（失败项也保留在列表中）。
     pub reason: String,
+    /// available/stale/missing；供研报证据投影直接使用。
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -198,8 +201,46 @@ pub fn kline_url(symbol: &str, datalen: u32) -> String {
     )
 }
 
-/// symbol 形如 sh000300 / sh510300；返回近 datalen 个交易日的日线（不复权）。
+/// 腾讯行情备源：不复权日线（与新浪同口径）。仅在主源失败/坏正文时调用。
+fn tencent_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let url = format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},day,,,{datalen}");
+    let text = http_text(&url, None)?;
+    parse_tencent_kline(&text, symbol)
+}
+
+fn parse_tencent_kline(text: &str, symbol: &str) -> Result<Vec<IndexPoint>> {
+    let v: Value = serde_json::from_str(text.trim())
+        .with_context(|| format!("tencent kline 解析失败: {}", text.chars().take(80).collect::<String>()))?;
+    if v.get("code").and_then(|x| x.as_i64()) != Some(0) {
+        return Err(anyhow!("tencent kline code={:?}", v.get("code")));
+    }
+    let rows = v.pointer(&format!("/data/{symbol}/day"))
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("tencent kline 无 day 数组"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(a) = row.as_array() else { continue };
+        let day = a.first().and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let close = a.get(2).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
+        let volume = a.get(5).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
+        if !day.is_empty() && close > 0.0 {
+            out.push(IndexPoint { date: day, close, volume });
+        }
+    }
+    if out.is_empty() { return Err(anyhow!("tencent kline 返回空数据")); }
+    Ok(out)
+}
+
+/// symbol 形如 sh000300 / sh510300；主源新浪失败时尝试腾讯同口径不复权日线。
 fn sina_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    match sina_kline_primary(symbol, datalen) {
+        Ok(v) => Ok(v),
+        Err(primary) => tencent_kline_uncached(symbol, datalen)
+            .with_context(|| format!("新浪主源失败（{primary:#}），腾讯备源也失败")),
+    }
+}
+
+fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
     let url = kline_url(symbol, datalen);
     let text = http_text(&url, Some("https://finance.sina.com.cn/"))?;
     let arr: Value = serde_json::from_str(text.trim())
@@ -1106,6 +1147,7 @@ fn source_status<T>(
         stale: cached.stale,
         source: source.to_string(),
         reason: if cached.stale { "CACHE_FALLBACK".into() } else if no_date { "NO_VALID_DATE".into() } else { "OK".into() },
+        status: if cached.stale { "stale" } else if no_date { "missing" } else { "available" }.into(),
     }
 }
 
@@ -1118,6 +1160,7 @@ fn failed_source(key: &str, label: &str, source: &str, reason: &str) -> SourceSt
         stale: false,
         source: source.to_string(),
         reason: reason.to_string(),
+        status: "missing".into(),
     }
 }
 
@@ -1192,6 +1235,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         stale: false,
         source: breadth_note.into(),
         reason: "OK".into(),
+        status: "available".into(),
     });
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
@@ -2131,6 +2175,16 @@ mod cache_tests {
 
     /// A4：生产路径——代码→行情符号→K 线 URL 全链路（修复「指数代码被
     /// 当作证券代码映射成 sz 前缀」的反例：000300 必须走 sh000300）。
+
+    #[test]
+    fn tencent_kline_fallback_parses_unadjusted_day() {
+        let text = r#"{"code":0,"data":{"sh510300":{"day":[["2026-11-19","4.046","4.060","4.072","4.013","27909417.000"],["2026-11-20","4.014","4.018","4.035","3.970","45417170.000"]]}}}"#;
+        let rows = parse_tencent_kline(text, "sh510300").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].date, "2026-11-20");
+        assert!((rows[1].close - 4.018).abs() < 1e-9);
+        assert!(parse_tencent_kline(r#"{"code":1,"data":{}}"#, "sh510300").is_err());
+    }
     #[test]
     fn kline_url_reflects_production_symbol_mapping() {
         let fund = crate::core::store::sina_symbol("510300").expect("基金代码应可映射");

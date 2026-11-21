@@ -71,6 +71,9 @@ pub struct FinancialReport {
     pub unit: String,
     pub scope: String,
     pub announcement_url: String,
+    /// true 表示 fields.value 已归一为元；再次导入不得重复乘单位。
+    #[serde(default)]
+    pub normalized: bool,
     pub fields: std::collections::BTreeMap<String, FinancialValue>,
     pub notes: Vec<String>,
 }
@@ -211,7 +214,9 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
             let stale = s.get("stale").and_then(|x| x.as_bool()).unwrap_or(false);
             let data_date = s.get("data_date").and_then(|x| x.as_str()).unwrap_or("");
             let reason = s.get("reason").and_then(|x| x.as_str()).unwrap_or("");
-            let status = if stale { "stale" } else if data_date.is_empty() && reason != "OK" { "missing" } else { "available" };
+            let status = s.get("status").and_then(|x| x.as_str()).unwrap_or(
+                if stale { "stale" } else if data_date.is_empty() && reason != "OK" { "missing" } else { "available" }
+            );
             let mut it = item(&format!("source:{key}"), "source", format!("来源：{label}"),
                 if data_date.is_empty() { None } else { Some(data_date.to_string()) }, "date", Some(data_date.into()),
                 s.get("source").and_then(|x| x.as_str()).unwrap_or("公开接口"), status, reason);
@@ -405,9 +410,12 @@ fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if !f.market.is_empty() && !["SH", "SZ", "BJ"].contains(&f.market.as_str()) { return Err("市场必须是 SH/SZ/BJ".into()); }
     if !["CNY"].contains(&f.currency.as_str()) { return Err("首版只支持 CNY".into()); }
     let mult = match f.unit.as_str() { "元" => 1.0, "万元" => 10_000.0, "亿元" => 100_000_000.0, _ => return Err("单位必须是 元/万元/亿元".into()) };
-    for v in f.fields.values_mut() {
-        if let Some(x) = v.value { v.value = Some(x * mult); }
-        v.raw = if v.raw.is_empty() { v.value.map(|x| x.to_string()).unwrap_or_default() } else { v.raw.clone() };
+    if !f.normalized {
+        for v in f.fields.values_mut() {
+            if let Some(x) = v.value { v.value = Some(x * mult); }
+            v.raw = if v.raw.is_empty() { v.value.map(|x| x.to_string()).unwrap_or_default() } else { v.raw.clone() };
+        }
+        f.normalized = true;
     }
     if f.scope.is_empty() { f.scope = "consolidated".into(); }
     if !["consolidated", "parent"].contains(&f.scope.as_str()) { return Err("报表范围必须是 consolidated/parent".into()); }
@@ -460,6 +468,8 @@ mod tests {
         let m = compute_financials(&f);
         assert!((m.revenue_yoy.unwrap() - 25.0).abs() < 1e-9);
         assert!((m.debt_ratio.unwrap() - 40.0).abs() < 1e-9);
+        let round = parse_financial_json(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(round.fields["revenue"].value, Some(1_000_000.0), "已归一记录不得再次乘单位");
     }
 
 

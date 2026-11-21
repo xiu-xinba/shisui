@@ -60,7 +60,9 @@ const state = {
   signalsLoading: false,
   quoteSnapshot: null,
   quoteSnapshotRev: -1,
-  quoteSnapshotPromise: null,
+  quoteSnapshotKey: "",
+  quotePromises: new Map(),
+  refreshGen: 0,
   ocr: {
     kind: null,
     path: null,
@@ -360,6 +362,7 @@ async function refreshMarket() {
   const top = $("#btn-refresh");
   if (top) top.disabled = true;
   document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
+  state.refreshGen += 1;
   try {
     await Promise.all([loadMarket(true), computeSignals()]);
   } finally {
@@ -802,17 +805,20 @@ function renderHoldingsRows(sigByCode) {
 /* ---------- 组合审阅（1.2.14）：映射绑定 / 同指数暴露 / 研究优先 ---------- */
 let pfReviewSeq = 0;
 
-async function ensureQuoteSnapshot(rev) {
-  if (state.quoteSnapshot && state.quoteSnapshotRev === rev) return state.quoteSnapshot;
-  if (state.quoteSnapshotPromise) return state.quoteSnapshotPromise;
+async function ensureQuoteSnapshot(rev, gen = state.refreshGen) {
+  const key = rev + ":" + gen;
+  if (state.quoteSnapshot && state.quoteSnapshotKey === key) return state.quoteSnapshot;
+  if (state.quotePromises.has(key)) return state.quotePromises.get(key);
   const p = (async () => {
     const snap = await inv("get_quote_snapshot", { holdings: state.rows });
-    if (state.holdingsRev !== rev) return null;
-    state.quoteSnapshot = snap;
-    state.quoteSnapshotRev = rev;
+    if (state.holdingsRev === rev && state.refreshGen === gen) {
+      state.quoteSnapshot = snap;
+      state.quoteSnapshotRev = rev;
+      state.quoteSnapshotKey = key;
+    }
     return snap;
-  })().finally(() => { state.quoteSnapshotPromise = null; });
-  state.quoteSnapshotPromise = p;
+  })().finally(() => { state.quotePromises.delete(key); });
+  state.quotePromises.set(key, p);
   return p;
 }
 
@@ -2833,14 +2839,14 @@ function renderAiPanel(panel) {
   });
 
   (async () => {
-    let cfg = { base_url: "", model: "", api_key: "" };
+    let cfg = { base_url: "", model: "", configured: false };
     let loadError = "";
     try { cfg = await inv("get_ai_config"); } catch (e) { loadError = String(e); }
     // 关键：切换分区/重新渲染后，旧输入框已断开，不能写新 panel。
     if (!urlInput.isConnected || !modelInput.isConnected || !keyInput.isConnected) return;
     urlInput.value = cfg.base_url || "";
     modelInput.value = cfg.model || "";
-    keyInput.value = cfg.api_key || "";
+    keyInput.value = "";
     urlInput.disabled = false;
     modelInput.disabled = false;
     keyInput.disabled = false;
@@ -2851,8 +2857,8 @@ function renderAiPanel(panel) {
       return;
     }
     setStatus(
-      cfg.api_key ? `已配置 · ${cfg.model || "未命名模型"}` : "尚未配置。填写后可使用 AI 解读。",
-      "settings-status" + (cfg.api_key ? " ok" : "")
+      cfg.configured ? `已配置 · ${cfg.model || "未命名模型"}；留空 Key 表示保留` : "尚未配置。填写后可使用 AI 解读。",
+      "settings-status" + (cfg.configured ? " ok" : "")
     );
   })();
 
@@ -2876,7 +2882,8 @@ function renderAiPanel(panel) {
 
   testBtn?.addEventListener("click", async () => {
     const cfg = read();
-    if (!cfg.base_url || !cfg.model || !cfg.api_key) {
+    const key = keyInput.value.trim() || (cfg.configured ? "__stored__" : "");
+    if (!cfg.base_url || !cfg.model || !key) {
       setStatus("请先填写 Base URL、模型和 Key。", "settings-status err");
       return;
     }
@@ -2887,7 +2894,7 @@ function renderAiPanel(panel) {
       const text = await inv("ai_chat", {
         prompt: "这是连接测试，请只回复四个字：连接成功",
         base_url: cfg.base_url,
-        api_key: cfg.api_key,
+        api_key: keyInput.value.trim(),
         model: cfg.model,
       });
       setStatus(`连接成功：${String(text).slice(0, 80)}`, "settings-status ok");
@@ -3652,7 +3659,7 @@ async function openAiReview() {
     $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
   };
 
-  let cfg = { base_url: "", model: "", api_key: "" };
+  let cfg = { base_url: "", model: "", configured: false };
   let cfgErr = null;
   try { cfg = await inv("get_ai_config"); } catch (e) { cfgErr = String(e); }
   // A3：配置等待期间换持仓/信号作废 → 退出加载状态并明确提示，不发送旧内容。
@@ -3674,7 +3681,7 @@ async function openAiReview() {
     return;
   }
 
-  if (!cfg.base_url || !cfg.model || !cfg.api_key) {
+  if (!cfg.base_url || !cfg.model || !cfg.configured) {
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
       <div class="ai-meta">未配置 AI API，当前为模板解读。</div>
@@ -3703,7 +3710,7 @@ async function openAiReview() {
     const text = await inv("ai_chat", {
       prompt: built.prompt,
       base_url: cfg.base_url,
-      api_key: cfg.api_key,
+      api_key: "",
       model: cfg.model,
     });
     // A3：ai_chat 返回时持仓/信号/弹层代次已变 → 丢弃结果，不覆盖新弹层。
