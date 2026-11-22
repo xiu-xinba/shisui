@@ -171,3 +171,4 @@ input::placeholder,textarea::placeholder{color:var(--label-3);opacity:1}
 .update-detail-body { border-radius: 2px; border-color: var(--hairline); }
 .update-source { color: var(--label-3); font-size: 10px; }
 
+#main .page-head .sub,.ov-conclusion .ov-verdict,.rw-report p,.rw-report li{text-wrap:pretty}
