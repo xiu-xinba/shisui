@@ -172,3 +172,4 @@ input::placeholder,textarea::placeholder{color:var(--label-3);opacity:1}
 .update-source { color: var(--label-3); font-size: 10px; }
 
 #main .page-head .sub,.ov-conclusion .ov-verdict,.rw-report p,.rw-report li{text-wrap:pretty}
+.btn-primary,.btn-primary:hover,.update-primary{box-shadow:none!important;text-shadow:none!important}
