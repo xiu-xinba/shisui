@@ -17,6 +17,8 @@ pub struct UpdateInfo {
     pub latest: Option<String>,
     pub notes: Option<String>,
     pub file: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
     pub source: String,
     pub error: Option<String>,
     /// 上一次安装尝试的落盘结果；用于安装器失败后重新打开时提示，不参与版本判断。
@@ -78,6 +80,7 @@ fn base_info(current: &str, source: String) -> UpdateInfo {
         latest: None,
         notes: None,
         file: None,
+        size: None,
         source,
         error: None,
         last_result: read_result(),
@@ -238,6 +241,7 @@ pub fn check() -> UpdateInfo {
         latest: Some(m.version.clone()),
         notes: if m.notes.is_empty() { None } else { Some(m.notes.clone()) },
         file: Some(m.file.clone()),
+        size: None,
         source,
         error: None,
         last_result: read_result(),
@@ -251,6 +255,7 @@ pub fn check() -> UpdateInfo {
         info.error = Some("更新清单指向的安装包不存在".into());
         return info;
     }
+    info.size = file_path.metadata().ok().map(|x| x.len());
     match sha256_file(&file_path) {
         Ok(actual) if actual == m.sha256 => info.available = true,
         Ok(_) => info.error = Some("更新包 SHA-256 校验失败".into()),
@@ -458,6 +463,46 @@ static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// 校验并启动独立更新助手。助手由 PowerShell 运行，不随主程序进程树被 taskkill /T 结束；
 /// 主程序在命令返回后主动退出，助手等待退出、静默安装、校验版本并重启。
+#[derive(Clone, Debug, Serialize)]
+pub struct PreparedUpdate {
+    pub version: String,
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+    pub notes: String,
+}
+
+/// 只做本地包校验与元数据读取，不启动安装助手；供更新界面展示“已验签/可安装”。
+pub fn prepare() -> Result<PreparedUpdate, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let text = std::fs::read_to_string(manifest_path())
+        .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;
+    let m: Manifest = serde_json::from_str(&text).map_err(|e| format!("更新清单解析失败：{e}"))?;
+    verify_manifest(&m)?;
+    if !version_gt(&m.version, current) {
+        return Err("当前已是最新版本".to_string());
+    }
+    if m.file.is_empty() || m.file.contains('/') || m.file.contains('\\') || m.file.contains("..") {
+        return Err("更新文件名无效".to_string());
+    }
+    let dir = updates_dir();
+    let path = dir.join(&m.file);
+    let canonical = path.canonicalize().map_err(|e| format!("更新包不存在：{e}"))?;
+    let dir_canonical = dir.canonicalize().map_err(|e| format!("更新目录不可用：{e}"))?;
+    if !canonical.starts_with(&dir_canonical) {
+        return Err("更新包路径越界".to_string());
+    }
+    if m.sha256.trim().is_empty() {
+        return Err("更新清单缺少 sha256，拒绝安装".to_string());
+    }
+    let actual = sha256_file(&canonical)?;
+    if !actual.eq_ignore_ascii_case(m.sha256.trim()) {
+        return Err("更新包 SHA-256 校验失败".to_string());
+    }
+    let size = canonical.metadata().map(|x| x.len()).map_err(|e| format!("读取更新包大小失败：{e}"))?;
+    Ok(PreparedUpdate { version: m.version, file: m.file, size, sha256: actual, notes: m.notes })
+}
+
 pub fn install() -> Result<String, String> {
     use std::sync::atomic::Ordering;
     if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {

@@ -86,6 +86,10 @@ const state = {
   updateChecking: false,
   updateInstalling: false,
   updateError: null,
+  updatePhase: "idle",
+  updatePercent: 0,
+  updateMessage: "",
+  updatePrepared: null,
   closePref: null,
   closeChoiceOpen: false,
   holdingsSearch: "",
@@ -3182,7 +3186,7 @@ function syncUpdateBadge() {
   const last = relevantUpdateResult(info);
   const failed = Boolean(last && (last.status === "failed" || last.status === "running"));
   if (state.updateInstalling) {
-    text.textContent = "正在更新";
+    text.textContent = state.updatePhase === "verifying" ? "正在校验 " + state.updatePercent + "%" : state.updatePhase === "installing" ? "正在准备安装" : "正在更新";
     btn.classList.add("show");
     btn.classList.remove("warn");
     btn.setAttribute("aria-label", "正在安装软件更新");
@@ -3212,7 +3216,7 @@ function syncAboutUpdate() {
   const last = relevantUpdateResult(info);
   status.className = "settings-status";
   if (state.updateInstalling) {
-    status.textContent = "正在安装更新，软件即将关闭并自动重启…";
+    status.textContent = state.updatePhase === "verifying" ? "正在校验本地安装包…" : state.updatePhase === "installing" ? "正在启动安装助手，软件即将关闭并自动重启…" : "安装程序已启动，软件即将重启…";
     return;
   }
   if (state.updateChecking) {
@@ -3257,6 +3261,7 @@ async function checkForUpdates({ silent = false } = {}) {
   try {
     const info = await inv("check_update");
     state.updateInfo = info;
+    window.ShisuiUpdateUI?.afterCheck?.(info);
     return info;
   } catch (e) {
     state.updateError = String(e);
@@ -3365,6 +3370,10 @@ async function runUpdateSheetCheck(token) {
 function openUpdateSheet() {
   if (state.updateInstalling) return;
   const token = ++updateSheetRun;
+  state.updatePhase = "idle";
+  state.updatePercent = 0;
+  state.updateMessage = "";
+  state.updatePrepared = null;
   openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`, { kind: "update" });
   sheetCloseGuard = async () => !state.updateInstalling;
   runUpdateSheetCheck(token);

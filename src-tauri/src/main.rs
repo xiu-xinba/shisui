@@ -1041,6 +1041,13 @@ async fn check_update() -> Result<core::update::UpdateInfo, String> {
 }
 
 #[tauri::command]
+async fn prepare_update() -> Result<core::update::PreparedUpdate, String> {
+    tauri::async_runtime::spawn_blocking(core::update::prepare)
+        .await
+        .map_err(|e| format!("校验更新线程异常退出：{e}"))?
+}
+
+#[tauri::command]
 async fn install_update(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
@@ -1301,6 +1308,7 @@ fn main() {
             hide_to_tray,
             exit_app,
             check_update,
+            prepare_update,
             install_update
         ])
         .run(tauri::generate_context!())

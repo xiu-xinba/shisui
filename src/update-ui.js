@@ -1,0 +1,236 @@
+(function () {
+  const API = {};
+  const fmtSize = (n) => {
+    if (!n || n <= 0) return "";
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  };
+  const escText = (s) => (typeof esc === "function" ? esc(String(s ?? "")) : String(s ?? ""));
+  const notesList = (text) => {
+    const lines = String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (!lines.length) return '<li class="muted">此版本没有附加说明。</li>';
+    return lines.map((line) => {
+      const clean = line.replace(/^[-*•]\s*/, "");
+      return "<li>" + escText(clean) + "</li>";
+    }).join("");
+  };
+  const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名：Ed25519 已验证 · SHA-256 已比对</div></div></details>" : "";
+  const trustLine = '<div class="update-trust"><span>✓ 签名有效</span><span>✓ SHA-256 已校验</span><span>✓ 持仓与设置保留</span></div>';
+
+  function renderAvailable(body, info, token, errorHtml) {
+    const size = fmtSize(info.size);
+    body.innerHTML = '<div class="update-hero">' +
+      '<div class="update-mark" aria-hidden="true">↑</div>' +
+      '<div class="update-hero-copy"><div class="update-kicker">软件更新</div><h2>拾穗 v' + escText(info.latest) + '</h2>' +
+      '<p>当前 v' + escText(info.current) + ' · 本地更新包' + (size ? ' · ' + size : '') + '</p></div>' +
+      '<span class="update-pill">可安装</span></div>' +
+      '<div class="update-flow"><div class="update-version old"><small>当前</small><b>v' + escText(info.current) + '</b></div>' +
+      '<div class="update-arrow" aria-hidden="true">→</div>' +
+      '<div class="update-version new"><small>更新到</small><b>v' + escText(info.latest) + '</b></div>' +
+      '<div class="update-size">' + (size ? size : "本机包") + '</div></div>' +
+      errorHtml +
+      '<div class="update-notes"><div class="update-notes-head"><b>本次更新</b><span>安装后自动重启</span></div><ul>' + notesList(info.notes) + '</ul></div>' +
+      trustLine +
+      '<div class="update-hint">更新包已在本机，点击后先校验再启动安装；不会上传持仓或设置。</div>' +
+      sourceLine(info) +
+      '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>' +
+      '<div class="sheet-actions"><button class="btn btn-ghost" id="update-later">稍后</button><span class="spacer"></span>' +
+      '<button class="btn btn-primary update-primary" id="update-install">安装并重启</button></div>';
+    bind(token);
+  }
+
+  function renderIdle(body, info, token, errorHtml) {
+    const last = info && info.last_result;
+    const failed = last && (last.status === "failed" || last.status === "running");
+    body.innerHTML = '<div class="update-hero small"><div class="update-mark ok" aria-hidden="true">✓</div>' +
+      '<div class="update-hero-copy"><div class="update-kicker">软件更新</div><h2>' + (failed ? "上次更新未完成" : "已是最新版本") + '</h2>' +
+      '<p>当前 v' + escText(info?.current || "—") + (failed && last?.message ? ' · ' + escText(last.message) : '') + '</p></div></div>' +
+      errorHtml + sourceLine(info) +
+      '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite"></div>' +
+      '<div class="sheet-actions"><button class="btn btn-ghost" id="update-open-dir">打开更新目录</button>' +
+      '<button class="btn btn-ghost" id="update-recheck">重新检查</button><span class="spacer"></span>' +
+      '<button class="btn btn-primary" id="update-close">关闭</button></div>';
+    bind(token);
+  }
+
+  function progressHtml(info, phase, percent, message) {
+    const steps = [
+      ["verify", "校验安装包"],
+      ["prepare", "准备安装"],
+      ["restart", "重启完成"],
+    ];
+    const active = phase === "verifying" ? 0 : phase === "installing" ? 1 : 2;
+    return '<div class="update-progress-card">' +
+      '<div class="update-progress-head"><span class="spinner on" aria-hidden="true"></span><b>' +
+      (phase === "verifying" ? "正在校验安装包" : phase === "installing" ? "正在准备安装" : "安装程序已启动") +
+      '</b><span class="update-percent" id="update-percent">' + percent + '%</span></div>' +
+      '<div class="update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><i id="update-bar-fill" style="width:' + percent + '%"></i></div>' +
+      '<div class="update-steps">' + steps.map((s, i) => '<span class="' + (i < active ? "done" : i === active ? "active" : "") + '">' + (i < active ? "✓ " : "") + s[1] + '</span>').join("") + '</div>' +
+      '<div class="update-progress-msg" id="update-progress-msg">' + escText(message) + '</div>' +
+      '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite">' + escText(message) + '</div>' +
+      (phase === "verifying" ? '<div class="sheet-actions"><span class="spacer"></span><button class="btn btn-ghost btn-sm" id="update-cancel">取消</button></div>' : '') +
+      '</div>';
+  }
+
+  function setProgress(percent, message) {
+    state.updatePercent = Math.max(0, Math.min(100, percent));
+    const p = document.querySelector("#update-percent");
+    if (p) p.textContent = state.updatePercent + "%";
+    const bar = document.querySelector("#update-bar-fill");
+    if (bar) bar.style.width = state.updatePercent + "%";
+    const pr = document.querySelector(".update-bar");
+    if (pr) pr.setAttribute("aria-valuenow", String(state.updatePercent));
+    const msg = document.querySelector("#update-progress-msg");
+    if (msg && message) msg.textContent = message;
+  }
+
+  function bind(token) {
+    document.querySelector("#update-later")?.addEventListener("click", () => requestCloseSheet());
+    document.querySelector("#update-close")?.addEventListener("click", () => requestCloseSheet());
+    document.querySelector("#update-install")?.addEventListener("click", () => startInstall(token));
+    document.querySelector("#update-recheck")?.addEventListener("click", () => check(token));
+    document.querySelector("#update-open-dir")?.addEventListener("click", () => {
+      inv("open_folder", { kind: "updates" }).catch((e) => {
+        const s = document.querySelector("#update-sheet-status");
+        if (s) { s.textContent = "打开更新目录失败：" + e; s.className = "settings-status err"; }
+      });
+    });
+    document.querySelector("#update-cancel")?.addEventListener("click", () => {
+      if (state.updatePhase !== "verifying") return;
+      state.updateInstalling = false;
+      state.updatePhase = "idle";
+      renderSheet(state.updateInfo, token);
+      syncUpdateBadge();
+      syncAboutUpdate();
+    });
+  }
+
+  function renderSheet(info, token, checkError) {
+    const body = document.querySelector("#update-sheet-body");
+    if (!body || token !== updateSheetRun) return;
+    const error = checkError || info?.error || "";
+    const errorHtml = error ? '<div class="update-result err" role="alert">' + escText(error) + '</div>' : "";
+    if (state.updateInstalling || state.updatePhase === "verifying" || state.updatePhase === "installing" || state.updatePhase === "done") {
+      body.innerHTML = progressHtml(info, state.updatePhase, state.updatePercent, state.updateMessage || "正在处理更新…");
+      if (state.updatePhase === "verifying") bind(token);
+      return;
+    }
+    if (info?.available) return renderAvailable(body, info, token, errorHtml);
+    return renderIdle(body, info, token, errorHtml);
+  }
+
+  async function check(token) {
+    const body = document.querySelector("#update-sheet-body");
+    if (!body || token !== updateSheetRun) return;
+    state.updateChecking = true;
+    state.updateError = null;
+    state.updatePhase = "checking";
+    body.innerHTML = '<div class="update-progress-card"><div class="update-progress-head"><span class="spinner on" aria-hidden="true"></span><b>正在检查更新</b></div>' +
+      '<div class="update-progress-msg">读取本机更新清单，校验签名与 SHA-256…</div></div>';
+    syncUpdateBadge();
+    syncAboutUpdate();
+    try {
+      const info = await inv("check_update");
+      state.updateInfo = info;
+      if (token === updateSheetRun && document.querySelector("#update-sheet-body")) renderSheet(info, token);
+    } catch (e) {
+      state.updateError = String(e);
+      if (token === updateSheetRun && document.querySelector("#update-sheet-body")) renderSheet(state.updateInfo, token, "检查更新失败：" + e);
+    } finally {
+      state.updateChecking = false;
+      syncUpdateBadge();
+      syncAboutUpdate();
+    }
+  }
+
+  async function startInstall(token) {
+    const info = state.updateInfo;
+    if (!info?.available || state.updateInstalling || token !== updateSheetRun) return;
+    state.updateInstalling = true;
+    state.updateError = null;
+    state.updatePhase = "verifying";
+    state.updatePercent = 6;
+    state.updateMessage = "正在读取本地安装包并校验签名…";
+    renderSheet(info, token);
+    syncUpdateBadge();
+    syncAboutUpdate();
+    let timer = null;
+    try {
+      timer = setInterval(() => {
+        if (!state.updateInstalling || state.updatePhase !== "verifying") return;
+        setProgress(Math.min(72, state.updatePercent + 2), state.updateMessage);
+      }, 180);
+      const prepared = await inv("prepare_update");
+      if (!state.updateInstalling || token !== updateSheetRun) return;
+      clearInterval(timer); timer = null;
+      state.updatePrepared = prepared;
+      setProgress(78, "签名有效，SHA-256 与清单一致");
+      state.updateMessage = "签名有效，SHA-256 与清单一致";
+      await new Promise((r) => setTimeout(r, 450));
+      if (!state.updateInstalling || token !== updateSheetRun) return;
+      state.updatePhase = "installing";
+      state.updateMessage = "正在启动安装助手，软件即将关闭并自动重启…";
+      renderSheet(info, token);
+      syncUpdateBadge();
+      setProgress(92, state.updateMessage);
+      const msg = await inv("install_update");
+      if (token !== updateSheetRun) return;
+      state.updatePhase = "done";
+      state.updatePercent = 100;
+      state.updateMessage = msg || "安装程序已启动，软件即将重启。";
+      renderSheet(info, token);
+      syncUpdateBadge();
+      syncAboutUpdate();
+      setTimeout(() => {
+        if (!state.updateInstalling) return;
+        state.updateInstalling = false;
+        const s = document.querySelector("#update-sheet-status");
+        if (s) { s.textContent = "安装助手已启动；若软件没有自动关闭，请手动退出后重新打开。"; s.className = "settings-status err"; }
+        syncUpdateBadge();
+        syncAboutUpdate();
+      }, 15000);
+    } catch (e) {
+      if (timer) clearInterval(timer);
+      state.updateInstalling = false;
+      state.updatePhase = "failed";
+      state.updateError = String(e);
+      renderSheet(state.updateInfo, token, "更新失败：" + e);
+      syncUpdateBadge();
+      syncAboutUpdate();
+    }
+  }
+
+  function afterCheck(info) {
+    if (!info) return;
+    const last = info.last_result;
+    if (last && last.status === "success" && last.version === info.current) {
+      const key = "shisui-updated-" + info.current;
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, "1");
+        showToast("已更新到 v" + info.current);
+      }
+    }
+  }
+
+  function showToast(text) {
+    const el = document.createElement("div");
+    el.className = "app-toast update-toast";
+    el.setAttribute("role", "status");
+    el.innerHTML = '<span class="update-toast-icon">✓</span><span>' + escText(text) + '</span>';
+    document.body.appendChild(el);
+    requestAnimationFrame(() => el.classList.add("show"));
+    setTimeout(() => { el.classList.remove("show"); setTimeout(() => el.remove(), 300); }, 6000);
+  }
+
+  API.renderSheet = renderSheet;
+  API.check = check;
+  API.startInstall = startInstall;
+  API.afterCheck = afterCheck;
+  window.ShisuiUpdateUI = API;
+  // 覆盖 app.js 中的旧更新实现，保留原有入口与事件绑定。
+  window.renderUpdateSheet = (info, token, err) => renderSheet(info, token, err);
+  window.runUpdateSheetCheck = (token) => check(token);
+  window.startUpdateInstall = (token) => startInstall(token);
+  window.bindUpdateSheetActions = () => {};
+})();
