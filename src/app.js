@@ -280,10 +280,23 @@ document.addEventListener("keydown", (e) => {
 $("#btn-refresh").addEventListener("click", refreshMarket);
 $("#btn-update-badge")?.addEventListener("click", () => openUpdateSheet());
 
+function setSideDate() {
+  const iso = state.market?.trade_date || "";
+  let d = iso ? new Date(iso + "T00:00:00") : new Date();
+  if (Number.isNaN(d.getTime())) d = new Date();
+  const week = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+  const y = $("#side-date-year"), day = $("#side-date-day"), mon = $("#side-date-month"), w = $("#side-date-week");
+  if (y) y.textContent = String(d.getFullYear());
+  if (day) day.textContent = String(d.getDate()).padStart(2, "0");
+  if (mon) mon.textContent = (d.getMonth() + 1) + "月";
+  if (w) w.textContent = week;
+}
+
 function setStatus() {
   const date = $("#status-date");
   const src = $("#status-src");
   if (!date || !src) return;
+  setSideDate();
   if (state.marketLoading) {
     date.textContent = state.market ? `数据 ${state.market.trade_date} · 刷新中…` : "行情加载中…";
     src.textContent = "正在获取行情…";
