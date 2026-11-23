@@ -217,7 +217,9 @@
 .overview-sources summary { color: var(--label-2); cursor: pointer; }
 
 .hold-notes { min-height: 20px; margin-bottom: 4px; }
-.hold-notes .rs-note { margin-top: 0; }
+/* 行情日/失败提示是功能性通知（不是装饰标签），12px 起读得清。 */
+.hold-notes .rs-note { margin-top: 0; font-size: var(--font-aux); }
+.hold-list > .rs-note { font-size: var(--font-aux); }
 .hold-notes .rs-note.err { color: var(--red); }
 .hold-summary { margin-bottom: var(--space-2); }
 .hold-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
