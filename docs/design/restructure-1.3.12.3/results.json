@@ -1,0 +1,58 @@
+{
+  "navItems": [
+    "overview",
+    "holdings",
+    "research",
+    "settings"
+  ],
+  "hasAiPage": false,
+  "version": "v1.3.12.3",
+  "settingsSections": [
+    "外观",
+    "启动与托盘",
+    "快捷键与帮助",
+    "AI 模型与套餐",
+    "每日研判",
+    "数据与缓存",
+    "关于"
+  ],
+  "aiPanel": {
+    "h2": "AI 模型与套餐",
+    "url": true,
+    "model": true,
+    "fetch": true,
+    "key": true,
+    "save": true,
+    "test": true,
+    "quotaGrid": true,
+    "quotaCards": 4,
+    "crumb": "设置 · AI 模型与套餐"
+  },
+  "reportPanel": {
+    "h2": "每日研判",
+    "band": "已开启 · 工作日 16:10 | · | 最近运行 成功 | · | 历史报告 1 份 | 关闭每日任务",
+    "chip": "已开启 · 工作日 16:10",
+    "latestRow": "最近报告 | 2026-11-23 · report_20261123.md | 打开",
+    "latestTitle": "D:\\Desktop\\code\\just a demo\\ashare-quant-tauri\\target\\gui-env\\appdata\\ashare-quant\\reports\\report_20261123.md",
+    "openLatest": true,
+    "toggle": "关闭每日任务",
+    "run": true,
+    "openFolder": true,
+    "staleFootnote": false,
+    "rawPathInText": false
+  },
+  "researchCard": {
+    "card": true,
+    "model": "未配置 · 解读走模板兜底",
+    "open": true,
+    "goto": true
+  },
+  "reviewSheet": {
+    "open": true,
+    "goSettings": true
+  },
+  "afterGoSettings": {
+    "crumb": "设置 · AI 模型与套餐",
+    "h2": "AI 模型与套餐"
+  }
+}
