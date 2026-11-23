@@ -3977,7 +3977,7 @@ function openCloseChoiceSheet() {
   if (state.closeChoiceOpen) return;
   state.closeChoiceOpen = true;
   openSheet(`${sheetHead("关闭拾穗")}
-    <div class="sub">请选择以后点 X 的默认行为；选择会被记住，可随时在「设置 → 关于」里修改。</div>
+    <div class="sub">请选择以后点 X 的默认行为；选择会被记住，可随时在「设置 → 启动与托盘」里修改。</div>
     <div class="sheet-actions" style="margin-top:18px;flex-wrap:wrap">
       <button class="btn btn-primary" id="close-choice-exit">退出程序</button>
       <button class="btn btn-ghost" id="close-choice-tray">最小化到托盘</button>
