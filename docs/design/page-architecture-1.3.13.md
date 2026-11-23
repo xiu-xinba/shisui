@@ -10,7 +10,7 @@
 ├─ 侧栏（#sidebar）
 │  ├─ 日期轨 / 品牌
 │  ├─ 工作台导航：总览 / 持仓 / 研判
-│  └─ side-bottom：常驻图标组（主题、设置）+ 版本号
+│  └─ side-date（日期栏）：日期 + 底部竖排图标组（主题、设置）；side-bottom 仅版本号
 ├─ 工作区（#workspace）
 │  ├─ 顶栏：面包屑 / 更新徽标 / 数据日期 / 刷新
 │  ├─ 主区（#main）：4 个 pane（overview / holdings / research / settings）
@@ -41,7 +41,7 @@
 
 ## 3. 全局壳层与常驻控件归属
 
-- **侧栏底部图标组**：主题切换（`#btn-theme`）与设置（`[data-nav=settings]`）都是 icon-only 按钮，保留 `title`/`aria-label`，focus-visible 环沿用 `.side-action` 规则；设置按钮在设置页保持 active。
+- **日期栏底部图标组**：主题切换（`#btn-theme`）与设置（`[data-nav=settings]`）都在左侧 48px 日期栏（与日期同一列）底部竖排，icon-only 按钮保留 `title`/`aria-label`，focus-visible 环沿用 `.side-action` 规则；设置按钮在设置页保持 active。版本号仍在主栏底部。
 - **主题按钮**：三态循环 深色 → 浅色 → 跟随系统 → 深色；图标 moon/sun/monitor 表示当前态；tooltip「当前：X · 点击切换到 Y」。实际窗口色仍由 `applyTheme` 解析后调用 `set_window_theme`。
 - **更新徽标**：顶栏 `#btn-update-badge`，由 update-ui.js 管理。
 - **刷新**：顶栏 `#btn-refresh` 只刷新行情，不改变页面状态。
@@ -107,7 +107,7 @@
 | `ai_chat(base_url, api_key, model)` | 增加可选 `provider_id`；留空用当前档案，显式参数仍覆盖 |
 | `fetch_ai_models(base_url, api_key)` | 增加可选 `provider_id`；草稿可显式传 base/key |
 | 单档案表单（Base URL/模型/Key） | 左列档案列表 + 右侧编辑器 + 新增预设弹层 + 复制/删除/设当前 |
-| 侧栏底部「浅色模式」「设置」文字行 | 图标组：主题（三态循环）+ 设置 |
+| 侧栏底部「浅色模式」「设置」文字行 | 左侧日期栏底部竖排图标组：主题（三态循环）+ 设置 |
 | 设置·外观「主题」三选 | 一行说明指向侧栏图标；密度/动效保留 |
 | AI 解读默认模型从 `get_ai_config` 读取 | 从当前档案读取（名称 + 模型） |
 | OpenCode 额度卡直读 ai_config.json v1 | 跟随当前档案（`core::ai_providers`） |

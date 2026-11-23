@@ -3056,7 +3056,7 @@ function renderAppearancePanel(panel) {
     <div class="desc">深色适合看盘，浅色适合白天阅读；选择会保存在本机。</div>
     <div class="settings-section">
       <div class="setting-row">
-        <div class="label"><b>主题</b><span>主题在侧栏底部图标切换：深色 → 浅色 → 跟随系统；当前：${esc(AP.themeLabel(state.themeMode))}</span></div>
+        <div class="label"><b>主题</b><span>主题在左侧日期栏底部图标切换：深色 → 浅色 → 跟随系统；当前：${esc(AP.themeLabel(state.themeMode))}</span></div>
       </div>
       <div class="setting-row">
         <div class="label"><b>界面密度</b><span>紧凑模式减少留白，适合小屏或信息密集时使用</span></div>

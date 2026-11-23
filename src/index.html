@@ -110,11 +110,19 @@
 
   <div id="app">
     <aside id="sidebar">
-      <div class="side-date" aria-hidden="true">
-        <span class="side-date-year" id="side-date-year">2026</span>
-        <b class="side-date-day" id="side-date-day">22</b>
-        <span class="side-date-month" id="side-date-month">11月</span>
-        <span class="side-date-week" id="side-date-week">周六</span>
+      <div class="side-date">
+        <div class="side-date-inner" aria-hidden="true">
+          <span class="side-date-year" id="side-date-year">2026</span>
+          <b class="side-date-day" id="side-date-day">22</b>
+          <span class="side-date-month" id="side-date-month">11月</span>
+          <span class="side-date-week" id="side-date-week">周六</span>
+        </div>
+        <div class="side-tools" role="group" aria-label="界面控制">
+          <button type="button" id="btn-theme" class="side-action side-tool" title="切换主题" aria-label="切换主题"></button>
+          <button type="button" class="side-action side-tool" data-nav="settings" data-section="appearance" title="设置" aria-label="设置">
+            <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg>
+          </button>
+        </div>
       </div>
       <div class="side-main">
       <div class="side-brand">
@@ -139,12 +147,6 @@
       </nav>
 
       <div class="side-bottom">
-        <div class="side-tools" role="group" aria-label="界面控制">
-          <button type="button" id="btn-theme" class="side-action side-tool" title="切换主题" aria-label="切换主题"></button>
-          <button type="button" class="side-action side-tool" data-nav="settings" data-section="appearance" title="设置" aria-label="设置">
-            <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg>
-          </button>
-        </div>
         <div class="side-version" id="side-version">v—</div>
       </div>
       </div>
