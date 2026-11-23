@@ -1,97 +1,31 @@
-# 拾穗设计系统（DESIGN.md）
+# 拾穗设计系统
 
-> 本文件描述**当前已实现**的视觉与交互规则，与代码一一对应；未实现的承诺不写在这里。
-> 组件归属、状态与无障碍契约见 [UX-CONTRACT.md](UX-CONTRACT.md)。
+<!-- impeccable:design-map -->
+Map: src/assets/shisui-icon.png
+Map: src-tauri/icons/
+Map: src-tauri/icons/icon.png
+Map: src/styles.css
+Map: src/app.js
+Map: src/layout.css
+Map: src/research.css
+Map: src/quota.css
+Full: .impeccable/design-full.md (read a section when you need its detail)
 
-## 1. 定位与基调
+Map: src/redesign.css
+Map: src/index.html
+Map: PRODUCT.md
 
-- **市场通书 / Market Almanac**：以持仓为中心的桌面分析工作台，按“日期—组合—关注—市场证据”的每日条目组织，而不是一叠同质卡片。
-- 视觉来源是中文通书、账簿和金融数据版式：墨色、骨白、朱砂一色；衬线用于页面题名与持仓名，无衬线用于表格、标签和控件。
-- 旧暖棕 iOS 卡片壳已退役；产品事实、工作流、术语、数据语义和 A 股红涨绿跌保持不变。
-- 优先级：清晰 > 稳定 > 可比较 > 适合长时间阅读。涨跌值同时带 +/- 符号，不单靠颜色。
+## Colors
 
-## 2. 设计令牌（src/redesign.css 覆盖层）
+Dark: ink #13110e, panel #191612, raised #211d18, bone #f0e7d6, muted #c8bca9, dim #9b8f7d, vermilion #c14b32, amber #d6a24a, jade #7d9d7e, slate #7898a8.
+Light: bone #eee4d0, panel #f5ecdb, raised #e8dcc6, ink #1d1913, muted #4e4436, dim #736654, vermilion #a63a27.
+Red-up / green-down is fixed. Vermilion is brand and current-selection; amber warns; jade is down; slate is informational. No accent as decoration.
 
-| 令牌 | 值 | 用途 |
-| --- | --- | --- |
-| 深色底 | #13110e / #191612 / #211d18 | 页面 / 面板 / 抬升 |
-| 深色字 | #f0e7d6 / #c8bca9 / #9b8f7d | 主 / 次 / 弱 |
-| 浅色底 | #eee4d0 / #f5ecdb / #e8dcc6 | 页面 / 面板 / 抬升 |
-| 浅色字 | #1d1913 / #4e4436 / #736654 | 主 / 次 / 弱 |
-| 朱砂 | #c14b32（深）/ #a63a27（浅） | 品牌、主按钮、当前页签、选中态 |
-| 语义色 | 红涨 / 绿跌 / 琥珀警告 / 石板信息 | 只承载语义，不作装饰 |
-| 圆角 | 2px（卡片、控件、印章） | 通书/账簿的直边 |
-| 间距 | 4 / 8 / 12 / 16 / 24 / 32 px | 全局等级 |
-| 字号 | 页面题名 38/32/28；节题 16-22；正文 13；标签 9.5-11 | 固定 px，不用流体字号 |
-| 字体 | Songti SC / STSong / SimSun + Segoe UI Variable / Microsoft YaHei UI | 题名 / 数据与控件 |
+## Typography
 
-主题切换只替换令牌；组件规则不写死颜色。图表色走 THEMES 运行时映射（见 UX-CONTRACT §6）。
+Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: Segoe UI Variable Text / Microsoft YaHei UI, 12-13px. Labels 9.5-11px, tracking .06-.14em. All numerals tabular. Page titles 38/32/28; section 16-22; body 13. No fluid clamp, no monospace costume.
 
-## 3. 页面骨架
+## Components
 
-- 应用网格：252px 侧栏（56px 日期轨 + 内容）+ 工作区（52px 顶栏 / 内容 / 28px 底栏）。
-- 日期轨是签名：竖排年份、大号日、月与星期；取市场交易日，而不是本机时间。
-- 内容区每页独立滚动；每页内容最大宽 1320px；页边距 36-42px。
-- 页面题名 38px 衬线；页内 badge 是朱砂印章（数据日期·档位）；副标题 12.5px 限宽 72ch。
-- 底栏常显：数据源说明、免责声明、快捷键提示。
-- 响应式：980px 总览单列、设置导航横排；900px 侧栏收为 72px 图标轨；760px 隐藏日期轨和侧栏文字。
+Buttons 2px radius, 1px hairline, 12px/600; primary solid vermilion; no glow. Inputs 2px radius, ink ground, 2px focus ring. Chips/verdicts are 2px stamps. Tabs are underline tabs with vermilion current rule. Cards are flat 1px sections, 2px radius; tables are ruled rows. Sheets 2px radius with serif title. Date rail is the signature: 56px, year vertical, day large, month/week; it reflects the market trade date.
 
-## 4. 排版与数字
-
-- 名称/代码左对齐；金额、比例、指标一律右对齐并启用 tabular-nums。
-- 字段精度统一：价格 3 位小数（toFixed(3)）、涨跌幅 2 位百分比（fmtPct）、份额最多 2 位（fmtShares）。
-- 只读展示才格式化；编辑输入保留原始精度（1.2.8 起，见 UX-CONTRACT §4）。
-- 页面题名、持仓名、报告题名、关键结论用衬线；表格、标签、按钮、设置项用无衬线。
-- 标签 9.5-11px，字距 .06-.14em；正文 12.5-13px；数字行高不跳动。
-
-## 5. 布局模式
-
-### 5.1 总览（renderOverview）
-
-阅读主线：
-
-1. 页面题名 + 真实数据日期 + 档位印章；
-2. 组合概览（市值 / 可计算浮盈 / 技术观察覆盖 / 风险说明 / 管理入口）；
-3. 需要关注的持仓（数据失败 > 行情过期 > 技术语气偏离，封顶 6 条）；
-4. 市场快照 + 市场证据（两列，980px 下单列）；
-5. 口径说明脚注 + 逐数据源日期/缓存回退/来源。
-
-禁止事项（已落实）：不绘制虚构组合净值曲线；不生成现金/总资产仓位比例；PE 缺失时点位分位只作参考信息。
-
-### 5.2 持仓（renderHoldings）
-
-- 顺序：页头（计数 + 操作）→ 错误横幅 → 组合摘要（4 格）→ 状态区 → 组合审阅一行可展开摘要 → 表卡（搜索 + 吸顶表头 + 行列表）→ 规则说明。
-- 表格：名称列左对齐、数值列右对齐；行以 1px 横线分隔，悬停只做表面 tint；≤1000px 隐藏 20 日列、≤760px 再隐藏成本列（功能通过详情保留）。
-- 详情：≥1280px 内容视口时行点击在右侧打开 380px 非模态面板；窄窗口回落为模态 sheet。
-- 排序：表头文字即按钮（data-sort，键盘 Enter/Space 可用）；搜索输入框宽 min(300px,100%)。
-
-### 5.3 研判 / 设置 / 数据状态
-
-- 研判：结论卡常驻 + 六分栏页签（键盘 ←/→/Home/End 已实现）；页签改为下划线式，当前项朱砂线。
-- 设置：左侧 190px 分区导航（≤980px 变横向滚动）；面板最大工作宽度，表单不铺满超宽屏。
-- 数据状态统一规则：未知（“—”/“数据不可用”/“数据日期未知”）、部分成功（明确列出错项数量与首条原因）、旧缓存（标注回退日期）、全部失败（错误横幅 + 重试入口）。
-
-## 6. 间距与密度
-
-- 组件内边距优先取间距令牌；卡片 18-24px，行内 9-14px。
-- 密度：data-density=compact 压缩 pane 顶/底 padding 与卡片 padding、行高；两个密度下信息层级一致。
-- 动效：150-220ms 状态过渡；prefers-reduced-motion 与 data-motion=reduced 全局禁用。
-
-## 7. 涨跌条与比例
-
-- 结构分化行以 ±3% 为满幅基准；涨向右、跌向左，颜色用 --up/--down。
-- PE 分位条与温度条：0-100% 线性映射；分档色 teal（低位）/ orange（中性）/ red（高位）。
-- 进度条与轨道为直边 3px，不使用发光或渐变。
-
-## 8. 图标与品牌
-
-- 单线 SVG sprite（index.html defs），stroke: currentColor，16-18px；装饰性图标 aria-hidden。
-- 麦穗 logo 仅在侧栏品牌区；不做大面积品牌渲染。
-
-## 9. Direction contract
-
-- **World:** Market Almanac；日期轨、墨/骨白/朱砂、衬线题名 + 无衬线数据。
-- **First viewport:** 日期轨、总览题名与日期印章、组合与关注、市场与证据两列。
-- **Signature:** 日期轨 + 每日条目式横线；朱砂只标记“今天/当前”。
-- **Cross-surface:** 持仓账簿、研判页签/证据、设置行、额度卡、更新面板都继承纸面/横线逻辑。
-- **Risk:** 衬线可能滑向怀旧；表格和控件必须保持现代产品密度，日期轨必须反映真实数据日。

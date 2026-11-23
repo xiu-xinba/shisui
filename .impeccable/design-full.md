@@ -1,0 +1,41 @@
+# 拾穗设计系统
+
+市场通书是 A 股与 ETF 投资者的日常工作面。麦穗标识、墨色与骨白底、朱砂强调色和日期轨构成识别。中文题名用宋体字族，控件和数值用系统无衬线字族。
+
+应用标识采用墨褐底上的手握单穗金色浮雕。左栏和页面图标共用 `src/assets/shisui-icon.png`，Windows 安装与运行使用 `src-tauri/icons/` 下同一图稿导出的 PNG 和多尺寸 ICO。以 1024 px 的 `src-tauri/icons/icon.png` 为基准检查图案细节，并检查 16–32 px 在深浅背景上的握姿、穗形和透明边缘。
+
+## 令牌与组件归属
+
+运行时令牌由 `src/styles.css` 定义。深浅主题共用语义变量。`src/app.js` 在切换主题时读取这些变量，为 ECharts 提供轴线、图例、点位线、涨跌和提示框颜色。
+
+| 用途 | 令牌 | 深色 / 浅色 |
+| --- | --- | --- |
+| 页面 / 面板 | `--bg`、`--surface` | `#13110e` / `#eee4d0`，`#191612` / `#f5ecdb` |
+| 正文 / 辅助字 | `--label`、`--label-3` | `#f0e7d6` / `#211a12`，`#aa9d8a` / `#6b5b47` |
+| 朱砂按钮 / 文字强调 | `--primary`、`--accent-ink` | `#a83d29` / `#9b3423`，`#ef927d` / `#912e20` |
+| 涨 / 跌 | `--up`、`--down` | 红涨、绿跌，同时以正负号区分 |
+| 间距与形状 | `--space-1…6`、`--radius-control` | 4、8、12、16、24、32 px，控件与面板 2 px |
+| 字号 | `--font-title`、`--font-body`、`--font-aux` | 页题 34 / 30 / 28 px，正文 14 px，辅助 12 px |
+
+`src/layout.css` 负责应用外壳、页头、指标账簿、持仓表格与设置布局。`src/research.css` 负责研判页签、证据列表、研报及录入区。`src/quota.css` 定义额度卡和额度条。通用按钮、输入、弹层和焦点使用共享令牌。交互状态见 [UX 契约](UX-CONTRACT.md)。
+
+## 阅读顺序
+
+- **总览。** 一条组合账簿汇总市值、可计算浮盈及技术观察覆盖。左列放市场快照与证据，右列放持仓关注。关注项按标的去重并打开相应详情。窄窗按组合、关注、市场、证据叠放。口径与逐源日期在页尾展开。
+- **持仓。** 页头汇集导入、AI 解读与添加操作，后接汇总与可展开的组合审阅。账簿工具栏含搜索、清除和结果数。原生表格数值右对齐，表内滚动配固定表头。宽窗详情停靠，窄窗使用模态工作面。
+- **研判。** 市场研判保留六个证据分区。研报工作台按市场、组合、个股选择范围，先冻结证据再生成，随后核对、保存或导出。证据行可读到来源、日期、状态及样本，研报引用可定位条目。
+- **设置。** 分区导航和内容使用清楚的边界。小窗口的分区横排，控件可随空间换行。额度条结合文字与语义色。
+
+## 窗口与状态
+
+- 导航宽 214 px，包含 48 px 数据日期轨。880 px 及以下折为 66 px 图标轨，保留各项可访问名称。
+- 980 px 及以下，市场和研报双列内容变单列，设置分区改横排。持仓详情以 1280 px 为模态与停靠分界。
+- 加载、错误、上次数据、明确缺失和空列表都有文字反馈。数据日期无法确定时，日期轨显示「未获取」。
+- 焦点使用高对比轮廓。紧凑模式压缩行距，系统及本地减少动态效果偏好作用于过渡和图表。
+
+## 设计参考
+
+- 表格的搜索、排序和工具栏参考 [IBM Carbon 数据表](https://www.carbondesignsystem.com/building-blocks/core/components/data-table/guidelines)。
+- 账簿与可关闭的详情面板参考 [PatternFly 主从布局](https://www.patternfly.org/patterns/primary-detail/design-guidelines/)。
+- 监测数据和研报按任务组织，参考 [开源 Grafana 的面板分组](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/create-dashboard/dashboard-groupings/)。
+- 窄窗持久导航参考 [Windows NavigationView](https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/navigationview)。
