@@ -1,5 +1,14 @@
 # 拾穗前端整合 · Market Almanac
 
+## 1.3.6 补丁
+
+- 候选包：target/release dist 136-attempt-19/Shisui-Setup-1.3.6.exe
+- 大小：24,827,925 字节
+- SHA256：8c3fd45d224cd91b63ca0870bea1bd1b455dcd607825ae63d246fca6b028ab00
+- 内嵌主程序 SHA256：b91c46cab3d1ad594fa278a603bb10a0cef49a37e74426c0b0b9b357d65e5171
+- 构建提交：e937c50f28a57a3215ab255bdfdc459778d1f86b
+- 已发布到本机更新目录；已安装 1.3.5 可检查到 1.3.6；旧 1.2.30 保留。
+
 ## 1.3.5 收尾
 
 - 候选包：target/release dist 135-attempt-18/Shisui-Setup-1.3.5.exe
