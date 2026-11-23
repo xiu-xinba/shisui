@@ -1,5 +1,16 @@
 # 拾穗前端整合 · Market Almanac
 
+## 1.3.7 边框修复
+
+- 候选包：target/release dist 137-attempt-20/Shisui-Setup-1.3.7.exe
+- 大小：24,824,114 字节
+- SHA256：c7ae5f2fa27748d7dffdaf83b093468f127d924a5aacbac30200ab477593e360
+- 内嵌主程序 SHA256：feb80c5df6700cd1c309a71dd0acb44555a6d4b26111ae9a4682553a79203cb8
+- 构建提交：18dc28209dbe89a8fca6614ddaa3758e7c4119be
+- 修复：Windows 11 DWM caption/border/text 三处颜色随主题切换；浅色骨白、深色墨色。
+- 证据：docs/design/border-light-window.png、border-dark-window.png（真实桌面截图，含原生窗口边框）。
+- 已发布到本机更新目录；旧 1.2.30 保留。
+
 ## 1.3.6 补丁
 
 - 候选包：target/release dist 136-attempt-19/Shisui-Setup-1.3.6.exe
