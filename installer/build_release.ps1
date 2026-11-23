@@ -321,9 +321,9 @@ try {
     $tempSetupSize = (Get-Item -LiteralPath $tempSetupPath).Length
     $installerVersion = (Get-Item -LiteralPath $tempSetupPath).VersionInfo.FileVersion
     $payloadVersion = (Get-Item -LiteralPath (Join-Path $stageDir "Shisui.exe")).VersionInfo.FileVersion
-    # 安装器 FileVersion = 四段（PRODUCT_VERSION4）；payload 主程序 = Cargo 三段
-    # （tauri 语义只支持三段 semver，1.3.10.1 包内的主程序就是 1.3.10）。
-    if ($installerVersion -ne $versionFull) { throw "安装器版本元数据不一致：installer=$installerVersion expected=$versionFull" }
+    # 安装器 FileVersion = 恒四段（PRODUCT_VERSION4：1.3.11.0 / 1.3.10.1）；
+    # payload 主程序 = Cargo 三段（tauri semver，1.3.10.1 包内的主程序就是 1.3.10）。
+    if ($installerVersion -ne $version4) { throw "安装器版本元数据不一致：installer=$installerVersion expected=$version4" }
     if ($payloadVersion -ne $version) { throw "payload 主程序版本元数据不一致：payload=$payloadVersion expected=$version" }
 
     New-Item -ItemType Directory -Force -Path $archiveCheckDir | Out-Null
