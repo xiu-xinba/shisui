@@ -144,13 +144,15 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// 更新清单版本接受三段 `1.3.N` 或四段 `1.3.N.K`（K = 同 patch 内的小步
-/// 更新序号，0 省略为三段；2026-11-23 用户决策：微内容更新不递增三段位）。
-/// 仍拒绝：五段以上、预发布后缀、空段、非数字。
+/// 更新序号，无前导零；0 省略为三段；2026-11-23 用户决策：微内容更新不递增三段位）。
+/// 仍拒绝：五段以上、预发布后缀、空段、非数字、带前导零的第四段。
 fn valid_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let canonical_fourth = |p: &str| p == "0" || (!p.starts_with('0') && digits(p));
     match parts.len() {
-        3 | 4 => parts.iter().all(|p| digits(p)),
+        3 => parts.iter().all(|p| digits(p)),
+        4 => parts[..3].iter().all(|p| digits(p)) && canonical_fourth(parts[3]),
         _ => false,
     }
 }
@@ -318,13 +320,12 @@ fn ps_quote(text: &str) -> String {
 /// 1.2.16.0.1 / 1.2.16.1 / 1.2.160.0 一律拒绝（旧实现按段截取前导数字，
 /// 会把 -rc、.invalid、第五段等当成合法版本）。
 const PS_VERSION_CHECK: &str = r#"
-# 严格解析：仅接受三段数字，或第四段为 0 的四段数字；其余形态一律无效。
+# 严格解析：三段数字，或四段数字（第四段 = 0 或无前导零的正整数，如 1.3.10.1）。
 function ConvertTo-VersionParts([string]$v) {
     if ($null -eq $v) { return $null }
     $text = $v.Trim()
-    if ($text -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { return $null }
+    if ($text -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.(0|[1-9][0-9]*))?$') { return $null }
     $raw = $text.Split('.')
-    if ($raw.Count -eq 4 -and $raw[3] -ne '0') { return $null }
     $parts = @([int]$raw[0], [int]$raw[1], [int]$raw[2], 0)
     if ($raw.Count -eq 4) { $parts[3] = [int]$raw[3] }
     return ,$parts
@@ -337,10 +338,13 @@ if ($null -eq $installedParts) {
 if ($null -eq $targetParts) {
     throw "目标版本 $targetVersion 不是有效的三段/四段数字版本"
 }
+# 1.3.10.1 式四段包的主程序恒为三段 Cargo 版本（tauri semver）：
+# 安装后 exe 的 FileVersion 必须等于目标的前三段，且自身第四段为 0。
 $versionOk = $true
-for ($i = 0; $i -lt 4; $i++) {
+for ($i = 0; $i -lt 3; $i++) {
     if ($installedParts[$i] -ne $targetParts[$i]) { $versionOk = $false; break }
 }
+if ($installedParts[3] -ne 0) { $versionOk = $false }
 if (-not $versionOk) {
     throw "安装后版本为 $installed，与目标 $targetVersion 不一致"
 }
@@ -665,10 +669,11 @@ mod tests {
     fn version_format_is_strict() {
         assert!(valid_version("1.2.3"));
         assert!(valid_version("1.2.16"));
-        // 2026-11-23 用户决策：四段 x.y.z.K（K 任意数字）= 同 patch 内的小步更新。
+        // 2026-11-23 用户决策：四段 x.y.z.K（K 无前导零）= 同 patch 内的小步更新。
         assert!(valid_version("1.2.3.0"));
         assert!(valid_version("1.3.10.1"));
         assert!(valid_version("1.3.10.12"));
+        assert!(!valid_version("1.3.10.01"), "第四段不允许前导零");
         assert!(!valid_version("1"));
         assert!(!valid_version(""));
         assert!(!valid_version("1..2"));

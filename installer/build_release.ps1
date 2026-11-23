@@ -62,7 +62,7 @@ try {
     $fourthFile = Join-Path $installerDir "version.4th"
     if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
         $fourthRaw = (Get-Content -LiteralPath $fourthFile -Raw).Trim()
-        if ($fourthRaw -notmatch '^\d{1,5}$') { throw "installer/version.4th 必须是纯数字（当前 '$fourthRaw'）" }
+        if ($fourthRaw -notmatch '^(0|[1-9][0-9]*)$') { throw "installer/version.4th 必须是 0 或无前导零的正整数（当前 '$fourthRaw'）" }
         if ([int]$fourthRaw -gt 65535) { throw "installer/version.4th 超出 NSIS 范围 0-65535" }
         $fourth = $fourthRaw
     }
@@ -321,8 +321,10 @@ try {
     $tempSetupSize = (Get-Item -LiteralPath $tempSetupPath).Length
     $installerVersion = (Get-Item -LiteralPath $tempSetupPath).VersionInfo.FileVersion
     $payloadVersion = (Get-Item -LiteralPath (Join-Path $stageDir "Shisui.exe")).VersionInfo.FileVersion
-    # FileVersion 字符串 = 四段（setup.nsi 的 FileVersion 键使用 PRODUCT_VERSION4）。
-    if ($installerVersion -ne $versionFull -or $payloadVersion -ne $versionFull) { throw "版本元数据不一致：installer=$installerVersion payload=$payloadVersion expected=$versionFull" }
+    # 安装器 FileVersion = 四段（PRODUCT_VERSION4）；payload 主程序 = Cargo 三段
+    # （tauri 语义只支持三段 semver，1.3.10.1 包内的主程序就是 1.3.10）。
+    if ($installerVersion -ne $versionFull) { throw "安装器版本元数据不一致：installer=$installerVersion expected=$versionFull" }
+    if ($payloadVersion -ne $version) { throw "payload 主程序版本元数据不一致：payload=$payloadVersion expected=$version" }
 
     New-Item -ItemType Directory -Force -Path $archiveCheckDir | Out-Null
     & $sevenZip x -y "-o$archiveCheckDir" $tempSetupPath | Out-Null
@@ -331,7 +333,7 @@ try {
     if (-not $archiveExe) { throw "安装包归档内未找到 Shisui.exe" }
     $embeddedHash = Get-Sha256 $archiveExe.FullName
     $embeddedVersion = (Get-Item -LiteralPath $archiveExe.FullName).VersionInfo.FileVersion
-    if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $versionFull) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
+    if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
     $archiveLicenseFiles = @("THIRD_PARTY_NOTICES.md", "licenses\ECharts-LICENSE-$echartsVersion.txt", "licenses\ECharts-NOTICE.txt", "licenses\ECharts-LICENSE-d3.txt", "licenses\zrender-LICENSE-$zrenderVersion.txt", "licenses\crates\CARGO-DEPENDENCIES.txt")
     foreach ($rel in $archiveLicenseFiles) {
         $src = Join-Path $stageDir $rel

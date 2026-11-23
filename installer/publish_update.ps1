@@ -24,7 +24,7 @@ $updates = $updates.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDir
 
 # 版本规范化：三段补 ".0"，四段原样保留（1.3.10.1 式小步更新序号）。
 function Get-NormalizedVersion([string]$Value) {
-    $m = [regex]::Match($Value.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:\.(\d{1,5}))?$')
+    $m = [regex]::Match($Value.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:\.(0|[1-9][0-9]*))?$')
     if (-not $m.Success) { return $null }
     $fourth = if ($m.Groups[4].Success) { $m.Groups[4].Value } else { "0" }
     return "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value).$fourth"
@@ -81,8 +81,9 @@ $payloadExe = Join-Path $dist "Shisui\Shisui.exe"
 if (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) { throw "找不到 payload 主程序：$payloadExe" }
 $payloadVersion = (Get-Item -LiteralPath $payloadExe).VersionInfo.FileVersion
 $payloadVersionNorm = Get-NormalizedVersion ([string]$payloadVersion)
-if (-not $payloadVersionNorm -or $payloadVersionNorm -ne $version) {
-    throw "payload 主程序 FileVersion '$payloadVersion' 与安装包名版本（$version）不一致"
+# payload 主程序 = Cargo 三段（tauri semver 语义）；其规范化四段必须等于 Cargo 基线。
+if (-not $payloadVersionNorm -or $payloadVersionNorm -ne (Get-NormalizedVersion $cargoBase)) {
+    throw "payload 主程序 FileVersion '$payloadVersion' 与 Cargo 基线（$cargoBase）不一致"
 }
 $payloadExeHash = Get-Sha256 $payloadExe
 Write-Output "version check: installer=$installerVersionNorm payload=$payloadVersionNorm expected=$version (Cargo base $cargoBase)"
@@ -138,7 +139,7 @@ try {
     $embeddedExe = Join-Path $extractDir "Shisui.exe"
     if (-not (Test-Path -LiteralPath $embeddedExe -PathType Leaf)) { throw "安装包内未找到 Shisui.exe" }
     $embeddedVersionNorm = Get-NormalizedVersion ([string](Get-Item -LiteralPath $embeddedExe).VersionInfo.FileVersion)
-    if (-not $embeddedVersionNorm -or $embeddedVersionNorm -ne $version) { throw "安装包内嵌 Shisui.exe 版本与安装包名版本不一致" }
+    if (-not $embeddedVersionNorm -or $embeddedVersionNorm -ne (Get-NormalizedVersion $cargoBase)) { throw "安装包内嵌 Shisui.exe 版本与 payload/Cargo 基线不一致" }
     $embeddedHash = Get-Sha256 $embeddedExe
     if ($embeddedHash -ne $payloadExeHash -or $embeddedHash -ne ([string]$buildManifest.payload_exe_sha256).ToLowerInvariant()) {
         throw "安装包内嵌 Shisui.exe 与 payload/清单哈希不一致：内嵌=$embeddedHash，payload=$payloadExeHash"

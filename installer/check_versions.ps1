@@ -32,8 +32,8 @@ $fourth = "0"
 $fourthFile = Join-Path $installerDir "version.4th"
 if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
     $fourthRaw = (Get-Content -LiteralPath $fourthFile -Raw).Trim()
-    if ($fourthRaw -notmatch '^\d{1,5}$' -or [int]$fourthRaw -gt 65535) {
-        throw "installer/version.4th 必须是 0-65535 的数字（当前 '$fourthRaw'）"
+    if ($fourthRaw -notmatch '^(0|[1-9][0-9]*)$' -or [int]$fourthRaw -gt 65535) {
+        throw "installer/version.4th 必须是 0 或无前导零的正整数（当前 '$fourthRaw'）"
     }
     $fourth = $fourthRaw
 }
