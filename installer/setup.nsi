@@ -7,10 +7,10 @@ Unicode true
 
 !define PRODUCT_NAME "拾穗"
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.3.8"
+  !define PRODUCT_VERSION "1.3.9"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.3.8.0"
+  !define PRODUCT_VERSION4 "1.3.9.0"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -31,6 +31,8 @@ Var LegacyDir
 Var PreviousShisuiDir
 Var OwnedInstall
 Var CheckName
+; 1.3.9：/UPDATEVIEW 更新可视模式——跳过向导页，直接显示安装进度与文件展开日志
+Var UpdateView
 
 ; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
 !ifndef PRODUCT_OUTFILE
@@ -42,6 +44,7 @@ Var CheckName
 !endif
 
 Name "${PRODUCT_NAME}"
+Caption "${PRODUCT_NAME} 安装"
 BrandingText "${PRODUCT_NAME} v${PRODUCT_VERSION}"
 OutFile "${PRODUCT_OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\${PRODUCT_DIR}"
@@ -68,11 +71,41 @@ VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${PRODUCT_NAME}"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
+; 1.3.9：更新可视模式（/UPDATEVIEW，由更新助手传入）——不做向导、不要求点击：
+; 预回调里 Abort 跳过欢迎/组件/目录/完成页，直接进入 InstFiles 显示绿色进度条
+; 与文件展开日志（DetailPrint + NSIS 内置抽取输出）；安装完成且无后续页时自动退出，
+; 由更新助手接管版本校验与重启。/S 静默路径保持不变。
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_welcome
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_components
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_directory
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_finish
 !insertmacro MUI_PAGE_FINISH
+
+Function ui.maybe_skip_welcome
+  ${If} $UpdateView == 1
+    Abort
+  ${EndIf}
+FunctionEnd
+Function ui.maybe_skip_components
+  ${If} $UpdateView == 1
+    Abort
+  ${EndIf}
+FunctionEnd
+Function ui.maybe_skip_directory
+  ${If} $UpdateView == 1
+    Abort
+  ${EndIf}
+FunctionEnd
+; InstFiles 不跳过；完成页跳过 → InstFiles 为最后一页，完成后自动退出。
+Function ui.maybe_skip_finish
+  ${If} $UpdateView == 1
+    Abort
+  ${EndIf}
+FunctionEnd
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
@@ -85,6 +118,14 @@ Function .onInit
   StrCpy $TaskMigrateFailed 0
   StrCpy $LegacyDir ""
   StrCpy $PreviousShisuiDir ""
+  StrCpy $UpdateView 0
+
+  ; 1.3.9：/UPDATEVIEW（更新助手传入）→ 可视安装模式：跳过向导页，
+  ; 直接显示 InstFiles 进度条与文件展开日志；仍可取消，取消按失败处理。
+  ${GetOptions} "$CMDLINE" "/UPDATEVIEW" $R0
+  ${IfNot} ${Errors}
+    StrCpy $UpdateView 1
+  ${EndIf}
 
   ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录
   StrCpy $0 ""

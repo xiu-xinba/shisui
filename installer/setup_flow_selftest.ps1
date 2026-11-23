@@ -27,5 +27,33 @@ if ($ownedBlock -match "PreviousShisuiDir") { Fail "PreviousShisuiDir 仍在授�
 $cleanupGuard = $nsi.IndexOf('$' + '{If} $LegacyDir == "$INSTDIR"')
 $legacyDelete = $nsi.IndexOf('Delete "$INSTDIR\$' + '{LEGACY_EXE}"')
 if ($cleanupGuard -lt 0 -or $legacyDelete -lt 0 -or $cleanupGuard -gt $legacyDelete) { Fail "旧品牌清理未按 LegacyDir 守卫" }
+
+# 1.3.9：/UPDATEVIEW 可视安装模式（更新助手传入；显示进度条与文件展开日志）。
+if (-not $nsi.Contains('${GetOptions} "$CMDLINE" "/UPDATEVIEW"')) { Fail "缺少 /UPDATEVIEW 参数检测" }
+if (-not $nsi.Contains('StrCpy $UpdateView 1')) { Fail "缺少 UpdateView 置位" }
+foreach ($fn in @("ui.maybe_skip_welcome", "ui.maybe_skip_components", "ui.maybe_skip_directory", "ui.maybe_skip_finish")) {
+    if (-not $nsi.Contains("Function $fn")) { Fail "缺少向导跳过函数 $fn" }
+}
+# InstFiles 必须不被跳过（更新窗口的进度/日志依赖它）；Finish 前的 PRE 必须是 skip_finish。
+$instfilesAt = $nsi.IndexOf("!insertmacro MUI_PAGE_INSTFILES")
+if ($instfilesAt -lt 0) { Fail "缺少 InstFiles 页" }
+$preDefineLen = "MUI_PAGE_CUSTOMFUNCTION_PRE".Length
+$preBeforeInst = $nsi.LastIndexOf("MUI_PAGE_CUSTOMFUNCTION_PRE", $instfilesAt)
+if ($preBeforeInst -lt 0) {
+    Fail "InstFiles 前未找到 PRE 定义（页序被改动？）"
+} else {
+    $fnHead = $nsi.Substring($preBeforeInst + $preDefineLen, 60)
+    if ($fnHead -match "skip_finish") { Fail "InstFiles 不得被跳过（更新进度窗口依赖它）" }
+}
+$finishAt = $nsi.IndexOf("!insertmacro MUI_PAGE_FINISH")
+if ($finishAt -lt 0) {
+    Fail "缺少 Finish 页"
+} else {
+    $preBeforeFin = $nsi.LastIndexOf("MUI_PAGE_CUSTOMFUNCTION_PRE", $finishAt)
+    if ($preBeforeFin -lt 0 -or -not $nsi.Substring($preBeforeFin + $preDefineLen, 60).Contains("skip_finish")) {
+        Fail "Finish 页在更新模式下未被跳过"
+    }
+}
+
 if ($failed -gt 0) { Write-Output "SETUP_FLOW_SELFTEST_FAILED"; exit 1 }
 Write-Output "SETUP_FLOW_SELFTEST_OK"

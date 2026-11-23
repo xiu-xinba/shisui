@@ -416,8 +416,11 @@ try {
     # Windows 加载器仍可读取执行。删除/改名窗口对同用户攻击者仍存在，见上。
     $guard = [IO.File]::Open($staging, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
     try {
-        Write-Log "launching installer (staged)"
-        $p = Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru
+        # 1.3.9：/UPDATEVIEW = 可视安装——安装器跳过向导页直接显示进度条与
+        # 文件展开日志（同 NSIS 安装窗），完成后自动退出；无需任何点击，
+        # 中途取消按失败处理（恢复链路已有 pending 重试）。
+        Write-Log "launching installer (staged, update view)"
+        $p = Start-Process -FilePath $staging -ArgumentList "/UPDATEVIEW" -Wait -PassThru
     } finally {
         $guard.Dispose()
     }
@@ -462,7 +465,8 @@ __VERSION_CHECK__
 static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 校验并启动独立更新助手。助手由 PowerShell 运行，不随主程序进程树被 taskkill /T 结束；
-/// 主程序在命令返回后主动退出，助手等待退出、静默安装、校验版本并重启。
+/// 主程序在命令返回后主动退出，助手等待退出、以可视安装模式（/UPDATEVIEW，显示
+/// 进度与文件展开日志）安装、校验版本并重启。
 #[derive(Clone, Debug, Serialize)]
 pub struct PreparedUpdate {
     pub version: String,
@@ -711,7 +715,9 @@ mod tests {
         assert!(script.contains("[System.Security.Cryptography.SHA256]::Create()"));
         assert!(script.contains("暂存副本 SHA-256 与更新清单不一致"));
         assert!(script.contains("[IO.FileShare]::Read -bor [IO.FileShare]::Delete"));
-        assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/S" -Wait -PassThru"#));
+        // 1.3.9：更新走可视安装模式（跳过向导页的进度/日志窗口），不再是 /S。
+        assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/UPDATEVIEW" -Wait -PassThru"#));
+        assert!(!script.contains("ArgumentList \"/S\""));
         // C5：禁止字符串前缀比较。
         assert!(script.contains("function ConvertTo-VersionParts"));
         assert!(script.contains("安装后版本为 $installed，与目标 $targetVersion 不一致"));

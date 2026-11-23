@@ -32,7 +32,7 @@
       errorHtml +
       '<div class="update-notes"><div class="update-notes-head"><b>本次更新</b><span>安装后自动重启</span></div><ul>' + notesList(info.notes) + '</ul></div>' +
       trustLine +
-      '<div class="update-hint">更新包已在本机，点击后先校验再启动安装；不会上传持仓或设置。</div>' +
+      '<div class="update-hint">更新包已在本机，点击后先校验再启动安装；安装时会出现「' + escText("拾穗 安装") + '」进度窗口，显示文件展开日志，完成或取消都无需其他操作。不会上传持仓或设置。</div>' +
       sourceLine(info) +
       '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>' +
       '<div class="sheet-actions"><button class="btn btn-ghost" id="update-later">稍后</button><span class="spacer"></span>' +
