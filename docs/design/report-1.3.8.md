@@ -87,6 +87,15 @@
 - 发布：Shisui-Setup-1.3.11.exe 24,808,606B SHA256 `4e237741…`（installer/payload FileVersion=1.3.11.0）→ latest.json = **1.3.11**；1.3.10 / 1.3.10.1 已归档到 updates\archive。
 - 相关提交：`4554e89`（1.3.11）、`fb84e4a`（installer FileVersion 恒四段比较）、`c76b838`（publish 规范化比较）。
 
+## 追加（1.3.11.2）：研判页逐页打磨第 3 轮
+
+- 基线截图：`docs/design/polish-research/`（6 子标签 + 工作台 + 浅色，全部真实数据）
+- 打磨内容：`.ov-pe-pct` 分档短语整词换行 + 表格体数字（历史中段/历史高位不再拆成「历/史中段」）；`.rs-note` 全局提至 12px（口径/风险/说明类功能性通知，detector tiny-text 清零；`.rs-card-sub` 等 caption 类保持 11px 为设计意图）；`.sample-note` 数据来源脚注限宽 920px + 12px（line-length 清零）
+- 提交：`fdca6fa`（pe 分档）→ `cd43942`（第四段=2）→ `6db8de8`（12px 全局）→ `50c68a0`（脚注限宽）→ 发布
+- **发布**：Shisui-Setup-1.3.11.2.exe 24,806,501B SHA256 `5a2d022a…`（installer=1.3.11.2 / payload=1.3.11.0，7z 内嵌一致）→ latest.json = **1.3.11.2**
+- 对比图：`compare-research-dark.png` / `compare-research-watchlist.png`
+- detector 残留 3 条均为有意保留的 caption 类（rs-card-sub ×2 + 脚注 12px 启发式误报），记录不修
+
 ## 追加（1.3.11.1）：持仓页逐页打磨第 2 轮
 
 - 基线/复检截图：`docs/design/polish-holdings/`（before/after 深浅 + 详情面板 + metrics/panel-metrics before JSON）
