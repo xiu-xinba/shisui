@@ -1,0 +1,50 @@
+{
+  "version": "v1.3.13.2",
+  "appearance": {
+    "choices": [
+      {
+        "key": "dark",
+        "active": true
+      },
+      {
+        "key": "light",
+        "active": false
+      },
+      {
+        "key": "system",
+        "active": false
+      }
+    ],
+    "note": true,
+    "systemSelected": {
+      "mode": "system",
+      "resolved": "dark",
+      "stored": "system",
+      "tooltip": "当前：跟随系统（深色） · 点击切换到浅色",
+      "icon": "#i-moon"
+    }
+  },
+  "quick": [
+    "light",
+    "dark",
+    "light",
+    "dark"
+  ],
+  "systemExit": {
+    "afterFirst": {
+      "mode": "light",
+      "resolved": "light",
+      "stored": "light",
+      "tooltip": "当前：浅色 · 点击切换到深色",
+      "icon": "#i-sun"
+    },
+    "afterSecond": {
+      "mode": "dark",
+      "resolved": "dark",
+      "stored": "dark",
+      "tooltip": "当前：深色 · 点击切换到浅色"
+    }
+  },
+  "localStorage": [],
+  "neverSystem": true
+}

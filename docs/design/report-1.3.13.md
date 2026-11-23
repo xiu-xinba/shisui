@@ -122,3 +122,11 @@ Rust：
 - 发布：Shisui-Setup-1.3.13.1.exe 24,883,644B SHA256 `f10eb00e…`（installer=1.3.13.1 / payload=1.3.13，7z 内嵌一致）→ latest.json = **1.3.13.1**；提交 `2cffdad`。
 - 对比图：`docs/design/sidebar-rail-1.3.13.1/compare-rail-{dark,light}.png`（BEFORE 横排 → AFTER 日期栏竖排）。
 - 备注：`@media (max-width: 880px)` 仍隐藏日期栏及其图标；桌面窗口 minWidth=980，正常不会触发。
+
+## 追加（1.3.13.2）：快捷主题只切深/浅，跟随系统回到外观
+
+- 交互：侧栏日期栏主题按钮只切显式深色/浅色（`quickTheme`），不再进入「跟随系统」；从跟随系统点一次会落到当前实际色的反色并退出跟随（localStorage 写显式值）。
+- 设置 → 外观恢复主题三选（深色 / 浅色 / 跟随系统），跟随即时生效；说明文案改为「左侧日期栏图标只快速切换深色/浅色」。
+- 验证（`docs/design/theme-quick-1.3.13.2/results.json`）：外观 3 个选项、dark 选中；选 system 后 mode/stored=system、tooltip「当前：跟随系统（深色）· 点击切换到浅色」；快捷按钮第一次→light（stored=light），第二次→dark；连续 4 次均为 light/dark 交替、neverSystem=true。
+- 发布：Shisui-Setup-1.3.13.2.exe 24,882,539B SHA256 `ddcdff4f…`（installer=1.3.13.2 / payload=1.3.13）→ latest.json = **1.3.13.2**；提交 `8ef78ad`。
+- 对比图：`docs/design/theme-quick-1.3.13.2/compare-appearance-{dark,light}.png`。
