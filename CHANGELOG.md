@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [1.3.13] - 2026-11-24
+
+### Added
+
+- 模型设置支持多档案（CC Switch 式主从）：左列档案卡（名称/主机/默认模型/Key 状态/当前徽标），右侧编辑器；新增、编辑、复制、删除、设为当前；新增时可选 7 个公网预设（OpenCode Go / DeepSeek / OpenAI / Moonshot / 智谱 BigModel / 通义 DashScope / 硅基流动，只预填名称与 Base URL）。
+- ai_config.json v2：`{version:2, active_id, providers:[…]}`；旧单档案自动迁移为 `id=default` 并保留 Key；损坏文件明确报错不清空；导出视图只有 `has_key`。
+- 新命令 `list_ai_providers` / `save_ai_provider` / `delete_ai_provider` / `set_active_ai_provider`；`ai_chat` 与 `fetch_ai_models` 支持 `provider_id`，显式 base/key 仍可覆盖（换 Base URL 时不允许复用旧 Key）。
+- 侧栏底部改为常驻图标组：主题三态循环（深色 → 浅色 → 跟随系统，moon/sun/monitor）与设置；保留 title/aria-label。
+- `docs/design/page-architecture-1.3.13.md`：页面树、职责、壳层归属、状态表、组件约定、CSS 分层、响应式与迁移映射。
+
+### Changed
+
+- 设置·外观移除主题三选按钮，改为一行说明（主题在侧栏底部图标切换）；密度/动效保留。
+- OpenCode 额度卡、AI 解读、研报 AI 与 `--ai-test` 统一使用当前档案。
+- 研判页 AI 卡显示「当前档案名称 · 模型」。
+
+### Removed
+
+- 旧 `get_ai_config` / `save_ai_config` 命令与单档案表单。
+
+### Security
+
+- 所有 AI 出站请求继续经 `core::ai_endpoint` 校验（仅公网 http/https）；保存档案时也校验 Base URL。Key 只在后端读写，视图/错误/日志不回显。
+
 ## [1.3.12.4] - 2026-11-24
 
 ### Changed

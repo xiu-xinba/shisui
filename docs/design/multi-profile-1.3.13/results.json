@@ -1,0 +1,113 @@
+{
+  "version": "v1.3.13",
+  "sidebar": {
+    "buttons": [
+      {
+        "id": "btn-theme",
+        "label": "当前：深色 · 点击切换到浅色",
+        "title": "当前：深色 · 点击切换到浅色",
+        "text": ""
+      },
+      {
+        "id": "settings",
+        "label": "设置",
+        "title": "设置",
+        "text": ""
+      }
+    ],
+    "hasTextRows": false,
+    "settingsActive": true
+  },
+  "migration": {
+    "cards": [
+      {
+        "name": "opencode.ai",
+        "host": "opencode.ai",
+        "current": true
+      }
+    ],
+    "editorTitle": "编辑档案",
+    "name": "opencode.ai",
+    "base": "https://opencode.ai/zen/go/v1",
+    "keyPlaceholder": "留空表示保留已存 Key"
+  },
+  "profiles": [
+    {
+      "step": "new-preset",
+      "title": "新增档案",
+      "name": "DeepSeek",
+      "base": "https://api.deepseek.com/v1"
+    },
+    {
+      "step": "after-save",
+      "cards": 2
+    },
+    {
+      "step": "select-second",
+      "selectedName": "DeepSeek",
+      "setActiveDisabled": true
+    },
+    {
+      "step": "set-active",
+      "activeName": "opencode.ai",
+      "count": "2 个档案 · 当前 opencode.ai"
+    },
+    {
+      "step": "dirty-switch",
+      "dialog": "",
+      "selectedName": "DeepSeek"
+    }
+  ],
+  "theme": [
+    {
+      "mode": "system",
+      "resolved": "light",
+      "icon": "#i-monitor",
+      "title": "当前：跟随系统 · 点击切换到深色"
+    },
+    {
+      "mode": "dark",
+      "resolved": "dark",
+      "icon": "#i-moon",
+      "title": "当前：深色 · 点击切换到浅色"
+    },
+    {
+      "mode": "light",
+      "resolved": "light",
+      "icon": "#i-sun",
+      "title": "当前：浅色 · 点击切换到跟随系统"
+    }
+  ],
+  "appearance": {
+    "themeButtons": 0,
+    "note": true,
+    "density": 2
+  },
+  "dialogs": [],
+  "presetSheet": {
+    "open": true,
+    "count": 8,
+    "names": [
+      "自定义配置",
+      "OpenCode Go",
+      "DeepSeek",
+      "OpenAI",
+      "Moonshot",
+      "智谱 BigModel",
+      "通义 DashScope",
+      "硅基流动"
+    ]
+  },
+  "delete": {
+    "afterFirstDelete": 2,
+    "activeName": "opencode.ai",
+    "empty": false,
+    "editorEmpty": false
+  },
+  "configFile": {
+    "version": 2,
+    "active_id": "default",
+    "providers": 2,
+    "keysPresent": false
+  }
+}

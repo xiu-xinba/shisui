@@ -26,7 +26,8 @@ $cargoDir = Join-Path $repoRoot "src-tauri"
 $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
     (Join-Path $repoRoot "tests\research-model.test.js"),
-    (Join-Path $repoRoot "tests\view-guard.test.js")
+    (Join-Path $repoRoot "tests\view-guard.test.js"),
+    (Join-Path $repoRoot "tests\ai-providers-model.test.js")
 )
 
 function Stop-WithError([string]$Message) {
@@ -164,6 +165,10 @@ try {
     Write-Step "前端语法检查（node --check src/view-guard.js）"
     & $nodeExe --check (Join-Path $repoRoot "src\view-guard.js")
     Assert-LastExit "node --check src/view-guard.js"
+
+    Write-Step "前端语法检查（node --check src/ai-providers-model.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\ai-providers-model.js")
+    Assert-LastExit "node --check src/ai-providers-model.js"
 
     foreach ($testFile in $nodeTestFiles) {
         Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"

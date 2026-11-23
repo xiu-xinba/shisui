@@ -53,6 +53,10 @@
       <symbol id="i-moon" viewBox="0 0 24 24">
         <path d="M20.6 13.4A8.6 8.6 0 1 1 10.6 3.4a6.8 6.8 0 0 0 10 10Z"/>
       </symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24">
+        <rect x="3" y="4.5" width="18" height="12.5" rx="2.5"/>
+        <path d="M9 20.5h6M12 17v3.5"/>
+      </symbol>
       <symbol id="i-sparkle" viewBox="0 0 24 24">
         <path d="M12 3.6l1.9 5.1 5.1 1.9-5.1 1.9L12 17.6l-1.9-5.1-5.1-1.9 5.1-1.9L12 3.6Z"/>
         <path d="M18.6 15.4l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"/>
@@ -135,10 +139,12 @@
       </nav>
 
       <div class="side-bottom">
-        <button type="button" id="btn-theme" class="side-action" title="切换深浅色" aria-label="切换深浅色"></button>
-        <button type="button" class="side-action" data-nav="settings" data-section="appearance" title="设置" aria-label="设置">
-          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>设置</span>
-        </button>
+        <div class="side-tools" role="group" aria-label="界面控制">
+          <button type="button" id="btn-theme" class="side-action side-tool" title="切换主题" aria-label="切换主题"></button>
+          <button type="button" class="side-action side-tool" data-nav="settings" data-section="appearance" title="设置" aria-label="设置">
+            <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg>
+          </button>
+        </div>
         <div class="side-version" id="side-version">v—</div>
       </div>
       </div>
@@ -186,6 +192,7 @@
   <script src="holdings-model.js"></script>
   <script src="research-model.js"></script>
   <script src="view-guard.js"></script>
+  <script src="ai-providers-model.js"></script>
   <script src="app.js"></script>
   <script src="update-ui.js"></script>
 </body>

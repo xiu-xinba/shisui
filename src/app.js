@@ -9,6 +9,8 @@ const RM = window.ShisuiResearchModel;
 if (!RM) throw new Error("research-model.js 未加载");
 const VM = window.ShisuiViewGuard;
 if (!VM) throw new Error("view-guard.js 未加载");
+const AP = window.ShisuiAiProviders;
+if (!AP) throw new Error("ai-providers-model.js 未加载");
 const fmtPct = RM.fmtPct;
 const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
 
@@ -67,8 +69,13 @@ const state = {
   appStatus: null,
   settingsSection: "appearance",
   aiDirty: false,
+  aiProviders: null,
+  aiProvidersError: "",
+  aiSelectedId: "",
+  aiDraft: null,
+  aiBusy: false,
+  aiQuotaOpen: true,
   aiModelsByBase: {},
-  aiModelsLoading: false,
   themeMode: "dark",
   researchWorkbench: { scope: "market", snapshot: null, bundle: null, status: "", financial: null, metrics: null, financialText: "", financialFormat: "json", busy: false, seq: 0 },
   updateInfo: null,
@@ -96,13 +103,17 @@ let currentPage = "overview";
 function updateThemeButton() {
   const btn = $("#btn-theme");
   if (!btn) return;
-  const next = themeName === "dark" ? "浅色模式" : "深色模式";
-  btn.innerHTML = icon(themeName === "dark" ? "sun" : "moon") + `<span>${next}</span>`;
-  btn.setAttribute("aria-label", "切换到" + next);
+  const mode = state.themeMode;
+  const iconName = mode === "system" ? "monitor" : mode === "light" ? "sun" : "moon";
+  const tip = AP.themeTooltip(mode);
+  btn.innerHTML = icon(iconName);
+  btn.title = tip;
+  btn.setAttribute("aria-label", tip);
+  btn.dataset.themeMode = mode;
 }
 
-/* B5：主题三选 dark / light / system。「跟随系统」监听系统深浅变化即时切换；
-   侧栏主题按钮仍是显式深/浅切换（并覆盖系统跟随）。 */
+/* 主题三态循环（深色 → 浅色 → 跟随系统），由侧栏图标按钮触发；
+   「跟随系统」监听系统深浅变化即时切换。 */
 let systemThemeWatcher = null;
 
 function resolveSystemTheme() {
@@ -3012,6 +3023,8 @@ function renderSettings(section) {
 
 async function selectSettingsSection(section) {
   if (section === state.settingsSection) return;
+  // 离开模型设置分区时，未保存的档案草稿先确认（取消则留守）。
+  if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
 
   state.settingsSection = section;
   document.querySelectorAll("[data-settings]").forEach((btn) => {
@@ -3043,12 +3056,7 @@ function renderAppearancePanel(panel) {
     <div class="desc">深色适合看盘，浅色适合白天阅读；选择会保存在本机。</div>
     <div class="settings-section">
       <div class="setting-row">
-        <div class="label"><b>主题</b><span>跟随系统时，系统深浅变化会即时切换</span></div>
-        <div class="theme-choice" role="group" aria-label="主题">
-          <button data-theme-choice="dark" class="${state.themeMode === "dark" ? "active" : ""}" aria-pressed="${state.themeMode === "dark"}">${icon("moon")}深色</button>
-          <button data-theme-choice="light" class="${state.themeMode === "light" ? "active" : ""}" aria-pressed="${state.themeMode === "light"}">${icon("sun")}浅色</button>
-          <button data-theme-choice="system" class="${state.themeMode === "system" ? "active" : ""}" aria-pressed="${state.themeMode === "system"}">${icon("refresh")}跟随系统</button>
-        </div>
+        <div class="label"><b>主题</b><span>主题在侧栏底部图标切换：深色 → 浅色 → 跟随系统；当前：${esc(AP.themeLabel(state.themeMode))}</span></div>
       </div>
       <div class="setting-row">
         <div class="label"><b>界面密度</b><span>紧凑模式减少留白，适合小屏或信息密集时使用</span></div>
@@ -3065,13 +3073,7 @@ function renderAppearancePanel(panel) {
         </div>
       </div>
     </div>
-    <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机；AI 解读只向配置的接口发送市场快照与持仓信号摘要。</div>`;
-  panel.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      applyTheme(btn.dataset.themeChoice, false);
-      renderSettingsPanel("appearance");
-    });
-  });
+    <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机；AI 解读只向当前档案的接口发送市场快照与持仓信号摘要。</div>`;
   panel.querySelectorAll("[data-density-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
       densityName = btn.dataset.densityChoice;
@@ -3167,112 +3169,271 @@ function renderKeysPanel(panel) {
     <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机。</div>`;
 }
 
-/* ---------- 模型设置（设置分区，1.3.12.4 由「AI 模型与套餐」更名） ---------- */
+/* ---------- 模型设置（多档案，CC Switch 式主从；1.3.13） ---------- */
+const AI_PRESETS = [
+  { key: "opencode", name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1", note: "OpenCode 订阅网关" },
+  { key: "deepseek", name: "DeepSeek", base_url: "https://api.deepseek.com/v1", note: "DeepSeek 开放平台" },
+  { key: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", note: "OpenAI 官方接口" },
+  { key: "moonshot", name: "Moonshot", base_url: "https://api.moonshot.cn/v1", note: "Kimi 开放平台" },
+  { key: "bigmodel", name: "智谱 BigModel", base_url: "https://open.bigmodel.cn/api/paas/v4", note: "GLM 系列" },
+  { key: "dashscope", name: "通义 DashScope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", note: "OpenAI 兼容模式" },
+  { key: "siliconflow", name: "硅基流动", base_url: "https://api.siliconflow.cn/v1", note: "SiliconFlow" },
+];
+
+function aiProvidersView() {
+  return state.aiProviders || { active_id: "", providers: [] };
+}
+
+function aiProviderById(id) {
+  return AP.findProvider(aiProvidersView().providers, id);
+}
+
+function aiDraftFromProvider(provider) {
+  if (!provider) return null;
+  return AP.normalizeDraft({
+    id: provider.id,
+    name: provider.name,
+    base_url: provider.base_url,
+    model: provider.model,
+    api_key: "",
+  });
+}
+
+function aiProviderListHtml() {
+  const view = aiProvidersView();
+  if (state.aiProvidersError) {
+    return `<div class="ai-side-empty err">档案读取失败<br><span>${esc(state.aiProvidersError)}</span></div>`;
+  }
+  if (!view.providers.length) {
+    return `<div class="ai-side-empty">还没有接口档案<br><span>点右上角「新增」创建</span></div>`;
+  }
+  return view.providers
+    .map((p) => {
+      const current = p.id === view.active_id;
+      const selected = p.id === state.aiSelectedId;
+      return `<button type="button" class="ai-provider-card${selected ? " selected" : ""}" data-provider-id="${esc(p.id)}"${current ? ' aria-current="true"' : ""}>
+        <span class="apc-top"><span class="apc-name" title="${esc(p.name)}">${esc(p.name)}</span>${current ? `<span class="apc-badge">当前</span>` : ""}</span>
+        <span class="apc-host" title="${esc(p.base_url)}">${esc(AP.hostOf(p.base_url) || "未设置地址")}</span>
+        <span class="apc-meta">
+          <span class="apc-model" title="${esc(p.model || "未设置模型")}">${esc(AP.modelLabel(p))}</span>
+          <span class="apc-key ${p.has_key ? "ok" : "warn"}">${AP.keyLabel(p)}</span>
+        </span>
+      </button>`;
+    })
+    .join("");
+}
+
+function aiQuotaSectionHtml() {
+  const open = state.aiQuotaOpen !== false;
+  return `<div class="settings-section ai-quota-section">
+    <div class="ai-quota-head">
+      <button type="button" class="ai-quota-toggle" id="ai-quota-toggle" aria-expanded="${open}" aria-controls="ai-quota-body">
+        <span class="ai-quota-caret${open ? " open" : ""}" aria-hidden="true">${icon("chevron", "model-caret-ic")}</span>
+        <span class="rs-card-title">模型套餐额度</span>
+        <span class="rs-card-sub">OpenCode Go · Codex · Copilot · Claude</span>
+      </button>
+      <button class="btn btn-quiet btn-sm" id="btn-quota-refresh">${icon("refresh")}刷新</button>
+    </div>
+    <div id="ai-quota-body"${open ? "" : " hidden"}>
+      <div class="desc" style="margin-top:10px">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。OpenCode 卡跟随「当前档案」。</div>
+      <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:10px"></div>
+      <div id="quota-grid" class="quota-grid"><div class="quota-loading">正在读取额度…</div></div>
+      <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>
+    </div>
+  </div>`;
+}
+
+function aiProviderEditorHtml() {
+  const draft = state.aiDraft;
+  const view = aiProvidersView();
+  const provider = draft && draft.id ? aiProviderById(draft.id) : null;
+  if (!draft) {
+    return `<div class="ai-editor-empty">
+      <div class="ae-title">${state.aiProvidersError ? "档案读取失败" : view.providers.length ? "选择左侧档案开始编辑" : "还没有接口档案"}</div>
+      <p>${state.aiProvidersError
+        ? esc(state.aiProvidersError)
+        : "新增档案后填写 Base URL 与 Key；保存后可「设为当前」，AI 解读、每日研判与 OpenCode 额度都会使用当前档案。"}</p>
+      <button type="button" class="btn btn-primary btn-sm" id="ai-editor-add">${icon("plus")}新增档案</button>
+    </div>`;
+  }
+  const isActive = !!draft.id && draft.id === view.active_id;
+  const keyHint = provider && provider.has_key
+    ? "Key 已保存；留空表示保留"
+    : "Key 未配置；可先保存，稍后再填";
+  return `<div class="ai-editor-head">
+      <div>
+        <b>${draft.isNew ? "新增档案" : "编辑档案"}</b>
+        <span>${isActive ? "当前档案 · 保存后即时生效" : draft.isNew ? "填写后保存；可再设为当前" : "保存后可在下方「设为当前」"}</span>
+      </div>
+    </div>
+    <div class="form-row"><label for="ai-name">名称</label><input id="ai-name" maxlength="60" placeholder="例如：公司网关 / 我的 OpenAI" value="${esc(draft.name)}" autocomplete="off"></div>
+    <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://api.example.com/v1" value="${esc(draft.base_url)}" autocomplete="off" spellcheck="false"></div>
+    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）"}" value="" autocomplete="off"></div>
+    <div class="form-row">
+      <label for="ai-model">模型</label>
+      <div class="model-row">
+        <div class="model-field" id="ai-model-field">
+          <input id="ai-model" placeholder="deepseek-v4.1-flash" value="${esc(draft.model)}" autocomplete="off" spellcheck="false"
+            role="combobox" aria-expanded="false" aria-controls="ai-model-list" aria-haspopup="listbox" aria-autocomplete="none">
+          <button type="button" class="model-caret" id="ai-model-caret" aria-label="从已获取的模型中选择" aria-haspopup="listbox" disabled>${icon("chevron", "model-caret-ic")}</button>
+          <div class="model-pop" id="ai-model-pop" hidden>
+            <div class="model-pop-head">
+              <span class="model-pop-title">选择模型</span>
+              <span class="model-pop-count" id="ai-model-pop-count"></span>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-quiet btn-sm" id="ai-model-refresh">${icon("refresh")}刷新</button>
+            </div>
+            <input id="ai-model-search" class="model-pop-search" type="text" placeholder="搜索模型 ID" autocomplete="off" spellcheck="false" aria-label="搜索模型" role="searchbox">
+            <ul class="model-pop-list" id="ai-model-list" role="listbox" aria-label="可用模型"></ul>
+            <div class="model-pop-empty" id="ai-model-pop-empty" hidden>没有匹配的模型</div>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="ai-fetch-models">${icon("refresh")}获取模型</button>
+      </div>
+      <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">${keyHint}；可手动输入模型名，或点「获取模型」拉取列表。</div>
+    </div>
+    <div class="settings-status" id="ai-editor-status" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="setting-actions ai-editor-actions">
+      <button class="btn btn-primary btn-sm" id="ai-save">${icon("check")}保存</button>
+      <button class="btn btn-ghost btn-sm" id="ai-test">测试连接</button>
+      <button class="btn btn-ghost btn-sm" id="ai-set-active"${!draft.id || isActive ? " disabled" : ""}>${isActive ? "已是当前" : "设为当前"}</button>
+      <span class="spacer"></span>
+      <button class="btn btn-quiet btn-sm" id="ai-duplicate">复制</button>
+      <button class="btn btn-quiet btn-sm" id="ai-delete"${!draft.id ? " disabled" : ""}>删除</button>
+    </div>`;
+}
+
+function applyAiProvidersState() {
+  const listEl = $("#ai-provider-list");
+  if (listEl) listEl.innerHTML = aiProviderListHtml();
+  const view = aiProvidersView();
+  const countEl = $("#ai-provider-count");
+  if (countEl) {
+    const active = AP.activeProvider(view.providers, view.active_id);
+    countEl.textContent = view.providers.length
+      ? `${view.providers.length} 个档案${active ? ` · 当前 ${active.name}` : ""}`
+      : "";
+  }
+  const editor = $("#ai-provider-editor");
+  if (editor) {
+    editor.innerHTML = aiProviderEditorHtml();
+    bindAiEditor(editor);
+  }
+}
+
+async function reloadAiProviders(preferredId) {
+  try {
+    state.aiProviders = AP.normalizeView(await inv("list_ai_providers"));
+    state.aiProvidersError = "";
+  } catch (e) {
+    state.aiProviders = { active_id: "", providers: [] };
+    state.aiProvidersError = String(e);
+  }
+  const view = aiProvidersView();
+  state.aiSelectedId = AP.pickSelection(view.providers, preferredId ?? state.aiSelectedId, view.active_id);
+  state.aiDraft = aiDraftFromProvider(aiProviderById(state.aiSelectedId));
+  state.aiDirty = false;
+  applyAiProvidersState();
+}
+
+async function selectAiProvider(id) {
+  if (!id || id === state.aiSelectedId) return;
+  if (state.aiDirty && !(await confirm("当前档案有未保存修改，切换将丢弃这些修改。继续？"))) return;
+  state.aiSelectedId = id;
+  state.aiDraft = aiDraftFromProvider(aiProviderById(id));
+  state.aiDirty = false;
+  applyAiProvidersState();
+}
+
+function startNewAiDraft(preset) {
+  state.aiSelectedId = "";
+  state.aiDraft = AP.normalizeDraft({
+    name: preset?.name || "",
+    base_url: preset?.base_url || "",
+    model: "",
+    api_key: "",
+  });
+  state.aiDirty = false;
+  applyAiProvidersState();
+  $("#ai-name")?.focus();
+}
+
+function openAiPresetSheet() {
+  const presetCards = AI_PRESETS.map((p) => `<button type="button" class="ai-preset-card" data-preset-key="${p.key}">
+      <b>${esc(p.name)}</b>
+      <span>${esc(AP.hostOf(p.base_url))}</span>
+      <em>${esc(p.note)}</em>
+    </button>`).join("");
+  openSheet(`${sheetHead("新增接口档案")}
+    <div class="ai-preset-lead">选择预设只预填名称与 Base URL；Key 与模型在编辑区填写。端点以服务商文档为准，可修改；本地/内网地址本轮不支持。</div>
+    <div class="ai-preset-grid">
+      <button type="button" class="ai-preset-card custom" data-preset-key="">
+        <b>自定义配置</b>
+        <span>手动填写 Base URL</span>
+        <em>任意 OpenAI 兼容接口</em>
+      </button>
+      ${presetCards}
+    </div>
+    <div class="sheet-actions"><span class="spacer"></span><button class="btn btn-ghost" id="ai-preset-cancel">取消</button></div>`);
+  $("#ai-preset-cancel")?.addEventListener("click", () => requestCloseSheet());
+  document.querySelectorAll("#sheet [data-preset-key]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = AI_PRESETS.find((p) => p.key === btn.dataset.presetKey);
+      closeSheet();
+      startNewAiDraft(preset || null);
+    });
+  });
+}
+
 function renderAiPackagePanel(panel) {
   state.aiDirty = false;
   panel.innerHTML = `
     <h2>模型设置</h2>
-    <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>；只有你点击「测试连接 / AI 解读」时，才会把对应内容发送到你配置的接口。</div>
-    <div class="settings-section">
-      <div class="report-band" style="border:0;padding:0 0 12px">
-        <span class="rs-card-title">模型配置</span>
-        <span class="rs-card-sub">可手动输入；填好 Base URL 与 Key 后点「获取模型」，再从列表里直接挑选</span>
-      </div>
-      <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
-      <div class="form-row">
-        <label for="ai-model">模型</label>
-        <div class="model-row">
-          <div class="model-field" id="ai-model-field">
-            <input id="ai-model" placeholder="deepseek-v4.1-flash" autocomplete="off" spellcheck="false" disabled
-              role="combobox" aria-expanded="false" aria-controls="ai-model-list" aria-haspopup="listbox" aria-autocomplete="none">
-            <button type="button" class="model-caret" id="ai-model-caret" aria-label="从已获取的模型中选择" aria-haspopup="listbox" disabled>${icon("chevron", "model-caret-ic")}</button>
-            <div class="model-pop" id="ai-model-pop" hidden>
-              <div class="model-pop-head">
-                <span class="model-pop-title">选择模型</span>
-                <span class="model-pop-count" id="ai-model-pop-count"></span>
-                <span class="spacer"></span>
-                <button type="button" class="btn btn-quiet btn-sm" id="ai-model-refresh">${icon("refresh")}刷新</button>
-              </div>
-              <input id="ai-model-search" class="model-pop-search" type="text" placeholder="搜索模型 ID" autocomplete="off" spellcheck="false" aria-label="搜索模型" role="searchbox">
-              <ul class="model-pop-list" id="ai-model-list" role="listbox" aria-label="可用模型"></ul>
-              <div class="model-pop-empty" id="ai-model-pop-empty" hidden>没有匹配的模型</div>
-            </div>
-          </div>
-          <button class="btn btn-ghost btn-sm" id="ai-fetch-models" disabled>${icon("refresh")}获取模型</button>
+    <div class="desc">管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。</div>
+    <div class="ai-provider-layout">
+      <aside class="ai-provider-side" aria-label="接口档案">
+        <div class="ai-side-head">
+          <span>接口档案</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="ai-provider-add">${icon("plus")}新增</button>
         </div>
-        <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">可手动输入模型名，或点「获取模型」拉取列表。</div>
-      </div>
-      <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="sk-…" disabled></div>
-      <div class="settings-status" id="ai-status" role="status" aria-live="polite" aria-atomic="true">读取本机配置中…</div>
-      <div class="setting-actions" style="margin-top:16px">
-        <button class="btn btn-primary btn-sm" id="ai-save" disabled>${icon("check")}保存</button>
-        <button class="btn btn-ghost btn-sm" id="ai-test" disabled>测试连接</button>
-      </div>
+        <div class="ai-provider-list" id="ai-provider-list" role="group" aria-label="接口档案列表"><div class="ai-side-empty">读取档案…</div></div>
+        <div class="ai-side-foot" id="ai-provider-count"></div>
+      </aside>
+      <section class="ai-provider-main" id="ai-provider-editor"></section>
     </div>
-    <div class="settings-section" style="margin-top:16px">
-      <div class="report-band" style="border:0;padding:0 0 12px">
-        <span class="rs-card-title">模型套餐额度</span>
-        <span class="rs-card-sub">OpenCode Go · Codex · Copilot · Claude</span>
-        <span class="spacer"></span>
-        <button class="btn btn-quiet btn-sm" id="btn-quota-refresh">${icon("refresh")}刷新</button>
-      </div>
-      <div class="desc" style="margin-top:0">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。</div>
-      <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:10px"></div>
-      <div id="quota-grid" class="quota-grid"><div class="quota-loading">正在读取额度…</div></div>
-      <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>
-    </div>`;
-  const refreshBtn = $("#btn-quota-refresh");
-  refreshBtn?.addEventListener("click", () => loadQuotas(true));
-  if (state.quotas && Date.now() - state.quotasAt < 60000) renderQuotaCards(state.quotas);
-  else loadQuotas();
-  bindAiModelForm(panel);
+    ${aiQuotaSectionHtml()}`;
+  $("#ai-provider-add")?.addEventListener("click", async () => {
+    if (state.aiDirty && !(await confirm("当前档案有未保存修改，新增将丢弃这些修改。继续？"))) return;
+    openAiPresetSheet();
+  });
+  $("#ai-provider-list")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-provider-id]");
+    if (card) selectAiProvider(card.dataset.providerId);
+  });
+  $("#ai-quota-toggle")?.addEventListener("click", () => {
+    state.aiQuotaOpen = state.aiQuotaOpen === false;
+    const body = $("#ai-quota-body");
+    const toggle = $("#ai-quota-toggle");
+    if (body) body.hidden = !state.aiQuotaOpen;
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", String(state.aiQuotaOpen));
+      toggle.querySelector(".ai-quota-caret")?.classList.toggle("open", state.aiQuotaOpen);
+    }
+    if (state.aiQuotaOpen) loadQuotas();
+  });
+  $("#btn-quota-refresh")?.addEventListener("click", () => loadQuotas(true));
+  if (state.aiQuotaOpen !== false) loadQuotas();
+  if (state.aiProviders) applyAiProvidersState();
+  else reloadAiProviders();
 }
 
-function bindAiModelForm(panel) {
-  const urlInput = $("#ai-url");
-  const modelInput = $("#ai-model");
-  const keyInput = $("#ai-key");
-  const status = $("#ai-status");
-  const saveBtn = $("#ai-save");
-  const testBtn = $("#ai-test");
-  const fetchBtn = $("#ai-fetch-models");
-  const caretBtn = $("#ai-model-caret");
-  const pop = $("#ai-model-pop");
-  const searchInput = $("#ai-model-search");
-  const listEl = $("#ai-model-list");
-  const emptyEl = $("#ai-model-pop-empty");
-  const countEl = $("#ai-model-pop-count");
-  const note = $("#ai-model-list-note");
-  if (!urlInput || !modelInput || !keyInput || !pop || !listEl) return;
-
-  let models = [];
+/* ---- 模型选择器（输入框 + 箭头 + 可搜索列表，编辑区内复用） ---- */
+function bindModelPicker(opts) {
+  const { modelInput, caretBtn, pop, searchInput, listEl, emptyEl, countEl } = opts;
   let activeIndex = -1;
   let visible = [];
+  const currentModels = () => (typeof opts.getModels === "function" ? opts.getModels() || [] : []);
 
-  // 用户一旦编辑就标记未保存；异步回填 value 不触发 input，因此加载完成时仍为干净态。
-  [urlInput, modelInput, keyInput].forEach((el) => {
-    el.addEventListener("input", () => { state.aiDirty = true; });
-  });
-
-  const setStatus = (text, cls = "settings-status") => {
-    if (status && status.isConnected) {
-      status.textContent = text;
-      status.className = cls;
-    }
-  };
-  const setNote = (text, cls = "rs-note") => {
-    if (note && note.isConnected) {
-      note.textContent = text;
-      note.className = cls;
-    }
-  };
-  const read = () => ({
-    base_url: urlInput.value.trim(),
-    model: modelInput.value.trim(),
-    api_key: keyInput.value.trim(),
-  });
-
-  /* ---- 模型选择器：输入框 + 箭头 + 可搜索列表（交互参考 CC Switch 的模型下拉） ---- */
   const popOpen = () => pop && pop.isConnected && !pop.hidden;
   const closePop = () => {
     if (!pop || !pop.isConnected || pop.hidden) return;
@@ -3283,6 +3444,7 @@ function bindAiModelForm(panel) {
   };
   const renderList = () => {
     if (!listEl || !listEl.isConnected) return;
+    const models = currentModels();
     const query = (searchInput?.value || "").trim().toLowerCase();
     visible = query ? models.filter((m) => m.toLowerCase().includes(query)) : models.slice();
     const current = modelInput.value.trim();
@@ -3303,7 +3465,7 @@ function bindAiModelForm(panel) {
     }
   };
   const openPop = (focusSearch = false) => {
-    if (!pop || !pop.isConnected || !models.length) return;
+    if (!pop || !pop.isConnected || !currentModels().length) return;
     pop.hidden = false;
     modelInput.setAttribute("aria-expanded", "true");
     caretBtn?.classList.add("open");
@@ -3318,9 +3480,9 @@ function bindAiModelForm(panel) {
   const chooseModel = (id) => {
     if (!modelInput.isConnected) return;
     modelInput.value = id;
-    state.aiDirty = true;
     closePop();
     modelInput.focus();
+    if (typeof opts.onChoose === "function") opts.onChoose(id);
   };
   const moveActive = (delta) => {
     if (!visible.length) return;
@@ -3330,9 +3492,8 @@ function bindAiModelForm(panel) {
     renderList();
     document.getElementById(`ai-model-opt-${activeIndex}`)?.scrollIntoView({ block: "nearest" });
   };
-  const syncModelChoices = () => {
-    const base = urlInput.value.trim();
-    models = Array.isArray(state.aiModelsByBase[base]) ? state.aiModelsByBase[base].slice() : [];
+  const refresh = () => {
+    const models = currentModels();
     if (caretBtn && caretBtn.isConnected) {
       caretBtn.disabled = !models.length;
       caretBtn.title = models.length ? `从 ${models.length} 个已获取的模型中选择` : "先点「获取模型」拉取列表";
@@ -3342,13 +3503,12 @@ function bindAiModelForm(panel) {
   };
 
   caretBtn?.addEventListener("click", () => {
-    if (!models.length) return;
+    if (!currentModels().length) return;
     if (popOpen()) closePop();
     else openPop(true);
   });
-  urlInput.addEventListener("input", syncModelChoices);
   modelInput.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" && models.length) {
+    if (e.key === "ArrowDown" && currentModels().length) {
       e.preventDefault();
       if (!popOpen()) openPop(false);
       moveActive(1);
@@ -3378,11 +3538,11 @@ function bindAiModelForm(panel) {
       modelInput.focus();
     }
   });
-  listEl.addEventListener("click", (e) => {
+  listEl?.addEventListener("click", (e) => {
     const row = e.target.closest("[data-model-id]");
     if (row) chooseModel(row.dataset.modelId);
   });
-  listEl.addEventListener("mousemove", (e) => {
+  listEl?.addEventListener("mousemove", (e) => {
     const row = e.target.closest("[data-model-id]");
     if (!row) return;
     const idx = visible.indexOf(row.dataset.modelId);
@@ -3391,114 +3551,288 @@ function bindAiModelForm(panel) {
       renderList();
     }
   });
-  // 点击面板外收起；面板被重渲染后自动解绑。
   const onDocClick = (e) => {
-    if (!pop.isConnected || !panel.isConnected) {
+    if (!pop.isConnected) {
       document.removeEventListener("click", onDocClick, true);
       return;
     }
     if (!pop.hidden && !e.target.closest("#ai-model-field")) closePop();
   };
   document.addEventListener("click", onDocClick, true);
+  return { refresh, open: () => openPop(true), close: closePop };
+}
 
-  (async () => {
-    let cfg = { base_url: "", model: "", configured: false };
-    let loadError = "";
-    try { cfg = await inv("get_ai_config"); } catch (e) { loadError = String(e); }
-    // 关键：切换分区/重新渲染后，旧输入框已断开，不能写新 panel。
-    if (!urlInput.isConnected || !modelInput.isConnected || !keyInput.isConnected) return;
-    urlInput.value = cfg.base_url || "";
-    modelInput.value = cfg.model || "";
-    keyInput.value = "";
-    urlInput.disabled = false;
-    modelInput.disabled = false;
-    keyInput.disabled = false;
-    if (saveBtn && saveBtn.isConnected) saveBtn.disabled = false;
-    if (testBtn && testBtn.isConnected) testBtn.disabled = false;
-    if (fetchBtn && fetchBtn.isConnected) fetchBtn.disabled = false;
-    if (loadError) {
-      setStatus("读取配置失败，可手动填写后保存：" + loadError, "settings-status err");
+function bindAiEditor(panel) {
+  if (!state.aiDraft) {
+    $("#ai-editor-add")?.addEventListener("click", openAiPresetSheet);
+    return;
+  }
+  const nameInput = $("#ai-name");
+  const urlInput = $("#ai-url");
+  const keyInput = $("#ai-key");
+  const modelInput = $("#ai-model");
+  const saveBtn = $("#ai-save");
+  const testBtn = $("#ai-test");
+  const fetchBtn = $("#ai-fetch-models");
+  const activeBtn = $("#ai-set-active");
+  const dupBtn = $("#ai-duplicate");
+  const delBtn = $("#ai-delete");
+  const note = $("#ai-model-list-note");
+  const status = $("#ai-editor-status");
+  if (!nameInput || !urlInput || !keyInput || !modelInput) return;
+
+  const setStatus = (text, cls = "settings-status") => {
+    if (status && status.isConnected) {
+      status.textContent = text;
+      status.className = cls;
+    }
+  };
+  const setNote = (text, cls = "rs-note") => {
+    if (note && note.isConnected) {
+      note.textContent = text;
+      note.className = cls;
+    }
+  };
+  const syncDraft = () => {
+    state.aiDraft = {
+      ...state.aiDraft,
+      name: nameInput.value,
+      base_url: urlInput.value,
+      model: modelInput.value,
+      api_key: keyInput.value,
+    };
+  };
+  const markDirty = () => {
+    syncDraft();
+    state.aiDirty = true;
+  };
+  [nameInput, keyInput, modelInput].forEach((el) => el.addEventListener("input", markDirty));
+  urlInput.addEventListener("input", () => {
+    markDirty();
+    picker.refresh();
+  });
+
+  const picker = bindModelPicker({
+    modelInput,
+    caretBtn: $("#ai-model-caret"),
+    pop: $("#ai-model-pop"),
+    searchInput: $("#ai-model-search"),
+    listEl: $("#ai-model-list"),
+    emptyEl: $("#ai-model-pop-empty"),
+    countEl: $("#ai-model-pop-count"),
+    getModels: () => {
+      const base = urlInput.value.trim().replace(/\/+$/, "");
+      return state.aiModelsByBase[base] || [];
+    },
+    onChoose: () => {
+      syncDraft();
+      state.aiDirty = true;
+    },
+  });
+  picker.refresh();
+
+  const busySelectors = ["#ai-save", "#ai-test", "#ai-fetch-models", "#ai-set-active", "#ai-duplicate", "#ai-delete"];
+  const setBusy = (busy) => {
+    state.aiBusy = busy;
+    // 重新渲染后旧引用会断开：按选择器更新当前 DOM，避免新按钮永久禁用。
+    busySelectors.forEach((sel) => {
+      const b = $(sel);
+      if (b && b.isConnected) b.disabled = busy;
+    });
+    if (!busy) {
+      const view = aiProvidersView();
+      const activeButton = $("#ai-set-active");
+      if (activeButton && activeButton.isConnected) {
+        activeButton.disabled = !state.aiDraft?.id || state.aiDraft.id === view.active_id;
+      }
+    }
+  };
+  setBusy(!!state.aiBusy);
+
+  const readDraft = () => AP.normalizeDraft({
+    id: state.aiDraft.id,
+    name: nameInput.value,
+    base_url: urlInput.value,
+    model: modelInput.value,
+    api_key: keyInput.value,
+    isNew: state.aiDraft.isNew,
+  });
+
+  const doFetch = async (autoOpen = true) => {
+    if (state.aiBusy) return;
+    const draft = readDraft();
+    if (!draft.base_url) {
+      setNote("请先填写 API Base URL，再获取模型列表。", "rs-note err");
       return;
     }
-    setStatus(
-      cfg.configured ? `已配置 · ${cfg.model || "未命名模型"}；留空 Key 表示保留` : "尚未配置。填写后可使用 AI 解读。",
-      "settings-status" + (cfg.configured ? " ok" : "")
-    );
-    // 已缓存过该 base 的模型列表 → 箭头直接可用。
-    syncModelChoices();
-    if (models.length) setNote(`已获取 ${models.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
-  })();
+    setBusy(true);
+    setNote("正在获取模型列表…");
+    try {
+      const list = await inv("fetch_ai_models", {
+        providerId: draft.id || null,
+        baseUrl: draft.base_url,
+        apiKey: draft.api_key,
+      });
+      state.aiModelsByBase[draft.base_url] = list;
+      picker.refresh();
+      setNote(`已获取 ${list.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
+      if (autoOpen && list.length) picker.open();
+    } catch (e) {
+      setNote("获取失败：" + String(e) + "；可手动输入模型名。", "rs-note err");
+    } finally {
+      setBusy(false);
+    }
+  };
+  fetchBtn?.addEventListener("click", () => doFetch(true));
+  $("#ai-model-refresh")?.addEventListener("click", () => doFetch(false));
 
   saveBtn?.addEventListener("click", async () => {
-    if (saveBtn.disabled) return;
-    const inputs = [urlInput, modelInput, keyInput];
-    saveBtn.disabled = true;
-    // 保存期间禁止继续编辑，避免请求飞行中修改后被成功回调误清 dirty。
-    inputs.forEach((el) => { el.disabled = true; });
+    if (state.aiBusy) return;
+    const checked = AP.validateDraft(readDraft());
+    if (!checked.ok) {
+      setStatus(Object.values(checked.errors)[0], "settings-status err");
+      (checked.errors.name ? nameInput : urlInput).focus();
+      return;
+    }
+    const d = checked.draft;
+    setBusy(true);
+    setStatus("正在保存档案…");
     try {
-      await inv("save_ai_config", { cfg: read() });
+      const view = AP.normalizeView(await inv("save_ai_provider", {
+        provider: { id: d.id, name: d.name, base_url: d.base_url, api_key: d.api_key, model: d.model },
+      }));
+      state.aiProviders = view;
+      state.aiProvidersError = "";
+      const savedId = d.id || (view.providers[view.providers.length - 1]?.id ?? "");
+      state.aiSelectedId = savedId;
+      state.aiDraft = aiDraftFromProvider(aiProviderById(savedId));
       state.aiDirty = false;
-      setStatus("已保存到本机。", "settings-status ok");
+      applyAiProvidersState();
+      const fresh = $("#ai-editor-status");
+      if (fresh && fresh.isConnected) {
+        fresh.textContent = "已保存到本机。";
+        fresh.className = "settings-status ok";
+      }
+      state.quotasAt = 0;
+      if (state.aiQuotaOpen !== false) loadQuotas(true);
     } catch (e) {
       setStatus("保存失败：" + e, "settings-status err");
     } finally {
-      inputs.forEach((el) => { if (el.isConnected) el.disabled = false; });
-      if (saveBtn.isConnected) saveBtn.disabled = false;
+      setBusy(false);
     }
   });
 
   testBtn?.addEventListener("click", async () => {
-    const cfg = read();
-    const key = keyInput.value.trim() || (cfg.configured ? "__stored__" : "");
-    if (!cfg.base_url || !cfg.model || !key) {
-      setStatus("请先填写 Base URL、模型和 Key。", "settings-status err");
+    if (state.aiBusy) return;
+    const d = readDraft();
+    if (!d.base_url || !d.model) {
+      setStatus("请先填写 Base URL 与模型。", "settings-status err");
       return;
     }
-    if (testBtn.disabled) return;
-    testBtn.disabled = true;
+    if (!d.api_key && !(d.id && aiProviderById(d.id)?.has_key)) {
+      setStatus("请先填写 API Key（或保存后使用已存 Key）。", "settings-status err");
+      return;
+    }
+    setBusy(true);
     setStatus("正在连接…");
     try {
       const text = await inv("ai_chat", {
         prompt: "这是连接测试，请只回复四个字：连接成功",
-        base_url: cfg.base_url,
-        api_key: keyInput.value.trim(),
-        model: cfg.model,
+        base_url: d.base_url,
+        api_key: d.api_key,
+        model: d.model,
+        provider_id: d.id || null,
       });
       setStatus(`连接成功：${String(text).slice(0, 80)}`, "settings-status ok");
     } catch (e) {
       setStatus("连接失败：" + e, "settings-status err");
     } finally {
-      if (testBtn.isConnected) testBtn.disabled = false;
+      setBusy(false);
     }
   });
 
-  // 获取模型：调 fetch_ai_models（留空 Key = 用已存 Key）；成功后自动打开选择列表。
-  const fetchModels = async (autoOpen = true) => {
-    if (state.aiModelsLoading) return;
-    const cfg = read();
-    if (!cfg.base_url) {
-      setNote("请先填写 API Base URL，再获取模型列表。", "rs-note err");
-      return;
-    }
-    const btns = [fetchBtn, $("#ai-model-refresh")].filter((b) => b && b.isConnected);
-    btns.forEach((b) => { b.disabled = true; });
-    state.aiModelsLoading = true;
-    setNote("正在获取模型列表…");
+  activeBtn?.addEventListener("click", async () => {
+    const d = readDraft();
+    if (!d.id || state.aiBusy) return;
+    if (state.aiDirty && !(await confirm("当前修改尚未保存，切换当前档案会丢弃这些修改。继续？"))) return;
+    setBusy(true);
+    setStatus("正在切换当前档案…");
     try {
-      const list = await inv("fetch_ai_models", { baseUrl: cfg.base_url, apiKey: keyInput.value.trim() });
-      state.aiModelsByBase[cfg.base_url] = list;
-      syncModelChoices();
-      setNote(`已获取 ${list.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
-      if (autoOpen && list.length) openPop(true);
+      state.aiProviders = AP.normalizeView(await inv("set_active_ai_provider", { id: d.id }));
+      state.aiDraft = aiDraftFromProvider(aiProviderById(d.id));
+      state.aiDirty = false;
+      applyAiProvidersState();
+      const fresh = $("#ai-editor-status");
+      if (fresh && fresh.isConnected) {
+        fresh.textContent = "已设为当前档案。";
+        fresh.className = "settings-status ok";
+      }
+      state.quotasAt = 0;
+      if (state.aiQuotaOpen !== false) loadQuotas(true);
     } catch (e) {
-      setNote("获取失败：" + String(e) + "；可手动输入模型名。", "rs-note err");
+      setStatus("切换失败：" + e, "settings-status err");
     } finally {
-      state.aiModelsLoading = false;
-      btns.forEach((b) => { if (b.isConnected) b.disabled = false; });
+      setBusy(false);
     }
-  };
-  fetchBtn?.addEventListener("click", () => fetchModels(true));
-  $("#ai-model-refresh")?.addEventListener("click", () => fetchModels(false));
+  });
+
+  dupBtn?.addEventListener("click", async () => {
+    if (state.aiBusy) return;
+    const d = readDraft();
+    state.aiSelectedId = "";
+    state.aiDraft = AP.normalizeDraft({
+      name: (d.name || "未命名档案") + " 副本",
+      base_url: d.base_url,
+      model: d.model,
+      api_key: "",
+    });
+    state.aiDirty = true;
+    applyAiProvidersState();
+    const fresh = $("#ai-editor-status");
+    if (fresh && fresh.isConnected) {
+      fresh.textContent = "已复制为草稿：Key 需重新填写，保存后生效。";
+      fresh.className = "settings-status";
+    }
+    $("#ai-name")?.focus();
+  });
+
+  delBtn?.addEventListener("click", async () => {
+    const d = readDraft();
+    if (!d.id || state.aiBusy) return;
+    const view = aiProvidersView();
+    const isActive = d.id === view.active_id;
+    const last = view.providers.length <= 1;
+    if (state.aiDirty && !(await confirm("有未保存修改；删除的是已保存档案，修改会一并丢弃。继续？"))) return;
+    const message = isActive
+      ? (last
+        ? "删除最后一个档案后会回到未配置状态，AI 解读将退化为模板。确定删除？"
+        : "这是当前档案；删除后会自动切换到剩余第一个。确定删除？")
+      : `删除档案「${d.name || d.id}」？`;
+    if (!(await confirm(message))) return;
+    setBusy(true);
+    try {
+      state.aiProviders = AP.normalizeView(await inv("delete_ai_provider", { id: d.id }));
+      state.aiProvidersError = "";
+      state.aiSelectedId = AP.pickSelection(state.aiProviders.providers, "", state.aiProviders.active_id);
+      state.aiDraft = aiDraftFromProvider(aiProviderById(state.aiSelectedId));
+      state.aiDirty = false;
+      applyAiProvidersState();
+      const fresh = $("#ai-editor-status");
+      if (fresh && fresh.isConnected) {
+        fresh.textContent = "已删除档案。";
+        fresh.className = "settings-status ok";
+      }
+      state.quotasAt = 0;
+      if (state.aiQuotaOpen !== false) loadQuotas(true);
+      const nextCard = document.querySelector("#ai-provider-list [data-provider-id]");
+      if (nextCard) nextCard.focus();
+      else $("#ai-provider-add")?.focus();
+    } catch (e) {
+      setStatus("删除失败：" + e, "settings-status err");
+    } finally {
+      setBusy(false);
+    }
+  });
 }
 
 /* ---------- 额度（设置 · 模型设置内渲染） ---------- */
@@ -3530,10 +3864,13 @@ function aiReviewCardHtml() {
 function wireAiReviewCard() {
   (async () => {
     try {
-      const cfg = await inv("get_ai_config");
+      const view = AP.normalizeView(await inv("list_ai_providers"));
+      const provider = AP.activeProvider(view.providers, view.active_id);
       const el = $("#ai-review-default-model");
       if (el && el.isConnected) {
-        el.textContent = cfg.configured ? `默认模型 ${cfg.model || "未命名模型"}` : "未配置 · 解读走模板兜底";
+        el.textContent = provider && provider.has_key
+          ? `${provider.name} · ${provider.model || "未设置模型"}`
+          : "未配置 · 解读走模板兜底";
       }
     } catch (e) {
       const el = $("#ai-review-default-model");
@@ -4338,9 +4675,17 @@ async function openAiReview() {
     $("#ai-close-wait")?.addEventListener("click", () => requestCloseSheet());
   };
 
-  let cfg = { base_url: "", model: "", configured: false };
+  let cfg = { base_url: "", model: "", configured: false, id: "", name: "" };
   let cfgErr = null;
-  try { cfg = await inv("get_ai_config"); } catch (e) { cfgErr = String(e); }
+  try {
+    const view = AP.normalizeView(await inv("list_ai_providers"));
+    const provider = AP.activeProvider(view.providers, view.active_id);
+    cfg = provider
+      ? { base_url: provider.base_url, model: provider.model, configured: provider.has_key, id: provider.id, name: provider.name }
+      : cfg;
+  } catch (e) {
+    cfgErr = String(e);
+  }
   // A3：配置等待期间换持仓/信号作废 → 退出加载状态并明确提示，不发送旧内容。
   if (!aiAllowed()) {
     abandon("持仓已变化或解读窗口已关闭，本次 AI 解读已取消；未发送旧内容。");
@@ -4363,8 +4708,8 @@ async function openAiReview() {
   if (!cfg.base_url || !cfg.model || !cfg.configured) {
     if (loading) loading.remove();
     body.innerHTML = `<div class="ai-review">${esc(fallbackReview())}</div>
-      <div class="ai-meta">未配置 AI API，当前为模板解读。</div>
-      <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-go-settings">去配置 AI 模型</button></div>`;
+      <div class="ai-meta">当前接口档案未配置完整（Base URL / 模型 / Key），当前为模板解读。</div>
+      <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-go-settings">去模型设置</button></div>`;
     $("#ai-go-settings")?.addEventListener("click", () => {
       closeSheet();
       navigate("settings", { section: "ai" });
@@ -4398,6 +4743,7 @@ async function openAiReview() {
         base_url: cfg.base_url,
         api_key: "",
         model: thisModel,
+        provider_id: cfg.id || null,
       });
       // A3：ai_chat 返回时持仓/信号/弹层代次已变 → 丢弃结果，不覆盖新弹层。
       if (!aiAllowed()) {
@@ -4415,8 +4761,10 @@ async function openAiReview() {
         const btn = $("#ai-set-default");
         if (btn) btn.disabled = true;
         try {
-          // api_key 留空 = 保留已存 Key（save_ai_config 语义）。
-          await inv("save_ai_config", { cfg: { base_url: cfg.base_url, model: thisModel, api_key: "" } });
+          // 1.3.13：更新当前档案的默认模型；api_key 留空 = 保留已存 Key。
+          await inv("save_ai_provider", {
+            provider: { id: cfg.id, name: cfg.name, base_url: cfg.base_url, model: thisModel, api_key: "" },
+          });
           const meta = body.querySelector(".ai-meta");
           if (meta) meta.insertAdjacentHTML("beforeend", ` · 已设为默认`);
           btn?.remove();
@@ -4625,7 +4973,7 @@ applyTheme(storedTheme, false);
 watchSystemTheme();
 $("#btn-theme").addEventListener("click", async () => {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
-  applyTheme(themeName === "dark" ? "light" : "dark");
+  applyTheme(AP.nextTheme(state.themeMode));
 });
 setStatus();
 loadMarket();

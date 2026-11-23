@@ -70,7 +70,7 @@ fn ai_report(text: &str, snapshot: &R::EvidenceSnapshot) -> Option<R::ResearchRe
 #[tauri::command]
 pub async fn generate_research_report(snapshot: R::EvidenceSnapshot, scope: String) -> Result<R::ResearchBundle, String> {
     if scope != snapshot.scope { return Err("研报范围与快照范围不一致".into()); }
-    let cfg = crate::load_ai_config_blocking().unwrap_or_default();
+    let cfg = super::ai_providers::active_or_default();
     let mut report = if cfg.api_key.trim().is_empty() || cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         R::deterministic_report(&snapshot)
     } else {

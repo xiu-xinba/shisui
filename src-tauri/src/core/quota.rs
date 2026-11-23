@@ -7,8 +7,6 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::core::store;
-
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_RESPONSE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -227,13 +225,9 @@ fn is_opencode_base_url(base_url: &str) -> bool {
 }
 
 fn opencode_card() -> QuotaCard {
-    let cfg = std::fs::read_to_string(store::data_dir().join("ai_config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    let base_url = cfg["base_url"].as_str().unwrap_or("");
-    let key = cfg["api_key"].as_str().unwrap_or("");
-    opencode_card_with(base_url, key)
+    // 1.3.13：OpenCode 卡跟随当前档案（ai_config.json v2 多档案）。
+    let provider = super::ai_providers::active_or_default();
+    opencode_card_with(&provider.base_url, &provider.api_key)
 }
 
 /// 只有 Key 非空且 base_url 确实指向 OpenCode 时才会发请求。

@@ -791,72 +791,41 @@ async fn parse_holdings_file(
 
 // ---------- AI 解读（OpenAI 兼容 API） ----------
 
-#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
-struct AiConfig {
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    api_key: String,
-}
-
-fn ai_config_path() -> std::path::PathBuf {
-    core::store::data_dir().join("ai_config.json")
-}
-
 #[tauri::command]
 fn clear_data_cache() {
     core::data::clear_cache();
 }
 
-/// 读取 AI 配置：不存在视为未配置；存在但解析失败时报错并说明已回退为空，
-/// 不把「损坏」与「不存在」混为一谈（前端会显示可重新填写的提示）。
-pub(crate) fn load_ai_config_blocking() -> Result<AiConfig, String> {
-    let path = ai_config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<AiConfig>(&text).map_err(|e| {
-            format!(
-                "ai_config.json 已损坏（{e}）；当前按未配置处理，可重新填写后保存覆盖。"
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AiConfig::default()),
-        Err(e) => Err(format!("读取 ai_config.json 失败：{e}")),
-    }
-}
-
-#[derive(Serialize)]
-struct AiConfigView {
-    configured: bool,
-    base_url: String,
-    model: String,
-}
+// 读取/迁移/脱敏统一在 core::ai_providers（ai_config.json v2 多档案）。
 
 #[tauri::command]
-async fn get_ai_config() -> Result<AiConfigView, String> {
-    let cfg = tauri::async_runtime::spawn_blocking(load_ai_config_blocking)
+async fn list_ai_providers() -> Result<core::ai_providers::ProvidersView, String> {
+    tauri::async_runtime::spawn_blocking(core::ai_providers::view)
         .await
-        .map_err(|e| format!("读取 AI 配置线程异常退出：{e}"))??;
-    Ok(AiConfigView {
-        configured: !cfg.api_key.trim().is_empty(),
-        base_url: cfg.base_url,
-        model: cfg.model,
-    })
+        .map_err(|e| format!("读取 AI 档案线程异常退出：{e}"))?
 }
 
 #[tauri::command]
-async fn save_ai_config(mut cfg: AiConfig) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // 前端只在新填写 Key 时替换；留空表示保留后端已存 Key。
-        if cfg.api_key.trim().is_empty() {
-            if let Ok(old) = load_ai_config_blocking() { cfg.api_key = old.api_key; }
-        }
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        core::store::write_atomic(&ai_config_path(), text.as_bytes())
-            .map_err(|e| format!("写入 ai_config.json 失败：{e:#}"))
-    })
-    .await
-    .map_err(|e| format!("保存 AI 配置线程异常退出：{e}"))?
+async fn save_ai_provider(
+    provider: core::ai_providers::ProviderInput,
+) -> Result<core::ai_providers::ProvidersView, String> {
+    tauri::async_runtime::spawn_blocking(move || core::ai_providers::save_provider(provider))
+        .await
+        .map_err(|e| format!("保存 AI 档案线程异常退出：{e}"))?
+}
+
+#[tauri::command]
+async fn delete_ai_provider(id: String) -> Result<core::ai_providers::ProvidersView, String> {
+    tauri::async_runtime::spawn_blocking(move || core::ai_providers::delete_provider(&id))
+        .await
+        .map_err(|e| format!("删除 AI 档案线程异常退出：{e}"))?
+}
+
+#[tauri::command]
+async fn set_active_ai_provider(id: String) -> Result<core::ai_providers::ProvidersView, String> {
+    tauri::async_runtime::spawn_blocking(move || core::ai_providers::set_active(&id))
+        .await
+        .map_err(|e| format!("切换当前档案线程异常退出：{e}"))?
 }
 
 const AI_SYSTEM: &str = "你是谨慎的中文投资分析助手，基准框架为李大霄《投资战略（第三版）》（估值锚、情绪与量能反向指标、结构分化、供求与政策、杠杆水位、风向标）与巴菲特股东信（能力圈、经营质量、合理价格、长期持有）。你只收到一批结构化证据 JSON（含规则版本、状态、原因码、截至日期与缺口）。任务：逐条解释这些证据的含义与局限，指出证据之间一致或冲突之处；证据不足或状态非 available 时必须明确说「证据不足/数据过期/样本不足」。严格禁止：新增规则或数据、给出加减仓建议、仓位百分比、买卖时点、预测点位、把技术观察当作估值证据。输出 250-450 字，结构：一句总览 / 证据要点 / 缺口与冲突 / 注意点。必须注明：分析仅供参考，不构成投资建议；框架推演不代表李大霄本人或巴菲特观点。";
@@ -910,14 +879,24 @@ pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &st
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn ai_chat(prompt: String, base_url: String, api_key: String, model: String) -> Result<String, String> {
-    let cfg = load_ai_config_blocking().unwrap_or_default();
-    let base = if base_url.trim().is_empty() { cfg.base_url } else { base_url };
-    let key = if api_key.trim().is_empty() { cfg.api_key } else { api_key };
-    let model = if model.trim().is_empty() { cfg.model } else { model };
-    tauri::async_runtime::spawn_blocking(move || ai_request(&prompt, &base, &key, &model))
-        .await
-        .map_err(|e| e.to_string())?
+async fn ai_chat(
+    prompt: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    provider_id: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (base, key, model) = core::ai_providers::resolve_request(
+            provider_id.as_deref(),
+            &base_url,
+            &api_key,
+            &model,
+        )?;
+        ai_request(&prompt, &base, &key, &model)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -927,16 +906,23 @@ async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
         .unwrap_or_default()
 }
 
-/// 1.3.12 AI 工作台：拉取 OpenAI 兼容模型列表（GET {base_url}/models）。
-/// base_url / api_key 留空 = 回退已存配置（与 ai_chat 同语义）。
+/// 1.3.13：拉取 OpenAI 兼容模型列表（GET {base_url}/models）。
+/// provider_id 指定档案；base_url / api_key 显式覆盖（草稿可用），留空回退档案值。
 /// 只允许公网 http/https（与 ai_request 共用 core::ai_endpoint 校验）；
 /// 错误信息一律不携带 Key。
 #[tauri::command(rename_all = "camelCase")]
-async fn fetch_ai_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
-    let cfg = load_ai_config_blocking().unwrap_or_default();
-    let base = if base_url.trim().is_empty() { cfg.base_url } else { base_url };
-    let key = if api_key.trim().is_empty() { cfg.api_key } else { api_key };
+async fn fetch_ai_models(
+    base_url: String,
+    api_key: String,
+    provider_id: Option<String>,
+) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let (base, key, _model) = core::ai_providers::resolve_request(
+            provider_id.as_deref(),
+            &base_url,
+            &api_key,
+            "",
+        )?;
         let base = core::ai_endpoint::validate_base_url(&base)?;
         if key.trim().is_empty() {
             return Err("尚未配置 API Key，无法获取模型列表".to_string());
@@ -1382,8 +1368,10 @@ fn main() {
             exit_fullscreen,
             set_window_theme,
             clear_data_cache,
-            get_ai_config,
-            save_ai_config,
+            list_ai_providers,
+            save_ai_provider,
+            delete_ai_provider,
+            set_active_ai_provider,
             ai_chat,
             fetch_quotas,
             fetch_ai_models,
@@ -1494,7 +1482,7 @@ fn run_report_mode() {
 fn run_ai_test() {
     let dir = core::store::data_dir().join("reports");
     let _ = std::fs::create_dir_all(&dir);
-    let cfg = load_ai_config_blocking().unwrap_or_default();
+    let cfg = core::ai_providers::active_or_default();
     let text = match ai_request(
         "这是连接测试，请只回复四个字：连接成功",
         &cfg.base_url,

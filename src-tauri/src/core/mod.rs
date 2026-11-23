@@ -1,5 +1,6 @@
 pub mod ai_endpoint;
 pub mod ai_models;
+pub mod ai_providers;
 pub mod app_prefs;
 pub mod data;
 pub mod etf_metrics;

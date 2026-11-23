@@ -67,6 +67,10 @@ jobs:
         shell: pwsh
         run: node --check src/view-guard.js
 
+      - name: Frontend syntax (ai-providers-model.js)
+        shell: pwsh
+        run: node --check src/ai-providers-model.js
+
       - name: Holdings model tests
         shell: pwsh
         run: node --test tests/holdings-model.test.js
@@ -78,3 +82,7 @@ jobs:
       - name: View guard tests
         shell: pwsh
         run: node --test tests/view-guard.test.js
+
+      - name: AI providers model tests
+        shell: pwsh
+        run: node --test tests/ai-providers-model.test.js
