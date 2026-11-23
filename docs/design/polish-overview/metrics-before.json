@@ -1,0 +1,177 @@
+{
+  "pageHead": {
+    "cls": "page-head",
+    "h": 52,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "0px 0px 12px",
+    "margin": "0px 0px 16px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px"
+  },
+  "pageTitle": {
+    "cls": "H1",
+    "h": 39,
+    "fs": "34px",
+    "fw": "600",
+    "pad": "0px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px"
+  },
+  "cards": [
+    {
+      "cls": "ov-card overview-attention",
+      "h": 470,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "16px 18px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgb(25, 22, 18)",
+      "border": "1px rgba(240, 231, 214, 0.17)",
+      "radius": "2px"
+    },
+    {
+      "cls": "ov-card",
+      "h": 303,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "16px 18px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgb(25, 22, 18)",
+      "border": "1px rgba(240, 231, 214, 0.17)",
+      "radius": "2px"
+    },
+    {
+      "cls": "ov-card ov-conclusion",
+      "h": 335,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "16px 18px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgb(25, 22, 18)",
+      "border": "1px rgba(240, 231, 214, 0.17)",
+      "radius": "2px"
+    }
+  ],
+  "kvRows": [
+    {
+      "cls": "ov-kv",
+      "h": 39,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "8px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    },
+    {
+      "cls": "ov-kv",
+      "h": 39,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "8px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    },
+    {
+      "cls": "ov-kv",
+      "h": 39,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "8px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    },
+    {
+      "cls": "ov-kv",
+      "h": 39,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "8px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    }
+  ],
+  "focusRows": [
+    {
+      "cls": "ov-focus warn",
+      "h": 81,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "10px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    },
+    {
+      "cls": "ov-focus warn",
+      "h": 81,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "10px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    },
+    {
+      "cls": "ov-focus warn",
+      "h": 81,
+      "fs": "14px",
+      "fw": "400",
+      "pad": "10px 0px",
+      "margin": "0px",
+      "color": "rgb(240, 231, 214)",
+      "bg": "rgba(0, 0, 0, 0)",
+      "border": "0px rgb(240, 231, 214)",
+      "radius": "0px"
+    }
+  ],
+  "summary": null,
+  "detail": {
+    "cls": "raw source-details",
+    "h": 19,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "0px",
+    "margin": "18px 0px 0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px"
+  },
+  "rail": {
+    "cls": "side-date",
+    "h": 900,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "20px 0px 16px",
+    "margin": "0px",
+    "color": "rgb(170, 157, 138)",
+    "bg": "color(srgb 0.0980392 0.0862745 0.0705882 / 0.65)",
+    "border": "0px rgb(170, 157, 138)",
+    "radius": "0px"
+  }
+}

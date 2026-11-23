@@ -147,6 +147,8 @@ function ledgerMetrics(label, entries) {
 }
 const pctClass = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "");
 const fmtWan = (v) => `${(v / 10000).toFixed(2)}万`;
+/* HTML 上下文专用：单位「万」用 .unit 缩小（text 上下文用 fmtWan，见 pf-review-sub）。 */
+const fmtWanH = (v) => `${(v / 10000).toFixed(2)}<span class="unit">万</span>`;
 const fmtShares = (v) => {
   const n = Number(v);
   return n > 0 ? n.toLocaleString("zh-CN", { maximumFractionDigits: 2 }) : "—";
@@ -548,10 +550,10 @@ function renderOverview() {
         <span class="section-meta">${state.rows.length} 只持仓</span>
       </div>
       ${ledgerMetrics("组合指标", [
-        { name: "持仓市值", value: stats.hasPrice ? fmtWan(stats.mv) : "—", note: "按有报价的持仓统计" },
+        { name: "持仓市值", value: stats.hasPrice ? fmtWanH(stats.mv) : "—", note: "按有报价的持仓统计" },
         {
           name: "可计算浮盈",
-          value: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—",
+          value: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : "—",
           note: stats.pnlPct !== null ? `${fmtPct(stats.pnlPct)} · ${coverageNote}` : coverageNote,
           tone: stats.pnlPct === null ? "" : stats.pnl >= 0 ? "pos" : "neg",
         },
@@ -587,7 +589,7 @@ function renderOverview() {
         ${Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
         <div class="ov-kv"><span>沪深300</span><b class="num">${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${fmtPct(m.last_pct)}</span></b><span class="ov-kv-sub">${model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
         <div class="ov-kv"><span>两市成交额</span><b class="num">${fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">量能 120 日分位 ${(m.vol_pct * 100).toFixed(0)}%</span></div>
-        <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)} 个百分点`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
+        <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
         <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${model.margin ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         ${risks.length
           ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
@@ -895,7 +897,7 @@ function renderPortfolioReview(rv) {
   const exposureHtml = exposures.length
     ? exposures.map((e) => {
         const w = e.weight != null ? ` · 占有报价市值 ${(e.weight * 100).toFixed(1)}%` : "";
-        return `<div class="rs-kv"><span class="k">${esc(e.index_name)}（${esc(e.index_code)}）</span><span class="v">${fmtWan(e.market_value)}${w}</span></div>
+        return `<div class="rs-kv"><span class="k">${esc(e.index_name)}（${esc(e.index_code)}）</span><span class="v">${fmtWanH(e.market_value)}${w}</span></div>
           <div class="rs-note">经由：${e.funds.map((f) => esc(f)).join("、")}</div>`;
       }).join("")
     : `<div class="rs-note">暂无已核验的同指数暴露（${rv.unverified_count} 只持仓待核验/未登记/品类不适用；映射核验后方可聚合）。</div>`;
@@ -999,11 +1001,11 @@ function renderHoldings() {
 
     <div class="hold-summary">
       ${ledgerMetrics("持仓汇总", [
-        { name: "市值", value: stats.hasPrice ? fmtWan(stats.mv) : "—", note: "按有报价的持仓统计" },
-        { name: "成本", value: stats.cost > 0 ? fmtWan(stats.cost) : "—", note: "按持仓成本价" },
+        { name: "市值", value: stats.hasPrice ? fmtWanH(stats.mv) : "—", note: "按有报价的持仓统计" },
+        { name: "成本", value: stats.cost > 0 ? fmtWanH(stats.cost) : "—", note: "按持仓成本价" },
         {
           name: "浮动盈亏",
-          value: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—",
+          value: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : "—",
           note: `${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
           tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
         },

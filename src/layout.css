@@ -158,7 +158,7 @@
 .ledger-metric + .ledger-metric { border-inline-start: 1px solid var(--hairline); }
 .ledger-metric dt, .ledger-note { color: var(--label-3); font-size: var(--font-aux); }
 .ledger-value { margin: 2px 0; color: var(--label); font-size: 23px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
-.ledger-note { line-height: 1.45; }
+.ledger-note { line-height: 1.45; font-variant-numeric: tabular-nums; }
 .overview-ledger .section-head { border: 0; }
 .overview-notice { padding-top: var(--space-2); color: var(--orange); font-size: var(--font-aux); }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(250px, 1fr); gap: var(--space-4); align-items: start; margin-top: var(--space-5); }
@@ -168,7 +168,7 @@
 .ov-kv { display: grid; grid-template-columns: minmax(86px, .64fr) minmax(0, .88fr) minmax(0, 1.1fr); align-items: baseline; gap: var(--space-2); padding: 8px 0; border-bottom: 1px solid var(--hairline); }
 .ov-kv > span:first-child, .ov-kv-sub { color: var(--label-3); font-size: var(--font-aux); }
 .ov-kv b { font-size: 14px; font-weight: 650; }
-.ov-kv-sub { text-align: end; word-break: keep-all; }
+.ov-kv-sub { text-align: end; word-break: keep-all; font-variant-numeric: tabular-nums; }
 .ov-tempbar { height: 3px; margin: 4px 0 2px; background: var(--track-bg); }
 .ov-tempbar i { display: block; height: 100%; background: var(--blue); }
 .ov-tempbar.warm i { background: var(--orange); }
@@ -192,7 +192,7 @@
 .ov-focus-name { color: var(--label); font: 600 15px/1.4 var(--serif); overflow-wrap: anywhere; }
 .ov-signal-code, .ov-focus-note { display: block; color: var(--label-3); font: var(--font-aux)/1.45 var(--sans); }
 .ov-focus-right { text-align: end; }
-.ov-focus-note { margin-top: 3px; /* CJK 小注不断词：keep-all 让「早于市场日期」整体换行，不在「日/期」中间断开 */ word-break: keep-all; }
+.ov-focus-note { margin-top: 3px; /* CJK 小注不断词：keep-all 让「早于市场日期」整体换行，不在「日/期」中间断开；日期数字用表格体稳住逐日对齐 */ word-break: keep-all; font-variant-numeric: tabular-nums; }
 .ov-signal-code { font-variant-numeric: tabular-nums; }
 .ov-risk { margin-top: 9px; padding-top: 6px; border-top: 1px dashed var(--hairline); color: var(--label-2); font-size: var(--font-aux); }
 .ov-risk.warn { color: var(--orange); }

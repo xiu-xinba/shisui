@@ -94,6 +94,10 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button, summary { -webkit-user-select: none; user-select: none; }
 [hidden] { display: none !important; }
 .num { font-variant-numeric: tabular-nums; }
+/* 单位字（亿/万亿/万/个百分点）在数值里退后一步：1.3.9 数字排版打磨。
+   大数值（ledger 23px）缩得更多；小值（kv 14px）只轻缩，保证可读。 */
+.unit { font-size: 0.8em; margin-inline-start: 1px; }
+.ledger-value .unit { font-size: 0.6em; color: var(--label-2); font-weight: 600; }
 .spacer { flex: 1; min-width: 0; }
 .sr-only {
   position: absolute;
