@@ -40,22 +40,28 @@
     },
     {
       "step": "after-save",
-      "cards": 2
+      "cards": 2,
+      "activeName": "opencode.ai"
     },
     {
       "step": "select-second",
       "selectedName": "DeepSeek",
-      "setActiveDisabled": true
+      "setActiveDisabled": false
     },
     {
       "step": "set-active",
-      "activeName": "opencode.ai",
-      "count": "2 个档案 · 当前 opencode.ai"
+      "activeName": "DeepSeek",
+      "count": "2 个档案 · 当前 DeepSeek",
+      "selectedName": "DeepSeek"
     },
     {
-      "step": "dirty-switch",
-      "dialog": "",
-      "selectedName": "DeepSeek"
+      "step": "dirty-cancel",
+      "selectedName": "DeepSeek",
+      "dialog": "当前档案有未保存修改，切换将丢弃这些修改。继续？"
+    },
+    {
+      "step": "dirty-confirm",
+      "selectedName": "opencode.ai"
     }
   ],
   "theme": [
@@ -83,7 +89,18 @@
     "note": true,
     "density": 2
   },
-  "dialogs": [],
+  "confirmStub": [
+    "当前档案有未保存修改，切换将丢弃这些修改。继续？",
+    "当前档案有未保存修改，切换将丢弃这些修改。继续？",
+    "这是当前档案；删除后会自动切换到剩余第一个。确定删除？",
+    "删除最后一个档案后会回到未配置状态，AI 解读将退化为模板。确定删除？"
+  ],
+  "delete": {
+    "afterFirstDelete": 1,
+    "activeName": "opencode.ai",
+    "empty": true,
+    "editorEmpty": true
+  },
   "presetSheet": {
     "open": true,
     "count": 8,
@@ -98,16 +115,10 @@
       "硅基流动"
     ]
   },
-  "delete": {
-    "afterFirstDelete": 2,
-    "activeName": "opencode.ai",
-    "empty": false,
-    "editorEmpty": false
-  },
   "configFile": {
     "version": 2,
-    "active_id": "default",
-    "providers": 2,
+    "active_id": "",
+    "providers": 0,
     "keysPresent": false
   }
 }
