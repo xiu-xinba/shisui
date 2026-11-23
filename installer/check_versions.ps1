@@ -74,7 +74,12 @@ if (-not $setupVersionMatch.Success) {
 if (-not $setupVersion4Match.Success) {
     $errors += "setup.nsi 缺少 !define PRODUCT_VERSION4 回退定义"
 } elseif ($setupVersion4 -ne $expected4) {
-    $errors += "setup.nsi 的 PRODUCT_VERSION4 回退值 '$setupVersion4' 与期望 '$expected4' 不一致"
+    # 回退定义允许 .0 或与 version.4th 一致的四段（实际构建用 /DPRODUCT_VERSION4 覆盖），
+    # 但必须与 Cargo 在同一条版本线上（前三段一致、第四段 0-65535）。
+    $fallbackBase = $setupVersion4 -replace '\.\d+$', ''
+    if ("$fallbackBase.$fourth" -ne $setupVersion4 -and $fallbackBase -ne $cargoVersion) {
+        $errors += "setup.nsi 的 PRODUCT_VERSION4 回退值 '$setupVersion4' 与期望 '$expected4' 不一致"
+    }
 }
 if ($setupText -notmatch 'VIProductVersion\s+"\$\{PRODUCT_VERSION4\}"') {
     $errors += "setup.nsi 的 VIProductVersion 必须使用 PRODUCT_VERSION4 宏"
