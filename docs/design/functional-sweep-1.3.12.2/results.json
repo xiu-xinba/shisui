@@ -1,0 +1,107 @@
+[
+  {
+    "name": "page:overview",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "page:holdings",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "page:research",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "page:ai",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "ai-tabs",
+    "ok": true,
+    "detail": "[\"模型与套餐\",\"AI 解读\",\"每日研判\"]"
+  },
+  {
+    "name": "ai-report-tab",
+    "ok": true,
+    "detail": "{\"hasRun\":true,\"hasOpen\":true,\"hasToggle\":true,\"status\":\"\\n    计划任务未开启\\n    最近报告—\\n    历史报告0 份\\n    最\"}"
+  },
+  {
+    "name": "settings-sections",
+    "ok": true,
+    "detail": "[\"appearance\",\"tray\",\"keys\",\"data\",\"about\"]"
+  },
+  {
+    "name": "theme-choices",
+    "ok": true,
+    "detail": "[\"dark\",\"light\",\"system\"]"
+  },
+  {
+    "name": "theme-follow-system",
+    "ok": true,
+    "detail": "{\"mode\":\"system\",\"applied\":\"dark\"}"
+  },
+  {
+    "name": "holding-add",
+    "ok": true,
+    "detail": "[\"510300\",\"159919\",\"159915\",\"518880\",\"159999\",\"510050\"]"
+  },
+  {
+    "name": "holding-delete",
+    "ok": false,
+    "detail": "[\"510300\",\"159919\",\"159915\",\"518880\",\"159999\",\"510050\"]"
+  },
+  {
+    "name": "import-parse",
+    "ok": true,
+    "detail": "{\"rows\":[{\"code\":\"510050\",\"name\":\"上证50ETF\",\"cost\":2.5,\"shares\":1000,\"source\":\"holdings-fixture.csv\"},{\"code\":\"159949\",\"name\":\"创业板50ETF\",\"cost\":1.05,\"shares\":500"
+  },
+  {
+    "name": "discipline-buttons",
+    "ok": true,
+    "detail": "[\"surplus_confirmed:false\",\"no_leverage:false\",\"understandable:true\",\"risk_budget:true\"]"
+  },
+  {
+    "name": "research-tab:估值证据",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "research-tab:情绪量能",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "research-tab:结构分化",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "research-tab:杠杆资金",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "research-tab:历史案例",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "name": "ai-review-template",
+    "ok": true,
+    "detail": "{\"hasTemplate\":true,\"meta\":\"未配置 AI API，当前为模板解读。\"}"
+  },
+  {
+    "name": "update-check",
+    "ok": false,
+    "detail": "未发现更新包。把新安装包和 latest.json 放到更新目录后，再点「检查更新」。"
+  },
+  {
+    "name": "diagnostics-copy",
+    "ok": false,
+    "detail": ""
+  }
+]
