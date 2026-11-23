@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>拾穗 · 持仓参谋</title>
+  <link rel="icon" type="image/png" href="assets/shisui-icon.png">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="layout.css">
   <link rel="stylesheet" href="research.css">
   <link rel="stylesheet" href="quota.css">
-  <link rel="stylesheet" href="layout.css">
-  <link rel="stylesheet" href="redesign.css">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -114,26 +114,7 @@
       </div>
       <div class="side-main">
       <div class="side-brand">
-        <span class="brand-mark" aria-hidden="true">
-          <span class="logo-pin">
-            <svg viewBox="7 2 18 28" xmlns="http://www.w3.org/2000/svg">
-              <defs>
-                <linearGradient id="logoGold" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0" stop-color="#F2B04A"/>
-                  <stop offset="1" stop-color="#C97B24"/>
-                </linearGradient>
-              </defs>
-              <path d="M16.3 29.3C16.2 24.8 16.4 18.8 17 11.2" fill="none" stroke="#B98A4A" stroke-width="1.6" stroke-linecap="round"/>
-              <path d="M16.4 24.2C13 24 10.4 21.9 9.4 18.7C12.9 19.2 15.6 21.5 16.4 24.2Z" fill="url(#logoGold)"/>
-              <path d="M16.4 24.2C19.8 24 22.4 21.9 23.4 18.7C19.9 19.2 17.2 21.5 16.4 24.2Z" fill="url(#logoGold)"/>
-              <path d="M16.6 20C14 19.6 11.8 17.8 10.9 15C13.9 15.6 16 17.6 16.6 20Z" fill="url(#logoGold)"/>
-              <path d="M16.6 20C19.2 19.6 21.4 17.8 22.3 15C19.3 15.6 17.2 17.6 16.6 20Z" fill="url(#logoGold)"/>
-              <path d="M16.8 16C14.9 15.5 13.3 13.9 12.7 11.6C15.1 12.2 16.7 13.9 16.8 16Z" fill="url(#logoGold)"/>
-              <path d="M16.8 16C18.7 15.5 20.3 13.9 20.9 11.6C18.5 12.2 16.9 13.9 16.8 16Z" fill="url(#logoGold)"/>
-              <path d="M17 11.6C16.2 9.2 16.5 6.4 17.6 3.8C18.6 6.4 18.7 9.2 17.8 11.6Z" fill="#E06A43"/>
-            </svg>
-          </span>
-        </span>
+        <img class="brand-mark" src="assets/shisui-icon.png" width="36" height="36" alt="">
         <div class="brand-text">
           <span class="brand-name">拾穗</span>
           <span class="brand-sub">持仓参谋</span>
@@ -142,24 +123,24 @@
 
       <nav class="side-nav" aria-label="主导航">
         <div class="nav-label">工作台</div>
-        <button class="nav-item active" data-nav="overview" title="总览" aria-current="page">
+        <button type="button" class="nav-item active" data-nav="overview" title="总览" aria-label="总览" aria-current="page">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-overview"/></svg><span>总览</span>
         </button>
-        <button class="nav-item" data-nav="holdings" title="持仓">
+        <button type="button" class="nav-item" data-nav="holdings" title="持仓" aria-label="持仓">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-holdings"/></svg><span>持仓</span>
         </button>
-        <button class="nav-item" data-nav="research" title="研判">
+        <button type="button" class="nav-item" data-nav="research" title="研判" aria-label="研判">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-research"/></svg><span>研判</span>
         </button>
         <div class="nav-label nav-label-gap">AI</div>
-        <button class="nav-item" data-nav="settings" data-section="quota" title="AI 额度">
+        <button type="button" class="nav-item" data-nav="settings" data-section="quota" title="AI 额度" aria-label="AI 额度">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-sparkle"/></svg><span>AI 额度</span>
         </button>
       </nav>
 
       <div class="side-bottom">
-        <button id="btn-theme" class="side-action" title="切换深浅色"></button>
-        <button class="side-action" data-nav="settings" data-section="appearance" title="设置">
+        <button type="button" id="btn-theme" class="side-action" title="切换深浅色" aria-label="切换深浅色"></button>
+        <button type="button" class="side-action" data-nav="settings" data-section="appearance" title="设置" aria-label="设置">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>设置</span>
         </button>
         <div class="side-version" id="side-version">v—</div>

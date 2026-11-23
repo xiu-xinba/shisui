@@ -1,5 +1,5 @@
 /* ============================================================
-   拾穗 · 前端（ZCode 风格侧栏 + 低密度工作区）
+   拾穗 · 市场通书工作台
    ============================================================ */
 const inv = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 const $ = (s) => document.querySelector(s);
@@ -13,30 +13,16 @@ const fmtPct = RM.fmtPct;
 const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
 
 /* ---------- 主题 ---------- */
-const THEMES = {
-  dark: {
-    up: "#FF5A4A", down: "#34CF7C", hold: "#FFA838", blue: "#4C9FFF", teal: "#5FC8E8",
-    label2: "#B9B1AA", label3: "#A39A92",
-    label4: "rgba(246,236,226,0.24)",
-    axis: "#B9B1AA", grid: "rgba(255,235,220,0.06)",
-    ringTrack: "rgba(255,235,220,0.08)", ma60: "#A39A92",
-    tooltipBg: "rgba(38,31,27,0.97)", tooltipFg: "#F6EFE8",
-    areaTop: "rgba(76,159,255,0.22)", areaBottom: "rgba(76,159,255,0)",
-  },
-  light: {
-    up: "#A0281E", down: "#155F34", hold: "#844800", blue: "#0056A3", teal: "#0B607A",
-    label2: "#5A493F", label3: "#6A584D",
-    label4: "rgba(70,52,42,0.22)",
-    axis: "#5A493F", grid: "rgba(120,92,72,0.10)",
-    ringTrack: "rgba(70,52,42,0.14)", ma60: "#6A584D",
-    tooltipBg: "rgba(255,253,250,0.98)", tooltipFg: "#241C17",
-    areaTop: "rgba(0,86,163,0.18)", areaBottom: "rgba(10,132,255,0)",
-  },
+const CHART_TOKENS = {
+  up: "--up", down: "--down", hold: "--orange", blue: "--blue", teal: "--teal",
+  axis: "--label-2", grid: "--hairline", label4: "--label-4",
+  ringTrack: "--track-bg", ma60: "--label-3", tooltipBg: "--surface-2", tooltipFg: "--label",
+  areaTop: "--chart-area",
 };
+const C = { areaBottom: "transparent" };
 let themeName = "dark";
 let densityName = "comfortable";
 let motionName = "full";
-const C = new Proxy({}, { get: (_, k) => THEMES[themeName][k] });
 
 function applyDisplayPrefs() {
   document.documentElement.dataset.density = densityName;
@@ -94,6 +80,7 @@ const state = {
   closeChoiceOpen: false,
   holdingsSearch: "",
   holdingsSort: { key: "default", dir: "asc" },
+  researchMode: "market",
   researchTab: "valuation",
   detailCode: null,
   detailSheetOpen: false,
@@ -108,11 +95,16 @@ function updateThemeButton() {
   if (!btn) return;
   const next = themeName === "dark" ? "浅色模式" : "深色模式";
   btn.innerHTML = icon(themeName === "dark" ? "sun" : "moon") + `<span>${next}</span>`;
+  btn.setAttribute("aria-label", "切换到" + next);
 }
 
 function applyTheme(name, rerender = true) {
   themeName = name === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = themeName;
+  const theme = getComputedStyle(document.documentElement);
+  for (const [key, token] of Object.entries(CHART_TOKENS)) {
+    C[key] = theme.getPropertyValue(token).trim();
+  }
   // 原生标题栏跟随主题；失败不影响前端换肤。不等待返回。
   inv("set_window_theme", { theme: themeName }).catch(() => {});
   try { localStorage.setItem("cm-theme", themeName); } catch (e) {}
@@ -133,6 +125,25 @@ function h(tag, cls, html) {
 }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
+}
+
+function pageHead(title, { badge = "", description = "", actions = "" } = {}) {
+  return `<header class="page-head">
+    <div class="page-heading">
+      <div class="page-title-row"><h1>${esc(title)}</h1>${badge ? `<span class="page-badge">${esc(badge)}</span>` : ""}</div>
+      ${description ? `<p class="sub">${esc(description)}</p>` : ""}
+    </div>
+    ${actions ? `<div class="page-actions">${actions}</div>` : ""}
+  </header>`;
+}
+
+function ledgerMetrics(label, entries) {
+  return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, note, tone }) => `
+    <div class="ledger-metric">
+      <dt>${esc(name)}</dt>
+      <dd class="ledger-value num${tone ? ` ${tone}` : ""}">${esc(value)}</dd>
+      ${note ? `<dd class="ledger-note">${esc(note)}</dd>` : ""}
+    </div>`).join("")}</dl>`;
 }
 const pctClass = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "");
 const fmtWan = (v) => `${(v / 10000).toFixed(2)}万`;
@@ -208,11 +219,15 @@ async function navigate(page, opts = {}) {
     : state.settingsSection;
 
   // 点击当前页/当前分区：不重渲染，也不弹“放弃修改”。
-  if (page === currentPage && (page !== "settings" || section === state.settingsSection)) return;
+  const researchMode = opts.researchMode === "market" ? "market" : state.researchMode;
+  if (page === currentPage &&
+      (page !== "settings" || section === state.settingsSection) &&
+      (page !== "research" || researchMode === state.researchMode)) return;
 
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
 
   currentPage = page;
+  if (page === "research") state.researchMode = researchMode;
   // 离开持仓页时收起非模态详情面板，避免后台残留内容（含侧栏图实例）。
   if (page !== "holdings" && state.detailCode != null) state.detailCode = null;
   if (page !== "holdings") disposePanelChart();
@@ -256,7 +271,7 @@ document.addEventListener("click", (e) => {
   const nav = e.target.closest("[data-nav]");
   if (!nav) return;
   e.preventDefault();
-  navigate(nav.dataset.nav, { section: nav.dataset.section });
+  navigate(nav.dataset.nav, { section: nav.dataset.section, researchMode: nav.dataset.researchMode });
 });
 
 // 错误横幅里的重试按钮用事件委托，隐藏 pane 中的实例同样生效。
@@ -282,13 +297,14 @@ $("#btn-update-badge")?.addEventListener("click", () => openUpdateSheet());
 
 function setSideDate() {
   const iso = state.market?.trade_date || "";
-  let d = iso ? new Date(iso + "T00:00:00") : new Date();
-  if (Number.isNaN(d.getTime())) d = new Date();
-  const week = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+  const d = new Date(iso + "T00:00:00");
+  const valid = Number.isFinite(d.getTime()) && /^\d{4}-\d{2}-\d{2}$/.test(iso) &&
+    d.getDate() === Number(iso.slice(8));
+  const week = valid ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()] : "未获取";
   const y = $("#side-date-year"), day = $("#side-date-day"), mon = $("#side-date-month"), w = $("#side-date-week");
-  if (y) y.textContent = String(d.getFullYear());
-  if (day) day.textContent = String(d.getDate()).padStart(2, "0");
-  if (mon) mon.textContent = (d.getMonth() + 1) + "月";
+  if (y) y.textContent = valid ? String(d.getFullYear()) : "行情日期";
+  if (day) day.textContent = valid ? String(d.getDate()).padStart(2, "0") : "—";
+  if (mon) mon.textContent = valid ? (d.getMonth() + 1) + "月" : "";
   if (w) w.textContent = week;
 }
 
@@ -498,15 +514,17 @@ function renderOverview() {
       code: v.holding.code,
       name: s.name || v.holding.code,
       right: `<span class="verdict ${RM.toneClass(s.tone)}">${RM.toneLabel(s.tone)}</span>`,
-      note: "技术语气偏离中性（观察，非指令）",
+      note: "",
       tone: "",
     });
   }
-  const focusShown = focusItems.slice(0, OVERVIEW_FOCUS_LIMIT);
-  const focusHidden = focusItems.length - focusShown.length;
-  const pnlHtml = stats.pnlPct !== null
-    ? `<span class="${stats.pnl >= 0 ? "pos" : "neg"}">${(stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl)}（${fmtPct(stats.pnlPct)}）</span>`
-    : "—";
+  const focusByCode = new Map();
+  for (const item of focusItems) {
+    if (!focusByCode.has(item.code)) focusByCode.set(item.code, item);
+  }
+  const uniqueFocus = [...focusByCode.values()];
+  const focusShown = uniqueFocus.slice(0, OVERVIEW_FOCUS_LIMIT);
+  const focusHidden = uniqueFocus.length - focusShown.length;
   const signalsIncomplete = state.signalsLoading || signalView.stale ||
     state.signalsRev !== state.holdingsRev || cov.observed < state.rows.length;
   const emptyFocusText = !state.holdingsLoaded && !state.rows.length
@@ -517,75 +535,69 @@ function renderOverview() {
       ? `技术观察尚未就绪（${cov.observed}/${state.rows.length}）：不据此断言“数据完整、行情未过期”。`
       : "没有需要处理的持仓：数据完整、行情未过期、技术语气都在中性区间。";
 
-  pane.innerHTML = `
-    <div class="page-head">
-      <div class="page-title-row">
-        <h1>总览</h1>
-        <span class="page-badge">${esc(m.trade_date)} · ${esc(m.band)}</span>
-      </div>
-      <div class="sub">先看自己的组合，再看需要处理的持仓，最后是市场证据；细节进入「持仓」「研判」。</div>
-    </div>
+  const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
+  const breadthCount = m.adv + m.dec;
 
+  pane.innerHTML = `
+    ${pageHead("总览", { badge: `${m.trade_date || "数据日期未知"} · ${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
     ${marketErrorBanner()}
 
-    <div class="ov-main">
-      <section class="ov-card ov-portfolio" aria-label="组合概览">
-        <div class="ov-card-head">
-          <span class="ov-card-title">组合概览</span>
-          <span class="ov-card-sub">${state.rows.length} 只持仓${signalFailure ? ` · ${esc(signalFailure)}` : ""}</span>
-          <span class="ov-meta">${signalStatus}</span>
-        </div>
-        <div class="ov-kv"><span>持仓市值</span><b class="num">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</b><span class="ov-kv-sub">仅统计有行情的持仓</span></div>
-        <div class="ov-kv"><span>可计算浮盈</span><b class="num">${pnlHtml}</b><span class="ov-kv-sub">${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 无行情 ${stats.missingPrice}</span></div>
-        <div class="ov-kv"><span>技术观察</span><b class="num">${cov.observed} / ${state.rows.length}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</b><span class="ov-kv-sub">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}</span></div>
-        <div class="ov-risk">技术观察只描述事实；加减仓与仓位比例不在本工具输出范围内。</div>
-        <div class="ov-actions">
-          <button class="btn btn-quiet btn-sm" data-nav="holdings">${state.rows.length ? "管理持仓" : "添加持仓"} ${icon("chevron")}</button>
-        </div>
-      </section>
+    <section class="overview-ledger" aria-labelledby="ov-portfolio-title">
+      <div class="section-head">
+        <h2 id="ov-portfolio-title">组合概览</h2>
+        <span class="section-meta">${state.rows.length} 只持仓</span>
+      </div>
+      ${ledgerMetrics("组合指标", [
+        { name: "持仓市值", value: stats.hasPrice ? fmtWan(stats.mv) : "—", note: "按有报价的持仓统计" },
+        {
+          name: "可计算浮盈",
+          value: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—",
+          note: stats.pnlPct !== null ? `${fmtPct(stats.pnlPct)} · ${coverageNote}` : coverageNote,
+          tone: stats.pnlPct === null ? "" : stats.pnl >= 0 ? "pos" : "neg",
+        },
+        { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
+      ])}
+      ${signalFailure || signalStatus ? `<p class="overview-notice" role="status">${esc(signalFailure || signalStatus)}</p>` : ""}
+    </section>
 
-      <section class="ov-card" aria-label="需要关注的持仓">
-        <div class="ov-card-head">
-          <span class="ov-card-title">需要关注的持仓</span>
-          <span class="ov-card-sub">数据失败 · 行情过期 · 语气偏离</span>
+    <div class="overview-grid">
+      <section class="ov-card overview-attention" aria-labelledby="ov-focus-title">
+        <div class="section-head">
+          <h2 id="ov-focus-title">持仓关注</h2>
+          <span class="section-meta">${uniqueFocus.length ? `${uniqueFocus.length} 项` : ""}</span>
         </div>
         <div class="ov-focus-list">
           ${focusShown.length ? focusShown.map((f) => `
-            <div class="ov-focus ${f.tone}" data-nav="holdings" role="button" tabindex="0">
-              <span class="ov-focus-name">${esc(f.name)}<br><span class="ov-signal-code">${esc(f.code)}</span></span>
+            <button type="button" class="ov-focus ${f.tone}" data-focus-code="${esc(f.code)}">
+              <span class="ov-focus-name">${esc(f.name)}<span class="ov-signal-code">${esc(f.code)}</span></span>
               <span class="ov-focus-right">${f.right}${f.note ? `<span class="ov-focus-note">${esc(f.note)}</span>` : ""}</span>
-            </div>`).join("")
-          : `<div class="ov-empty">${emptyFocusText}</div>`}
-          ${focusHidden > 0 ? `<div class="ov-empty">另有 ${focusHidden} 条，进入「持仓」查看全部。</div>` : ""}
-        </div>
-        <div class="ov-actions">
-          <button class="btn btn-quiet btn-sm" data-nav="holdings">查看全部持仓 ${icon("chevron")}</button>
+            </button>`).join("")
+          : `<div class="ov-empty">${esc(emptyFocusText)}</div>`}
+          ${focusHidden > 0 ? `<button type="button" class="btn btn-quiet btn-sm" data-nav="holdings">在持仓查看其余 ${focusHidden} 项 ${icon("chevron")}</button>` : ""}
         </div>
       </section>
-    </div>
 
-    <div class="ov-lower">
-      <section class="ov-card" aria-label="市场快照">
-        <div class="ov-card-head">
-          <span class="ov-card-title">市场快照</span>
-          <span class="ov-card-sub">${esc(m.trade_date)} · 反向指标</span>
+      <div class="overview-market">
+      <section class="ov-card" aria-labelledby="ov-market-title">
+        <div class="section-head">
+          <h2 id="ov-market-title">市场快照</h2>
+          <span class="section-meta">${esc(m.trade_date || "日期未知")}</span>
         </div>
-        <div class="ov-kv"><span>市场温度</span><b class="num">${temp.toFixed(1)} / 100</b><span class="ov-kv-sub">${esc(m.band)} · 上涨占比 ${(m.adv / Math.max(1, m.adv + m.dec) * 100).toFixed(0)}%</span></div>
-        <div class="ov-tempbar ${tempTone}"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>
+        <div class="ov-kv"><span>市场温度</span><b class="num">${Number.isFinite(temp) ? `${temp.toFixed(1)} / 100` : "—"}</b><span class="ov-kv-sub">${esc(m.band)}${breadthCount > 0 ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%` : " · 涨跌家数缺失"}</span></div>
+        ${Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
         <div class="ov-kv"><span>沪深300</span><b class="num">${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${fmtPct(m.last_pct)}</span></b><span class="ov-kv-sub">${model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
         <div class="ov-kv"><span>两市成交额</span><b class="num">${fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">量能 120 日分位 ${(m.vol_pct * 100).toFixed(0)}%</span></div>
-        <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}%`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
+        <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)} 个百分点`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
         <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${model.margin ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         ${risks.length
           ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
           : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
       </section>
 
-      <section class="ov-card ov-conclusion" aria-label="市场证据">
-        <div class="ov-card-head">
-          <span class="ov-card-title">市场证据</span>
+      <section class="ov-card ov-conclusion" aria-labelledby="ov-evidence-title">
+        <div class="section-head">
+          <h2 id="ov-evidence-title">市场证据</h2>
           ${chip(model.badge, badgeToneOf(model.badge))}
-          <span class="ov-meta">${model.ruleVersion ? `规则 ${esc(model.ruleVersion)}` : "规则未运行"}</span>
         </div>
         <p class="ov-verdict">${esc(model.summary)}</p>
         ${model.conflicts.length
@@ -596,16 +608,23 @@ function renderOverview() {
           : `<div class="ov-empty">PE 证据不可用（价值研判模块未运行或数据缺失）；点位分位仅作价格背景。</div>`}
         </div>
         <div class="ov-actions">
-          <button class="btn btn-primary btn-sm" data-nav="research">查看完整研判</button>
+          <button class="btn btn-primary btn-sm" data-nav="research" data-research-mode="market">查看完整研判</button>
           <button class="btn btn-ghost btn-sm" id="ov-ai">${icon("sparkle")}AI 解读</button>
         </div>
       </section>
+      </div>
     </div>
 
-    ${dataSourcesHtml(m)}
-    <div class="rs-note">口径说明：持仓市值不是总资产（不含现金）；浮动盈亏只统计价格与成本同时可得的持仓；技术观察与估值/情绪证据并列，互相不改写。数据日期 ${esc(m.trade_date)}；数据源 ${esc(m.source_note)}。</div>`;
+    <details class="overview-sources">
+      <summary>口径与数据来源</summary>
+      <p class="rs-note">持仓市值仅含有报价的持仓，浮动盈亏还需要有效成本。技术观察与估值、情绪证据独立展示。</p>
+      ${dataSourcesHtml(m)}
+    </details>`;
 
   $("#ov-ai")?.addEventListener("click", openAiReview);
+  pane.querySelectorAll("[data-focus-code]").forEach((button) => {
+    button.addEventListener("click", () => openHoldingDetailByCode(button.dataset.focusCode));
+  });
 }
 
 /** 徽标配色：只由情绪/量能文案决定，不夹带估值断言。 */
@@ -782,40 +801,41 @@ function holdingsRowHtml(item) {
     : techError
       ? `<span class="verdict hold" title="${esc(techError)}">证据不足</span>`
       : "—";
-  return `<div class="hold-row" data-hold-index="${index}" data-hold-code="${esc(row.code || "")}" tabindex="0" role="button"
-      aria-label="${esc(name)}，代码 ${esc(row.code || "—")}，现价 ${esc(priceText)}，成本 ${esc(costText)}，浮盈 ${esc(pnlText)}，技术语气 ${tech ? RM.toneLabel(tech.tone) : "证据不足"}">
-    <span class="hold-id">
-      <span class="hold-name">${esc(name)}</span>
-      <span class="hold-code">${esc(row.code || "—")}</span>
-      ${meta ? `<span class="hold-meta">${esc(meta)}</span>` : ""}
-    </span>
-    <span class="hold-num">${esc(priceText)}</span>
-    <span class="hold-num">${esc(costText)}</span>
-    <span class="hold-num hold-pnl ${pnl === null ? "" : pnl >= 0 ? "pos" : "neg"}" title="${esc(pnlTitle)}">${esc(pnlText)}</span>
-    <span class="hold-num ${tech ? pctClass(tech.metrics.ret20) : ""}">${tech ? fmtPct(tech.metrics.ret20) : "—"}</span>
-    <span style="text-align:right">${toneHtml}</span>
-    <svg class="ic hold-chev"><use href="#i-chevron"/></svg>
-  </div>`;
+  const selected = state.detailCode === row.code && isWideEnough();
+  return `<tr class="hold-row${selected ? " is-selected" : ""}" data-hold-index="${index}">
+    <th scope="row">
+      <button type="button" class="hold-id" data-hold-code="${esc(row.code || "")}"
+        aria-label="查看 ${esc(name)}（${esc(row.code || "—")}）详情" title="${esc(name)}">
+        <span class="hold-name">${esc(name)}</span>
+        <span class="hold-code">${esc(row.code || "—")}</span>
+        ${meta ? `<span class="hold-meta">${esc(meta)}</span>` : ""}
+      </button>
+    </th>
+    <td class="hold-num">${esc(priceText)}</td>
+    <td class="hold-num">${esc(costText)}</td>
+    <td class="hold-num hold-pnl ${pnl === null ? "" : pnl >= 0 ? "pos" : "neg"}" title="${esc(pnlTitle)}">${esc(pnlText)}</td>
+    <td class="hold-num ${tech ? pctClass(tech.metrics.ret20) : ""}">${tech ? fmtPct(tech.metrics.ret20) : "—"}</td>
+    <td>${toneHtml}</td>
+    <td class="hold-row-end" aria-hidden="true">${icon("chevron")}</td>
+  </tr>`;
 }
 
 function renderHoldingsRows(sigByCode) {
   const box = $("#hold-rows");
   if (!box) return;
   const items = sortedHoldingsItems(filteredHoldingsItems(holdingsItems(sigByCode)));
+  const count = $("#hold-count");
+  if (count) count.textContent = state.holdingsSearch.trim() ? `${items.length} / ${state.rows.length} 只` : `${items.length} 只`;
+  const clear = $("#holdings-clear");
+  if (clear) clear.hidden = !state.holdingsSearch;
   box.innerHTML = items.length
     ? items.map(holdingsRowHtml).join("")
-    : `<div class="hold-empty" style="padding:26px 18px">
+    : `<tr><td class="hold-empty hold-empty-search" colspan="7">
         <div class="t1">没有匹配的持仓</div>
         <div class="t2">换个名称或代码关键词试试。</div>
-      </div>`;
+      </td></tr>`;
   box.querySelectorAll("[data-hold-index]").forEach((row) => {
-    // 第四组：详情上下文按代码（证券标识）定位，不按显示顺序的下标——
-    // 排序/搜索/增删后，同一持仓的详情面板与焦点都能维持在同一行上。
-    const open = () => openHoldingDetailByCode(String(row.dataset.holdCode || ""));
-    row.addEventListener("click", open);
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
-    });
+    row.addEventListener("click", () => openHoldingDetailByCode(row.querySelector("[data-hold-code]").dataset.holdCode));
   });
 }
 
@@ -843,13 +863,17 @@ async function loadPortfolioReview() {
   const seq = ++pfReviewSeq;
   const body = $("#pf-review-body");
   if (!body) return;
+  const { holdingsRev, refreshGen, rows } = state;
+  const isCurrent = () => seq === pfReviewSeq && body.isConnected &&
+    holdingsRev === state.holdingsRev && refreshGen === state.refreshGen;
   try {
-    await ensureQuoteSnapshot(state.holdingsRev);
-    const review = await inv("get_portfolio_review", { holdings: state.rows, quotes: state.quoteSnapshot?.quotes || null });
-    if (seq !== pfReviewSeq || !body.isConnected) return;
+    const snapshot = await ensureQuoteSnapshot(holdingsRev, refreshGen);
+    if (!isCurrent()) return;
+    const review = await inv("get_portfolio_review", { holdings: rows, quotes: snapshot.quotes });
+    if (!isCurrent()) return;
     renderPortfolioReview(review);
   } catch (e) {
-    if (seq !== pfReviewSeq || !body.isConnected) return;
+    if (!isCurrent()) return;
     body.innerHTML = `<div class="rs-note err">组合审阅读取失败：${esc(String(e))}</div>`;
   }
 }
@@ -888,6 +912,12 @@ function renderPortfolioReview(rv) {
 function renderHoldings() {
   const pane = $("#tab-holdings");
   if (!pane) return;
+  const activeSearch = document.activeElement?.id === "holdings-search" ? document.activeElement : null;
+  const searchPosition = activeSearch ? [activeSearch.selectionStart, activeSearch.selectionEnd] : null;
+  const reviewOpen = $("#pf-review")?.open;
+  const tableScroll = pane.querySelector(".hold-table-scroll");
+  const scrollTop = tableScroll?.scrollTop ?? 0;
+  const scrollLeft = tableScroll?.scrollLeft ?? 0;
   if (state.holdingsLoadState === "loading" && !state.rows.length) {
     pane.innerHTML = `
       <div class="page-head"><h1>持仓</h1></div>
@@ -939,9 +969,12 @@ function renderHoldings() {
 
   const sortLabel = (key, text) => {
     const active = state.holdingsSort.key === key;
-    const dirText = active ? (state.holdingsSort.dir === "asc" ? "，当前升序" : "，当前降序") : "";
-    return `<span class="hold-sort ${active ? "active" : ""}" role="button" tabindex="0"
-        data-sort="${key}" aria-label="按${text}排序${dirText}">${text}</span>`;
+    const asc = state.holdingsSort.dir === "asc";
+    const dirText = active ? (asc ? "，当前升序" : "，当前降序") : "";
+    return `<th scope="col"${active ? ` aria-sort="${asc ? "ascending" : "descending"}"` : ""}>
+      <button type="button" class="hold-sort${active ? ` ${asc ? "ascending" : "descending"}` : ""}"
+        data-sort="${key}" aria-label="按${text}排序${dirText}">${text}${icon("chevron")}</button>
+      </th>`;
   };
   const sortSpans = [
     sortLabel("name", "名称 / 代码"),
@@ -957,31 +990,26 @@ function renderHoldings() {
   const cov = stats.coverage;
 
   pane.innerHTML = `
-    <div class="page-head" style="display:flex;align-items:flex-start;gap:16px">
-      <div>
-        <div class="page-title-row">
-          <h1>持仓</h1>
-          <span class="page-badge">${state.rows.length} 只</span>
-        </div>
-        <div class="sub">点击行查看技术观察与走势；加减仓不在本工具输出范围内。</div>
-      </div>
-      <span class="spacer"></span>
-      <div class="page-actions" style="margin-top:4px">
-        <button class="btn btn-ghost btn-sm" id="btn-import">${icon("upload")}导入</button>
-        <button class="btn btn-primary btn-sm" id="btn-add">${icon("plus")}添加持仓</button>
-        <button class="btn btn-quiet btn-sm" id="btn-ai">${icon("sparkle")}AI 解读</button>
-      </div>
-    </div>
+    ${pageHead("持仓", { badge: `${state.rows.length} 只`, actions: `
+      <button type="button" class="btn btn-ghost" id="btn-import">${icon("upload")}导入</button>
+      <button type="button" class="btn btn-ghost" id="btn-ai">${icon("sparkle")}AI 解读</button>
+      <button type="button" class="btn btn-primary" id="btn-add">${icon("plus")}添加持仓</button>` })}
 
     ${marketErrorBanner()}
 
     <div class="hold-summary">
-      <div class="ov-cell"><div class="ov-k">总市值</div><div class="ov-v">${stats.hasPrice ? fmtWan(stats.mv) : "—"}</div><div class="ov-s">按最新收盘价</div></div>
-      <div class="ov-cell"><div class="ov-k">总成本</div><div class="ov-v">${stats.cost > 0 ? fmtWan(stats.cost) : "—"}</div><div class="ov-s">按持仓成本价</div></div>
-      <div class="ov-cell"><div class="ov-k">浮动盈亏</div><div class="ov-v ${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : ""}">${stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—"}</div><div class="ov-s">${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 / ${stats.missingCost} 只缺成本 / ${stats.costNotUsable || 0} 只成本不可用 / ${stats.missingPrice} 只无行情</div></div>
-      <div class="ov-cell"><div class="ov-k">技术观察</div><div class="ov-v">${cov.observed} / ${state.rows.length}</div><div class="ov-s">偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}${failedSignals.length ? ` · ${failedSignals.length} 只失败` : ""}</div></div>
+      ${ledgerMetrics("持仓汇总", [
+        { name: "市值", value: stats.hasPrice ? fmtWan(stats.mv) : "—", note: "按有报价的持仓统计" },
+        { name: "成本", value: stats.cost > 0 ? fmtWan(stats.cost) : "—", note: "按持仓成本价" },
+        {
+          name: "浮动盈亏",
+          value: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWan(stats.pnl) : "—",
+          note: `${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
+          tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
+        },
+        { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
+      ])}
     </div>
-    <div class="rs-note">${esc(RM.reviewSummary(state.market && state.market.review))}</div>
 
     <div class="hold-notes" role="status" aria-live="polite">
       ${signalFailure ? `<div class="rs-note err">${esc(signalFailure)}</div>` : ""}
@@ -990,8 +1018,8 @@ function renderHoldings() {
       ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
     </div>
 
-    <details class="pf-brief" id="pf-review" aria-live="polite">
-      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span><span class="pf-brief-hint">展开</span></summary>
+    <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
+      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub" role="status">读取中…</span>${icon("chevron")}</summary>
       <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
     </details>
 
@@ -1000,14 +1028,20 @@ function renderHoldings() {
         <div class="hold-card">
           ${state.rows.length ? `
             <div class="hold-toolbar">
-              <input id="holdings-search" type="search" placeholder="搜索名称或代码"
-                value="${esc(state.holdingsSearch)}" aria-label="搜索名称或代码" spellcheck="false">
+              <div class="hold-search">
+                <input id="holdings-search" type="search" placeholder="搜索名称或代码"
+                  value="${esc(state.holdingsSearch)}" aria-label="搜索持仓名称或代码" spellcheck="false" autocomplete="off">
+                <button type="button" class="hold-clear" id="holdings-clear" aria-label="清除搜索" title="清除搜索" hidden>${icon("x")}</button>
+              </div>
+              <span class="section-meta" id="hold-count" role="status"></span>
             </div>
-            <div class="hold-head">
-              ${sortSpans.join("")}
-              <span></span>
+            <div class="hold-table-scroll" tabindex="0" role="region" aria-label="持仓账簿，可滚动">
+              <table class="hold-table" aria-label="持仓明细">
+                <colgroup><col class="hold-name-col"><col span="4"><col class="hold-tone-col"><col class="hold-end-col"></colgroup>
+                <thead><tr>${sortSpans.join("")}<th scope="col" aria-label="详情"></th></tr></thead>
+                <tbody id="hold-rows"></tbody>
+              </table>
             </div>
-            <div id="hold-rows"></div>
           ` : `<div class="hold-empty">
             <div class="t1">还没有持仓</div>
             <div class="t2">添加 ETF 代码与成本，或导入券商持仓文件 / 截图。保存后会自动生成技术观察（事实描述，不含加减仓）。</div>
@@ -1026,12 +1060,25 @@ function renderHoldings() {
   $("#btn-ai")?.addEventListener("click", openAiReview);
   if (state.rows.length) {
     renderHoldingsRows(sigByCode);
+    const ledger = pane.querySelector(".hold-table-scroll");
+    if (ledger) { ledger.scrollTop = scrollTop; ledger.scrollLeft = scrollLeft; }
     renderDetailPanel();
     loadPortfolioReview();
-    $("#holdings-search")?.addEventListener("input", (e) => {
+    const search = $("#holdings-search");
+    search?.addEventListener("input", (e) => {
       state.holdingsSearch = e.target.value ?? "";
       renderHoldingsRows(sigByCode);
     });
+    $("#holdings-clear")?.addEventListener("click", () => {
+      state.holdingsSearch = "";
+      search.value = "";
+      renderHoldingsRows(sigByCode);
+      search.focus();
+    });
+    if (search && searchPosition) {
+      search.focus({ preventScroll: true });
+      search.setSelectionRange(...searchPosition);
+    }
     // A3/UX：列表已更新时，打开的详情模态必须同步当前数据，不能静默显示旧值。
     if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
       const refreshCode = state.detailCode;
@@ -1059,9 +1106,6 @@ function renderHoldings() {
         });
       };
       el.addEventListener("click", applySort);
-      el.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); applySort(); }
-      });
     });
   }
 }
@@ -1300,7 +1344,7 @@ function openHoldingDetailByCode(code) {
   if (isWideEnough() && currentPage === "holdings" && !overlayEl.classList.contains("open")) {
     state.detailCode = String(r.code).trim();
     renderHoldings();
-    requestAnimationFrame(() => $("#detail-panel")?.focus());
+    requestAnimationFrame(() => $("#detail-panel")?.focus({ preventScroll: true }));
     return;
   }
   // 窄窗模态：先把焦点放到触发行，关闭/Esc 后才能归还到同一证券。
@@ -1402,10 +1446,10 @@ function holdingDetailBody(index) {
       <ul class="reasons">${s.observations.map((o) => `<li>${esc(o.label)}<span class="hold-meta">（${esc(o.basis)}）</span></li>`).join("")}</ul>
       <div class="chart" id="holding-chart" style="height:240px"></div>
     ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}
-    <div class="rs-card" id="etf-verify" style="margin-top:14px">
+    <section class="detail-evidence" id="etf-verify" aria-label="ETF 核验">
       <div class="rs-card-head"><span class="rs-card-title">ETF 核验</span><span class="rs-card-sub" id="etf-verify-sub">读取中…</span></div>
       <div id="etf-verify-body"><div class="rs-note">正在读取映射绑定、费率、折溢价与跟踪指标…</div></div>
-    </div>`;
+    </section>`;
   return { html, v };
 }
 
@@ -2090,103 +2134,333 @@ const RESEARCH_TABS = [
   ["checklist", "观察清单"],
 ];
 
-function researchWorkbenchHtml() {
-  const w = state.researchWorkbench;
-  const scopes = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
-  let h = '<div class="card rw-card" id="research-workbench"><div class="rw-head"><b>研报工作台</b><span class="rw-sub">先冻结证据，再生成/复核/保存</span></div><div class="rw-scopes">';
-  h += scopes.map(([k, l]) => '<button class="btn btn-sm ' + (w.scope === k ? "btn-primary" : "btn-ghost") + '" data-rw-scope="' + k + '">' + l + '</button>').join("");
-  h += '<span class="spacer"></span><button class="btn btn-primary btn-sm" id="rw-build">构建快照</button>';
-  h += '<button class="btn btn-ghost btn-sm" id="rw-generate" ' + (w.snapshot ? "" : "disabled") + '>生成研报</button>';
-  h += '<button class="btn btn-ghost btn-sm" id="rw-save" ' + (w.bundle ? "" : "disabled") + '>保存</button>';
-  h += '<button class="btn btn-ghost btn-sm" id="rw-export" ' + (w.bundle ? "" : "disabled") + '>导出</button>';
-  h += '<button class="btn btn-ghost btn-sm" id="rw-pack" ' + (w.snapshot ? "" : "disabled") + '>证据包</button>';
-  h += '<button class="btn btn-ghost btn-sm" id="rw-import">导入研报</button><input type="file" id="rw-import-file" accept=".json,application/json" hidden></div>';
-  h += '<div class="rw-status" id="rw-status">' + esc(w.status || "") + '</div>';
-  if (w.scope === "stock") {
-    h += '<div class="rw-fin"><div class="rw-fin-head">个股财报首版 · JSON/CSV <select id="rw-fin-format"><option value="json">JSON</option><option value="csv">CSV</option></select> <button class="btn btn-ghost btn-sm" id="rw-fin-parse">解析并核对</button> <button class="btn btn-ghost btn-sm" id="rw-fin-save">保存财报</button></div>';
-    h += '<textarea id="rw-fin-text" spellcheck="false" placeholder=\'{"code":"600000","market":"SH","company":"示例","period":"2025-12-31","disclosed_at":"2026-03-01","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"revenue":{"value":100},"prev_revenue":{"value":80},"net_profit":{"value":10},"prev_net_profit":{"value":8},"total_assets":{"value":500},"total_liabilities":{"value":200},"operating_cash_flow":{"value":15}}}\'>' + esc(w.financialText) + '</textarea>';
-    if (w.financial) h += '<div class="rs-note">已解析：' + esc(w.financial.company) + ' ' + esc(w.financial.period) + ' · ' + esc(w.financial.unit) + ' · ' + esc(w.financial.scope) + '</div>';
-    h += '</div>';
+const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"]];
+const RESEARCH_SCOPES = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
+const EVIDENCE_STATUS = {
+  available: "可用", stale: "已过期", missing: "缺失", insufficient_sample: "样本不足",
+  not_applicable: "不适用", unverified: "待核对",
+};
+const REPORT_MODE = { deterministic: "本地研报", ai: "AI 研报", ai_degraded: "降级研报" };
+
+function financialExample(format) {
+  const identity = {
+    code: "600000", market: "SH", company: "示例公司", period: "2025-12-31",
+    disclosed_at: "2026-03-01", currency: "CNY", unit: "万元", scope: "consolidated",
+  };
+  const fields = { revenue: 100, prev_revenue: 80, net_profit: 10, prev_net_profit: 8, total_assets: 500, total_liabilities: 200 };
+  if (format === "csv") {
+    const row = { ...identity, ...fields };
+    return Object.keys(row).join(",") + "\n" + Object.values(row).join(",");
   }
-  if (w.snapshot) {
-    h += '<div class="rw-evidence">' + w.snapshot.items.map((i) => '<div class="rw-ev" data-ev-id="' + esc(i.id) + '"><span class="rw-ev-id">' + esc(i.id) + '</span> <span class="rw-ev-label">' + esc(i.label) + '</span> <span class="num">' + esc(i.value == null ? "—" : i.value) + ' ' + esc(i.unit) + '</span><div class="rw-ev-meta">' + esc(i.as_of || "日期未知") + ' · ' + esc(i.source) + ' · ' + esc(i.status) + (i.reason ? " · " + esc(i.reason) : "") + '</div></div>').join("") + '</div>';
-  } else {
-    h += '<div class="rs-note">尚未构建证据快照。先选择范围，再点击「构建快照」。</div>';
-  }
-  if (w.bundle) {
-    h += '<div class="rw-report"><div class="rw-report-head"><b>' + esc(w.bundle.report.title) + '</b><span class="rw-mode">' + esc(w.bundle.report.mode) + '</span></div><p>' + esc(w.bundle.report.overview) + '</p><ul>' + w.bundle.report.findings.map((f) => '<li>' + esc(f.text) + ' <span class="rw-ref">' + esc(f.evidence_ids.join(", ")) + '</span></li>').join("") + '</ul>';
-    if (w.bundle.report.gaps.length) h += '<div class="rs-note">缺口：' + esc(w.bundle.report.gaps.join("；")) + '</div>';
-    if (w.bundle.report.validation_errors.length) h += '<div class="rs-note err">校验：' + esc(w.bundle.report.validation_errors.join("；")) + '</div>';
-    h += '<div class="rs-note">' + esc(w.bundle.report.disclaimer) + '</div></div>';
-  }
-  return h + '</div>';
+  return JSON.stringify({ ...identity, fields: Object.fromEntries(
+    Object.entries(fields).map(([key, value]) => [key, { value }])
+  ) }, null, 2);
 }
 
-function rwStatus(text, isErr) {
-  const el = $("#rw-status");
-  if (el) { el.textContent = text; el.className = "rw-status" + (isErr ? " err" : ""); }
+function evidenceValue(item) {
+  if (item.value == null || item.value === "") return "—";
+  const value = String(item.value).trim();
+  if (item.unit === "percent") return /[%％]$/.test(value) ? value : value + "%";
+  if (item.unit === "percentage_point") return value.endsWith("个百分点") ? value : value + " 个百分点";
+  if (item.unit === "times") return value.endsWith("倍") ? value : value + " 倍";
+  if (item.unit === "CNY") return value.endsWith("元") ? value : value + " 元";
+  if (item.unit === "tone") return RM.toneLabel(value);
+  return value;
+}
+
+function workbenchInput(scope) {
+  if (scope === "stock") return state.researchWorkbench.financial ? "" : "请先解析个股财报。";
+  if (scope === "market") return state.market ? "" : "行情可用后即可构建市场快照。";
+  if (state.holdingsLoadState !== "ready" || !state.rows.length) return "请先读取或添加持仓。";
+  const view = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
+  return state.signalsLoading || view.stale ? "正在等待读取当前持仓的技术观察。" : "";
+}
+
+function researchWorkbenchHtml() {
+  const w = state.researchWorkbench;
+  const snapshot = w.snapshot;
+  const report = w.bundle?.report;
+  const itemLabels = new Map(snapshot?.items.map((item) => [item.id, item.label]));
+  const unavailable = workbenchInput(w.scope);
+  const disabled = w.busy ? " disabled" : "";
+  return `<section id="research-workbench" class="research-workbench" aria-label="研报工作台" aria-busy="${w.busy}">
+    <div class="workbench-toolbar">
+      <div class="workbench-scope" role="group" aria-label="研报范围">
+        ${RESEARCH_SCOPES.map(([key, label]) => `<button type="button" data-rw-scope="${key}"
+          aria-pressed="${w.scope === key}" class="btn btn-ghost">${label}</button>`).join("")}
+      </div>
+      <div class="workbench-actions">
+        <button type="button" class="btn btn-ghost" id="rw-import"${disabled}>${icon("upload")}导入研报</button>
+        <button type="button" class="btn ${snapshot ? "btn-ghost" : "btn-primary"}" id="rw-build"${w.busy || unavailable ? " disabled" : ""}>构建快照</button>
+        ${snapshot ? `<button type="button" class="btn btn-primary" id="rw-generate"${disabled}>${icon("sparkle")}生成研报</button>` : ""}
+        <input type="file" id="rw-import-file" accept=".json,application/json" hidden>
+      </div>
+    </div>
+    <p class="rw-status${w.statusError ? " err" : ""}" id="rw-status" role="status" aria-live="polite">${esc(w.status || unavailable)}</p>
+
+    ${w.scope === "stock" ? `<section class="workbench-panel rw-fin" aria-labelledby="rw-fin-heading">
+      <div class="section-head"><h2 id="rw-fin-heading">个股财报</h2>
+        <label class="workbench-format" for="rw-fin-format">格式
+          <select id="rw-fin-format"><option value="json"${w.financialFormat === "json" ? " selected" : ""}>JSON</option><option value="csv"${w.financialFormat === "csv" ? " selected" : ""}>CSV</option></select>
+        </label>
+      </div>
+      <label class="sr-only" for="rw-fin-text">财报文本</label>
+      <textarea id="rw-fin-text" spellcheck="false" placeholder="粘贴财报文本，保留报告期、币种和单位。">${esc(w.financialText)}</textarea>
+      <details class="workbench-example"><summary>查看输入示例</summary>
+        <pre id="rw-fin-example">${esc(financialExample(w.financialFormat))}</pre>
+      </details>
+      <div class="workbench-footer">
+        <p class="rw-fin-result" id="rw-fin-result">${w.financial
+          ? esc([w.financial.company, w.financial.period, w.financial.unit, w.financial.scope === "consolidated" ? "合并报表" : "母公司报表"].filter(Boolean).join(" · "))
+          : ""}</p>
+        <button type="button" class="btn btn-ghost" id="rw-fin-parse"${disabled}>解析并核对</button>
+        <button type="button" class="btn btn-ghost" id="rw-fin-save"${w.busy || !w.financial ? " disabled" : ""}>保存财报</button>
+      </div>
+    </section>` : ""}
+
+    ${snapshot ? `<div class="workbench-grid" id="rw-result">
+      <section class="workbench-panel" aria-labelledby="rw-evidence-heading">
+        <div class="section-head">
+          <div><h2 id="rw-evidence-heading">证据</h2>
+            <p class="section-meta">${snapshot.coverage?.available ?? 0} 条可用 · ${snapshot.gaps?.length ?? 0} 项缺口</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${disabled}>导出证据包</button>
+        </div>
+        <div class="rw-evidence" tabindex="0" role="region" aria-label="证据条目，可滚动">
+          ${snapshot.items.length ? snapshot.items.map((item) => `<article class="rw-ev" data-ev-id="${esc(item.id)}" tabindex="-1">
+            <div class="rw-ev-main"><h3>${esc(item.label)}</h3><b class="num">${esc(evidenceValue(item))}</b></div>
+            <div class="rw-ev-meta">${esc(item.as_of || "日期未知")} · ${esc(item.source || "来源未知")} · ${esc(EVIDENCE_STATUS[item.status] || "状态未知")}</div>
+            ${item.window || item.sample != null || (item.reason && item.reason !== "OK") ? `<div class="rw-ev-meta">${esc([item.window, item.sample != null ? `${item.sample} 个样本` : "", item.reason === "OK" ? "" : item.reason].filter(Boolean).join(" · "))}</div>` : ""}
+          </article>`).join("") : `<p class="workbench-empty">这份快照暂无证据条目。</p>`}
+        </div>
+        <p class="workbench-id">快照 <code>${esc(snapshot.id)}</code></p>
+      </section>
+      <section class="workbench-panel" aria-labelledby="rw-report-heading">
+        <div class="section-head"><h2 id="rw-report-heading">研报</h2>
+          ${report ? `<div class="workbench-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-save"${disabled}>保存</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-export"${disabled}>导出</button>
+          </div>` : ""}
+        </div>
+        ${report ? `<div class="rw-report">
+          <p class="section-meta">${esc(REPORT_MODE[report.mode] || "已导入研报")}</p>
+          <h3>${esc(report.title)}</h3>
+          <p>${esc(report.overview)}</p>
+          <ul>${report.findings.map((finding) => `<li>${esc(finding.text)}
+            ${finding.evidence_ids.length ? `<span class="rw-references">${finding.evidence_ids.map((id) => {
+              const label = itemLabels.get(id) || "查看引用";
+              return `<button type="button" class="rw-ref" data-rw-ref="${esc(id)}" aria-label="定位证据 ${esc(label)}">${esc(label)}</button>`;
+            }).join("")}</span>` : ""}
+          </li>`).join("")}</ul>
+          ${report.gaps.length ? `<p class="rs-note">缺口：${esc(report.gaps.join("；"))}</p>` : ""}
+          ${report.validation_errors.length ? `<p class="rs-note err">校验：${esc(report.validation_errors.join("；"))}</p>` : ""}
+          <p class="rs-note">${esc(report.disclaimer)}</p>
+        </div>` : `<p class="workbench-empty">证据已冻结。生成研报后，可在这里核对内容和引用。</p>`}
+      </section>
+    </div>` : `<div class="workbench-empty workbench-start"><h2>证据快照</h2><p>构建当前范围的证据快照，或导入已有研报。</p></div>`}
+  </section>`;
 }
 
 function wireResearchWorkbench() {
   const w = state.researchWorkbench;
-  document.querySelectorAll("[data-rw-scope]").forEach((b) => b.addEventListener("click", () => {
-    w.seq += 1; w.scope = b.dataset.rwScope; w.snapshot = null; w.bundle = null; w.status = ""; renderResearch();
-  }));
-  $("#rw-build")?.addEventListener("click", async () => {
+  const renderAndFocus = (id) => {
+    if (currentPage !== "research" || state.researchMode !== "reports") return;
+    renderResearch();
+    if (id) document.getElementById(id)?.focus({ preventScroll: true });
+  };
+  const discardSnapshot = () => {
+    w.snapshot = null;
+    w.bundle = null;
+  };
+  const changeStatus = (text, error = false) => {
+    w.status = text;
+    w.statusError = error;
+    const node = $("#rw-status");
+    if (node) {
+      node.textContent = text;
+      node.classList.toggle("err", error);
+    }
+  };
+  const run = async (message, action, apply) => {
+    if (w.busy) return;
+    const seq = ++w.seq;
+    const focusId = document.activeElement?.id;
+    w.busy = true;
+    changeStatus(message);
+    $("#research-workbench")?.setAttribute("aria-busy", "true");
+    $("#research-workbench")?.querySelectorAll(".workbench-actions button, .workbench-footer button").forEach((button) => {
+      button.disabled = true;
+    });
     try {
-      const seq = ++w.seq; w.status = "构建证据快照…"; rwStatus(w.status);
-      const snap = await inv("build_research_snapshot", { scope: w.scope, market: state.market || null, holdings: w.scope === "portfolio" ? state.signals : [], financial: w.scope === "stock" ? w.financial : null });
-      if (seq !== w.seq) return;
-      w.snapshot = snap;
-      w.bundle = null; w.status = "快照 " + w.snapshot.id + " · 可用 " + w.snapshot.coverage.available + " / 缺口 " + w.snapshot.gaps.length; renderResearch();
-    } catch (e) { w.status = "构建失败：" + e; renderResearch(); }
+      const result = await action();
+      if (seq === w.seq) apply(result);
+    } catch (error) {
+      if (seq === w.seq) changeStatus(String(error), true);
+    } finally {
+      if (seq === w.seq) {
+        w.busy = false;
+        renderAndFocus(focusId);
+      }
+    }
+  };
+
+  document.querySelectorAll("[data-rw-scope]").forEach((button) => button.addEventListener("click", () => {
+    if (w.scope === button.dataset.rwScope) return;
+    w.seq += 1;
+    w.busy = false;
+    w.scope = button.dataset.rwScope;
+    discardSnapshot();
+    changeStatus("");
+    renderResearch();
+    document.querySelector(`[data-rw-scope="${w.scope}"]`)?.focus({ preventScroll: true });
+  }));
+  $("#rw-build")?.addEventListener("click", () => {
+    const unavailable = workbenchInput(w.scope);
+    if (unavailable) { changeStatus(unavailable); return; }
+    const rev = state.holdingsRev;
+    run("正在构建证据快照…", () => inv("build_research_snapshot", {
+      scope: w.scope,
+      market: state.market || null,
+      holdings: w.scope === "portfolio" ? RM.effectiveSignals(state.signals, state.signalsRev, rev).signals : [],
+      financial: w.scope === "stock" ? w.financial : null,
+    }), (snapshot) => {
+      if (w.scope === "portfolio" && state.holdingsRev !== rev) {
+        changeStatus("持仓已更改，请重建快照。", true);
+        return;
+      }
+      w.snapshot = snapshot;
+      w.bundle = null;
+      changeStatus("已冻结当前证据。");
+    });
   });
-  $("#rw-generate")?.addEventListener("click", async () => {
-    if (!w.snapshot) return;
-    try { const seq = ++w.seq; w.status = "生成研报…"; rwStatus(w.status); const bundle = await inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }); if (seq !== w.seq) return; w.bundle = bundle; w.status = "已生成：" + w.bundle.report.mode; renderResearch(); }
-    catch (e) { w.status = "生成失败：" + e; renderResearch(); }
-  });
-  $("#rw-save")?.addEventListener("click", async () => { if (!w.bundle) return; try { w.status = "已保存：" + await inv("save_research_bundle", { bundle: w.bundle }); renderResearch(); } catch (e) { w.status = "保存失败：" + e; renderResearch(); } });
-  $("#rw-export")?.addEventListener("click", async () => { if (!w.bundle) return; try { w.status = "已导出：" + (await inv("export_research_bundle", { bundle: w.bundle })).join(" · "); renderResearch(); } catch (e) { w.status = "导出失败：" + e; renderResearch(); } });
-  $("#rw-pack")?.addEventListener("click", async () => { if (!w.snapshot) return; try { w.status = "证据包：" + await inv("export_evidence_pack", { snapshot: w.snapshot }); renderResearch(); } catch (e) { w.status = "导出失败：" + e; renderResearch(); } });
+  $("#rw-generate")?.addEventListener("click", () => run("正在生成研报…",
+    () => inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }),
+    (bundle) => {
+      w.bundle = bundle;
+      changeStatus("研报已生成，可核对引用。");
+    }));
+  $("#rw-save")?.addEventListener("click", () => run("正在保存研报…",
+    () => inv("save_research_bundle", { bundle: w.bundle }), (path) => changeStatus("已保存至 " + path)));
+  $("#rw-export")?.addEventListener("click", () => run("正在导出研报…",
+    () => inv("export_research_bundle", { bundle: w.bundle }), (paths) => changeStatus("已导出至 " + paths.join(" · "))));
+  $("#rw-pack")?.addEventListener("click", () => run("正在导出证据包…",
+    () => inv("export_evidence_pack", { snapshot: w.snapshot }), (path) => changeStatus("证据包已导出至 " + path)));
+
   $("#rw-import")?.addEventListener("click", () => $("#rw-import-file")?.click());
-  $("#rw-import-file")?.addEventListener("change", async (ev) => {
-    const file = ev.target.files && ev.target.files[0]; if (!file) return;
-    try { const seq = ++w.seq; const text = await file.text(); const bundle = await inv("import_research_bundle", { text }); if (seq !== w.seq) return; w.bundle = bundle; w.snapshot = w.bundle.snapshot; w.status = "已导入并校验：" + w.bundle.report.title; renderResearch(); }
-    catch (e) { w.status = "导入失败：" + e; renderResearch(); }
+  $("#rw-import-file")?.addEventListener("change", (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    run("正在导入研报…", async () => inv("import_research_bundle", { text: await file.text() }), (bundle) => {
+      w.bundle = bundle;
+      w.snapshot = bundle.snapshot;
+      if (RESEARCH_SCOPES.some(([key]) => key === bundle.snapshot.scope)) w.scope = bundle.snapshot.scope;
+      changeStatus("已导入 " + bundle.report.title);
+    });
   });
-  $("#rw-fin-parse")?.addEventListener("click", async () => {
-    try { const seq = ++w.seq; const text = $("#rw-fin-text")?.value || ""; const format = $("#rw-fin-format")?.value || "json"; const res = await inv("parse_financial_text", { text, format }); if (seq !== w.seq) return; w.financial = res.report; w.metrics = res.metrics; w.financialText = text; w.financialFormat = format; w.status = "财报已解析：" + res.report.company + " " + res.report.period; renderResearch(); }
-    catch (e) { w.status = "财报解析失败：" + e; renderResearch(); }
+
+  const draft = $("#rw-fin-text");
+  const format = $("#rw-fin-format");
+  const draftChanged = () => {
+    w.financialText = draft.value;
+    w.financialFormat = format.value;
+    if (!w.financial && !w.busy && !w.snapshot) return;
+    w.seq += 1;
+    w.busy = false;
+    w.financial = null;
+    w.metrics = null;
+    discardSnapshot();
+    $("#rw-result")?.setAttribute("hidden", "");
+    $("#research-workbench")?.setAttribute("aria-busy", "false");
+    ["#rw-build", "#rw-fin-save", "#rw-generate"].forEach((selector) => {
+      const control = $(selector);
+      if (control) control.disabled = true;
+    });
+    $("#rw-import").disabled = false;
+    $("#rw-fin-parse").disabled = false;
+    $("#rw-fin-result").textContent = "";
+    changeStatus("草稿已更改，请重新解析。");
+  };
+  draft?.addEventListener("input", draftChanged);
+  format?.addEventListener("change", () => {
+    draftChanged();
+    $("#rw-fin-example").textContent = financialExample(format.value);
   });
-  $("#rw-fin-save")?.addEventListener("click", async () => { if (!w.financial) { w.status = "请先解析财报"; renderResearch(); return; } try { w.status = "财报已保存：" + await inv("save_financial_report", { report: w.financial }); renderResearch(); } catch (e) { w.status = "保存财报失败：" + e; renderResearch(); } });
-  const ta = $("#rw-fin-text"); if (ta) ta.addEventListener("input", () => { w.financialText = ta.value; });
+  $("#rw-fin-parse")?.addEventListener("click", () => run("正在解析财报…",
+    () => inv("parse_financial_text", { text: w.financialText, format: w.financialFormat }), (result) => {
+      w.financial = result.report;
+      w.metrics = result.metrics;
+      discardSnapshot();
+      changeStatus("财报已解析，可构建证据快照。");
+    }));
+  $("#rw-fin-save")?.addEventListener("click", () => run("正在保存财报…",
+    () => inv("save_financial_report", { report: w.financial }), (path) => changeStatus("财报已保存至 " + path)));
+
+  document.querySelectorAll("[data-rw-ref]").forEach((button) => button.addEventListener("click", () => {
+    const evidence = [...document.querySelectorAll("[data-ev-id]")].find((row) => row.dataset.evId === button.dataset.rwRef);
+    if (evidence) {
+      evidence.focus({ preventScroll: true });
+      evidence.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else changeStatus("这条引用在当前快照中不可用。", true);
+  }));
+}
+
+function wireTabStrip(pane, selector, activate) {
+  const tabs = [...pane.querySelectorAll(selector)];
+  tabs.forEach((button, index) => {
+    button.addEventListener("click", () => {
+      activate(button);
+      document.getElementById(button.id)?.focus({ preventScroll: true });
+    });
+    button.addEventListener("keydown", (event) => {
+      let next;
+      if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      tabs[next].click();
+    });
+  });
 }
 
 function renderResearch() {
   const pane = $("#tab-research");
   if (!pane) return;
-  if (!state.market) {
-    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("研判");
-    else pane.innerHTML = loadingPage("研判", "行情数据加载中…");
+  if (state.idxChart) { try { state.idxChart.dispose(); } catch (e) {} state.idxChart = null; }
+  const mode = state.researchMode;
+  const frame = (body) => `
+    ${pageHead("研判")}
+    <div class="research-mode" role="tablist" aria-label="研判工作区">
+      ${RESEARCH_VIEWS.map(([key, label]) => `<button type="button" id="rmode-${key}" data-rmode="${key}"
+        role="tab" aria-controls="research-mode-body" aria-selected="${mode === key}" tabindex="${mode === key ? 0 : -1}">${label}</button>`).join("")}
+    </div>
+    <section id="research-mode-body" role="tabpanel" aria-labelledby="rmode-${mode}">${body}</section>`;
+  const wireMode = () => wireTabStrip(pane, "[data-rmode]", (button) => {
+    if (state.researchMode === button.dataset.rmode) return;
+    state.researchMode = button.dataset.rmode;
+    renderResearch();
+  });
+  if (mode === "reports") {
+    pane.innerHTML = frame(researchWorkbenchHtml());
+    wireMode();
+    wireResearchWorkbench();
     return;
   }
-  if (state.idxChart) { try { state.idxChart.dispose(); } catch (e) {} state.idxChart = null; }
+  if (!state.market) {
+    pane.innerHTML = frame(state.marketError && !state.marketLoading
+      ? marketErrorBanner()
+      : '<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 行情数据加载中…</div>');
+    wireMode();
+    return;
+  }
   const model = RM.researchModel(state.market);
   const risks = state.market.risks || [];
   const tab = RESEARCH_TABS.some(([k]) => k === state.researchTab) ? state.researchTab : "valuation";
   state.researchTab = tab;
 
   try {
-  pane.innerHTML = `
-    <div class="page-head">
-      <div class="page-title-row">
-        <h1>研判</h1>
-        <span class="page-badge">${esc(model.ruleVersion || "规则未运行")}</span>
-      </div>
-      <div class="sub">${esc(state.market.trade_date)} · 按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据 · 不代表作者本人观点</div>
-    </div>
-
+   pane.innerHTML = frame(`
     ${marketErrorBanner()}
 
     <div class="card conclusion-card">
@@ -2204,15 +2478,13 @@ function renderResearch() {
       <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
     </div>
 
-    ${researchWorkbenchHtml()}
-
     <div class="research-tabs-wrap">
       <div class="research-tabs" role="tablist" aria-label="研判分区" aria-orientation="horizontal">
         ${RESEARCH_TABS.map(([k, label]) => `<button type="button" role="tab" id="rtab-${k}" data-rtab="${k}" aria-controls="rs-body" aria-selected="${k === tab}" tabindex="${k === tab ? 0 : -1}" class="${k === tab ? "active" : ""}">${label}</button>`).join("")}
       </div>
     </div>
     <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
-    <div class="sample-note">数据：${esc(state.market.source_note)} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。框架推演不代表作者本人观点；分析仅供参考，不构成投资建议。</div>`;
+    <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
   } catch (err) {
     pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页渲染失败（请把此信息反馈给开发者）</div></div>
       <div class="rs-card error" style="white-space:pre-wrap">${esc(String(err && err.stack || err))}</div>`;
@@ -2220,34 +2492,12 @@ function renderResearch() {
     return;
   }
 
-  wireResearchWorkbench();
+  wireMode();
   if (tab === "checklist") loadDiscipline();
-  const tabs = [...pane.querySelectorAll("[data-rtab]")];
-  const activateTab = (key, focus) => {
-    if (state.researchTab === key) {
-      if (focus) document.getElementById(`rtab-${key}`)?.focus();
-      return;
-    }
-    state.researchTab = key;
+  wireTabStrip(pane, "[data-rtab]", (button) => {
+    if (state.researchTab === button.dataset.rtab) return;
+    state.researchTab = button.dataset.rtab;
     renderResearch();
-    if (focus) requestAnimationFrame(() => {
-      if (currentPage === "research" && state.researchTab === key) {
-        document.getElementById(`rtab-${key}`)?.focus();
-      }
-    });
-  };
-  tabs.forEach((btn, index) => {
-    btn.addEventListener("click", () => activateTab(btn.dataset.rtab, true));
-    btn.addEventListener("keydown", (e) => {
-      let next = null;
-      if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
-      else if (e.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
-      else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = tabs.length - 1;
-      else return;
-      e.preventDefault();
-      activateTab(tabs[next].dataset.rtab, true);
-    });
   });
   $("#rs-ai")?.addEventListener("click", openAiReview);
 
@@ -2712,10 +2962,7 @@ function renderSettings(section) {
   if (!SETTINGS_LABELS[section]) section = "appearance";
   state.settingsSection = section;
   pane.innerHTML = `
-    <div class="page-head">
-      <div class="page-title-row"><h1>设置</h1></div>
-      <div class="sub">外观、AI 模型与额度、每日研判和数据管理。</div>
-    </div>
+    ${pageHead("设置")}
     <div class="settings-layout">
       <nav class="settings-nav" aria-label="设置分区">
         ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${label}</button>`).join("")}

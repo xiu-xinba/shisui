@@ -11,7 +11,6 @@ Map: src/research.css
 Map: src/quota.css
 Full: .impeccable/design-full.md (read a section when you need its detail)
 
-Map: src/redesign.css
 Map: src/index.html
 Map: PRODUCT.md
 
