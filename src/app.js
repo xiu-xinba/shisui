@@ -67,7 +67,6 @@ const state = {
   appStatus: null,
   settingsSection: "appearance",
   aiDirty: false,
-  aiTab: "models",
   aiModelsByBase: {},
   aiModelsLoading: false,
   themeMode: "dark",
@@ -146,7 +145,6 @@ function applyTheme(name, rerender = true) {
   if (currentPage === "overview") renderOverview();
   else if (currentPage === "holdings") renderHoldings();
   else if (currentPage === "research") renderResearch();
-  else if (currentPage === "ai") renderAiPage();
   else if (currentPage === "settings") renderSettings(state.settingsSection);
 }
 
@@ -202,13 +200,14 @@ const PAGE_META = {
   overview: { root: "工作台", title: "总览" },
   holdings: { root: "工作台", title: "持仓" },
   research: { root: "工作台", title: "研判" },
-  ai: { root: "AI", title: "AI 工作台" },
   settings: { root: "系统", title: "设置" },
 };
 const SETTINGS_LABELS = {
   appearance: "外观",
   tray: "启动与托盘",
   keys: "快捷键与帮助",
+  ai: "AI 模型与套餐",
+  report: "每日研判",
   data: "数据与缓存",
   about: "关于",
 };
@@ -217,7 +216,7 @@ function settingsLabel(section) {
 }
 
 function needsAiLeaveConfirm() {
-  return currentPage === "ai" && state.aiTab === "models" && state.aiDirty;
+  return currentPage === "settings" && state.settingsSection === "ai" && state.aiDirty;
 }
 
 async function confirmLeaveAiDirty() {
@@ -291,7 +290,6 @@ async function navigate(page, opts = {}) {
   if (page === "overview") renderOverview();
   else if (page === "holdings") renderHoldings();
   else if (page === "research") renderResearch();
-  else if (page === "ai") renderAiPage();
   else if (page === "settings") renderSettings(section);
 
   const pane = $("#tab-" + page);
@@ -2518,6 +2516,7 @@ function renderResearch() {
       </div>
     </div>
     <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
+    ${aiReviewCardHtml()}
     <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
   } catch (err) {
     pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页渲染失败（请把此信息反馈给开发者）</div></div>
@@ -2534,6 +2533,7 @@ function renderResearch() {
     renderResearch();
   });
   $("#rs-ai")?.addEventListener("click", openAiReview);
+  wireAiReviewCard();
 
   if (tab === "sentiment") {
     pane.querySelectorAll("#idx-seg button").forEach((b) => {
@@ -2985,6 +2985,8 @@ const SETTINGS_SECTIONS = [
   ["appearance", "外观"],
   ["tray", "启动与托盘"],
   ["keys", "快捷键与帮助"],
+  ["ai", "AI 模型与套餐"],
+  ["report", "每日研判"],
   ["data", "数据与缓存"],
   ["about", "关于"],
 ];
@@ -3029,6 +3031,8 @@ function renderSettingsPanel(section) {
   if (section === "appearance") return renderAppearancePanel(panel);
   if (section === "tray") return renderTrayPanel(panel);
   if (section === "keys") return renderKeysPanel(panel);
+  if (section === "ai") return renderAiPackagePanel(panel);
+  if (section === "report") return renderReportPanel(panel);
   if (section === "data") return renderDataPanel(panel);
   return renderAboutPanel(panel);
 }
@@ -3158,65 +3162,22 @@ function renderKeysPanel(panel) {
       <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
       <div class="rs-kv"><span class="k">托盘右键</span><span class="v">菜单：打开拾穗 / 退出程序</span></div>
       <div class="rs-kv"><span class="k">导入入口</span><span class="v">持仓页「导入」：券商持仓文件 / 截图 OCR</span></div>
-      <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓/研判右上角「AI 解读」或本页「AI 解读」标签</span></div>
+      <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓右上角「AI 解读」，或研判页底部的「AI 解读」卡</span></div>
     </div>
     <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机。</div>`;
 }
 
-/* ---------- AI 工作台（1.3.12） ---------- */
-const AI_TABS = [
-  ["models", "模型与套餐"],
-  ["review", "AI 解读"],
-  ["report", "每日研判"],
-];
-
-function renderAiPage() {
-  const pane = $("#tab-ai");
-  if (!pane) return;
-  if (!AI_TABS.some(([k]) => k === state.aiTab)) state.aiTab = "models";
-  pane.innerHTML = `
-    ${pageHead("AI 工作台")}
-    <div class="rs-tabs" role="tablist" aria-label="AI 工作台分区">
-      ${AI_TABS.map(([k, label]) => `<button type="button" role="tab" id="ai-tab-${k}" aria-selected="${state.aiTab === k}" aria-controls="ai-panel" class="${state.aiTab === k ? "active" : ""}" data-ai-tab="${k}">${label}</button>`).join("")}
-    </div>
-    <div id="ai-panel" role="tabpanel" aria-labelledby="ai-tab-${state.aiTab}"></div>`;
-  pane.querySelectorAll("[data-ai-tab]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const next = btn.dataset.aiTab;
-      if (next === state.aiTab) return;
-      if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
-      state.aiTab = next;
-      pane.querySelectorAll("[data-ai-tab]").forEach((b) => {
-        const active = b.dataset.aiTab === next;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      $("#ai-panel")?.setAttribute("aria-labelledby", `ai-tab-${next}`);
-      renderAiTab();
-    });
-  });
-  renderAiTab();
-}
-
-function renderAiTab() {
-  const panel = $("#ai-panel");
-  if (!panel) return;
-  if (state.aiTab === "review") return renderAiReviewSection(panel);
-  if (state.aiTab === "report") {
-    // 1.3.12.2：每日研判从设置迁入 AI 工作台（报告即 AI/规则研判产出）。
-    panel.innerHTML = `<section class="rs-card" style="padding:16px 18px" id="ai-report-panel"></section>`;
-    const box = $("#ai-report-panel");
-    if (box) renderReportPanel(box);
-    return;
-  }
-  return renderAiModelsSection(panel);
-}
-
-function renderAiModelsSection(panel) {
+/* ---------- AI 模型与套餐（设置分区，1.3.12.3 从 AI 工作台迁回） ---------- */
+function renderAiPackagePanel(panel) {
   state.aiDirty = false;
   panel.innerHTML = `
-    <section class="rs-card" style="padding:16px 18px">
-      <div class="rs-card-head"><span class="rs-card-title">模型配置</span><span class="rs-card-sub">OpenAI 兼容接口 · Key 只保存在本机</span></div>
+    <h2>AI 模型与套餐</h2>
+    <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>；只有你点击「测试连接 / AI 解读」时，才会把对应内容发送到你配置的接口。</div>
+    <div class="settings-section">
+      <div class="report-band" style="border:0;padding:0 0 12px">
+        <span class="rs-card-title">模型配置</span>
+        <span class="rs-card-sub">可手动输入；填好 Base URL 与 Key 后点「获取模型」可拉取列表</span>
+      </div>
       <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
       <div class="form-row">
         <label for="ai-model">模型</label>
@@ -3224,7 +3185,7 @@ function renderAiModelsSection(panel) {
           <input id="ai-model" placeholder="deepseek-v4.1-flash" disabled style="flex:1;min-width:220px">
           <button class="btn btn-ghost btn-sm" id="ai-fetch-models" disabled>${icon("refresh")}获取模型</button>
         </div>
-        <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">可手动输入；填好 Base URL 与 Key 后点「获取模型」可拉取列表。</div>
+        <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">可手动输入模型名，或点「获取模型」拉取列表。</div>
       </div>
       <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="sk-…" disabled></div>
       <div class="settings-status" id="ai-status" role="status" aria-live="polite" aria-atomic="true">读取本机配置中…</div>
@@ -3232,19 +3193,19 @@ function renderAiModelsSection(panel) {
         <button class="btn btn-primary btn-sm" id="ai-save" disabled>${icon("check")}保存</button>
         <button class="btn btn-ghost btn-sm" id="ai-test" disabled>测试连接</button>
       </div>
-    </section>
-    <section class="rs-card" style="padding:16px 18px">
-      <div class="rs-card-head">
+    </div>
+    <div class="settings-section" style="margin-top:16px">
+      <div class="report-band" style="border:0;padding:0 0 12px">
         <span class="rs-card-title">模型套餐额度</span>
         <span class="rs-card-sub">OpenCode Go · Codex · Copilot · Claude</span>
         <span class="spacer"></span>
         <button class="btn btn-quiet btn-sm" id="btn-quota-refresh">${icon("refresh")}刷新</button>
       </div>
-      <div class="desc">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。</div>
-      <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:14px"></div>
+      <div class="desc" style="margin-top:0">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。</div>
+      <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:10px"></div>
       <div id="quota-grid" class="quota-grid"><div class="quota-loading">正在读取额度…</div></div>
       <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>
-    </section>`;
+    </div>`;
   const refreshBtn = $("#btn-quota-refresh");
   refreshBtn?.addEventListener("click", () => loadQuotas(true));
   if (state.quotas && Date.now() - state.quotasAt < 60000) renderQuotaCards(state.quotas);
@@ -3391,7 +3352,7 @@ function renderModelChoices(modelInput, models, status) {
   }
 }
 
-/* ---------- 额度（AI 工作台内渲染；容器在 #tab-ai 内） ---------- */
+/* ---------- 额度（设置 · AI 模型与套餐内渲染） ---------- */
 const QUOTA_META = {
   opencode_go: { mark: "OC", cls: "q-opencode" },
   codex: { mark: "CX", cls: "q-codex" },
@@ -3399,24 +3360,31 @@ const QUOTA_META = {
   claude: { mark: "CL", cls: "q-claude" },
 };
 
-/* ---------- AI 解读区（工作台标签二） ---------- */
-function renderAiReviewSection(panel) {
-  panel.innerHTML = `
-    <section class="rs-card" style="padding:16px 18px">
-      <div class="rs-card-head"><span class="rs-card-title">AI 解读</span><span class="rs-card-sub">结构化证据 → 可读研判</span></div>
-      <div class="rs-kv"><span class="k">当前默认模型</span><span class="v" id="ai-review-default-model">读取中…</span></div>
-      <div class="rs-note">发送内容只有两类：市场证据快照（估值/情绪/价差的数值与状态）与持仓技术观察（事实描述）。不发送成本、份额，不发送任何报表文件；Key 只发往你配置的接口。</div>
-      <div class="rs-note">解读只解释证据与缺口（状态/原因码/截至日期），不提供加减仓、仓位比例或买卖时点。</div>
-      <div class="setting-actions" style="margin-top:14px">
-        <button class="btn btn-primary btn-sm" id="ai-open-review">${icon("sparkle")}打开 AI 解读</button>
-      </div>
-    </section>`;
+/* ---------- AI 解读卡（研判页，1.3.12.3 从 AI 工作台迁入） ---------- */
+function aiReviewCardHtml() {
+  return `<section class="rs-card ai-review-card">
+    <div class="rs-card-head">
+      <span class="rs-card-title">AI 解读</span>
+      <span class="rs-card-sub">结构化证据 → 可读研判</span>
+      <span class="spacer"></span>
+      <span class="ai-review-model" id="ai-review-default-model">读取中…</span>
+    </div>
+    <div class="rs-note">发送内容只有两类：市场证据快照（估值/情绪/价差的数值与状态）与持仓技术观察（事实描述）。不发送成本、份额，也不发送任何报表文件；Key 只发往你在设置里配置的接口。</div>
+    <div class="rs-note">解读只解释证据与缺口（状态/原因码/截至日期），不提供加减仓、仓位比例或买卖时点。</div>
+    <div class="setting-actions" style="margin-top:14px">
+      <button class="btn btn-primary btn-sm" id="ai-open-review">${icon("sparkle")}打开 AI 解读</button>
+      <button class="btn btn-quiet btn-sm" id="ai-review-goto-settings">${icon("gear")}AI 模型与套餐</button>
+    </div>
+  </section>`;
+}
+
+function wireAiReviewCard() {
   (async () => {
     try {
       const cfg = await inv("get_ai_config");
       const el = $("#ai-review-default-model");
       if (el && el.isConnected) {
-        el.textContent = cfg.configured ? `${cfg.model || "未命名模型"}` : "未配置（解读会用模板兜底）";
+        el.textContent = cfg.configured ? `默认模型 ${cfg.model || "未命名模型"}` : "未配置 · 解读走模板兜底";
       }
     } catch (e) {
       const el = $("#ai-review-default-model");
@@ -3424,6 +3392,7 @@ function renderAiReviewSection(panel) {
     }
   })();
   $("#ai-open-review")?.addEventListener("click", () => openAiReview());
+  $("#ai-review-goto-settings")?.addEventListener("click", () => navigate("settings", { section: "ai" }));
 }
 
 async function loadQuotas(force = false) {
@@ -3516,15 +3485,32 @@ function fmtBytes(n) {
 }
 
 function reportStatusHtml(st) {
-  return `<div class="report-status">
-    <div class="rs-kv"><span class="k">计划任务</span><span class="v">${st.task_enabled ? "已开启 · 工作日 16:10" : "未开启"}</span></div>
-    <div class="rs-kv"><span class="k">最近报告</span><span class="v">${st.latest_report_date ? `${st.latest_report_date.slice(0, 4)}-${st.latest_report_date.slice(4, 6)}-${st.latest_report_date.slice(6, 8)}` : "—"}</span></div>
-    <div class="rs-kv"><span class="k">历史报告</span><span class="v">${st.report_count} 份</span></div>
-    <div class="rs-kv"><span class="k">最近运行</span><span class="v">${st.last_run ? "成功" : "—"}</span></div>
-  </div>
-  <div class="rs-note">${st.latest_report ? esc(st.latest_report) : "还没有报告。"}</div>
-  ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}
-  ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
+  // 1.3.12.3 布局重排：状态带（chip + 计数 + 任务开关）→ 最近报告行（文件名 + 打开）→ 异常提示。
+  const dateText = st.latest_report_date
+    ? `${st.latest_report_date.slice(0, 4)}-${st.latest_report_date.slice(4, 6)}-${st.latest_report_date.slice(6, 8)}`
+    : "";
+  const fileName = st.latest_report
+    ? st.latest_report.split(/[\\/]/).pop()
+    : "";
+  const taskChip = st.task_enabled
+    ? `<span class="chip chip-teal">已开启 · 工作日 16:10</span>`
+    : `<span class="chip chip-dim">未开启</span>`;
+  return `<div class="report-band">
+      ${taskChip}
+      <span class="rb-dot" aria-hidden="true">·</span>
+      <span class="rb-meta">最近运行 ${st.last_run ? "成功" : "—"}</span>
+      <span class="rb-dot" aria-hidden="true">·</span>
+      <span class="rb-meta">历史报告 ${st.report_count} 份</span>
+      <span class="spacer"></span>
+      <button class="btn btn-ghost btn-sm" id="btn-toggle-task">${st.task_enabled ? "关闭每日任务" : "开启每日任务"}</button>
+    </div>
+    <div class="report-latest">
+      <span class="rl-k">最近报告</span>
+      <span class="rl-v">${fileName ? `${dateText} · <span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "还没有报告。"}</span>
+      ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest">打开</button>` : ""}
+    </div>
+    ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}
+    ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
 }
 
 function renderReportPanel(panel) {
@@ -3535,27 +3521,41 @@ function renderReportPanel(panel) {
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="btn-run-report">${icon("refresh")}立即生成</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports">${icon("external")}打开报告文件夹</button>
-      <button class="btn btn-ghost btn-sm" id="btn-toggle-task">开启 / 关闭每日任务</button>
     </div>
-    <div class="rs-note" style="margin-top:8px">也可以在「数据与缓存」里打开报告目录。</div>
     <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
   const statusBox = $("#report-status");
   const msg = $("#report-msg");
-  const toggleBtn = $("#btn-toggle-task");
   const setMsg = (text, cls = "settings-status") => {
     if (msg && msg.isConnected) {
       msg.textContent = text;
       msg.className = cls;
     }
   };
+  const bindStatusActions = () => {
+    // 状态带内容每次刷新重建，按钮事件随内容重新绑定。
+    $("#btn-toggle-task")?.addEventListener("click", async () => {
+      setMsg("正在更新计划任务…");
+      try {
+        const st = await loadAppStatus(true);
+        // 面板已切走时不再触发系统级任务开关。
+        if (!statusBox || !statusBox.isConnected) return;
+        const text = await inv("set_daily_task", { enabled: !st.task_enabled });
+        setMsg(text, "settings-status ok");
+        await refresh();
+      } catch (e) {
+        setMsg("更新失败：" + e, "settings-status err");
+      }
+    });
+    $("#btn-open-latest")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
+      setMsg("打开失败：" + e, "settings-status err");
+    }));
+  };
   const refresh = async () => {
     try {
       const st = await loadAppStatus(true);
       if (!statusBox || !statusBox.isConnected) return;
       statusBox.innerHTML = reportStatusHtml(st);
-      if (toggleBtn && toggleBtn.isConnected) {
-        toggleBtn.textContent = st.task_enabled ? "关闭每日任务" : "开启每日任务";
-      }
+      bindStatusActions();
     } catch (e) {
       if (statusBox && statusBox.isConnected) {
         statusBox.innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
@@ -3581,19 +3581,6 @@ function renderReportPanel(panel) {
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
     setMsg("打开失败：" + e, "settings-status err");
   }));
-  $("#btn-toggle-task")?.addEventListener("click", async () => {
-    setMsg("正在更新计划任务…");
-    try {
-      const st = await loadAppStatus(true);
-      // 面板已切走时不再触发系统级任务开关。
-      if (!statusBox || !statusBox.isConnected) return;
-      const text = await inv("set_daily_task", { enabled: !st.task_enabled });
-      setMsg(text, "settings-status ok");
-      await refresh();
-    } catch (e) {
-      setMsg("更新失败：" + e, "settings-status err");
-    }
-  });
 }
 
 function renderDataPanel(panel) {
@@ -4219,7 +4206,7 @@ async function openAiReview() {
       <div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="ai-go-settings">检查 AI 设置</button></div>`;
     $("#ai-go-settings")?.addEventListener("click", () => {
       closeSheet();
-      navigate("ai");
+      navigate("settings", { section: "ai" });
     });
     return;
   }
@@ -4231,7 +4218,7 @@ async function openAiReview() {
       <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-go-settings">去配置 AI 模型</button></div>`;
     $("#ai-go-settings")?.addEventListener("click", () => {
       closeSheet();
-      navigate("ai");
+      navigate("settings", { section: "ai" });
     });
     return;
   }
@@ -4302,7 +4289,7 @@ async function openAiReview() {
         <div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="ai-go-settings">检查 AI 设置</button></div>`;
       $("#ai-go-settings")?.addEventListener("click", () => {
         closeSheet();
-        navigate("ai");
+        navigate("settings", { section: "ai" });
       });
     }
   };
@@ -4314,7 +4301,7 @@ async function openAiReview() {
         ${cachedModels.map((m) => `<option value="${esc(m)}" ${m === cfg.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
         ${cachedModels.includes(cfg.model) ? "" : `<option value="${esc(cfg.model)}" selected>${esc(cfg.model)}（当前默认）</option>`}
       </select></div>
-      <div class="rs-note">选择只用于本次解读；想改默认模型，在结果区点「设为默认」，或到 AI 工作台保存。</div>
+      <div class="rs-note">选择只用于本次解读；想改默认模型，在结果区点「设为默认」，或到 设置 → AI 模型与套餐 保存。</div>
       <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-start-review">${icon("sparkle")}开始解读</button></div>`;
     $("#ai-start-review")?.addEventListener("click", () => {
       if (!aiAllowed()) { abandon("持仓已变化，本次 AI 解读已取消；未发送任何旧持仓内容。"); return; }

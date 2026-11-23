@@ -472,6 +472,37 @@
 .settings-panel .quota-updated { margin: 0 0 10px; }
 .report-status { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; }
 .report-status .rs-kv { font-size: 12px; }
+/* 每日研判：状态带 + 最近报告行（1.3.12.3 重排） */
+.report-band {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.report-band .spacer { flex: 1; min-width: 8px; }
+.report-band .btn { flex-shrink: 0; }
+.rb-meta { font-size: 12px; color: var(--label-3); font-variant-numeric: tabular-nums; word-break: keep-all; }
+.rb-dot { color: var(--label-4); }
+.report-latest {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 0 2px;
+  font-size: 12.5px;
+}
+.report-latest .rl-k { color: var(--label-3); flex-shrink: 0; word-break: keep-all; }
+.report-latest .rl-v {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--label);
+  font-variant-numeric: tabular-nums;
+}
+.report-latest .rl-v .num { font-weight: 600; }
+.report-latest .btn { margin-left: auto; flex-shrink: 0; }
 .about-line { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; padding: 10px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; }
 .about-line:last-child { border-bottom: 0; }
 .about-line span:first-child { color: var(--label-3); }
