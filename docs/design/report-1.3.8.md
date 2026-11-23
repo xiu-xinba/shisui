@@ -1,0 +1,54 @@
+# 拾穗 v1.3.8 · Impeccable 审计与收口轮
+
+- 基线：v1.3.7（`397a2f1`，市场历书视觉系统全量接入后的版本）
+- 本轮性质：refinement（保留既有市场历书世界，不做重构）；版本按策略只递增 patch：1.3.7 → 1.3.8
+- 方法：**CDP 无干扰审计**——Tauri/WebView2 打开 `--remote-debugging-port=9222`（仅 127.0.0.1），全部证据经 DevTools 协议采集（视口仿真 + 截图 + 键盘事件注入），不抢用户前台焦点、不改动用户桌面窗口
+
+## 审计（impeccable audit · 5 维）
+
+| # | 维度 | 得分 | 关键发现 |
+| --- | --- | --- | --- |
+| 1 | Accessibility | 4 | Tab 全环走查：20 步全部 `:focus-visible` + 2px outline，无键盘陷阱（回到起点）；主题按钮 aria-label 随状态切换 |
+| 2 | Performance | 3 | 无布局抖动/昂贵动效；沿用上一轮结论，本轮未改数据路径 |
+| 3 | Theming | 4 | 全令牌化；深浅两主题实际渲染核对（见下） |
+| 4 | Responsive | 4 | 1440×900 / 1280×820 / 980×760 全部成立（日期轨保留、摘要收放、持仓表完整）；发现 1 处 P3 断词（已修） |
+| 5 | Implementation Integrity | 4 | `impeccable detect --cdp 9222` = `[]`（零机械问题）；市场历书体系一致 |
+| | **合计** | **19/20** | Excellent（minor polish） |
+
+### 精确视口记录（attempt-05 轮遗留缺口本轮关闭）
+
+| 条件 | innerWidth × innerHeight（CDP 实测） |
+| --- | --- |
+| 原生（还原窗口） | 1424 × 861，dpr=1 |
+| 仿真 1440×900 | 1440 × 900 |
+| 仿真 1280×820 | 1280 × 820 |
+| 仿真 980×760 | 980 × 760 |
+
+### 额度卡配色（上一轮遗留评审项）— 已在 1.3.5–1.3.7 解决
+
+实测（深浅两主题截图）：品牌色已移除，提供商身份由单字徽标（oc/cx/cp/cl）承担，进度条/状态全部走主题令牌（slate/jade/vermilion）；`quota-card` 背景=ink 令牌、边框=bone 17%。无需再改。
+
+## 本轮修复
+
+1. **P3｜总览「持仓关注」日期断词**：`行情截至 2026-11-20，早于市场日
+期 2026-11-23` 在「日/期」中间断开（CJK 逐字断行）。修复：`.ov-focus-note`、`.ov-kv-sub` 加 `word-break: keep-all`——日期短语整体换行。已用 CDP 热注入验证效果（截图 `audit-1.3.8-overview-1440-fixcheck.png`：两行断在「，」后，干净）。
+
+## NOT_RUN / 未关闭（如实）
+
+- 系统 DPI 125%/150% 矩阵：NOT_RUN（本轮为 CDP 仿真视口 + 100% DPI；DPI 需改系统设置）。
+- 键盘走查覆盖总览页（本轮范围）；持仓/研判/设置的键盘专项未逐页走查（上一轮粒度）。
+- 真实安装链路：见下「发布」——1.3.8 发布后由本机 1.3.5 通过应用内更新验证（发布后记录）。
+- 宿主机当前安装版仍为 1.3.5（等待 1.3.6/1.3.7/1.3.8 链路）。
+
+## 证据（docs/design/）
+
+- `audit-1.3.7-overview-1440/1280/980-cdp.png`、`audit-1.3.7-{holdings,research,quota,settings}-1440-cdp.png`（深色矩阵 + 各页）
+- `audit-1.3.7-overview-1440-light-cdp.png`、`audit-1.3.7-holdings-1440-light-cdp.png`、`audit-1.3.7-settings-1440-light-cdp.png`（浅色）
+- `audit-1.3.7-cdp-summary.json`（精确视口 + 20 步键盘走查 + 额度卡取色）
+- `audit-1.3.8-overview-1440-fixcheck.png`（keep-all 热验证）
+- `audit-1.3.7-overview-1440.png`、`audit-1.3.7-holdings-1440.png`、`audit-1.3.7-research-1440.png`（首轮屏幕截屏；其后改用 CDP，屏幕截屏法废弃——曾误捕前台无关窗口，已删除该文件）
+
+## 验证
+
+- `scripts/test.ps1`：**TEST_OK**（Rust 195 passed / 0 failed；Node 36 passed；C2/发布链自检全绿）
+- `node --check` 四个前端文件通过（含 layout.css 变更后的语法链）

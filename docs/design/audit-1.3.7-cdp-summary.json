@@ -1,0 +1,93 @@
+{
+  "native": {
+    "w": 1424,
+    "h": 861,
+    "dpr": 1
+  },
+  "sizes": {
+    "980": {
+      "w": 980,
+      "h": 760
+    },
+    "1280": {
+      "w": 1280,
+      "h": 820
+    },
+    "1440": {
+      "w": 1440,
+      "h": 900
+    }
+  },
+  "surfaces": {
+    "holdings": {
+      "w": 1440,
+      "h": 900
+    },
+    "research": {
+      "w": 1440,
+      "h": 900
+    },
+    "quota": {
+      "w": 1440,
+      "h": 900
+    },
+    "settings": {
+      "w": 1440,
+      "h": 900
+    }
+  },
+  "theme": {
+    "afterToggle": "light",
+    "restored": "dark"
+  },
+  "focusWalk": {
+    "overview": [
+      "切换到浅色模式 [BUTTON] fv=true outline=solid/2px",
+      "设置 [BUTTON] fv=true outline=solid/2px",
+      "刷新行情数据 [BUTTON] fv=true outline=solid/2px",
+      "查看持仓 [BUTTON] fv=true outline=solid/2px",
+      "沪深300ETF510300\n              偏弱行情截至 2026-11- [BUTTON] fv=true outline=solid/2px",
+      "嘉实沪深300ETF159919\n              偏弱行情截至 2026-1 [BUTTON] fv=true outline=solid/2px",
+      "创业板ETF159915\n              偏弱行情截至 2026-11-20 [BUTTON] fv=true outline=solid/2px",
+      "黄金ETF518880\n              偏弱行情截至 2026-11-20， [BUTTON] fv=true outline=solid/2px",
+      "未登记测试ETF159999\n              中性行情截至 2023-03- [BUTTON] fv=true outline=solid/2px",
+      "查看完整研判 [BUTTON] fv=true outline=solid/2px",
+      "AI 解读 [BUTTON] fv=true outline=solid/2px",
+      "口径与数据来源 [SUMMARY] fv=true outline=solid/2px",
+      "body",
+      "总览 [BUTTON] fv=true outline=solid/2px",
+      "持仓 [BUTTON] fv=true outline=solid/2px",
+      "研判 [BUTTON] fv=true outline=solid/2px",
+      "AI 额度 [BUTTON] fv=true outline=solid/2px",
+      "切换到浅色模式 [BUTTON] fv=true outline=solid/2px",
+      "设置 [BUTTON] fv=true outline=solid/2px",
+      "刷新行情数据 [BUTTON] fv=true outline=solid/2px"
+    ]
+  },
+  "quotaColors": [
+    {
+      "cls": "quota-card",
+      "bg": "rgb(19, 17, 14)",
+      "border": "rgba(240, 231, 214, 0.17)",
+      "barColor": null
+    },
+    {
+      "cls": "quota-card",
+      "bg": "rgb(19, 17, 14)",
+      "border": "rgba(240, 231, 214, 0.17)",
+      "barColor": null
+    },
+    {
+      "cls": "quota-card",
+      "bg": "rgb(19, 17, 14)",
+      "border": "rgba(240, 231, 214, 0.17)",
+      "barColor": "rgb(148, 178, 187)"
+    },
+    {
+      "cls": "quota-card",
+      "bg": "rgb(19, 17, 14)",
+      "border": "rgba(240, 231, 214, 0.17)",
+      "barColor": null
+    }
+  ]
+}
