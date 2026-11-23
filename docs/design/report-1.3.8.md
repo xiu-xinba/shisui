@@ -52,3 +52,15 @@
 
 - `scripts/test.ps1`：**TEST_OK**（Rust 195 passed / 0 failed；Node 36 passed；C2/发布链自检全绿）
 - `node --check` 四个前端文件通过（含 layout.css 变更后的语法链）
+
+## 发布（本机更新源）
+
+| 项 | 值 |
+| --- | --- |
+| 代码提交 | `8e7b657`（build_source_commit 一致） |
+| Shisui-Setup-1.3.8.exe SHA256 | `7490f645203cd479453c07876b44e107fd8167cfcbfa1097363ead29d03c94cb` |
+| SETUP_SIZE | 24,813,731 字节 |
+| 内嵌 Shisui.exe SHA256（7z 解包验证） | `296e6f616abfa91ceb43588a17b01bbc5bcafa2a872875c11da7029771bc7bf0`，FileVersion 1.3.8 |
+| 发布校验 | version check installer/payload/expected=1.3.8；manifest commit+sha 一致；7z 内嵌一致 |
+| 已发布 | `latest.json` → 1.3.8（本机更新源，2026-11-23）；本机安装版 1.3.5 将经应用内检查更新到此版本 |
+| 备注 | ECharts vendor 本轮构建输出 5.5.1（1.3.x 轮已换版，构建期文档-版本核对通过，不与本报告审计结论冲突） |
