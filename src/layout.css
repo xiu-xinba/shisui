@@ -158,7 +158,7 @@
 .ledger-metric + .ledger-metric { border-inline-start: 1px solid var(--hairline); }
 .ledger-metric dt, .ledger-note { color: var(--label-3); font-size: var(--font-aux); }
 .ledger-value { margin: 2px 0; color: var(--label); font-size: 23px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
-.ledger-note { line-height: 1.45; font-variant-numeric: tabular-nums; }
+.ledger-note { line-height: 1.45; font-variant-numeric: tabular-nums; /* 在「 · 」分隔处换行，不拆词 */ word-break: keep-all; }
 .overview-ledger .section-head { border: 0; }
 .overview-notice { padding-top: var(--space-2); color: var(--orange); font-size: var(--font-aux); }
 .overview-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(250px, 1fr); gap: var(--space-4); align-items: start; margin-top: var(--space-5); }
@@ -291,7 +291,7 @@
 .hold-empty .t1 { color: var(--label); font-size: 14px; font-weight: 600; }
 .hold-empty .t2 { max-width: 48ch; margin: 4px auto 12px; color: var(--label-3); font-size: 13px; }
 .hold-empty-search .t2 { margin-bottom: 0; }
-.pf-brief { margin-bottom: var(--space-3); padding-inline: 12px; border: 1px solid var(--hairline); background: var(--surface); }
+.pf-brief { margin-bottom: var(--space-3); padding-block: 9px; padding-inline: 14px; border: 1px solid var(--hairline); border-radius: var(--radius-control); background: var(--surface); }
 .pf-brief > summary {
   display: flex;
   align-items: center;

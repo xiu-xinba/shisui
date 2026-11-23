@@ -1,0 +1,104 @@
+{
+  "panel": {
+    "cls": "detail-panel",
+    "h": 748,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "15px 16px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgb(25, 22, 18)",
+    "border": "1px rgba(240, 231, 214, 0.17)",
+    "radius": "2px",
+    "lh": "21.7px"
+  },
+  "dpTitle": {
+    "cls": "dp-title",
+    "h": 20,
+    "fs": "17px",
+    "fw": "600",
+    "pad": "0px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px",
+    "lh": "20.4px"
+  },
+  "etfVerifyHead": {
+    "cls": "rs-card-head",
+    "h": 21,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "0px",
+    "margin": "0px 0px 12px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px",
+    "lh": "21.7px"
+  },
+  "kvFirst": {
+    "cls": "rs-kv",
+    "h": 38,
+    "fs": "12.5px",
+    "fw": "400",
+    "pad": "9px 0px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px",
+    "lh": "19.375px"
+  },
+  "kvList": [
+    {
+      "k": "净值",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "ETF 收盘价",
+      "h": 58,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "跟踪指数行情",
+      "h": 58,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "绑定指数",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "核验来源",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "管理费 / 托管费（每年",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "成立来分红",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    },
+    {
+      "k": "折溢价（同日）",
+      "h": 38,
+      "fs": "12.5px",
+      "color": "rgb(240, 231, 214)"
+    }
+  ]
+}

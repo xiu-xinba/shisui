@@ -1,0 +1,140 @@
+{
+  "ledgerValue": {
+    "cls": "ledger-value num",
+    "h": 0,
+    "fs": "23px",
+    "fw": "650",
+    "pad": "0px",
+    "margin": "2px 0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px",
+    "lh": "31.05px"
+  },
+  "ledgerNote": {
+    "cls": "ledger-note",
+    "h": 0,
+    "fs": "12px",
+    "fw": "400",
+    "pad": "0px",
+    "margin": "0px",
+    "color": "rgb(170, 157, 138)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(170, 157, 138)",
+    "radius": "0px",
+    "lh": "17.4px"
+  },
+  "pfBand": {
+    "cls": "pf-brief",
+    "h": 40,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "0px 12px",
+    "margin": "0px 0px 12px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgb(25, 22, 18)",
+    "border": "1px rgba(240, 231, 214, 0.17)",
+    "radius": "0px",
+    "lh": "21.7px"
+  },
+  "pfHead": null,
+  "table": {
+    "cls": "hold-table-scroll",
+    "h": 297,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "0px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(240, 231, 214)",
+    "radius": "0px",
+    "lh": "21.7px"
+  },
+  "head": null,
+  "search": {
+    "cls": "INPUT",
+    "h": 38,
+    "fs": "14px",
+    "fw": "400",
+    "pad": "7px 38px 7px 10px",
+    "margin": "0px",
+    "color": "rgb(240, 231, 214)",
+    "bg": "rgb(19, 17, 14)",
+    "border": "1px rgba(240, 231, 214, 0.17)",
+    "radius": "2px",
+    "lh": "21.7px"
+  },
+  "notice": {
+    "cls": "rs-note",
+    "h": 19,
+    "fs": "11px",
+    "fw": "400",
+    "pad": "0px",
+    "margin": "0px",
+    "color": "rgb(170, 157, 138)",
+    "bg": "rgba(0, 0, 0, 0)",
+    "border": "0px rgb(170, 157, 138)",
+    "radius": "0px",
+    "lh": "18.7px"
+  },
+  "row0": {
+    "h": 66,
+    "pad": "0px",
+    "gridCols": "none",
+    "bg": "rgba(0, 0, 0, 0)"
+  },
+  "rowCells": [
+    {
+      "cls": "",
+      "fs": "14px",
+      "color": "rgb(240, 231, 214)",
+      "align": "left"
+    },
+    {
+      "cls": "hold-num",
+      "fs": "13px",
+      "color": "rgb(200, 188, 169)",
+      "align": "right"
+    },
+    {
+      "cls": "hold-num",
+      "fs": "13px",
+      "color": "rgb(200, 188, 169)",
+      "align": "right"
+    },
+    {
+      "cls": "hold-num hold-pnl pos",
+      "fs": "13px",
+      "color": "rgb(228, 131, 113)",
+      "align": "right"
+    },
+    {
+      "cls": "hold-num neg",
+      "fs": "13px",
+      "color": "rgb(146, 174, 139)",
+      "align": "right"
+    },
+    {
+      "cls": "",
+      "fs": "14px",
+      "color": "rgb(240, 231, 214)",
+      "align": "right"
+    },
+    {
+      "cls": "hold-row-end",
+      "fs": "14px",
+      "color": "rgb(240, 231, 214)",
+      "align": "right"
+    }
+  ],
+  "verdict": {
+    "fs": "11px",
+    "fw": "650",
+    "pad": "2px 6px",
+    "radius": "2px",
+    "color": "rgb(146, 174, 139)",
+    "bg": "color(srgb 0.15498 0.157804 0.127529)"
+  }
+}
