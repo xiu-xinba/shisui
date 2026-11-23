@@ -64,3 +64,12 @@
 | 发布校验 | version check installer/payload/expected=1.3.8；manifest commit+sha 一致；7z 内嵌一致 |
 | 已发布 | `latest.json` → 1.3.8（本机更新源，2026-11-23）；本机安装版 1.3.5 将经应用内检查更新到此版本 |
 | 备注 | ECharts vendor 本轮构建输出 5.5.1（1.3.x 轮已换版，构建期文档-版本核对通过，不与本报告审计结论冲突） |
+
+## 追加（1.3.10）：总览页逐页打磨第 1 轮
+
+- 基线/复检截图：`docs/design/polish-overview/`（before/after 深浅 + card 特写 + metrics-before.json）
+- 打磨内容：`.unit` 单位字层级（ledger 0.6em / kv 0.8em）+ `fmtWanH`（HTML 上下文专用，text 上下文保留 fmtWan）+ ledger-note/ov-kv-sub/ov-focus-note 表格体数字
+- 过程缺陷（复检抓到）：ledgerMetrics 的 value 走 esc()，unit span 被原样显示 → 增加 valueHtml 通道（代码内生成，不经 esc）
+- 提交：`18ee761`（打磨）→ `e8ba63f`（1.3.10）→ `7452011`（esc 修复）
+- 发布：Shisui-Setup-1.3.10.exe 24,810,143B SHA256 `3644a1d2…`；内嵌 EXE `859caa00…`（7z 验证）；latest.json → 1.3.10
+- detector：`[]`；CDP 实测 unitFs=13.8px（23px ledger 内）、spreadUnit=11.2px（14px kv 内）、三处小注 tabular-nums
