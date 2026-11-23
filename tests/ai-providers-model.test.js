@@ -112,12 +112,13 @@ test("activeProvider resolves active id or falls back to first", () => {
   assert.equal(AP.activeProvider([], "a"), null);
 });
 
-test("theme cycle runs dark -> light -> system -> dark", () => {
-  assert.equal(AP.nextTheme("dark"), "light");
-  assert.equal(AP.nextTheme("light"), "system");
-  assert.equal(AP.nextTheme("system"), "dark");
-  assert.equal(AP.nextTheme("unknown"), "light");
+test("quick theme only toggles explicit dark/light; system is a settings-only choice", () => {
+  assert.equal(AP.quickTheme("dark"), "light");
+  assert.equal(AP.quickTheme("light"), "dark");
+  assert.equal(AP.quickTheme("system"), "light", "system 未解析时按深色处理");
   assert.equal(AP.themeLabel("system"), "跟随系统");
-  assert.match(AP.themeTooltip("light"), /当前：浅色/);
-  assert.match(AP.themeTooltip("light"), /切换到跟随系统/);
+  assert.match(AP.themeTooltip("light", "light"), /当前：浅色/);
+  assert.match(AP.themeTooltip("light", "light"), /切换到深色/);
+  assert.match(AP.themeTooltip("system", "dark"), /当前：跟随系统（深色）/);
+  assert.match(AP.themeTooltip("system", "dark"), /切换到浅色/);
 });

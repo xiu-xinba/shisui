@@ -29,7 +29,7 @@
 | 总览 | 市场温度、持仓概览、今日结论、风险 | `get_market`/`load_holdings`/`compute_signals`/AppStatus | 侧栏 |
 | 持仓 | 列表、搜索排序、详情、导入/OCR | `load_holdings`、`save_holdings`、`parse_holdings_file`、`run_ocr` | 侧栏 |
 | 研判 | 结论与六个证据分栏、研报工作台、AI 解读卡 | `get_market`、`get_portfolio_review`、`get_discipline`、研报命令 | 侧栏 |
-| 设置·外观 | 密度/动效说明；主题入口指向侧栏图标 | localStorage | 侧栏设置 |
+| 设置·外观 | 主题三选（深色 / 浅色 / 跟随系统）+ 密度/动效 | localStorage | 侧栏设置 |
 | 设置·启动与托盘 | 关闭行为、启动隐藏 | `get/save_app_prefs`、`get/set_start_hidden` | 设置分区 |
 | 设置·快捷键与帮助 | 静态说明 | 无 | 设置分区 |
 | 设置·模型设置 | 多档案 CRUD、当前档案、模型列表、额度卡 | `list_ai_providers`、`save_ai_provider`、`delete_ai_provider`、`set_active_ai_provider`、`fetch_ai_models`、`ai_chat`、`fetch_quotas` | 设置分区 |
@@ -42,10 +42,10 @@
 ## 3. 全局壳层与常驻控件归属
 
 - **日期栏底部图标组**：主题切换（`#btn-theme`）与设置（`[data-nav=settings]`）都在左侧 48px 日期栏（与日期同一列）底部竖排，icon-only 按钮保留 `title`/`aria-label`，focus-visible 环沿用 `.side-action` 规则；设置按钮在设置页保持 active。版本号仍在主栏底部。
-- **主题按钮**：三态循环 深色 → 浅色 → 跟随系统 → 深色；图标 moon/sun/monitor 表示当前态；tooltip「当前：X · 点击切换到 Y」。实际窗口色仍由 `applyTheme` 解析后调用 `set_window_theme`。
+- **主题按钮**：快捷按钮只在显式深色/浅色之间切换（`quickTheme`），图标 moon/sun 表示当前实际色；「跟随系统」只在设置 → 外观里选择。跟随系统时 tooltip 显示「当前：跟随系统（实际色）· 点击切换到反色」，点快捷按钮会落到显式反色并退出跟随。实际窗口色仍由 `applyTheme` 解析后调用 `set_window_theme`。
 - **更新徽标**：顶栏 `#btn-update-badge`，由 update-ui.js 管理。
 - **刷新**：顶栏 `#btn-refresh` 只刷新行情，不改变页面状态。
-- 侧栏不再承载主题/设置的文字行；「外观」分区只保留说明与密度/动效。
+- 侧栏不再承载主题/设置的文字行；日期栏图标只做深/浅快捷切换，「跟随系统」与密度/动效在「外观」分区。
 
 ## 4. 状态归属表
 
@@ -107,7 +107,7 @@
 | `ai_chat(base_url, api_key, model)` | 增加可选 `provider_id`；留空用当前档案，显式参数仍覆盖 |
 | `fetch_ai_models(base_url, api_key)` | 增加可选 `provider_id`；草稿可显式传 base/key |
 | 单档案表单（Base URL/模型/Key） | 左列档案列表 + 右侧编辑器 + 新增预设弹层 + 复制/删除/设当前 |
-| 侧栏底部「浅色模式」「设置」文字行 | 左侧日期栏底部竖排图标组：主题（三态循环）+ 设置 |
-| 设置·外观「主题」三选 | 一行说明指向侧栏图标；密度/动效保留 |
+| 侧栏底部「浅色模式」「设置」文字行 | 左侧日期栏底部竖排图标组：深/浅快捷切换 + 设置 |
+| 设置·外观「主题」三选 | 主题三选（深色/浅色/跟随系统）+ 密度/动效 |
 | AI 解读默认模型从 `get_ai_config` 读取 | 从当前档案读取（名称 + 模型） |
 | OpenCode 额度卡直读 ai_config.json v1 | 跟随当前档案（`core::ai_providers`） |

@@ -104,8 +104,8 @@ function updateThemeButton() {
   const btn = $("#btn-theme");
   if (!btn) return;
   const mode = state.themeMode;
-  const iconName = mode === "system" ? "monitor" : mode === "light" ? "sun" : "moon";
-  const tip = AP.themeTooltip(mode);
+  const iconName = themeName === "dark" ? "moon" : "sun";
+  const tip = AP.themeTooltip(mode, themeName);
   btn.innerHTML = icon(iconName);
   btn.title = tip;
   btn.setAttribute("aria-label", tip);
@@ -3056,7 +3056,12 @@ function renderAppearancePanel(panel) {
     <div class="desc">深色适合看盘，浅色适合白天阅读；选择会保存在本机。</div>
     <div class="settings-section">
       <div class="setting-row">
-        <div class="label"><b>主题</b><span>主题在左侧日期栏底部图标切换：深色 → 浅色 → 跟随系统；当前：${esc(AP.themeLabel(state.themeMode))}</span></div>
+        <div class="label"><b>主题</b><span>跟随系统会随系统深浅即时切换；左侧日期栏图标只快速切换深色/浅色</span></div>
+        <div class="theme-choice" role="group" aria-label="主题">
+          <button data-theme-choice="dark" class="${state.themeMode === "dark" ? "active" : ""}" aria-pressed="${state.themeMode === "dark"}">${icon("moon")}深色</button>
+          <button data-theme-choice="light" class="${state.themeMode === "light" ? "active" : ""}" aria-pressed="${state.themeMode === "light"}">${icon("sun")}浅色</button>
+          <button data-theme-choice="system" class="${state.themeMode === "system" ? "active" : ""}" aria-pressed="${state.themeMode === "system"}">${icon("monitor")}跟随系统</button>
+        </div>
       </div>
       <div class="setting-row">
         <div class="label"><b>界面密度</b><span>紧凑模式减少留白，适合小屏或信息密集时使用</span></div>
@@ -3074,6 +3079,12 @@ function renderAppearancePanel(panel) {
       </div>
     </div>
     <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机；AI 解读只向当前档案的接口发送市场快照与持仓信号摘要。</div>`;
+  panel.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.dataset.themeChoice, false);
+      renderSettingsPanel("appearance");
+    });
+  });
   panel.querySelectorAll("[data-density-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
       densityName = btn.dataset.densityChoice;
@@ -4973,7 +4984,8 @@ applyTheme(storedTheme, false);
 watchSystemTheme();
 $("#btn-theme").addEventListener("click", async () => {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
-  applyTheme(AP.nextTheme(state.themeMode));
+  // 快捷按钮只切显式深/浅；「跟随系统」只在外观设置里选择。
+  applyTheme(AP.quickTheme(themeName));
 });
 setStatus();
 loadMarket();

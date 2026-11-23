@@ -9,7 +9,6 @@
 
   const THEMES = ["dark", "light", "system"];
   const THEME_LABELS = { dark: "深色", light: "浅色", system: "跟随系统" };
-  const THEME_TO = { dark: "light", light: "system", system: "dark" };
 
   function trim(value) {
     return value == null ? "" : String(value).trim();
@@ -129,9 +128,9 @@
     return items.length ? items[0].id : "";
   }
 
-  function nextTheme(mode) {
-    const current = THEMES.indexOf(trim(mode)) >= 0 ? trim(mode) : "dark";
-    return THEME_TO[current];
+  /** 快捷按钮只切显式深/浅：从跟随系统点一下也会落到实际的反色。 */
+  function quickTheme(resolved) {
+    return trim(resolved) === "light" ? "dark" : "light";
   }
 
   function themeLabel(mode) {
@@ -139,10 +138,14 @@
     return THEME_LABELS[current];
   }
 
-  function themeTooltip(mode) {
+  /** tooltip：跟随系统时显示“跟随系统（实际色）”，点击目标是快捷切换的反色。 */
+  function themeTooltip(mode, resolved) {
     const current = THEMES.indexOf(trim(mode)) >= 0 ? trim(mode) : "dark";
-    const next = THEME_TO[current];
-    return `当前：${THEME_LABELS[current]} · 点击切换到${THEME_LABELS[next]}`;
+    const actual = current === "system" ? (trim(resolved) === "light" ? "light" : "dark") : current;
+    const currentLabel = current === "system"
+      ? `跟随系统（${THEME_LABELS[actual]}）`
+      : THEME_LABELS[current];
+    return `当前：${currentLabel} · 点击切换到${THEME_LABELS[quickTheme(actual)]}`;
   }
 
   return {
@@ -162,7 +165,7 @@
     activeProvider,
     nextActiveAfterDelete,
     pickSelection,
-    nextTheme,
+    quickTheme,
     themeLabel,
     themeTooltip,
   };
