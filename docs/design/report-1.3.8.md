@@ -72,4 +72,11 @@
 - 过程缺陷（复检抓到）：ledgerMetrics 的 value 走 esc()，unit span 被原样显示 → 增加 valueHtml 通道（代码内生成，不经 esc）
 - 提交：`18ee761`（打磨）→ `e8ba63f`（1.3.10）→ `7452011`（esc 修复）
 - 发布：Shisui-Setup-1.3.10.exe 24,810,143B SHA256 `3644a1d2…`；内嵌 EXE `859caa00…`（7z 验证）；latest.json → 1.3.10
+
+## 版本策略变更（2026-11-23 用户决策）：1.3.10 → 1.3.10.1
+
+- 用户决定：微小内容更新不抬三段位——同 patch 线的小步更新用四段 `x.y.z.N` 发布（三段留给功能/修复轮；发布 .N 前把 `installer/version.4th` 置为序号；功能轮三段递增并归零第四段）。
+- 四段链路已落地并验证：`installer/version.4th` → `build.rs SHISUI_VERSION_4TH` → `update.rs current_version()`（check/prepare/install 与侧栏 AppStatus.version 都走它）→ 包名/清单四段（`Shisui-Setup-1.3.10.1.exe`、`build-manifest-1.3.10.1.json`，manifest 带 `version`=四段 + `version_short`=三段）→ publish 基线校验（前三段=Cargo，FileVersions 规范化四段比较）→ 助手安装后校验（payload 恒为 Cargo 三段语义）。
+- **本包已按新策略重发**：Shisui-Setup-**1.3.10.1**.exe 24,807,345B SHA256 `77c7d233…`（内嵌 `72d7fc60…`=payload；installer FileVersion=1.3.10.1 / payload=1.3.10）→ latest.json = **1.3.10.1**（取代同内容的 1.3.10 包）。
+- 相关提交：`cdce5d1`（链路）、`60d47fd`（第四段=1）、`7bbe24c`（回退检查）、`c2d3fd0`（payload 三段语义）。
 - detector：`[]`；CDP 实测 unitFs=13.8px（23px ledger 内）、spreadUnit=11.2px（14px kv 内）、三处小注 tabular-nums
