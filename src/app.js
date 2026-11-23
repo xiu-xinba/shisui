@@ -209,7 +209,6 @@ const SETTINGS_LABELS = {
   appearance: "外观",
   tray: "启动与托盘",
   keys: "快捷键与帮助",
-  report: "每日研判",
   data: "数据与缓存",
   about: "关于",
 };
@@ -2986,7 +2985,6 @@ const SETTINGS_SECTIONS = [
   ["appearance", "外观"],
   ["tray", "启动与托盘"],
   ["keys", "快捷键与帮助"],
-  ["report", "每日研判"],
   ["data", "数据与缓存"],
   ["about", "关于"],
 ];
@@ -3031,7 +3029,6 @@ function renderSettingsPanel(section) {
   if (section === "appearance") return renderAppearancePanel(panel);
   if (section === "tray") return renderTrayPanel(panel);
   if (section === "keys") return renderKeysPanel(panel);
-  if (section === "report") return renderReportPanel(panel);
   if (section === "data") return renderDataPanel(panel);
   return renderAboutPanel(panel);
 }
@@ -3170,6 +3167,7 @@ function renderKeysPanel(panel) {
 const AI_TABS = [
   ["models", "模型与套餐"],
   ["review", "AI 解读"],
+  ["report", "每日研判"],
 ];
 
 function renderAiPage() {
@@ -3204,6 +3202,13 @@ function renderAiTab() {
   const panel = $("#ai-panel");
   if (!panel) return;
   if (state.aiTab === "review") return renderAiReviewSection(panel);
+  if (state.aiTab === "report") {
+    // 1.3.12.2：每日研判从设置迁入 AI 工作台（报告即 AI/规则研判产出）。
+    panel.innerHTML = `<section class="rs-card" style="padding:16px 18px" id="ai-report-panel"></section>`;
+    const box = $("#ai-report-panel");
+    if (box) renderReportPanel(box);
+    return;
+  }
   return renderAiModelsSection(panel);
 }
 
