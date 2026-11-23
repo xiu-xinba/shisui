@@ -138,10 +138,12 @@ function pageHead(title, { badge = "", description = "", actions = "" } = {}) {
 }
 
 function ledgerMetrics(label, entries) {
-  return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, note, tone }) => `
+  /* valueHtml：含 .unit 单位标记的 HTML 值（fmtWanH/fmtAmount 系，代码内生成，不经 esc）；
+     value：纯文本值（走 esc）。两者二选一。 */
+  return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, valueHtml, note, tone }) => `
     <div class="ledger-metric">
       <dt>${esc(name)}</dt>
-      <dd class="ledger-value num${tone ? ` ${tone}` : ""}">${esc(value)}</dd>
+      <dd class="ledger-value num${tone ? ` ${tone}` : ""}">${valueHtml != null ? valueHtml : esc(value)}</dd>
       ${note ? `<dd class="ledger-note">${esc(note)}</dd>` : ""}
     </div>`).join("")}</dl>`;
 }
@@ -550,10 +552,11 @@ function renderOverview() {
         <span class="section-meta">${state.rows.length} 只持仓</span>
       </div>
       ${ledgerMetrics("组合指标", [
-        { name: "持仓市值", value: stats.hasPrice ? fmtWanH(stats.mv) : "—", note: "按有报价的持仓统计" },
+        { name: "持仓市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
         {
           name: "可计算浮盈",
-          value: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : "—",
+          valueHtml: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
+          value: "—",
           note: stats.pnlPct !== null ? `${fmtPct(stats.pnlPct)} · ${coverageNote}` : coverageNote,
           tone: stats.pnlPct === null ? "" : stats.pnl >= 0 ? "pos" : "neg",
         },
@@ -1001,11 +1004,12 @@ function renderHoldings() {
 
     <div class="hold-summary">
       ${ledgerMetrics("持仓汇总", [
-        { name: "市值", value: stats.hasPrice ? fmtWanH(stats.mv) : "—", note: "按有报价的持仓统计" },
-        { name: "成本", value: stats.cost > 0 ? fmtWanH(stats.cost) : "—", note: "按持仓成本价" },
+        { name: "市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
+        { name: "成本", valueHtml: stats.cost > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
         {
           name: "浮动盈亏",
-          value: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : "—",
+          valueHtml: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
+          value: "—",
           note: `${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
           tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
         },
