@@ -1,0 +1,166 @@
+//! 模型接口地址校验（SSRF 防护）。
+//!
+//! AI 请求（`ai_chat` / 报告生成）与模型列表拉取都只在用户配置的 Base URL 上发起；
+//! 这里统一做主机校验：只允许 http/https，拒绝 localhost、环回、私有与保留地址，
+//! 避免被注入的页面代码把请求引向本机或内网服务。DNS 解析结果不在本层校验
+//! （连接目标由 ureq 解析），但十进制/八进制等纯数字主机变体一并拒绝。
+
+use std::net::IpAddr;
+
+fn blocked() -> String {
+    "该地址指向本机或内网（SSRF 防护），请填写公网 http/https 接口地址".to_string()
+}
+
+fn blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return blocked_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 唯一本地
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 文档
+                || (seg[0] & 0xff00) == 0xff00
+        }
+    }
+}
+
+/// 校验并规范化 Base URL：去掉首尾空白与末尾 `/`。
+/// 非法/不安全地址返回中文错误（不含任何凭据）。
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    let base = raw.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err("尚未配置 Base URL".to_string());
+    }
+    let lower = base.to_ascii_lowercase();
+    let rest = if lower.starts_with("http://") {
+        &base[7..]
+    } else if lower.starts_with("https://") {
+        &base[8..]
+    } else {
+        return Err("Base URL 必须以 http:// 或 https:// 开头".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[1..end],
+            None => return Err("Base URL 的主机格式不正确".to_string()),
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("Base URL 缺少主机名".to_string());
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err(blocked());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if blocked_ip(ip) {
+            return Err(blocked());
+        }
+    } else if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        // 2130706433、0177.0.0.1 之类的纯数字主机变体：无法按 IP 解析的一律拒绝。
+        return Err(blocked());
+    }
+    Ok(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_base_url;
+
+    fn ok(url: &str) {
+        assert!(validate_base_url(url).is_ok(), "应接受：{url}");
+    }
+
+    fn denied(url: &str) {
+        assert!(validate_base_url(url).is_err(), "应拒绝：{url}");
+    }
+
+    #[test]
+    fn accepts_public_http_and_https() {
+        ok("https://opencode.ai/zen/go/v1");
+        ok("https://api.example.com:8443/v1/");
+        ok("http://example.com");
+        ok("https://user:pass@example.com/v1");
+    }
+
+    #[test]
+    fn rejects_non_http_schemes() {
+        denied("ftp://example.com/v1");
+        denied("file:///etc/passwd");
+        denied("example.com/v1");
+        denied("  ");
+    }
+
+    #[test]
+    fn rejects_loopback_and_localhost_names() {
+        denied("http://localhost:1234/v1");
+        denied("http://LOCALHOST/v1");
+        denied("http://api.localhost/v1");
+        denied("http://127.0.0.1:11434/v1");
+        denied("http://127.9.9.9/v1");
+        denied("http://[::1]:8080/v1");
+        denied("http://user:pass@127.0.0.1/v1");
+    }
+
+    #[test]
+    fn rejects_private_and_reserved_ipv4() {
+        denied("http://10.0.0.5/v1");
+        denied("http://172.16.3.9/v1");
+        denied("http://192.168.1.2/v1");
+        denied("http://169.254.1.1/v1");
+        denied("http://100.64.0.1/v1");
+        denied("http://198.18.0.1/v1");
+        denied("http://0.0.0.0/v1");
+        denied("http://192.0.2.10/v1");
+        denied("http://203.0.113.7/v1");
+        denied("http://224.0.0.1/v1");
+        denied("http://240.0.0.1/v1");
+    }
+
+    #[test]
+    fn rejects_reserved_ipv6() {
+        denied("http://[fe80::1]/v1");
+        denied("http://[fd00::1]/v1");
+        denied("http://[2001:db8::1]/v1");
+        denied("http://[::ffff:127.0.0.1]/v1");
+        denied("http://[::ffff:10.0.0.7]/v1");
+    }
+
+    #[test]
+    fn rejects_numeric_host_variants() {
+        denied("http://2130706433/v1");
+        denied("http://0177.0.0.1/v1");
+    }
+
+    #[test]
+    fn normalizes_trailing_slash() {
+        assert_eq!(
+            validate_base_url("https://example.com/v1///").unwrap(),
+            "https://example.com/v1"
+        );
+    }
+}

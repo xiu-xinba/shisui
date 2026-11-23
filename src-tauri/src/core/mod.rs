@@ -1,3 +1,4 @@
+pub mod ai_endpoint;
 pub mod ai_models;
 pub mod app_prefs;
 pub mod data;

@@ -467,6 +467,87 @@
   border-color: var(--primary);
   background: color-mix(in srgb, var(--primary) 12%, transparent);
 }
+/* 模型选择器（1.3.12.4）：输入框 + 箭头 + 可搜索列表，替代原生 datalist */
+.model-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.model-field { position: relative; flex: 1; min-width: 240px; }
+.settings-panel .form-row .model-field > input { padding-right: 40px; }
+.model-caret {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  width: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-left: 1px solid var(--hairline);
+  border-radius: 0 1px 1px 0;
+  background: transparent;
+  color: var(--label-3);
+  cursor: pointer;
+}
+.model-caret:hover:not(:disabled) { color: var(--label); background: var(--surface-2); }
+.model-caret:disabled { cursor: default; opacity: 0.45; }
+.model-caret .ic { width: 14px; height: 14px; transform: rotate(90deg); transition: transform 0.15s ease; }
+.model-caret.open .ic { transform: rotate(-90deg); }
+.model-pop {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 6px);
+  left: 0;
+  right: auto;
+  width: min(440px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--label-4);
+  border-radius: var(--radius-control);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28);
+}
+.model-pop[hidden] { display: none; }
+.model-pop-head { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 8px; }
+.model-pop-title { font: 600 13px/1.3 var(--serif); color: var(--label); }
+.model-pop-count { font-size: 11px; color: var(--label-3); font-variant-numeric: tabular-nums; }
+.model-pop-head .btn { padding: 3px 8px; }
+.settings-panel .form-row .model-pop-search {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 0 12px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--label);
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.settings-panel .form-row .model-pop-search:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  border-color: var(--primary);
+}
+.model-pop-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+  max-height: 248px;
+  overflow-y: auto;
+  border-top: 1px solid var(--hairline);
+}
+.model-pop-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+  color: var(--label-2);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.model-pop-list li.active { background: color-mix(in srgb, var(--primary) 10%, transparent); color: var(--label); }
+.model-pop-list li.selected { color: var(--label); font-weight: 600; }
+.model-opt-id { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-opt-check { flex-shrink: 0; color: var(--teal); display: flex; }
+.model-opt-check .ic { width: 14px; height: 14px; }
+.model-pop-empty { padding: 14px 12px; font-size: 12px; color: var(--label-3); text-align: center; }
 .settings-panel .quota-card { background: var(--bg); }
 .settings-panel .quota-foot { margin-top: 14px; }
 .settings-panel .quota-updated { margin: 0 0 10px; }

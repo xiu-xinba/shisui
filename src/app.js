@@ -206,7 +206,7 @@ const SETTINGS_LABELS = {
   appearance: "外观",
   tray: "启动与托盘",
   keys: "快捷键与帮助",
-  ai: "AI 模型与套餐",
+  ai: "模型设置",
   report: "每日研判",
   data: "数据与缓存",
   about: "关于",
@@ -2985,7 +2985,7 @@ const SETTINGS_SECTIONS = [
   ["appearance", "外观"],
   ["tray", "启动与托盘"],
   ["keys", "快捷键与帮助"],
-  ["ai", "AI 模型与套餐"],
+  ["ai", "模型设置"],
   ["report", "每日研判"],
   ["data", "数据与缓存"],
   ["about", "关于"],
@@ -3167,22 +3167,37 @@ function renderKeysPanel(panel) {
     <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机。</div>`;
 }
 
-/* ---------- AI 模型与套餐（设置分区，1.3.12.3 从 AI 工作台迁回） ---------- */
+/* ---------- 模型设置（设置分区，1.3.12.4 由「AI 模型与套餐」更名） ---------- */
 function renderAiPackagePanel(panel) {
   state.aiDirty = false;
   panel.innerHTML = `
-    <h2>AI 模型与套餐</h2>
+    <h2>模型设置</h2>
     <div class="desc">任意 OpenAI 兼容接口。Key 只保存在本机 <span class="num">ai_config.json</span>；只有你点击「测试连接 / AI 解读」时，才会把对应内容发送到你配置的接口。</div>
     <div class="settings-section">
       <div class="report-band" style="border:0;padding:0 0 12px">
         <span class="rs-card-title">模型配置</span>
-        <span class="rs-card-sub">可手动输入；填好 Base URL 与 Key 后点「获取模型」可拉取列表</span>
+        <span class="rs-card-sub">可手动输入；填好 Base URL 与 Key 后点「获取模型」，再从列表里直接挑选</span>
       </div>
       <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://opencode.ai/zen/go/v1" disabled></div>
       <div class="form-row">
         <label for="ai-model">模型</label>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="ai-model" placeholder="deepseek-v4.1-flash" disabled style="flex:1;min-width:220px">
+        <div class="model-row">
+          <div class="model-field" id="ai-model-field">
+            <input id="ai-model" placeholder="deepseek-v4.1-flash" autocomplete="off" spellcheck="false" disabled
+              role="combobox" aria-expanded="false" aria-controls="ai-model-list" aria-haspopup="listbox" aria-autocomplete="none">
+            <button type="button" class="model-caret" id="ai-model-caret" aria-label="从已获取的模型中选择" aria-haspopup="listbox" disabled>${icon("chevron", "model-caret-ic")}</button>
+            <div class="model-pop" id="ai-model-pop" hidden>
+              <div class="model-pop-head">
+                <span class="model-pop-title">选择模型</span>
+                <span class="model-pop-count" id="ai-model-pop-count"></span>
+                <span class="spacer"></span>
+                <button type="button" class="btn btn-quiet btn-sm" id="ai-model-refresh">${icon("refresh")}刷新</button>
+              </div>
+              <input id="ai-model-search" class="model-pop-search" type="text" placeholder="搜索模型 ID" autocomplete="off" spellcheck="false" aria-label="搜索模型" role="searchbox">
+              <ul class="model-pop-list" id="ai-model-list" role="listbox" aria-label="可用模型"></ul>
+              <div class="model-pop-empty" id="ai-model-pop-empty" hidden>没有匹配的模型</div>
+            </div>
+          </div>
           <button class="btn btn-ghost btn-sm" id="ai-fetch-models" disabled>${icon("refresh")}获取模型</button>
         </div>
         <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">可手动输入模型名，或点「获取模型」拉取列表。</div>
@@ -3221,7 +3236,18 @@ function bindAiModelForm(panel) {
   const saveBtn = $("#ai-save");
   const testBtn = $("#ai-test");
   const fetchBtn = $("#ai-fetch-models");
-  if (!urlInput || !modelInput || !keyInput) return;
+  const caretBtn = $("#ai-model-caret");
+  const pop = $("#ai-model-pop");
+  const searchInput = $("#ai-model-search");
+  const listEl = $("#ai-model-list");
+  const emptyEl = $("#ai-model-pop-empty");
+  const countEl = $("#ai-model-pop-count");
+  const note = $("#ai-model-list-note");
+  if (!urlInput || !modelInput || !keyInput || !pop || !listEl) return;
+
+  let models = [];
+  let activeIndex = -1;
+  let visible = [];
 
   // 用户一旦编辑就标记未保存；异步回填 value 不触发 input，因此加载完成时仍为干净态。
   [urlInput, modelInput, keyInput].forEach((el) => {
@@ -3234,11 +3260,146 @@ function bindAiModelForm(panel) {
       status.className = cls;
     }
   };
+  const setNote = (text, cls = "rs-note") => {
+    if (note && note.isConnected) {
+      note.textContent = text;
+      note.className = cls;
+    }
+  };
   const read = () => ({
     base_url: urlInput.value.trim(),
     model: modelInput.value.trim(),
     api_key: keyInput.value.trim(),
   });
+
+  /* ---- 模型选择器：输入框 + 箭头 + 可搜索列表（交互参考 CC Switch 的模型下拉） ---- */
+  const popOpen = () => pop && pop.isConnected && !pop.hidden;
+  const closePop = () => {
+    if (!pop || !pop.isConnected || pop.hidden) return;
+    pop.hidden = true;
+    modelInput.setAttribute("aria-expanded", "false");
+    caretBtn?.classList.remove("open");
+    caretBtn?.setAttribute("aria-expanded", "false");
+  };
+  const renderList = () => {
+    if (!listEl || !listEl.isConnected) return;
+    const query = (searchInput?.value || "").trim().toLowerCase();
+    visible = query ? models.filter((m) => m.toLowerCase().includes(query)) : models.slice();
+    const current = modelInput.value.trim();
+    if (visible.length && activeIndex >= visible.length) activeIndex = visible.length - 1;
+    listEl.innerHTML = visible
+      .map((id, i) => `<li role="option" id="ai-model-opt-${i}" data-model-id="${esc(id)}"
+        aria-selected="${id === current}" class="${i === activeIndex ? "active" : ""}${id === current ? " selected" : ""}">
+        <span class="model-opt-id" title="${esc(id)}">${esc(id)}</span>
+        ${id === current ? `<span class="model-opt-check" aria-hidden="true">${icon("check")}</span>` : ""}
+      </li>`)
+      .join("");
+    if (emptyEl && emptyEl.isConnected) emptyEl.hidden = visible.length > 0;
+    if (countEl && countEl.isConnected) {
+      countEl.textContent = query ? `${visible.length}/${models.length}` : `${models.length} 个`;
+    }
+    if (searchInput && searchInput.isConnected) {
+      searchInput.setAttribute("aria-activedescendant", activeIndex >= 0 ? `ai-model-opt-${activeIndex}` : "");
+    }
+  };
+  const openPop = (focusSearch = false) => {
+    if (!pop || !pop.isConnected || !models.length) return;
+    pop.hidden = false;
+    modelInput.setAttribute("aria-expanded", "true");
+    caretBtn?.classList.add("open");
+    caretBtn?.setAttribute("aria-expanded", "true");
+    activeIndex = -1;
+    renderList();
+    if (focusSearch && searchInput && searchInput.isConnected) {
+      searchInput.focus();
+      searchInput.select();
+    }
+  };
+  const chooseModel = (id) => {
+    if (!modelInput.isConnected) return;
+    modelInput.value = id;
+    state.aiDirty = true;
+    closePop();
+    modelInput.focus();
+  };
+  const moveActive = (delta) => {
+    if (!visible.length) return;
+    activeIndex = activeIndex < 0
+      ? (delta > 0 ? 0 : visible.length - 1)
+      : (activeIndex + delta + visible.length) % visible.length;
+    renderList();
+    document.getElementById(`ai-model-opt-${activeIndex}`)?.scrollIntoView({ block: "nearest" });
+  };
+  const syncModelChoices = () => {
+    const base = urlInput.value.trim();
+    models = Array.isArray(state.aiModelsByBase[base]) ? state.aiModelsByBase[base].slice() : [];
+    if (caretBtn && caretBtn.isConnected) {
+      caretBtn.disabled = !models.length;
+      caretBtn.title = models.length ? `从 ${models.length} 个已获取的模型中选择` : "先点「获取模型」拉取列表";
+    }
+    if (!models.length) closePop();
+    else if (popOpen()) renderList();
+  };
+
+  caretBtn?.addEventListener("click", () => {
+    if (!models.length) return;
+    if (popOpen()) closePop();
+    else openPop(true);
+  });
+  urlInput.addEventListener("input", syncModelChoices);
+  modelInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" && models.length) {
+      e.preventDefault();
+      if (!popOpen()) openPop(false);
+      moveActive(1);
+    } else if (e.key === "Escape" && popOpen()) {
+      e.preventDefault();
+      closePop();
+      modelInput.focus();
+    }
+  });
+  searchInput?.addEventListener("input", () => {
+    activeIndex = -1;
+    renderList();
+  });
+  searchInput?.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveActive(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveActive(-1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (activeIndex >= 0 && visible[activeIndex]) chooseModel(visible[activeIndex]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closePop();
+      modelInput.focus();
+    }
+  });
+  listEl.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-model-id]");
+    if (row) chooseModel(row.dataset.modelId);
+  });
+  listEl.addEventListener("mousemove", (e) => {
+    const row = e.target.closest("[data-model-id]");
+    if (!row) return;
+    const idx = visible.indexOf(row.dataset.modelId);
+    if (idx >= 0 && idx !== activeIndex) {
+      activeIndex = idx;
+      renderList();
+    }
+  });
+  // 点击面板外收起；面板被重渲染后自动解绑。
+  const onDocClick = (e) => {
+    if (!pop.isConnected || !panel.isConnected) {
+      document.removeEventListener("click", onDocClick, true);
+      return;
+    }
+    if (!pop.hidden && !e.target.closest("#ai-model-field")) closePop();
+  };
+  document.addEventListener("click", onDocClick, true);
 
   (async () => {
     let cfg = { base_url: "", model: "", configured: false };
@@ -3263,9 +3424,9 @@ function bindAiModelForm(panel) {
       cfg.configured ? `已配置 · ${cfg.model || "未命名模型"}；留空 Key 表示保留` : "尚未配置。填写后可使用 AI 解读。",
       "settings-status" + (cfg.configured ? " ok" : "")
     );
-    // 已缓存过该 base 的模型列表 → 直接渲染下拉。
-    const cached = state.aiModelsByBase[cfg.base_url || ""];
-    if (cfg.configured && cached) renderModelChoices(modelInput, cached, status);
+    // 已缓存过该 base 的模型列表 → 箭头直接可用。
+    syncModelChoices();
+    if (models.length) setNote(`已获取 ${models.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
   })();
 
   saveBtn?.addEventListener("click", async () => {
@@ -3311,48 +3472,36 @@ function bindAiModelForm(panel) {
     }
   });
 
-  // 获取模型：调 fetch_ai_models（留空 Key = 用已存 Key）；成功渲染下拉 + 数量。
-  fetchBtn?.addEventListener("click", async () => {
-    if (fetchBtn.disabled || state.aiModelsLoading) return;
+  // 获取模型：调 fetch_ai_models（留空 Key = 用已存 Key）；成功后自动打开选择列表。
+  const fetchModels = async (autoOpen = true) => {
+    if (state.aiModelsLoading) return;
     const cfg = read();
-    fetchBtn.disabled = true;
+    if (!cfg.base_url) {
+      setNote("请先填写 API Base URL，再获取模型列表。", "rs-note err");
+      return;
+    }
+    const btns = [fetchBtn, $("#ai-model-refresh")].filter((b) => b && b.isConnected);
+    btns.forEach((b) => { b.disabled = true; });
     state.aiModelsLoading = true;
-    const note = $("#ai-model-list-note");
-    const noteText = (t, cls = "rs-note") => { if (note && note.isConnected) { note.textContent = t; note.className = cls; } };
-    noteText("正在获取模型列表…");
+    setNote("正在获取模型列表…");
     try {
-      const models = await inv("fetch_ai_models", { baseUrl: cfg.base_url, apiKey: keyInput.value.trim() });
-      state.aiModelsByBase[cfg.base_url] = models;
-      renderModelChoices(modelInput, models, status);
-      if (note && note.isConnected) note.textContent = `已获取 ${models.length} 个模型（下拉选择或继续手动输入）`;
+      const list = await inv("fetch_ai_models", { baseUrl: cfg.base_url, apiKey: keyInput.value.trim() });
+      state.aiModelsByBase[cfg.base_url] = list;
+      syncModelChoices();
+      setNote(`已获取 ${list.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
+      if (autoOpen && list.length) openPop(true);
     } catch (e) {
-      noteText("获取失败：" + String(e) + "；可手动输入模型名。", "rs-note err");
+      setNote("获取失败：" + String(e) + "；可手动输入模型名。", "rs-note err");
     } finally {
       state.aiModelsLoading = false;
-      if (fetchBtn.isConnected) fetchBtn.disabled = false;
+      btns.forEach((b) => { if (b.isConnected) b.disabled = false; });
     }
-  });
+  };
+  fetchBtn?.addEventListener("click", () => fetchModels(true));
+  $("#ai-model-refresh")?.addEventListener("click", () => fetchModels(false));
 }
 
-/** 模型下拉 + 手动输入双模式：datalist 挂到输入框（保留手输，选择即填入）。 */
-function renderModelChoices(modelInput, models, status) {
-  if (!modelInput || !modelInput.isConnected || !Array.isArray(models) || !models.length) return;
-  const listId = "ai-model-choices";
-  let dl = document.getElementById(listId);
-  if (!dl) {
-    dl = document.createElement("datalist");
-    dl.id = listId;
-    modelInput.setAttribute("list", listId);
-    modelInput.closest(".form-row")?.appendChild(dl);
-  }
-  dl.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
-  if (status && status.isConnected) {
-    status.textContent = `已获取 ${models.length} 个模型，可下拉选择；当前值 ${modelInput.value || "（未填）"}`;
-    status.className = "settings-status ok";
-  }
-}
-
-/* ---------- 额度（设置 · AI 模型与套餐内渲染） ---------- */
+/* ---------- 额度（设置 · 模型设置内渲染） ---------- */
 const QUOTA_META = {
   opencode_go: { mark: "OC", cls: "q-opencode" },
   codex: { mark: "CX", cls: "q-codex" },
@@ -3373,7 +3522,7 @@ function aiReviewCardHtml() {
     <div class="rs-note">解读只解释证据与缺口（状态/原因码/截至日期），不提供加减仓、仓位比例或买卖时点。</div>
     <div class="setting-actions" style="margin-top:14px">
       <button class="btn btn-primary btn-sm" id="ai-open-review">${icon("sparkle")}打开 AI 解读</button>
-      <button class="btn btn-quiet btn-sm" id="ai-review-goto-settings">${icon("gear")}AI 模型与套餐</button>
+      <button class="btn btn-quiet btn-sm" id="ai-review-goto-settings">${icon("gear")}模型设置</button>
     </div>
   </section>`;
 }
@@ -4301,7 +4450,7 @@ async function openAiReview() {
         ${cachedModels.map((m) => `<option value="${esc(m)}" ${m === cfg.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
         ${cachedModels.includes(cfg.model) ? "" : `<option value="${esc(cfg.model)}" selected>${esc(cfg.model)}（当前默认）</option>`}
       </select></div>
-      <div class="rs-note">选择只用于本次解读；想改默认模型，在结果区点「设为默认」，或到 设置 → AI 模型与套餐 保存。</div>
+      <div class="rs-note">选择只用于本次解读；想改默认模型，在结果区点「设为默认」，或到 设置 → 模型设置 保存。</div>
       <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-start-review">${icon("sparkle")}开始解读</button></div>`;
     $("#ai-start-review")?.addEventListener("click", () => {
       if (!aiAllowed()) { abandon("持仓已变化，本次 AI 解读已取消；未发送任何旧持仓内容。"); return; }

@@ -875,7 +875,9 @@ fn ai_session_id() -> String {
 }
 
 pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
-    let url = format!("{}/chat/completions", base_url.trim().trim_end_matches('/'));
+    // SSRF 防护：所有 AI 出站请求统一走公网 http/https 主机校验。
+    let base = core::ai_endpoint::validate_base_url(base_url)?;
+    let url = format!("{base}/chat/completions");
     let body = serde_json::json!({
         "model": model,
         "temperature": 0.4,
@@ -927,21 +929,15 @@ async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
 
 /// 1.3.12 AI 工作台：拉取 OpenAI 兼容模型列表（GET {base_url}/models）。
 /// base_url / api_key 留空 = 回退已存配置（与 ai_chat 同语义）。
-/// 只允许 http/https；本地模型端点（如 ollama 的 127.0.0.1）是合法场景，
-/// 与 ai_request 一致不做 host 限制。错误信息一律不携带 Key。
+/// 只允许公网 http/https（与 ai_request 共用 core::ai_endpoint 校验）；
+/// 错误信息一律不携带 Key。
 #[tauri::command(rename_all = "camelCase")]
 async fn fetch_ai_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
     let cfg = load_ai_config_blocking().unwrap_or_default();
     let base = if base_url.trim().is_empty() { cfg.base_url } else { base_url };
     let key = if api_key.trim().is_empty() { cfg.api_key } else { api_key };
     tauri::async_runtime::spawn_blocking(move || {
-        let base = base.trim().trim_end_matches('/').to_string();
-        if base.is_empty() {
-            return Err("尚未配置 Base URL，无法获取模型列表".to_string());
-        }
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            return Err("Base URL 必须以 http:// 或 https:// 开头".to_string());
-        }
+        let base = core::ai_endpoint::validate_base_url(&base)?;
         if key.trim().is_empty() {
             return Err("尚未配置 API Key，无法获取模型列表".to_string());
         }
