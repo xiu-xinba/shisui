@@ -1,0 +1,37 @@
+{
+  "version": "v1.3.12.4",
+  "sections": [
+    "外观",
+    "启动与托盘",
+    "快捷键与帮助",
+    "模型设置",
+    "每日研判",
+    "数据与缓存",
+    "关于"
+  ],
+  "picker": {
+    "caretDisabledNoCache": true,
+    "h2": "模型设置",
+    "crumb": "设置 · 模型设置",
+    "datalistGone": true,
+    "caret": true,
+    "caretDisabledBefore": false,
+    "caretDisabledAfter": false,
+    "popOpen": true,
+    "rowCount": 31,
+    "countText": "31 个",
+    "currentSelected": "deepseek-v4.1-flash",
+    "searchRows": [
+      "claude-sonnet-4-5",
+      "claude-opus-4-1",
+      "claude-haiku-4-5"
+    ],
+    "searchCount": "3/31"
+  },
+  "keyboard": {
+    "selected": "kimi-k2",
+    "popClosed": true,
+    "dirty": true
+  },
+  "ssrf": "获取失败：该地址指向本机或内网（SSRF 防护），请填写公网 http/https 接口地址；可手动输入模型名。"
+}

@@ -82,3 +82,12 @@
 - 环境备注：从仓库路径启动的 exe 在代理沙箱内无法读取 schtasks（任务状态显示未开启）；截图使用同字节临时副本启动（与真实安装一致，显示已开启）。Rust 侧本轮未改。
 - 发布：Shisui-Setup-1.3.12.3.exe 24,840,449B SHA256 `73aa7985…`（installer=1.3.12.3 / payload=1.3.12.0，7z 内嵌一致）→ latest.json = **1.3.12.3**；提交 `3aa1947`。
 - 对比图：`docs/design/restructure-1.3.12.3/compare-{report,ai-models,ai-review}-{dark,light}.png`。
+
+## 追加（1.3.12.4）：模型设置更名 + 可搜索模型选择器 + AI 接口 SSRF 防护
+
+- 更名：设置分区「AI 模型与套餐」→「模型设置」（侧栏、标题、面包屑、研判页入口、解读弹层文案同步；内部 id 仍为 ai）。
+- 模型字段重做（参考 CC Switch 的 ModelDropdown/ModelInputWithFetch）：输入框右侧箭头打开自绘列表，面板内含搜索框（过滤计数 `3/31`）、当前值高亮 + 勾选、刷新按钮；支持 ↑/↓/Enter/Esc 与点选填入；「获取模型」成功后自动打开列表；无缓存时箭头禁用。移除原生 datalist。
+- 安全：新增 `core/ai_endpoint.rs`，`ai_request`（测试连接/解读/日报）与 `fetch_ai_models` 统一校验 Base URL——只允许公网 http/https，拒绝 localhost/环回/私有/保留地址与纯数字主机变体；7 组单测（Rust 209 passed）。本机/内网模型端点因此会被拒绝（如 ollama 127.0.0.1）；若后续需要本地端点，需另做显式白名单提案。
+- 验证（隔离 APPDATA + CDP 1440×900，深浅各一轮；`results.json`）：分区名/标题/面包屑=模型设置；datalist 已移除；无缓存时箭头禁用、注入 31 个模型后启用；列表 31 行、计数 `31 个`、当前值 `deepseek-v4.1-flash` 选中；搜索 `claude` → 3/31；键盘过滤 `kimi` + ↓ + Enter → 输入框变为 `kimi-k2`、面板关闭、aiDirty=true；SSRF 实测 `http://127.0.0.1:11434/v1` → 「该地址指向本机或内网（SSRF 防护）」；研判页卡片入口文案=模型设置、点击落点为 设置 · 模型设置；更新面板读真实签名清单 →「已是最新版本 当前 v1.3.12.4」（Ed25519 已验证 · SHA-256 已比对）。
+- 发布：Shisui-Setup-1.3.12.4.exe 24,843,090B SHA256 `5cd0e43a…`（installer=1.3.12.4 / payload=1.3.12.0，7z 内嵌一致）→ latest.json = **1.3.12.4**；提交 `8c34edd`。
+- 对比图：`docs/design/model-settings-1.3.12.4/compare-picker-{dark,light}.png`。before 的浅色窗口截图保留了原生 datalist 只显示前缀匹配项的缺陷现场。
