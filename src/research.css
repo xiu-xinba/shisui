@@ -173,3 +173,6 @@
 @media (max-width: 680px) {
   .workbench-panel { padding: var(--space-3); }
 }
+
+/* 数据来源脚注：限宽到可读行长度（detector line-length），12px 辅助色。 */
+.sample-note { max-width: 920px; color: var(--label-3); font-size: var(--font-aux); line-height: 1.8; }
