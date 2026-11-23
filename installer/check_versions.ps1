@@ -27,7 +27,17 @@ $partsMatch = [regex]::Match($cargoVersion, '^(\d+)\.(\d+)\.(\d+)$')
 if (-not $partsMatch.Success) {
     throw "Cargo 版本 '$cargoVersion' 必须是三段数字（如 1.2.1），才能生成 NSIS 四段版本"
 }
-$expected4 = "$($partsMatch.Groups[1].Value).$($partsMatch.Groups[2].Value).$($partsMatch.Groups[3].Value).0"
+# 第四段修订号（installer/version.4th）：0 = 普通三段版；N = 同 patch 内的小步更新（1.3.10.N）。
+$fourth = "0"
+$fourthFile = Join-Path $installerDir "version.4th"
+if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
+    $fourthRaw = (Get-Content -LiteralPath $fourthFile -Raw).Trim()
+    if ($fourthRaw -notmatch '^\d{1,5}$' -or [int]$fourthRaw -gt 65535) {
+        throw "installer/version.4th 必须是 0-65535 的数字（当前 '$fourthRaw'）"
+    }
+    $fourth = $fourthRaw
+}
+$expected4 = "$($partsMatch.Groups[1].Value).$($partsMatch.Groups[2].Value).$($partsMatch.Groups[3].Value).$fourth"
 
 $tauriText = Get-Content -LiteralPath $tauriConf -Raw -Encoding UTF8
 try {

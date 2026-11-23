@@ -115,6 +115,18 @@ fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
+/// 运行期真实版本：Cargo 三段 + 第四段修订（installer/version.4th，build.rs 嵌入）。
+/// 第四段为 0 时返回三段（保持既有的 1.3.N 形态）；.N 安装后必须返回 1.3.N.N，
+/// 否则应用会永远把 1.3.N.N 当作可用更新（回环提示）。
+pub fn current_version() -> String {
+    let fourth = env!("SHISUI_VERSION_4TH");
+    if fourth == "0" {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        format!("{}.{}", env!("CARGO_PKG_VERSION"), fourth)
+    }
+}
+
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
@@ -131,14 +143,14 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// C3：更新清单版本只接受三段 `1.2.N` 或等价的四段 `1.2.N.0`；
-/// 拒绝四段以上（`1.2.N.0.1`）、预发布后缀（`1.2.N-rc`）、空段等。
+/// 更新清单版本接受三段 `1.3.N` 或四段 `1.3.N.K`（K = 同 patch 内的小步
+/// 更新序号，0 省略为三段；2026-11-23 用户决策：微内容更新不递增三段位）。
+/// 仍拒绝：五段以上、预发布后缀、空段、非数字。
 fn valid_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     match parts.len() {
-        3 => parts.iter().all(|p| digits(p)),
-        4 => parts[..3].iter().all(|p| digits(p)) && parts[3] == "0",
+        3 | 4 => parts.iter().all(|p| digits(p)),
         _ => false,
     }
 }
@@ -209,7 +221,7 @@ fn verify_manifest(m: &Manifest) -> Result<(), String> {
 }
 
 pub fn check() -> UpdateInfo {
-    let current = env!("CARGO_PKG_VERSION").to_string();
+    let current = current_version();
     let source = manifest_path().display().to_string();
     let text = match std::fs::read_to_string(manifest_path()) {
         Ok(t) => t,
@@ -478,12 +490,12 @@ pub struct PreparedUpdate {
 
 /// 只做本地包校验与元数据读取，不启动安装助手；供更新界面展示“已验签/可安装”。
 pub fn prepare() -> Result<PreparedUpdate, String> {
-    let current = env!("CARGO_PKG_VERSION");
+    let current = current_version();
     let text = std::fs::read_to_string(manifest_path())
         .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;
     let m: Manifest = serde_json::from_str(&text).map_err(|e| format!("更新清单解析失败：{e}"))?;
     verify_manifest(&m)?;
-    if !version_gt(&m.version, current) {
+    if !version_gt(&m.version, &current) {
         return Err("当前已是最新版本".to_string());
     }
     if m.file.is_empty() || m.file.contains('/') || m.file.contains('\\') || m.file.contains("..") {
@@ -520,13 +532,13 @@ pub fn install() -> Result<String, String> {
 }
 
 fn install_inner() -> Result<String, String> {
-    let current = env!("CARGO_PKG_VERSION");
+    let current = current_version();
     let text = std::fs::read_to_string(manifest_path())
         .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;
     let m: Manifest =
         serde_json::from_str(&text).map_err(|e| format!("更新清单解析失败：{e}"))?;
     verify_manifest(&m)?;
-    if !version_gt(&m.version, current) {
+    if !version_gt(&m.version, &current) {
         return Err("当前已是最新版本".to_string());
     }
     if m.file.is_empty()
@@ -653,20 +665,32 @@ mod tests {
     fn version_format_is_strict() {
         assert!(valid_version("1.2.3"));
         assert!(valid_version("1.2.16"));
-        // 四段只有 1.2.N.0 与三段等价。
+        // 2026-11-23 用户决策：四段 x.y.z.K（K 任意数字）= 同 patch 内的小步更新。
         assert!(valid_version("1.2.3.0"));
+        assert!(valid_version("1.3.10.1"));
+        assert!(valid_version("1.3.10.12"));
         assert!(!valid_version("1"));
         assert!(!valid_version(""));
         assert!(!valid_version("1..2"));
         assert!(!valid_version("1.2.3-beta"));
         assert!(!valid_version(" 1.2.3"));
         assert!(!valid_version("1.2.3 "));
-        // C3 反例：超过四段、第四段非 0、预发布后缀都必须拒绝。
+        // 超过四段与预发布后缀仍然拒绝。
         assert!(!valid_version("1.2.3.0.1"));
         assert!(!valid_version("1.2.3.0.0"));
-        assert!(!valid_version("1.2.3.1"));
         assert!(!valid_version("1.2.3-rc"));
         assert!(!valid_version("1.2.3.invalid"));
+    }
+
+    #[test]
+    fn version_gt_handles_fourth_segment() {
+        assert!(version_gt("1.3.10.1", "1.3.10"));
+        assert!(version_gt("1.3.10.2", "1.3.10.1"));
+        assert!(!version_gt("1.3.10", "1.3.10.1"));
+        assert!(!version_gt("1.3.10.1", "1.3.10.1"));
+        // 三段与 .0 等价。
+        assert!(!version_gt("1.3.10", "1.3.10.0"));
+        assert!(version_gt("1.3.11", "1.3.10.9"));
     }
 
     #[test]

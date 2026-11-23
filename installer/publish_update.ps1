@@ -22,10 +22,12 @@ $updates = if ([string]::IsNullOrWhiteSpace($UpdatesDir)) { Join-Path $env:APPDA
 # C3.2：末尾分隔符/大小写/相对写法必须落到同一互斥身份与同一目录。
 $updates = $updates.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
 
+# 版本规范化：三段补 ".0"，四段原样保留（1.3.10.1 式小步更新序号）。
 function Get-NormalizedVersion([string]$Value) {
-    $m = [regex]::Match($Value.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:\.0)?$')
+    $m = [regex]::Match($Value.Trim(), '^(\d+)\.(\d+)\.(\d+)(?:\.(\d{1,5}))?$')
     if (-not $m.Success) { return $null }
-    return "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value)"
+    $fourth = if ($m.Groups[4].Success) { $m.Groups[4].Value } else { "0" }
+    return "$($m.Groups[1].Value).$($m.Groups[2].Value).$($m.Groups[3].Value).$fourth"
 }
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -48,40 +50,45 @@ if (-not (Test-Path -LiteralPath $cargoToml -PathType Leaf)) { throw "找不到 
 $cargoText = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
 $cargoMatch = [regex]::Match($cargoText, '(?m)^\s*version\s*=\s*"([^"]+)"\s*$')
 if (-not $cargoMatch.Success) { throw "无法从 src-tauri/Cargo.toml 读取 [package] version" }
-$expectedVersion = Get-NormalizedVersion $cargoMatch.Groups[1].Value
-if (-not $expectedVersion) { throw "Cargo.toml 版本 '$($cargoMatch.Groups[1].Value)' 不是可发布格式" }
-$expectedSetupName = "Shisui-Setup-$expectedVersion.exe"
-$expectedSetupPath = Join-Path $dist $expectedSetupName
+# Cargo 是三段基线；四段 1.3.10.N 属同基线小步更新（installer/version.4th），同样可发布。
+$cargoBase = $cargoMatch.Groups[1].Value
+if ($cargoBase -notmatch '^\d+\.\d+\.\d+$') { throw "Cargo.toml 版本 '$cargoBase' 不是三段数字" }
 
 $candidates = @(Get-ChildItem -LiteralPath $dist -Filter "Shisui-Setup-*.exe" -File)
 if ($candidates.Count -gt 1) {
     $listed = $candidates | Sort-Object Name | ForEach-Object { "  $($_.Name)（修改时间 $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))）" }
     throw (@("dist 下存在多个 Shisui-Setup-*.exe，拒绝静默选择：", $listed, "请先清理旧版本安装包，或用 -DistDir 指向只包含目标安装包的目录。") -join [Environment]::NewLine)
 }
-if (-not (Test-Path -LiteralPath $expectedSetupPath -PathType Leaf)) { throw "未找到当前版本安装包：$expectedSetupName" }
-$setup = Get-Item -LiteralPath $expectedSetupPath
-$version = Get-NormalizedVersion ($setup.BaseName -replace "^Shisui-Setup-", "")
-if (-not $version -or $version -ne $expectedVersion -or $setup.Name -ne $expectedSetupName) {
-    throw "安装包版本与 Cargo.toml 不一致：Cargo=$expectedVersion，安装包=$($setup.Name)"
+if ($candidates.Count -eq 0) { throw "dist 下没有 Shisui-Setup-*.exe（先运行 installer/build_release.ps1）" }
+$setup = $candidates[0]
+# 版本段保留原始写法（1.3.10 / 1.3.10.1）；规范化形式只用于 FileVersion 相等比较。
+$version = $setup.BaseName -replace "^Shisui-Setup-", ""
+$versionNorm = Get-NormalizedVersion $version
+if (-not $versionNorm) { throw "安装包名 '$($setup.Name)' 的版本段不是 x.y.z / x.y.z.K 格式，拒绝发布" }
+# 同一条版本线：去掉第四段后的前三段必须等于 Cargo 基线。
+$baseOfVersion = $versionNorm.Substring(0, $versionNorm.LastIndexOf('.'))
+if ($baseOfVersion -ne $cargoBase) {
+    throw "安装包版本 $version 与 Cargo 基线 $cargoBase 不在同一条版本线上（第四段修订除外），拒绝发布"
 }
+if ($setup.Name -ne "Shisui-Setup-$version.exe") { throw "安装包名与版本段不一致：$($setup.Name)" }
 
 $installerVersion = $setup.VersionInfo.FileVersion
 $installerVersionNorm = Get-NormalizedVersion ([string]$installerVersion)
-if (-not $installerVersionNorm -or $installerVersionNorm -ne $expectedVersion) {
-    throw "安装包 FileVersion '$installerVersion' 与 Cargo.toml（$expectedVersion）不一致"
+if (-not $installerVersionNorm -or $installerVersionNorm -ne $version) {
+    throw "安装包 FileVersion '$installerVersion' 与安装包名版本（$version）不一致"
 }
 $payloadExe = Join-Path $dist "Shisui\Shisui.exe"
 if (-not (Test-Path -LiteralPath $payloadExe -PathType Leaf)) { throw "找不到 payload 主程序：$payloadExe" }
 $payloadVersion = (Get-Item -LiteralPath $payloadExe).VersionInfo.FileVersion
 $payloadVersionNorm = Get-NormalizedVersion ([string]$payloadVersion)
-if (-not $payloadVersionNorm -or $payloadVersionNorm -ne $expectedVersion) {
-    throw "payload 主程序 FileVersion '$payloadVersion' 与 Cargo.toml（$expectedVersion）不一致"
+if (-not $payloadVersionNorm -or $payloadVersionNorm -ne $version) {
+    throw "payload 主程序 FileVersion '$payloadVersion' 与安装包名版本（$version）不一致"
 }
 $payloadExeHash = Get-Sha256 $payloadExe
-Write-Output "version check: installer=$installerVersionNorm payload=$payloadVersionNorm expected=$expectedVersion"
+Write-Output "version check: installer=$installerVersionNorm payload=$payloadVersionNorm expected=$version (Cargo base $cargoBase)"
 
 # ---------- C3：构建溯源清单与发布绑定 ----------
-$manifestPath = Join-Path $dist "build-manifest-$expectedVersion.json"
+$manifestPath = Join-Path $dist "build-manifest-$version.json"
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "缺少构建溯源清单：$manifestPath" }
 $buildManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "setup_size", "payload_exe_sha256", "archive_check")) {
@@ -89,7 +96,7 @@ foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "
         throw "构建溯源清单缺少字段：$field"
     }
 }
-if ([string]$buildManifest.version -ne $expectedVersion) { throw "清单版本与 Cargo.toml 不一致" }
+if ([string]$buildManifest.version -ne $version) { throw "清单版本与安装包名不一致：清单=$($buildManifest.version)，安装包=$version" }
 if ([string]$buildManifest.setup_name -ne $setup.Name) { throw "清单安装包名称与当前文件不一致：清单=$($buildManifest.setup_name)，实际=$($setup.Name)" }
 if ($buildManifest.source_clean -isnot [bool] -or $buildManifest.source_clean -ne $true) { throw "构建输入不干净或 source_clean 类型无效，拒绝发布" }
 if ($buildManifest.setup_size -isnot [int64] -and $buildManifest.setup_size -isnot [int] -and $buildManifest.setup_size -isnot [long]) { throw "setup_size 必须是整型，拒绝字符串/布尔伪装" }
@@ -131,7 +138,7 @@ try {
     $embeddedExe = Join-Path $extractDir "Shisui.exe"
     if (-not (Test-Path -LiteralPath $embeddedExe -PathType Leaf)) { throw "安装包内未找到 Shisui.exe" }
     $embeddedVersionNorm = Get-NormalizedVersion ([string](Get-Item -LiteralPath $embeddedExe).VersionInfo.FileVersion)
-    if (-not $embeddedVersionNorm -or $embeddedVersionNorm -ne $expectedVersion) { throw "安装包内嵌 Shisui.exe 版本与 Cargo.toml 不一致" }
+    if (-not $embeddedVersionNorm -or $embeddedVersionNorm -ne $version) { throw "安装包内嵌 Shisui.exe 版本与安装包名版本不一致" }
     $embeddedHash = Get-Sha256 $embeddedExe
     if ($embeddedHash -ne $payloadExeHash -or $embeddedHash -ne ([string]$buildManifest.payload_exe_sha256).ToLowerInvariant()) {
         throw "安装包内嵌 Shisui.exe 与 payload/清单哈希不一致：内嵌=$embeddedHash，payload=$payloadExeHash"

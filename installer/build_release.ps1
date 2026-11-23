@@ -55,14 +55,28 @@ try {
     if (-not $partsMatch.Success) { throw "Cargo 版本 '$version' 必须是三段数字" }
     $parts = @([int]$partsMatch.Groups[1].Value, [int]$partsMatch.Groups[2].Value, [int]$partsMatch.Groups[3].Value)
     foreach ($p in $parts) { if ($p -lt 0 -or $p -gt 65535) { throw "Cargo 版本数字段超出 NSIS 范围 0-65535" } }
-    $version4 = "$($parts[0]).$($parts[1]).$($parts[2]).0"
-    $setupPath = Join-Path $distDir "Shisui-Setup-$version.exe"
-    $tempSetupPath = Join-Path $distDir "Shisui-Setup-$version.building.exe"
-    $manifestPath = Join-Path $distDir "build-manifest-$version.json"
-    $tempManifestPath = Join-Path $distDir "build-manifest-$version.json.staging"
+
+    # 1.3.10.1 式第四段：installer/version.4th（0 = 普通三段版；N = 同 patch 内
+    # 的小步更新序号）。三段版本只随功能轮递增，微内容更新只动第四段。
+    $fourth = "0"
+    $fourthFile = Join-Path $installerDir "version.4th"
+    if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
+        $fourthRaw = (Get-Content -LiteralPath $fourthFile -Raw).Trim()
+        if ($fourthRaw -notmatch '^\d{1,5}$') { throw "installer/version.4th 必须是纯数字（当前 '$fourthRaw'）" }
+        if ([int]$fourthRaw -gt 65535) { throw "installer/version.4th 超出 NSIS 范围 0-65535" }
+        $fourth = $fourthRaw
+    }
+    $version4 = "$($parts[0]).$($parts[1]).$($parts[2]).$fourth"
+    $versionFull = if ($fourth -eq "0") { $version } else { "$version.$fourth" }
+
+    $setupPath = Join-Path $distDir "Shisui-Setup-$versionFull.exe"
+    $tempSetupPath = Join-Path $distDir "Shisui-Setup-$versionFull.building.exe"
+    $manifestPath = Join-Path $distDir "build-manifest-$versionFull.json"
+    $tempManifestPath = Join-Path $distDir "build-manifest-$versionFull.json.staging"
 
     Write-Output "== Shisui release build =="
     Write-Output "Cargo version: $version"
+    Write-Output "Package version: $versionFull"
     Write-Output "VIProductVersion: $version4"
     Write-Output "dist: $distDir"
     Write-Output "source_commit: $sourceCommit"
@@ -307,7 +321,8 @@ try {
     $tempSetupSize = (Get-Item -LiteralPath $tempSetupPath).Length
     $installerVersion = (Get-Item -LiteralPath $tempSetupPath).VersionInfo.FileVersion
     $payloadVersion = (Get-Item -LiteralPath (Join-Path $stageDir "Shisui.exe")).VersionInfo.FileVersion
-    if ($installerVersion -ne $version -or $payloadVersion -ne $version) { throw "版本元数据不一致：installer=$installerVersion payload=$payloadVersion expected=$version" }
+    # FileVersion 字符串 = 四段（setup.nsi 的 FileVersion 键使用 PRODUCT_VERSION4）。
+    if ($installerVersion -ne $versionFull -or $payloadVersion -ne $versionFull) { throw "版本元数据不一致：installer=$installerVersion payload=$payloadVersion expected=$versionFull" }
 
     New-Item -ItemType Directory -Force -Path $archiveCheckDir | Out-Null
     & $sevenZip x -y "-o$archiveCheckDir" $tempSetupPath | Out-Null
@@ -316,7 +331,7 @@ try {
     if (-not $archiveExe) { throw "安装包归档内未找到 Shisui.exe" }
     $embeddedHash = Get-Sha256 $archiveExe.FullName
     $embeddedVersion = (Get-Item -LiteralPath $archiveExe.FullName).VersionInfo.FileVersion
-    if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
+    if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $versionFull) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
     $archiveLicenseFiles = @("THIRD_PARTY_NOTICES.md", "licenses\ECharts-LICENSE-$echartsVersion.txt", "licenses\ECharts-NOTICE.txt", "licenses\ECharts-LICENSE-d3.txt", "licenses\zrender-LICENSE-$zrenderVersion.txt", "licenses\crates\CARGO-DEPENDENCIES.txt")
     foreach ($rel in $archiveLicenseFiles) {
         $src = Join-Path $stageDir $rel
@@ -352,7 +367,8 @@ try {
     if ($endCommit -ne $sourceCommit) { throw "构建期间源码提交发生漂移：start=$sourceCommit end=$endCommit" }
 
     $buildManifest = [ordered]@{
-        version = $version
+        version = $versionFull
+        version_short = $version
         build_source_commit = $sourceCommit
         source_clean = $sourceClean
         built_at = (Get-Date -Format o)
@@ -383,7 +399,7 @@ try {
 
     Write-Output ""
     Write-Output "RELEASE_OK"
-    Write-Output "BUILD_VERSION=$version"
+    Write-Output "BUILD_VERSION=$versionFull"
     Write-Output "TARGET_EXE=$targetExe"
     Write-Output "TARGET_SHA256=$targetHash"
     Write-Output "PAYLOAD_EXE=$payloadDir\Shisui.exe"
@@ -401,7 +417,7 @@ try {
     Write-Output "SETUP_FILE=$setupPath"
     Write-Output "SETUP_SIZE=$tempSetupSize"
     Write-Output "SETUP_SHA256=$tempSetupHash"
-    Write-Output "BUILD_MANIFEST=build-manifest-$version.json"
+    Write-Output "BUILD_MANIFEST=build-manifest-$versionFull.json"
     Write-Output "BUILD_SOURCE_COMMIT=$sourceCommit"
     Write-Output "SOURCE_CLEAN=$sourceClean"
 } catch {

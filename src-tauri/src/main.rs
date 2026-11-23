@@ -1052,7 +1052,8 @@ fn app_status() -> AppStatus {
         .ok()
         .map(|s| s.trim().to_string());
     AppStatus {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        // 四段感知：.N 小步更新后侧栏/关于页如实显示 1.3.10.N（current_version）。
+        version: core::update::current_version(),
         data_dir: data_dir.display().to_string(),
         cache_size: dir_size(&cache),
         report_count,

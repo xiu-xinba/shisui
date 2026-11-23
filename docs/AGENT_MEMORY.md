@@ -47,6 +47,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$Repo\installer\publish_upd
 ## 3. 版本与路径策略
 
 - 默认只递增 patch：`1.2.29 -> 1.2.30`；无重大内容不升 minor/major。
+- **四段小步更新（2026-11-23 用户决策）**：微小内容轮（单页打磨、小修、文案/样式）不动三段位，改第四段发布——`1.3.10 -> 1.3.10.1 -> 1.3.10.2`。第四段存于 `installer/version.4th`（0 = 普通三段版；发布 .N 前把它改成当前序号）：
+  - `build.rs` 编译进 `SHISUI_VERSION_4TH`；`core::update::current_version()` 拼出真实运行版本（check/prepare/install 与侧栏 AppStatus.version 都用它）——**.N 安装后应用必须报四段，否则会永远提示有更新**。
+  - `build_release.ps1`：包名/清单名用四段（`Shisui-Setup-1.3.10.1.exe`、`build-manifest-1.3.10.1.json`，manifest 带 `version`=四段 + `version_short`=三段）。
+  - `publish_update.ps1`：包名版本段与 Cargo 基线「前三段一致」即可；FileVersions 走规范化四段比较；latest.json 的 version = 四段原样。
+  - 功能/修复轮（三段递增）时把 `version.4th` 归零。
 - 安装目录、可执行文件、计划任务用 ASCII；用户可见标题/快捷方式可中文。
 - 数据目录 `%APPDATA%\ashare-quant` 完全不动；升级必须保留持仓、配置、报告、Key。
 - 安装器必须自动读取旧安装位置，原位升级；不要要求用户重选目录。
