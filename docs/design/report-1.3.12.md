@@ -1,0 +1,57 @@
+# 拾穗 v1.3.12 · 「AI」信息架构重构 + 设置补齐 · 交付报告
+
+- 需求：任务书【重构「AI」信息架构 + 补齐设置基础项】（A1–A6 / B1–B6 必做，C 类只提案）。
+- 构建：Shisui-Setup-1.3.12.exe 24,839,931B SHA256 `46cc595411c292f77b121a9400a5a85562bea65f51a076e525d52cbb81de4fe0`；内嵌 Shisui.exe `9127f696…`（7z 验证，FileVersion 1.3.12.0）。
+- 发布：latest.json → **1.3.12**（本机更新源，commit `5ddee3965601784182d39170a7426d31a50b0d66`，与 -ExpectedCommit 校验一致）。
+- 功能轮：三段 1.3.12（`installer/version.4th` = 0）。
+
+## 1. 改动文件清单与关键 diff
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/index.html` | 侧栏 AI 按钮 `data-nav="settings" data-section="quota"` → `data-nav="ai"` 文案「AI 工作台」；新增 `<section id="tab-ai" class="pane" data-page="AI 工作台">` |
+| `src/app.js` | PAGE_META.ai；navigate/syncNavAria 去 quota 特判；renderAiPage（两标签：模型与套餐 / AI 解读，research-tabs 视觉与 role=tablist/tabpanel ARIA）；模型配置表单迁移 + 「获取模型」（busy 防重复、datalist 下拉 + 手输双模式、失败保留手输）；额度卡整体迁移（loadQuotas/renderQuotaCards 复用渲染）；AI 解读弹层「本次模型」预选 + 「设为默认」；aiDirty 离开确认迁到 AI 页（页面/分区/主题切换前）；设置分区表去 ai/quota、加 tray/keys；renderAboutPanel 关闭行为迁出 + 复制诊断信息 + 打开数据目录；renderDataPanel + 打开报告目录；主题三选 dark/light/system（matchMedia 监听即时切换，侧栏按钮仍显式切换并覆盖） |
+| `src-tauri/src/core/ai_models.rs`（新） | `parse_models_list` 纯解析：{data:[{id}]} / {models:[{id\|name}]} / 裸数组，去重排序，空/非法结构明确中文错误 |
+| `src-tauri/src/main.rs` | `fetch_ai_models(baseUrl, apiKey)`（留空回退已存配置；http/https 校验；15s 超时；20MB 上限；401/403→Key 无效、404→不支持列表请手填、4xx/5xx→带状态码；错误不含 Key）；`get_start_hidden` / `set_start_hidden`；setup 按 `start_hidden` 决定是否 show（restore 照常，托盘/单实例唤起不变） |
+| `src-tauri/src/core/app_prefs.rs` | `start_hidden: bool`（serde default）+ 读取/写入（PREFS_LOCK 读改写 + write_atomic）；测试 roundtrip + 三字段共存 |
+| `installer/setup.nsi` | 回退版本 1.3.12 / 1.3.12.0 |
+| `installer/version.4th` | 0 |
+| `README.md`、`installer/payload/README.txt` | 侧栏/设置分区/AI 隐私口径/关闭行为位置同步；「AI 额度」语义改为 AI 工作台内套餐额度 |
+| `CHANGELOG.md` | 1.3.12 条目 |
+
+## 2. 新增命令 / 状态流 / 迁移映射
+
+- 新命令：`fetch_ai_models`、`get_start_hidden`、`set_start_hidden`。
+- 状态流：AI 页 `state.aiTab`（models/review）+ `state.aiModelsByBase`（按 base_url 内存缓存）+ `aiModelsLoading`；弹层预选视图（有列表时）→ 开始解读 → 生成（守卫：sheetKind=ai、VM.aiResultAllowed 的代次/holdingsRev/signalsRev 全部不变）→ 结果区「设为默认」（save_ai_config，Key 留空=保留）。
+- 迁移映射：侧栏「AI 额度」→「AI 工作台」；设置→AI 模型 → AI 工作台·模型与套餐；设置→AI 额度 → AI 工作台·模型套餐额度；解读弹层「去设置 AI 模型/检查 AI 设置」→ `navigate("ai")`；设置→关于 的关闭行为 → 设置→启动与托盘。grep 确认 `section: "ai"/"quota"`、`data-section="quota"` 清零。
+
+## 3. 测试输出
+
+- `scripts/test.ps1`：**TEST_OK**——Rust **202 passed / 0 failed**（含 ai_models 5 项解析单测、start_hidden 共存测试）、Node 36 passed、clippy `-D warnings` 清零、check_versions OK（setup.nsi 回退 1.3.12.0）、六项安装器自检全绿。
+- `node --check src/app.js` / `src/holdings-model.js` 通过。
+
+## 4. UI 验证（UI_REAL，隔离 APPDATA + CDP 无干扰采集）
+
+- AI 工作台：两标签渲染 ✓；表单三字段 + 获取模型 + 保存/测试 ✓；四张额度卡 ✓（截图 `docs/design/polish-ai/ai-workbench-models-1440-dark.png`）；AI 解读标签默认模型/隐私说明/打开按钮 ✓；无 Key 环境实测错误路径「获取失败：尚未配置 API Key…可手动输入」✓（`ai-workbench-fetch-error.png`）；脏表单离开确认真实触发（CDP 自动化点导航时被 confirm 拦住，行为符合 A5）✓
+- 设置：新分区 启动与托盘（关闭行为 + 启动隐藏开关，命令链实测「已开启：下次启动最小化到托盘」）✓、快捷键与帮助 ✓（`settings-tray-1440-dark.png`）
+- before/after 对比图：`docs/design/polish-ai/compare-ai-workbench.png`（迁移映射：设置·AI 模型/额度 → AI 工作台）、`compare-settings-tray.png`（新增分区）
+- 无法本轮验证：**真实 Key 的获取模型成功路径**（隔离环境无 Key，不引入真实 Key）——拉取成功路径由纯函数单测覆盖，端到端待你在真实配置上点「获取模型」验证。
+
+## 5. C 类提案（只提案，未实现）
+
+| 项 | 价值 | 要点 | 风险/工作量 | 新依赖 |
+| --- | --- | --- | --- | --- |
+| 备份/恢复 | 换机/重装一键还原配置与持仓 | 导出 app_prefs + ai_config + holdings 打包；恢复前校验 | 含 Key 导出需口令加密；M | 无 |
+| 重置全部设置 | 排障利器 | 删 app_prefs/ai_config + 二次确认（持仓/报告不动） | 误触丢配置；S | 无 |
+| 网络代理 | 代理环境访问 AI/行情 | ureq 原生支持 proxy 配置；设置页三项输入 | 凭据传递/测试矩阵；M | 无 |
+| 系统通知 | 报告完成/更新提醒 | tauri-plugin-notification | 新依赖+权限；M | **是** |
+| 自动刷新间隔 | 盘中自动轮询 | 间隔选择 + 前台判定 + 与当日缓存语义协调 | 请求频率设计；S–M | 无 |
+| 开机自启 | 托盘常驻场景 | 注册表 Run 键（ASCII 路径已满足）或 autostart 插件 | 与「启动隐藏」联动；S | 插件方案是 |
+
+## 6. 已知残余与风险
+
+- `fetch_ai_models` 成功路径未在真实 Key 下端到端跑过（见上）；解析与错误路径有单测/实机错误路径覆盖。
+- 「跟随系统」的系统主题切换实时性未在真实系统切换下验证（CDP 无法模拟 OS 深浅切换）；matchMedia 逻辑已按标准 API 实现。
+- `/UPDATEVIEW` 可视安装窗口（1.3.9 引入）仍待下次真实更新时实机观察。
+- AI 工作台沿用侧栏 sparkle 图标；未新增图标资源。
+- 安全口径保持：get_ai_config 不回传 Key；save 留空保留；fetch/解析/错误全部不携带 Key；未新增依赖、未改 CSP/权限/签名/升级逻辑。
