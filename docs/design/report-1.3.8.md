@@ -96,6 +96,15 @@
 - 对比图：`compare-research-dark.png` / `compare-research-watchlist.png`
 - detector 残留 3 条均为有意保留的 caption 类（rs-card-sub ×2 + 脚注 12px 启发式误报），记录不修
 
+## 追加（1.3.11.3）：设置页逐页打磨第 4 轮
+
+- 基线截图：`docs/design/polish-settings/`（6 分区深色 + 外观浅色）
+- 打磨内容：`.rs-kv .k` 标签 `flex-shrink:0 + keep-all`——长值（数据目录的完整路径）不再把「数据目录」标签挤成「数据目/录」断词；`.rs-kv .v` 加 `min-width:0` 让省略号恢复生效
+- 六分区（外观/AI 模型/AI 额度/每日研判/数据与缓存/关于）基线均已达标；detector 本页 **0 条**
+- 提交：`93caa63`（rs-kv 修复）→ `44ce993`（第四段=3）→ 发布
+- **发布**：Shisui-Setup-1.3.11.3.exe 24,811,453B SHA256 `201bb48e…`（installer=1.3.11.3 / payload=1.3.11.0，7z 内嵌一致）→ latest.json = **1.3.11.3**
+- 对比图：`compare-settings-data.png`
+
 ## 追加（1.3.11.1）：持仓页逐页打磨第 2 轮
 
 - 基线/复检截图：`docs/design/polish-holdings/`（before/after 深浅 + 详情面板 + metrics/panel-metrics before JSON）
