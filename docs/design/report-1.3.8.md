@@ -86,4 +86,13 @@
 - **解决**：三段桥接版 **1.3.11**（内容=1.3.10/1.3.10.1 + 四段支持本身）；`version.4th` 归零。装上 1.3.11 后，后续小步更新以 **1.3.11.N** 发布即可被识别。
 - 发布：Shisui-Setup-1.3.11.exe 24,808,606B SHA256 `4e237741…`（installer/payload FileVersion=1.3.11.0）→ latest.json = **1.3.11**；1.3.10 / 1.3.10.1 已归档到 updates\archive。
 - 相关提交：`4554e89`（1.3.11）、`fb84e4a`（installer FileVersion 恒四段比较）、`c76b838`（publish 规范化比较）。
+
+## 追加（1.3.11.1）：持仓页逐页打磨第 2 轮
+
+- 基线/复检截图：`docs/design/polish-holdings/`（before/after 深浅 + 详情面板 + metrics/panel-metrics before JSON）
+- 打磨内容：`pf-brief`（组合审阅条）入 2px 圆角体系 + `padding-block 9px / inline 14px`；`ledger-note` 在「 · 」分隔处换行（keep-all）；功能性提示（行情日提示/规则说明）11px → 12px（detector tiny-text 两条清零）
+- 页面其余（表格右对齐表格体数字、印章 2px、行高 66px、详情面板指标栅格）基线已达标，未动
+- 提交：`a7ab83a`（打磨）→ `47cb60e`（第四段=1）→ `1f0bb0d`（12px）→ 发布
+- **发布**：Shisui-Setup-1.3.11.1.exe 24,812,683B SHA256 `6194c907…`（installer FileVersion=1.3.11.1 / payload=1.3.11.0，7z 验证内嵌一致）→ latest.json = **1.3.11.1**
+- detector：`[]`
 - detector：`[]`；CDP 实测 unitFs=13.8px（23px ledger 内）、spreadUnit=11.2px（14px kv 内）、三处小注 tabular-nums
