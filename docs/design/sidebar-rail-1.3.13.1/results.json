@@ -1,0 +1,55 @@
+{
+  "version": "v1.3.13.1",
+  "layout": {
+    "toolsInRail": true,
+    "toolsInBottom": false,
+    "rail": {
+      "x": 0,
+      "w": 48,
+      "h": 900
+    },
+    "dates": {
+      "x": 10,
+      "y": 20
+    },
+    "theme": {
+      "x": 7,
+      "y": 810,
+      "w": 34,
+      "h": 34
+    },
+    "settings": {
+      "x": 7,
+      "y": 850,
+      "w": 34,
+      "h": 34
+    },
+    "version": {
+      "x": 58,
+      "y": 865
+    },
+    "vertical": true,
+    "toolsBelowDates": true,
+    "text": false
+  },
+  "theme": [
+    {
+      "mode": "light",
+      "resolved": "light",
+      "icon": "#i-sun"
+    },
+    {
+      "mode": "system",
+      "resolved": "light",
+      "icon": "#i-monitor"
+    },
+    {
+      "mode": "dark",
+      "resolved": "dark",
+      "icon": "#i-moon"
+    }
+  ],
+  "settings": {
+    "activeWhenSettings": true
+  }
+}

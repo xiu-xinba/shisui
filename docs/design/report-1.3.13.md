@@ -114,3 +114,11 @@ Rust：
 - 本地/内网端点被 SSRF 规则拒绝（本轮明确不支持），需要时走 C 类白名单提案。
 - 额度卡只在打开分区/刷新时读取；当前档案切换后会立即刷新，但厂商接口失败时仍显示各自错误态。
 - 未改 CSP/权限/更新签名/安装器升级逻辑/更新视图；未动持仓、行情、研判规则与报告内容。
+
+## 追加（1.3.13.1）：侧栏图标移入日期栏并竖排
+
+- 布局：主题与设置按钮从主栏底部横排改为左侧 48px 日期栏（与日期同一列）底部竖排（`margin-top:auto` 常驻）；日期文本包进 `aria-hidden` 容器，按钮保留 title/aria-label；版本号仍在主栏底部。外观分区说明同步为「左侧日期栏底部图标」。
+- 验证（`docs/design/sidebar-rail-1.3.13.1/results.json`）：`toolsInRail=true`、`toolsInBottom=false`、`vertical=true`（x 均为 7，y=810/850）、日期块 y=20、版本 x=58；设置页按钮 active；主题三态循环仍为 sun/monitor/moon。
+- 发布：Shisui-Setup-1.3.13.1.exe 24,883,644B SHA256 `f10eb00e…`（installer=1.3.13.1 / payload=1.3.13，7z 内嵌一致）→ latest.json = **1.3.13.1**；提交 `2cffdad`。
+- 对比图：`docs/design/sidebar-rail-1.3.13.1/compare-rail-{dark,light}.png`（BEFORE 横排 → AFTER 日期栏竖排）。
+- 备注：`@media (max-width: 880px)` 仍隐藏日期栏及其图标；桌面窗口 minWidth=980，正常不会触发。
