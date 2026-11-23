@@ -79,4 +79,11 @@
 - 四段链路已落地并验证：`installer/version.4th` → `build.rs SHISUI_VERSION_4TH` → `update.rs current_version()`（check/prepare/install 与侧栏 AppStatus.version 都走它）→ 包名/清单四段（`Shisui-Setup-1.3.10.1.exe`、`build-manifest-1.3.10.1.json`，manifest 带 `version`=四段 + `version_short`=三段）→ publish 基线校验（前三段=Cargo，FileVersions 规范化四段比较）→ 助手安装后校验（payload 恒为 Cargo 三段语义）。
 - **本包已按新策略重发**：Shisui-Setup-**1.3.10.1**.exe 24,807,345B SHA256 `77c7d233…`（内嵌 `72d7fc60…`=payload；installer FileVersion=1.3.10.1 / payload=1.3.10）→ latest.json = **1.3.10.1**（取代同内容的 1.3.10 包）。
 - 相关提交：`cdce5d1`（链路）、`60d47fd`（第四段=1）、`7bbe24c`（回退检查）、`c2d3fd0`（payload 三段语义）。
+
+## 桥接发布 1.3.11（鸡生蛋问题）
+
+- **问题**：已安装的 1.3.5 的 `valid_version` 只认四段 `.0`（旧严格规则），收到 `1.3.10.1` 清单判「版本号无效」→ 检查更新失败。四段放开只存在于今天的构建里，而校验发生在旧程序里。
+- **解决**：三段桥接版 **1.3.11**（内容=1.3.10/1.3.10.1 + 四段支持本身）；`version.4th` 归零。装上 1.3.11 后，后续小步更新以 **1.3.11.N** 发布即可被识别。
+- 发布：Shisui-Setup-1.3.11.exe 24,808,606B SHA256 `4e237741…`（installer/payload FileVersion=1.3.11.0）→ latest.json = **1.3.11**；1.3.10 / 1.3.10.1 已归档到 updates\archive。
+- 相关提交：`4554e89`（1.3.11）、`fb84e4a`（installer FileVersion 恒四段比较）、`c76b838`（publish 规范化比较）。
 - detector：`[]`；CDP 实测 unitFs=13.8px（23px ledger 内）、spreadUnit=11.2px（14px kv 内）、三处小注 tabular-nums
