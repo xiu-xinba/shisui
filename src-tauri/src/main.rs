@@ -235,15 +235,55 @@ fn exit_fullscreen(window: tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// 原生标题栏/边框颜色跟随应用主题（Windows 11 DWM）。
+#[cfg(windows)]
+fn apply_window_chrome(window: &tauri::WebviewWindow, light: bool) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    };
+
+    // COLORREF = 0x00BBGGRR; values mirror styles.css.
+    let (caption, border, text) = if light {
+        (0x00DBECF5u32, 0x00D0E4EEu32, 0x0013191Du32)
+    } else {
+        (0x00121619u32, 0x000E1113u32, 0x00D6E7F0u32)
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 /// 原生标题栏颜色跟随应用主题（浅色/深色）。
 #[tauri::command]
 fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
-    let t = if theme == "light" {
+    let light = theme == "light";
+    let t = if light {
         tauri::Theme::Light
     } else {
         tauri::Theme::Dark
     };
-    window.set_theme(Some(t)).map_err(|e| e.to_string())
+    window.set_theme(Some(t)).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    apply_window_chrome(&window, light);
+    Ok(())
 }
 
 /// 把主窗口带回前台；第二实例启动和托盘点击都走这里。

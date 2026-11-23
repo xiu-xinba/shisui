@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-11-23
+
+### Fixed
+
+- Windows 11 原生窗口边框/标题栏颜色随应用深浅色切换：DWM caption、border、text 三处颜色分别取当前主题的 surface、bg、label。
+- 修复浅色模式下窗口外框仍是深色、与应用骨白主题不协调的问题。
+
 ## [1.3.6] - 2026-11-23
 
 ### Changed
