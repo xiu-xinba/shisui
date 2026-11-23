@@ -208,7 +208,8 @@
   border-top: 1px solid var(--hairline);
   font-size: var(--font-aux);
 }
-.ov-pe-pct { text-align: end; }
+/* 分档短语（历史中段/历史高位）整体换行，不拆词；数字表格体。 */
+.ov-pe-pct { text-align: end; word-break: keep-all; font-variant-numeric: tabular-nums; }
 .ov-pe-track { height: 3px; background: var(--track-bg); }
 .ov-pe-track i { display: block; height: 100%; background: var(--teal); }
 .ov-pe-track.warm i { background: var(--orange); }
