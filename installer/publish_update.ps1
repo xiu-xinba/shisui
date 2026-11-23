@@ -74,7 +74,7 @@ if ($setup.Name -ne "Shisui-Setup-$version.exe") { throw "安装包名与版本�
 
 $installerVersion = $setup.VersionInfo.FileVersion
 $installerVersionNorm = Get-NormalizedVersion ([string]$installerVersion)
-if (-not $installerVersionNorm -or $installerVersionNorm -ne $version) {
+if (-not $installerVersionNorm -or $installerVersionNorm -ne $versionNorm) {
     throw "安装包 FileVersion '$installerVersion' 与安装包名版本（$version）不一致"
 }
 $payloadExe = Join-Path $dist "Shisui\Shisui.exe"
