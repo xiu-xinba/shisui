@@ -351,7 +351,9 @@
 .rs-kv:last-child { border-bottom: 0; }
 .rs-kv .k { color: var(--label-3); }
 .rs-kv .v { font-weight: 600; color: var(--label); font-variant-numeric: tabular-nums; }
-.rs-note { margin-top: 10px; font-size: 11px; line-height: 1.7; color: var(--label-3); }
+/* 功能性说明/口径/风险提示：12px（--font-aux）起步——是要读的通知，不是装饰标签；
+   纯 caption 类（rs-card-sub 等）保持 11px。 */
+.rs-note { margin-top: 10px; font-size: var(--font-aux); line-height: 1.7; color: var(--label-3); }
 .market-banner {
   display: flex;
   align-items: center;
