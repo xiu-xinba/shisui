@@ -67,6 +67,9 @@ struct AppPrefs {
     close_action: Option<CloseAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discipline: Option<DisciplinePrefs>,
+    /// 启动时最小化到托盘（不弹主窗口）；serde default 保证旧文件缺省为 false。
+    #[serde(default)]
+    start_hidden: bool,
 }
 
 fn prefs_path() -> PathBuf {
@@ -153,6 +156,19 @@ pub fn set_close_action(action: Option<CloseAction>) -> Result<(), String> {
     set_close_action_in(&prefs_path(), action)
 }
 
+/// 启动时是否最小化到托盘（读偏好；旧文件缺省 false）。
+pub fn start_hidden() -> bool {
+    load().start_hidden
+}
+
+/// 设置「启动时最小化到托盘」；读改写 + 原子落盘，与关闭偏好互不覆盖。
+pub fn set_start_hidden(value: bool) -> Result<(), String> {
+    let _guard = lock_prefs();
+    let mut all = load_from(&prefs_path());
+    all.start_hidden = value;
+    save_to(&prefs_path(), &all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +221,7 @@ mod tests {
     fn discipline_serializes_inside_app_prefs() {
         let prefs = AppPrefs {
             close_action: None,
+            start_hidden: false,
             discipline: Some(DisciplinePrefs {
                 surplus_confirmed: Some(true),
                 no_leverage: Some(false),
@@ -309,6 +326,31 @@ mod tests {
         // 无字段名/空白也拒绝。
         assert!(set_discipline_field_in(&path, "", true).is_err());
         assert!(set_discipline_field_in(&path, "  no_leverage  ", true).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 「启动时最小化到托盘」roundtrip，且与关闭偏好/纪律字段共存不互删。
+    #[test]
+    fn start_hidden_roundtrip_and_coexists() {
+        let path = temp_prefs_path("start-hidden");
+        let _ = std::fs::remove_file(&path);
+
+        // 旧文件（无该字段）缺省 false。
+        std::fs::write(&path, "{}").unwrap();
+        assert!(!load_from(&path).start_hidden);
+
+        set_close_action_in(&path, Some(CloseAction::Tray)).unwrap();
+        {
+            let mut all = load_from(&path);
+            all.start_hidden = true;
+            save_to(&path, &all).unwrap();
+        }
+        set_discipline_field_in(&path, "risk_budget", true).unwrap();
+
+        let back = load_from(&path);
+        assert!(back.start_hidden, "写入后为 true");
+        assert_eq!(back.close_action, Some(CloseAction::Tray), "关闭偏好不丢");
+        assert_eq!(back.discipline.unwrap().risk_budget, Some(true), "纪律字段不丢");
         let _ = std::fs::remove_file(&path);
     }
 

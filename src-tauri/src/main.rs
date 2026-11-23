@@ -925,6 +925,68 @@ async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
         .unwrap_or_default()
 }
 
+/// 1.3.12 AI 工作台：拉取 OpenAI 兼容模型列表（GET {base_url}/models）。
+/// base_url / api_key 留空 = 回退已存配置（与 ai_chat 同语义）。
+/// 只允许 http/https；本地模型端点（如 ollama 的 127.0.0.1）是合法场景，
+/// 与 ai_request 一致不做 host 限制。错误信息一律不携带 Key。
+#[tauri::command(rename_all = "camelCase")]
+async fn fetch_ai_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
+    let cfg = load_ai_config_blocking().unwrap_or_default();
+    let base = if base_url.trim().is_empty() { cfg.base_url } else { base_url };
+    let key = if api_key.trim().is_empty() { cfg.api_key } else { api_key };
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = base.trim().trim_end_matches('/').to_string();
+        if base.is_empty() {
+            return Err("尚未配置 Base URL，无法获取模型列表".to_string());
+        }
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err("Base URL 必须以 http:// 或 https:// 开头".to_string());
+        }
+        if key.trim().is_empty() {
+            return Err("尚未配置 API Key，无法获取模型列表".to_string());
+        }
+        let url = format!("{base}/models");
+        let resp = match ureq::get(&url)
+            .set("Authorization", &format!("Bearer {}", key.trim()))
+            .set("User-Agent", AI_UA)
+            .set("x-opencode-session", &ai_session_id())
+            .timeout(std::time::Duration::from_secs(15))
+            .call()
+        {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(match code {
+                    401 | 403 => format!("Key 无效或无权限（HTTP {code}），请检查 API Key"),
+                    404 => "该接口不支持模型列表，请手动填写模型".to_string(),
+                    c if c >= 400 => format!("接口返回 HTTP {c}，请稍后重试或手动填写模型"),
+                    _ => format!("接口返回异常状态 {code}"),
+                });
+            }
+            Err(e) if e.to_string().to_lowercase().contains("timed out") => {
+                return Err("获取模型列表超时（15 秒），请检查网络或稍后重试".to_string());
+            }
+            Err(e) => return Err(format!("获取模型列表失败：{e}")),
+        };
+        let text = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+            .map_err(|e| format!("读取模型列表响应失败：{e:#}"))?;
+        core::ai_models::parse_models_list(&text)
+    })
+    .await
+    .map_err(|e| format!("获取模型列表线程异常退出：{e}"))?
+}
+
+/// 「启动时最小化到托盘」：读取 / 保存（即时保存，下次启动生效）。
+#[tauri::command]
+fn get_start_hidden() -> bool {
+    core::app_prefs::start_hidden()
+}
+
+#[tauri::command]
+fn set_start_hidden(value: bool) -> Result<bool, String> {
+    core::app_prefs::set_start_hidden(value)?;
+    Ok(value)
+}
+
 #[derive(Serialize)]
 struct AppStatus {
     version: String,
@@ -1252,8 +1314,11 @@ fn main() {
                 if let Err(e) = core::window_state::restore(&win) {
                     eprintln!("restore window state failed: {e}");
                 }
-                // restore 失败也必须 show，避免留下不可见窗口。
-                if let Err(e) = win.show() {
+                // 「启动时最小化到托盘」：保持隐藏（托盘左键/单实例二次启动会 show）；
+                // restore 失败也必须 show，避免留下不可见窗口又不在托盘预期内。
+                if core::app_prefs::start_hidden() {
+                    eprintln!("start hidden to tray (preference)");
+                } else if let Err(e) = win.show() {
                     eprintln!("show window failed: {e}");
                 }
                 // 无状态文件时把默认几何记为“还原尺寸”，避免首次最大化关闭时用屏幕尺寸写盘。
@@ -1325,6 +1390,9 @@ fn main() {
             save_ai_config,
             ai_chat,
             fetch_quotas,
+            fetch_ai_models,
+            get_start_hidden,
+            set_start_hidden,
             get_app_status,
             run_report_now,
             set_daily_task,
