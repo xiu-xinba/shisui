@@ -571,15 +571,17 @@ function renderOverview() {
   const uniqueFocus = [...focusByCode.values()];
   const focusShown = uniqueFocus.slice(0, OVERVIEW_FOCUS_LIMIT);
   const focusHidden = uniqueFocus.length - focusShown.length;
-  const signalsIncomplete = state.signalsLoading || signalView.stale ||
-    state.signalsRev !== state.holdingsRev || cov.observed < state.rows.length;
   const emptyFocusText = !state.holdingsLoaded && !state.rows.length
     ? "正在读取持仓…"
     : !state.rows.length
     ? "还没有持仓。添加持仓后，这里会列出需要关注的事项。"
-    : signalsIncomplete
-      ? `技术观察尚未就绪（${cov.observed}/${state.rows.length}）：不据此断言“数据完整、行情未过期”。`
-      : "没有需要处理的持仓：数据完整、行情未过期、技术语气都在中性区间。";
+    : state.signalsLoading || state.signalsRev !== state.holdingsRev
+    ? "技术观察正在计算；可以稍等，或点右上角刷新。"
+    : signalView.stale
+    ? "持仓刚有变化，技术观察还在更新；可以稍等或刷新后再看，暂不下结论。"
+    : cov.observed < state.rows.length
+      ? `部分持仓的技术观察还不完整（${cov.observed}/${state.rows.length}）；可以刷新后再看，暂不下结论。`
+      : "暂无需要关注的事项：技术观察已覆盖全部持仓，可以继续观察或刷新行情。";
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
   const breadthCount = m.adv + m.dec;
