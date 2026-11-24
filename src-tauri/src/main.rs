@@ -1280,9 +1280,19 @@ fn report_target_within(reports: &std::path::Path, path: &std::path::Path) -> Op
     }
 }
 
-/// A2：explorer 要求 `/select,<object>` 是单个开关参数，不能拆成两个参数。
+/// A2：explorer 要求 `/select,<object>` 是单个原始参数；只给路径部分加引号，
+/// 否则 Rust 会给整个 `/select,...` 参数加引号，explorer 无法解析（含空格路径会落到「文档」）。
+/// 传给 explorer 的路径去掉 `\\?\` verbatim 前缀（UNC 形式还原为 `\\server\share`）。
 fn explorer_select_arg(path: &std::path::Path) -> String {
-    format!("/select,{}", path.display())
+    let raw = path.display().to_string();
+    let text = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    format!("/select,\"{text}\"")
 }
 
 /// A2：在资源管理器中定位一份报告。前端传来的路径必须先 canonicalize
@@ -1296,7 +1306,8 @@ fn reveal_report(path: String) -> Result<(), String> {
         let selected = report_target_within(&reports, std::path::Path::new(&path));
         let mut cmd = std::process::Command::new("explorer");
         if let Some(file) = selected {
-            cmd.arg(explorer_select_arg(&file));
+            // raw_arg：原样传递 /select,"<path>"，不再让 std 给整串加引号。
+            cmd.raw_arg(explorer_select_arg(&file));
         } else {
             cmd.arg(&reports);
         }
@@ -1821,16 +1832,34 @@ mod reveal_report_tests {
     }
 
     #[test]
-    fn select_switch_is_one_argument_starting_with_select_comma() {
+    fn select_switch_is_one_argument_with_only_path_quoted() {
         let dir = scratch("select-arg");
         let reports = dir.join("reports");
         let file = reports.join("report_20261124.md");
         std::fs::write(&file, "x").unwrap();
         let canonical = file.canonicalize().unwrap();
+        let plain = canonical.display().to_string();
+        let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
         let arg = explorer_select_arg(&canonical);
-        assert!(arg.starts_with("/select,"), "必须是单开关参数：{arg}");
-        assert_eq!(&arg["/select,".len()..], canonical.display().to_string());
-        assert!(arg.contains("report_20261124.md"));
+        assert!(arg.starts_with("/select,\""), "开关与路径必须同一参数且只给路径加引号：{arg}");
+        assert!(arg.ends_with('"'), "路径引号必须闭合：{arg}");
+        assert_eq!(&arg["/select,\"".len()..arg.len() - 1], plain);
+        assert!(!arg.contains(r"\\?\"), "不得传递 verbatim 前缀：{arg}");
+        assert_eq!(arg.matches('"').count(), 2, "只允许一对路径引号：{arg}");
+
+        let spaced = reports.join("report 2026 1124.md");
+        std::fs::write(&spaced, "x").unwrap();
+        let canonical_spaced = spaced.canonicalize().unwrap();
+        let plain_spaced = canonical_spaced.display().to_string();
+        let plain_spaced = plain_spaced
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&plain_spaced)
+            .to_string();
+        let arg_spaced = explorer_select_arg(&canonical_spaced);
+        assert_eq!(arg_spaced, format!("/select,\"{plain_spaced}\""));
+        assert!(arg_spaced.starts_with("/select,\""), "空格路径：{arg_spaced}");
+        assert!(arg_spaced.ends_with('"'), "空格路径：{arg_spaced}");
+        assert_eq!(arg_spaced.matches('"').count(), 2, "空格路径只允许一对引号：{arg_spaced}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
