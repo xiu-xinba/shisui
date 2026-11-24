@@ -27,7 +27,8 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
     (Join-Path $repoRoot "tests\research-model.test.js"),
     (Join-Path $repoRoot "tests\view-guard.test.js"),
-    (Join-Path $repoRoot "tests\ai-providers-model.test.js")
+    (Join-Path $repoRoot "tests\ai-providers-model.test.js"),
+    (Join-Path $repoRoot "tests\web-import-model.test.js")
 )
 
 function Stop-WithError([string]$Message) {
@@ -169,6 +170,22 @@ try {
     Write-Step "前端语法检查（node --check src/ai-providers-model.js）"
     & $nodeExe --check (Join-Path $repoRoot "src\ai-providers-model.js")
     Assert-LastExit "node --check src/ai-providers-model.js"
+
+    Write-Step "前端语法检查（node --check src/bridge.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\bridge.js")
+    Assert-LastExit "node --check src/bridge.js"
+
+    Write-Step "前端语法检查（node --check src/web-adapter.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\web-adapter.js")
+    Assert-LastExit "node --check src/web-adapter.js"
+
+    Write-Step "前端语法检查（node --check src/web-fixtures.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\web-fixtures.js")
+    Assert-LastExit "node --check src/web-fixtures.js"
+
+    Write-Step "前端语法检查（node --check src/web-import-model.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\web-import-model.js")
+    Assert-LastExit "node --check src/web-import-model.js"
 
     foreach ($testFile in $nodeTestFiles) {
         Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"
