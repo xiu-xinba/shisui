@@ -585,6 +585,18 @@ function renderOverview() {
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
   const breadthCount = m.adv + m.dec;
+  // D11：相同提示文案的重复渲染不再触发 live region 播报（内容变化才 polite）。
+  const holdNoteEntries = [
+    signalFailure ? { text: signalFailure, cls: "rs-note err" } : null,
+    signalStatus ? { text: signalStatus, cls: "rs-note" } : null,
+    staleNote ? { text: staleNote, cls: "rs-note" } : null,
+  ].filter(Boolean);
+  const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
+  const holdNotesRepeated = holdNotesText === lastHoldNotesText;
+  lastHoldNotesText = holdNotesText;
+  const holdNotesHtml = holdNoteEntries.length
+    ? holdNoteEntries.map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("")
+    : `<div class="rs-note dim">&nbsp;</div>`;
 
   pane.innerHTML = `
     ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
@@ -958,6 +970,9 @@ function renderPortfolioReview(rv) {
     <div class="rs-note">映射核验要求：以基金公开文件（合同/招募说明书「跟踪标的」）复核后登记；未核验前不套用指数估值，行情照常展示。覆盖分母 = 有有效报价的已记录持仓市值，不外推家庭配置。</div>`;
 }
 
+/** 持仓页技术观察提示：相同文案的重复渲染不再触发 live region 播报。 */
+let lastHoldNotesText = "";
+
 function renderHoldings() {
   const pane = $("#tab-holdings");
   if (!pane) return;
@@ -1071,16 +1086,13 @@ function renderHoldings() {
       ])}
     </div>
 
-    <div class="hold-notes" role="status" aria-live="polite">
-      ${signalFailure ? `<div class="rs-note err">${esc(signalFailure)}</div>` : ""}
-      ${signalStatus ? `<div class="rs-note">${esc(signalStatus)}</div>` : ""}
-      ${staleNote ? `<div class="rs-note">${esc(staleNote)}</div>` : ""}
-      ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
+    <div class="hold-notes" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">
+      ${holdNotesHtml}
     </div>
 
     ${state.rows.length ? `
     <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
-      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub" role="status">读取中…</span>${icon("chevron")}</summary>
+      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span>${icon("chevron")}</summary>
       <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
     </details>` : ""}
 
@@ -1094,7 +1106,7 @@ function renderHoldings() {
                   value="${esc(state.holdingsSearch)}" aria-label="搜索持仓名称或代码" spellcheck="false" autocomplete="off">
                 <button type="button" class="hold-clear" id="holdings-clear" aria-label="清除搜索" title="清除搜索" hidden>${icon("x")}</button>
               </div>
-              <span class="section-meta" id="hold-count" role="status"></span>
+              <span class="section-meta" id="hold-count"></span>
             </div>
             <div class="hold-table-scroll" tabindex="0" role="region" aria-label="持仓账簿，可滚动">
               <table class="hold-table" aria-label="持仓明细">
@@ -2013,7 +2025,7 @@ function renderImportResult({ keepPreview = false } = {}) {
       <label class="ocr-review" title="逐行核对后勾选">
         <input type="checkbox" data-review="${i}" ${row.reviewed ? "checked" : ""}> 已核对
       </label>
-      <button class="icon-btn sm" data-del="${i}" title="删除此行">${icon("trash")}</button>
+      <button class="icon-btn sm" data-del="${i}" title="删除此行" aria-label="删除第 ${i + 1} 行${row.code ? `（${esc(row.code)}）` : ""}">${icon("trash")}</button>
     </div>`;
   }).join("");
   const sourceText = isFile && state.ocr.source ? `来源 ${state.ocr.source}` : "";
