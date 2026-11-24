@@ -1750,7 +1750,8 @@ function renderImportShell(root = "#import-root") {
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   // 关闭再打开时保留上一轮未提交的结果：预览/计数/来源/原图都从 state.ocr 还原。
-  if (state.ocr.preview.length) renderImportResult();
+  // 新一轮解析/识别进行中不还原旧预览，避免与挂起请求混用。
+  if (!state.ocr.busy && state.ocr.preview.length) renderImportResult();
   else $("#import-preview").innerHTML = emptyImportHtml();
   // 弹层被重新渲染时，若上一次识别仍在进行，恢复“进行中”外观，避免按钮看似可用却无响应。
   if (state.ocr.busy) {
