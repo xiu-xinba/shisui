@@ -15,8 +15,7 @@
       return "<li>" + escText(clean) + "</li>";
     }).join("");
   };
-  const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名：Ed25519 已验证 · SHA-256 已比对</div></div></details>" : "";
-  const trustLine = '<div class="update-trust"><span>✓ 签名有效</span><span>✓ SHA-256 已校验</span><span>✓ 持仓与设置保留</span></div>';
+  const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名与 SHA-256 在安装前校验</div></div></details>" : "";
 
   function renderAvailable(body, info, token, errorHtml) {
     const size = fmtSize(info.size);
@@ -31,7 +30,6 @@
       '<div class="update-size">' + (size ? size : "本机包") + '</div></div>' +
       errorHtml +
       '<div class="update-notes"><div class="update-notes-head"><b>本次更新</b><span>安装后自动重启</span></div><ul>' + notesList(info.notes) + '</ul></div>' +
-      trustLine +
       '<div class="update-hint">更新包已在本机，点击后先校验再启动安装；安装时会出现「' + escText("拾穗 安装") + '」进度窗口，显示文件展开日志，完成或取消都无需其他操作。不会上传持仓或设置。</div>' +
       sourceLine(info) +
       '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>' +
@@ -61,11 +59,21 @@
       ["restart", "重启完成"],
     ];
     const active = phase === "verifying" ? 0 : phase === "installing" ? 1 : 2;
+    // A4：拿不到真实进度时用不确定态，不显示伪造百分比；完成(100)才写确定值。
+    const indeterminate = percent == null;
+    const percentHtml = indeterminate
+      ? ''
+      : '<span class="update-percent" id="update-percent">' + percent + '%</span>';
+    const barAttrs = indeterminate
+      ? ' aria-busy="true"'
+      : ' aria-valuenow="' + percent + '"';
+    const barClass = "update-bar" + (indeterminate ? " indeterminate" : "");
+    const fillStyle = indeterminate ? "" : ' style="width:' + percent + '%"';
     return '<div class="update-progress-card">' +
       '<div class="update-progress-head"><span class="spinner on" aria-hidden="true"></span><b>' +
       (phase === "verifying" ? "正在校验安装包" : phase === "installing" ? "正在准备安装" : "安装程序已启动") +
-      '</b><span class="update-percent" id="update-percent">' + percent + '%</span></div>' +
-      '<div class="update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + percent + '"><i id="update-bar-fill" style="width:' + percent + '%"></i></div>' +
+      '</b>' + percentHtml + '</div>' +
+      '<div class="' + barClass + '" role="progressbar" aria-valuemin="0" aria-valuemax="100"' + barAttrs + '><i id="update-bar-fill"' + fillStyle + '></i></div>' +
       '<div class="update-steps">' + steps.map((s, i) => '<span class="' + (i < active ? "done" : i === active ? "active" : "") + '">' + (i < active ? "✓ " : "") + s[1] + '</span>').join("") + '</div>' +
       '<div class="update-progress-msg" id="update-progress-msg">' + escText(message) + '</div>' +
       '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite">' + escText(message) + '</div>' +
@@ -74,13 +82,26 @@
   }
 
   function setProgress(percent, message) {
-    state.updatePercent = Math.max(0, Math.min(100, percent));
+    const indeterminate = percent == null;
+    state.updatePercent = indeterminate ? null : Math.max(0, Math.min(100, percent));
     const p = document.querySelector("#update-percent");
-    if (p) p.textContent = state.updatePercent + "%";
+    if (p) {
+      p.hidden = indeterminate;
+      if (!indeterminate) p.textContent = state.updatePercent + "%";
+    }
     const bar = document.querySelector("#update-bar-fill");
-    if (bar) bar.style.width = state.updatePercent + "%";
+    if (bar) bar.style.width = indeterminate ? "" : state.updatePercent + "%";
     const pr = document.querySelector(".update-bar");
-    if (pr) pr.setAttribute("aria-valuenow", String(state.updatePercent));
+    if (pr) {
+      pr.classList.toggle("indeterminate", indeterminate);
+      if (indeterminate) {
+        pr.setAttribute("aria-busy", "true");
+        pr.removeAttribute("aria-valuenow");
+      } else {
+        pr.removeAttribute("aria-busy");
+        pr.setAttribute("aria-valuenow", String(state.updatePercent));
+      }
+    }
     const msg = document.querySelector("#update-progress-msg");
     if (msg && message) msg.textContent = message;
   }
@@ -150,22 +171,17 @@
     state.updateInstalling = true;
     state.updateError = null;
     state.updatePhase = "verifying";
-    state.updatePercent = 6;
+    // A4：校验/安装阶段拿不到真实进度 → 不确定态，不伪造百分比。
+    state.updatePercent = null;
     state.updateMessage = "正在读取本地安装包并校验签名…";
     renderSheet(info, token);
     syncUpdateBadge();
     syncAboutUpdate();
-    let timer = null;
     try {
-      timer = setInterval(() => {
-        if (!state.updateInstalling || state.updatePhase !== "verifying") return;
-        setProgress(Math.min(72, state.updatePercent + 2), state.updateMessage);
-      }, 180);
       const prepared = await inv("prepare_update");
       if (!state.updateInstalling || token !== updateSheetRun) return;
-      clearInterval(timer); timer = null;
       state.updatePrepared = prepared;
-      setProgress(78, "签名有效，SHA-256 与清单一致");
+      setProgress(null, "签名有效，SHA-256 与清单一致");
       state.updateMessage = "签名有效，SHA-256 与清单一致";
       await new Promise((r) => setTimeout(r, 450));
       if (!state.updateInstalling || token !== updateSheetRun) return;
@@ -173,7 +189,7 @@
       state.updateMessage = "正在启动安装助手，软件即将关闭并自动重启…";
       renderSheet(info, token);
       syncUpdateBadge();
-      setProgress(92, state.updateMessage);
+      setProgress(null, state.updateMessage);
       const msg = await inv("install_update");
       if (token !== updateSheetRun) return;
       state.updatePhase = "done";
@@ -191,7 +207,6 @@
         syncAboutUpdate();
       }, 15000);
     } catch (e) {
-      if (timer) clearInterval(timer);
       state.updateInstalling = false;
       state.updatePhase = "failed";
       state.updateError = String(e);

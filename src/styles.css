@@ -567,6 +567,10 @@ details.raw pre {
 .update-percent { font-variant-numeric:tabular-nums; color:var(--accent-ink); font-weight:700; }
 .update-bar { height:8px; border-radius:var(--radius-control); background:rgba(127,127,127,.18); overflow:hidden; margin:14px 0 12px; }
 .update-bar i { display:block; height:100%; width:0; border-radius:var(--radius-control); background:var(--primary); transition:width .25s ease; }
+/* A4：无真实进度时的不确定态进度条；减少动效时退化为静态半条。 */
+.update-bar.indeterminate i { width:35%; animation:update-indeterminate 1.1s ease-in-out infinite; }
+@keyframes update-indeterminate { from { transform:translateX(-100%); } to { transform:translateX(300%); } }
+[data-motion="reduced"] .update-bar.indeterminate i { animation:none; transform:none; }
 .update-steps { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
 .update-steps span { font-size:11px; color:var(--label-3); border:1px solid var(--hairline); border-radius:var(--radius-control); padding:3px 8px; }
 .update-steps span.active { color:var(--accent-ink); border-color:var(--accent-ink); background:var(--selection); }

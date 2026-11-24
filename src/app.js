@@ -4212,7 +4212,7 @@ function syncUpdateBadge() {
   const last = relevantUpdateResult(info);
   const failed = Boolean(last && (last.status === "failed" || last.status === "running"));
   if (state.updateInstalling) {
-    text.textContent = state.updatePhase === "verifying" ? "正在校验 " + state.updatePercent + "%" : state.updatePhase === "installing" ? "正在准备安装" : "正在更新";
+    text.textContent = state.updatePhase === "verifying" ? "正在校验" : state.updatePhase === "installing" ? "正在准备安装" : "正在更新";
     btn.classList.add("show");
     btn.classList.remove("warn");
     btn.setAttribute("aria-label", "正在安装软件更新");
