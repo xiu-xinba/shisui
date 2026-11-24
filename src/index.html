@@ -79,6 +79,11 @@
         <circle cx="12" cy="12" r="8.5"/>
         <path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>
       </symbol>
+      <symbol id="i-report" viewBox="0 0 24 24">
+        <path d="M6.5 3.5h7l4 4v13h-11z"/>
+        <path d="M13.5 3.5v4h4"/>
+        <path d="M9 11h6M9 14.5h6M9 18h4"/>
+      </symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24">
         <path d="m9 6 6 6-6 6"/>
       </symbol>
@@ -108,32 +113,27 @@
     </defs>
   </svg>
 
-  <div id="app">
+  <div id="app" data-rail="expanded" data-page="overview">
     <aside id="sidebar">
-      <div class="side-date">
-        <div class="side-date-inner" aria-hidden="true">
-          <span class="side-date-year" id="side-date-year">2026</span>
-          <b class="side-date-day" id="side-date-day">22</b>
-          <span class="side-date-month" id="side-date-month">11月</span>
-          <span class="side-date-week" id="side-date-week">周六</span>
-        </div>
-        <div class="side-tools" role="group" aria-label="界面控制">
-          <button type="button" id="btn-theme" class="side-action side-tool" title="切换主题" aria-label="切换主题"></button>
-          <button type="button" class="side-action side-tool" data-nav="settings" title="设置" aria-label="设置">
-            <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg>
-          </button>
-        </div>
-      </div>
-      <div class="side-main">
-      <div class="side-brand">
-        <img class="brand-mark" src="assets/shisui-icon.png" width="36" height="36" alt="">
+      <div class="rail-brand">
+        <img class="brand-mark" src="assets/shisui-icon.png" width="34" height="34" alt="">
         <div class="brand-text">
           <span class="brand-name">拾穗</span>
           <span class="brand-sub">持仓参谋</span>
         </div>
       </div>
 
-      <nav class="side-nav" aria-label="主导航">
+      <div class="rail-date" aria-hidden="true">
+        <span class="rail-date-year" id="side-date-year">2026</span>
+        <div class="rail-date-main">
+          <b class="rail-date-day" id="side-date-day">22</b>
+          <span class="rail-date-mw"><em id="side-date-month">11月</em><em id="side-date-week">周六</em></span>
+        </div>
+      </div>
+
+      <div class="rail-divider"></div>
+
+      <nav class="rail-nav" aria-label="主导航">
         <div class="nav-label">工作台</div>
         <button type="button" class="nav-item active" data-nav="overview" title="总览" aria-label="总览" aria-current="page">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-overview"/></svg><span>总览</span>
@@ -144,12 +144,28 @@
         <button type="button" class="nav-item" data-nav="research" title="研判" aria-label="研判">
           <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-research"/></svg><span>研判</span>
         </button>
+        <button type="button" class="nav-item" data-nav="report" title="每日研判" aria-label="每日研判">
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-report"/></svg><span>每日研判</span>
+        </button>
       </nav>
 
-      <div class="side-bottom">
-        <div class="side-version" id="side-version">v—</div>
+      <div class="rail-spacer"></div>
+
+      <div class="rail-tools" role="group" aria-label="界面控制">
+        <button type="button" id="btn-theme" class="nav-item" title="切换主题" aria-label="切换主题">
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-moon"/></svg><span>主题</span>
+        </button>
+        <button type="button" class="nav-item" data-nav="settings" title="设置" aria-label="设置">
+          <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-gear"/></svg><span>设置</span>
+        </button>
       </div>
-      </div>
+
+      <div class="side-version rail-version" id="side-version">v—</div>
+
+      <button type="button" class="rail-toggle" id="rail-toggle" aria-expanded="true"
+        aria-controls="sidebar" aria-label="折叠侧栏">
+        <svg class="ic" aria-hidden="true" focusable="false"><use href="#i-chevron"/></svg>
+      </button>
     </aside>
 
     <div id="workspace">
@@ -174,6 +190,7 @@
         <section id="tab-overview" class="pane active" data-page="总览"></section>
         <section id="tab-holdings" class="pane" data-page="持仓"></section>
         <section id="tab-research" class="pane" data-page="研判"></section>
+        <section id="tab-report" class="pane" data-page="每日研判"></section>
         <section id="tab-settings" class="pane" data-page="设置"></section>
       </main>
 

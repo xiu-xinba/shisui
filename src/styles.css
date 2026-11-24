@@ -582,7 +582,7 @@ details.raw pre {
 
 
 /* Motion polish: state changes only, no entrance choreography. */
-.nav-item, .side-action, .btn, .hold-row, .ov-focus, .settings-nav button,
+.nav-item, .rail-toggle, .btn, .hold-row, .ov-focus, .settings-nav button,
 .quota-card, .theme-choice button, .research-mode button, .sheet-close {
   transition: background-color .18s ease, border-color .18s ease, color .18s ease;
 }

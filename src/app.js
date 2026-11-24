@@ -109,10 +109,25 @@ function updateThemeButton() {
   const mode = state.themeMode;
   const iconName = themeName === "dark" ? "moon" : "sun";
   const tip = AP.themeTooltip(mode, themeName);
-  btn.innerHTML = icon(iconName);
+  btn.innerHTML = `${icon(iconName)}<span>主题</span>`;
   btn.title = tip;
   btn.setAttribute("aria-label", tip);
   btn.dataset.themeMode = mode;
+}
+
+/* ---------- 侧栏折叠 ---------- */
+function applyRailState(value, persist = true) {
+  const rail = value === "collapsed" ? "collapsed" : "expanded";
+  const app = $("#app");
+  if (app) app.dataset.rail = rail;
+  const toggle = $("#rail-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", String(rail === "expanded"));
+    toggle.setAttribute("aria-label", rail === "expanded" ? "折叠侧栏" : "展开侧栏");
+  }
+  if (persist) {
+    try { localStorage.setItem("cm-rail", rail); } catch (e) {}
+  }
 }
 
 /* 主题三态循环（深色 → 浅色 → 跟随系统），由侧栏图标按钮触发；
@@ -159,6 +174,7 @@ function applyTheme(name, rerender = true) {
   if (currentPage === "overview") renderOverview();
   else if (currentPage === "holdings") renderHoldings();
   else if (currentPage === "research") renderResearch();
+  else if (currentPage === "report") renderReportPage();
   else if (currentPage === "settings") renderSettings(state.settingsSection);
 }
 
@@ -214,6 +230,7 @@ const PAGE_META = {
   overview: { root: "工作台", title: "总览" },
   holdings: { root: "工作台", title: "持仓" },
   research: { root: "工作台", title: "研判" },
+  report: { root: "工作台", title: "每日研判" },
   settings: { root: "系统", title: "设置" },
 };
 const SETTINGS_LABELS = {
@@ -221,7 +238,6 @@ const SETTINGS_LABELS = {
   tray: "启动与托盘",
   keys: "快捷键与帮助",
   ai: "模型设置",
-  report: "每日研判",
   data: "数据与缓存",
   about: "关于",
 };
@@ -247,23 +263,14 @@ async function confirmLeaveAiDirty() {
 
 function syncNavAria(page, section) {
   document.querySelectorAll(".nav-item[data-nav]").forEach((btn) => {
-    let current;
-    if (btn.dataset.nav === "settings") {
-      current = page === "settings" && (btn.dataset.section || "appearance") === (section || "appearance");
-    } else {
-      current = btn.dataset.nav === page;
-    }
-    if (current) btn.setAttribute("aria-current", "page");
-    else btn.removeAttribute("aria-current");
-  });
-  document.querySelectorAll(".side-action[data-nav='settings']").forEach((btn) => {
-    if (page === "settings") btn.setAttribute("aria-current", "page");
+    if (btn.dataset.nav === page) btn.setAttribute("aria-current", "page");
     else btn.removeAttribute("aria-current");
   });
 }
 
 async function navigate(page, opts = {}) {
   if (!PAGE_META[page]) page = "overview";
+  if (!SETTINGS_LABELS[state.settingsSection]) state.settingsSection = "appearance";
   const section = page === "settings"
     ? (SETTINGS_LABELS[opts.section] ? opts.section : state.settingsSection || "appearance")
     : state.settingsSection;
@@ -277,6 +284,8 @@ async function navigate(page, opts = {}) {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
 
   currentPage = page;
+  const appRoot = document.getElementById("app");
+  if (appRoot) appRoot.dataset.page = page;
   if (page === "research") state.researchMode = researchMode;
   // 离开持仓页时收起非模态详情面板，避免后台残留内容（含侧栏图实例）。
   if (page !== "holdings" && state.detailCode != null) state.detailCode = null;
@@ -290,9 +299,6 @@ async function navigate(page, opts = {}) {
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.nav === page);
   });
-  document.querySelectorAll(".side-action[data-nav='settings']").forEach((btn) => {
-    btn.classList.toggle("active", page === "settings");
-  });
   syncNavAria(page, section);
   document.querySelectorAll(".pane").forEach((p) =>
     p.classList.toggle("active", p.id === "tab-" + page));
@@ -304,6 +310,7 @@ async function navigate(page, opts = {}) {
   if (page === "overview") renderOverview();
   else if (page === "holdings") renderHoldings();
   else if (page === "research") renderResearch();
+  else if (page === "report") renderReportPage();
   else if (page === "settings") renderSettings(section);
 
   const pane = $("#tab-" + page);
@@ -414,6 +421,7 @@ async function loadMarket(force = false) {
   if (!state.market) {
     if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
+    else if (currentPage === "report") renderReportPage();
   }
 
   try {
@@ -431,6 +439,7 @@ async function loadMarket(force = false) {
     if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
     else if (currentPage === "holdings") renderHoldings();
+    else if (currentPage === "report") renderReportPage();
   }
 }
 
@@ -727,6 +736,7 @@ async function loadHoldings() {
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
+    else if (currentPage === "report") renderReportPage();
   } catch (e) {
     state.holdingsError = String(e);
     state.holdingsLoaded = true;
@@ -734,6 +744,7 @@ async function loadHoldings() {
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
+    else if (currentPage === "report") renderReportPage();
   }
 }
 
@@ -1244,6 +1255,7 @@ async function computeSignals() {
     if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
+    else if (currentPage === "report") renderReportPage();
   }
 }
 
@@ -3156,7 +3168,6 @@ const SETTINGS_SECTIONS = [
   ["tray", "启动与托盘"],
   ["keys", "快捷键与帮助"],
   ["ai", "模型设置"],
-  ["report", "每日研判"],
   ["data", "数据与缓存"],
   ["about", "关于"],
 ];
@@ -3167,9 +3178,9 @@ function renderSettings(section) {
   if (!SETTINGS_LABELS[section]) section = "appearance";
   state.settingsSection = section;
   pane.innerHTML = `
-    ${pageHead("设置")}
-    <div class="settings-layout">
+    <div class="settings-surface">
       <nav class="settings-nav" aria-label="设置分区">
+        <h1 class="settings-nav-title">设置</h1>
         ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${label}</button>`).join("")}
       </nav>
       <div class="settings-panel" id="settings-panel"></div>
@@ -3200,11 +3211,11 @@ async function selectSettingsSection(section) {
 function renderSettingsPanel(section) {
   const panel = $("#settings-panel");
   if (!panel) return;
+  panel.scrollTop = 0;
   if (section === "appearance") return renderAppearancePanel(panel);
   if (section === "tray") return renderTrayPanel(panel);
   if (section === "keys") return renderKeysPanel(panel);
   if (section === "ai") return renderAiPackagePanel(panel);
-  if (section === "report") return renderReportPanel(panel);
   if (section === "data") return renderDataPanel(panel);
   return renderAboutPanel(panel);
 }
@@ -4225,16 +4236,17 @@ function reportStatusHtml(st) {
     ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
 }
 
-function renderReportPanel(panel) {
-  panel.innerHTML = `
-    <h2>每日研判</h2>
-    <div class="desc">收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。</div>
-    <div class="settings-section" id="report-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+function reportPanelHtml() {
+  return `
+    <div id="report-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="btn-run-report">${icon("refresh")}立即生成</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports">${icon("external")}打开报告文件夹</button>
     </div>
     <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
+}
+
+function wireReportPanel() {
   const statusBox = $("#report-status");
   const msg = $("#report-msg");
   const setMsg = (text, cls = "settings-status") => {
@@ -4296,6 +4308,21 @@ function renderReportPanel(panel) {
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
     setMsg("打开失败：" + e, "settings-status err");
   }));
+}
+
+function renderReportPage() {
+  const pane = $("#tab-report");
+  if (!pane) return;
+  pane.innerHTML = `
+    ${pageHead("每日研判", { description: "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。" })}
+    <section class="rs-card report-page-card">
+      <div class="rs-card-head">
+        <span class="rs-card-title">任务与最近报告</span>
+        <span class="rs-card-sub">工作日 16:10 · Markdown</span>
+      </div>
+      ${reportPanelHtml()}
+    </section>`;
+  wireReportPanel();
 }
 
 function renderDataPanel(panel) {
@@ -5208,6 +5235,9 @@ if (storedMotion === "reduced" || storedMotion === "full") {
   motionName = "reduced";
 }
 applyDisplayPrefs();
+let storedRail = "expanded";
+try { storedRail = localStorage.getItem("cm-rail"); } catch (e) {}
+applyRailState(storedRail, false);
 applyTheme(storedTheme, false);
 watchSystemTheme();
 // 网页预览常驻标识：不可关闭，避免把演示行情误当实时数据。
@@ -5223,6 +5253,11 @@ $("#btn-theme").addEventListener("click", async () => {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
   // 快捷按钮只切显式深/浅；「跟随系统」只在外观设置里选择。
   applyTheme(AP.quickTheme(themeName));
+});
+$("#rail-toggle")?.addEventListener("click", () => {
+  const next = $("#app")?.dataset.rail === "collapsed" ? "expanded" : "collapsed";
+  applyRailState(next);
+  $("#rail-toggle")?.focus();
 });
 setStatus();
 loadMarket();
