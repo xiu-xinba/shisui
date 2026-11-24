@@ -194,7 +194,13 @@
     }
     const list = parsed && Array.isArray(parsed.providers) ? parsed.providers : [];
     const active = String(parsed && parsed.active_id ? parsed.active_id : "");
-    return { active_id: active, providers: list };
+    // 历史版本可能把 Key 写过；读取时发现残留就立即清洗落盘，不等下一次保存。
+    const hasLegacyKey = list.some((provider) =>
+      provider && typeof provider === "object" && String(provider.api_key ?? "").trim() !== ""
+    );
+    const store = { active_id: active, providers: list };
+    if (hasLegacyKey) writeJson(KEYS.providers, scrubProviderKeys(store));
+    return store;
   }
 
   function providerView(store) {

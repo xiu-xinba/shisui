@@ -3427,9 +3427,17 @@ function aiProviderEditorHtml() {
     </div>`;
   }
   const isActive = !!draft.id && draft.id === view.active_id;
-  const keyHint = provider && provider.has_key
-    ? "Key 已保存；留空表示保留"
-    : "Key 未配置；可先保存，稍后再填";
+  const keyHint = WEB_PREVIEW
+    ? "网页预览不调用模型接口；档案只保存在浏览器本地存储。"
+    : provider && provider.has_key
+      ? "Key 已保存；留空表示保留"
+      : "Key 未配置；可先保存，稍后再填";
+  const keyPlaceholder = WEB_PREVIEW
+    ? "网页预览不保存 API Key"
+    : (draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）");
+  const modelListNote = WEB_PREVIEW
+    ? keyHint
+    : `${keyHint}；可手动输入模型名，或点「获取模型」拉取列表。`;
   const webKeyDisabled = WEB_PREVIEW ? " disabled aria-describedby=\"ai-key-web-note\"" : "";
   const webKeyNote = WEB_PREVIEW
     ? `<div class="rs-note" id="ai-key-web-note" style="margin-top:6px">网页预览不会使用或保存 API Key；模型调用仅桌面版支持。</div>`
@@ -3442,7 +3450,7 @@ function aiProviderEditorHtml() {
     </div>
     <div class="form-row"><label for="ai-name">名称</label><input id="ai-name" maxlength="60" placeholder="例如：公司网关 / 我的 OpenAI" value="${esc(draft.name)}" autocomplete="off"></div>
     <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://api.example.com/v1" value="${esc(draft.base_url)}" autocomplete="off" spellcheck="false"></div>
-    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）"}" value="" autocomplete="off"${webKeyDisabled}>${webKeyNote}</div>
+    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${keyPlaceholder}" value="" autocomplete="off"${webKeyDisabled}>${webKeyNote}</div>
     <div class="form-row">
       <label for="ai-model">模型</label>
       <div class="model-row">
@@ -3464,7 +3472,7 @@ function aiProviderEditorHtml() {
         </div>
         <button class="btn btn-ghost btn-sm" id="ai-fetch-models">${icon("refresh")}获取模型</button>
       </div>
-      <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">${keyHint}；可手动输入模型名，或点「获取模型」拉取列表。</div>
+      <div class="rs-note" id="ai-model-list-note" style="margin-top:6px">${modelListNote}</div>
     </div>
     <div class="settings-status" id="ai-editor-status" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="setting-actions ai-editor-actions">
