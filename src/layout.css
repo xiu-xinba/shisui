@@ -233,6 +233,7 @@
 .hold-list { min-width: 0; }
 .hold-card { background: var(--surface); border: 1px solid var(--hairline); border-radius: var(--radius-panel); }
 .hold-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 9px 12px; }
+.hold-toolbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .hold-search { position: relative; width: min(330px, 100%); }
 #holdings-search { width: 100%; padding-right: 38px; }
 #holdings-search::-webkit-search-cancel-button { display: none; }
@@ -318,7 +319,11 @@
 #pf-review-body { padding-bottom: 12px; }
 
 .detail-panel {
+  position: sticky;
+  top: 0;
   min-width: 0;
+  max-height: calc(100dvh - 152px);
+  overflow-y: auto;
   padding: 15px 16px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-panel);

@@ -575,28 +575,16 @@ function renderOverview() {
     ? "正在读取持仓…"
     : !state.rows.length
     ? "还没有持仓。添加持仓后，这里会列出需要关注的事项。"
-    : state.signalsLoading || state.signalsRev !== state.holdingsRev
-    ? "技术观察正在计算；可以稍等，或点右上角刷新。"
     : signalView.stale
     ? "持仓刚有变化，技术观察还在更新；可以稍等或刷新后再看，暂不下结论。"
+    : state.signalsLoading
+    ? "技术观察正在计算；可以稍等，或点右上角刷新。"
     : cov.observed < state.rows.length
       ? `部分持仓的技术观察还不完整（${cov.observed}/${state.rows.length}）；可以刷新后再看，暂不下结论。`
       : "暂无需要关注的事项：技术观察已覆盖全部持仓，可以继续观察或刷新行情。";
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
   const breadthCount = m.adv + m.dec;
-  // D11：相同提示文案的重复渲染不再触发 live region 播报（内容变化才 polite）。
-  const holdNoteEntries = [
-    signalFailure ? { text: signalFailure, cls: "rs-note err" } : null,
-    signalStatus ? { text: signalStatus, cls: "rs-note" } : null,
-    staleNote ? { text: staleNote, cls: "rs-note" } : null,
-  ].filter(Boolean);
-  const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
-  const holdNotesRepeated = holdNotesText === lastHoldNotesText;
-  lastHoldNotesText = holdNotesText;
-  const holdNotesHtml = holdNoteEntries.length
-    ? holdNoteEntries.map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("")
-    : `<div class="rs-note dim">&nbsp;</div>`;
 
   pane.innerHTML = `
     ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
@@ -984,6 +972,7 @@ function renderHoldings() {
   const activeHoldCode = activeEl && pane.contains(activeEl) && activeEl.classList?.contains("hold-id")
     ? (activeEl.dataset.holdCode || "")
     : "";
+  const activeDetailPanel = activeEl?.id === "detail-panel";
   const paneScrollTop = pane.scrollTop;
   const detailScrollTop = $("#detail-panel")?.scrollTop ?? 0;
   const reviewOpen = $("#pf-review")?.open;
@@ -1038,6 +1027,18 @@ function renderHoldings() {
   const staleNote = staleSignals.length
     ? `${staleSignals.length} 只技术观察的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
     : "";
+  // D11：相同提示文案的重复渲染不再触发 live region 播报（内容变化才 polite）。
+  const holdNoteEntries = [
+    signalFailure ? { text: signalFailure, cls: "rs-note err" } : null,
+    signalStatus ? { text: signalStatus, cls: "rs-note" } : null,
+    staleNote ? { text: staleNote, cls: "rs-note" } : null,
+  ].filter(Boolean);
+  const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
+  const holdNotesRepeated = holdNotesText === lastHoldNotesText;
+  lastHoldNotesText = holdNotesText;
+  const holdNotesHtml = holdNoteEntries.length
+    ? holdNoteEntries.map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("")
+    : `<div class="rs-note dim">&nbsp;</div>`;
 
   const sortLabel = (key, text) => {
     const active = state.holdingsSort.key === key;
@@ -1106,7 +1107,10 @@ function renderHoldings() {
                   value="${esc(state.holdingsSearch)}" aria-label="搜索持仓名称或代码" spellcheck="false" autocomplete="off">
                 <button type="button" class="hold-clear" id="holdings-clear" aria-label="清除搜索" title="清除搜索" hidden>${icon("x")}</button>
               </div>
-              <span class="section-meta" id="hold-count"></span>
+              <div class="hold-toolbar-right">
+                <span class="section-meta" id="hold-count"></span>
+                ${state.holdingsSort.key !== "default" ? `<button type="button" class="btn btn-quiet btn-sm" id="hold-sort-reset">恢复默认顺序</button>` : ""}
+              </div>
             </div>
             <div class="hold-table-scroll" tabindex="0" role="region" aria-label="持仓账簿，可滚动">
               <table class="hold-table" aria-label="持仓明细">
@@ -1148,6 +1152,12 @@ function renderHoldings() {
       renderHoldingsRows(sigByCode);
       search.focus();
     });
+    // P2：可见的排序复位入口；复位后按钮消失，焦点回到首个表头按钮。
+    $("#hold-sort-reset")?.addEventListener("click", () => {
+      state.holdingsSort = { key: "default", dir: "asc" };
+      renderHoldings();
+      requestAnimationFrame(() => document.querySelector("[data-sort]")?.focus({ preventScroll: true }));
+    });
     if (search && searchPosition) {
       search.focus({ preventScroll: true });
       search.setSelectionRange(...searchPosition);
@@ -1156,9 +1166,11 @@ function renderHoldings() {
     pane.scrollTop = paneScrollTop;
     const detailPanelEl = $("#detail-panel");
     if (detailPanelEl) detailPanelEl.scrollTop = detailScrollTop;
-    if (!searchPosition && (activeSortKey || activeHoldCode)) {
+    if (!searchPosition && (activeSortKey || activeHoldCode || activeDetailPanel)) {
       requestAnimationFrame(() => {
-        if (activeSortKey) {
+        if (activeDetailPanel) {
+          $("#detail-panel")?.focus({ preventScroll: true });
+        } else if (activeSortKey) {
           document.querySelector(`[data-sort="${activeSortKey}"]`)?.focus({ preventScroll: true });
         } else if (activeHoldCode) {
           document.querySelector(`[data-hold-code="${CSS.escape(activeHoldCode)}"]`)?.focus({ preventScroll: true });
