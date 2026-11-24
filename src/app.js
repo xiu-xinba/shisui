@@ -1497,6 +1497,20 @@ function holdingDetailBody(index) {
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
   const marketDate = state.market?.trade_date || "";
   const staleSignal = Boolean(lastDate && marketDate && lastDate < marketDate);
+  // B8：详情与列表同口径——市值/浮盈不用 0 或技术尾价替代缺失。
+  const sharesNum = Number(r.shares);
+  const sharesOk = Number.isFinite(sharesNum) && sharesNum > 0;
+  const costNum = Number(r.cost);
+  const costOk = Number.isFinite(costNum) && costNum > 0;
+  const marketValue = quotePrice != null && sharesOk ? quotePrice * sharesNum : null;
+  const pnlPct = quotePrice != null && costOk ? quotePrice / costNum - 1 : null;
+  const pnlAmount = quotePrice != null && costOk && sharesOk ? (quotePrice - costNum) * sharesNum : null;
+  const marketValueText = quotePrice == null ? "—" : !sharesOk ? "不适用" : fmtWanH(marketValue);
+  const pnlText = quotePrice == null
+    ? "—"
+    : !costOk
+      ? "不适用"
+      : `${fmtPct(pnlPct)}${sharesOk ? ` · ${pnlAmount >= 0 ? "+" : ""}${fmtWanH(pnlAmount)}` : " · 金额—"}`;
   const holdingMetrics = [
     ["份额", fmtShares(r.shares), ""],
     ["成本", Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—", ""],
@@ -1504,6 +1518,8 @@ function holdingDetailBody(index) {
   const metrics = [
     ...holdingMetrics,
     ["现价", quotePrice != null ? quotePrice.toFixed(3) : "—", ""],
+    ["持仓市值", marketValueText, ""],
+    ["浮动盈亏", pnlText, pnlPct != null ? pctClass(pnlPct) : ""],
     ...(s ? [
       ["20 日动量", fmtPct(s.metrics.ret20), pctClass(s.metrics.ret20)],
       ["RSI (14)", s.metrics.rsi14.toFixed(0), ""],
