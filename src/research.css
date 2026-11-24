@@ -176,3 +176,16 @@
 
 /* 数据来源脚注：限宽到可读行长度（detector line-length），12px 辅助色。 */
 .sample-note { max-width: 920px; color: var(--label-3); font-size: var(--font-aux); line-height: 1.8; }
+
+/* A6：研判渲染异常只展示短句，技术细节默认折叠。 */
+.research-error summary { cursor: pointer; color: var(--red); font: 600 13px/1.4 var(--serif); }
+.research-error .err-detail {
+  margin: 10px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--label-2);
+  white-space: pre-wrap;
+  user-select: text;
+}

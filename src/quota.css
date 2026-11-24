@@ -89,3 +89,17 @@
 @media (max-width: 960px) {
   .quota-grid { grid-template-columns: 1fr; }
 }
+
+/* A6：额度失败卡的原始错误默认折叠，正文只保留可行动短句。 */
+.q-note-more { margin-top: 8px; font-size: 11.5px; color: var(--label-3); }
+.q-note-more summary { cursor: pointer; }
+.q-note-more pre {
+  margin: 6px 0 0;
+  max-height: 140px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--label-2);
+  white-space: pre-wrap;
+  user-select: text;
+}

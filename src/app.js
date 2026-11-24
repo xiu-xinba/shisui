@@ -1061,10 +1061,11 @@ function renderHoldings() {
       ${!signalFailure && !signalStatus && !staleNote ? `<div class="rs-note dim">&nbsp;</div>` : ""}
     </div>
 
+    ${state.rows.length ? `
     <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
       <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub" role="status">读取中…</span>${icon("chevron")}</summary>
       <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
-    </details>
+    </details>` : ""}
 
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
@@ -1743,7 +1744,9 @@ function renderImportShell(root = "#import-root") {
     <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>`;
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
-  $("#import-preview").innerHTML = emptyImportHtml();
+  // 关闭再打开时保留上一轮未提交的结果：预览/计数/来源/原图都从 state.ocr 还原。
+  if (state.ocr.preview.length) renderImportResult();
+  else $("#import-preview").innerHTML = emptyImportHtml();
   // 弹层被重新渲染时，若上一次识别仍在进行，恢复“进行中”外观，避免按钮看似可用却无响应。
   if (state.ocr.busy) {
     setPickDisabled(true);
@@ -1877,6 +1880,8 @@ async function runOcr(path) {
   state.ocr.kind = "ocr";
   state.ocr.source = null;
   state.ocr.as_of = null;
+  // OCR 结果没有券商文件日期：不能继承上一次文件导入的「日期已知」标记。
+  state.ocr.as_of_known = false;
   state.ocr.file_modified = null;
   setOcrSpin(true);
   setOcrStatus("识别中（PP-OCRv4）…");
@@ -2135,6 +2140,8 @@ async function mergePreview() {
     await commitHoldings((rowsNow) => HM.mergeOcr(rowsNow, frozenPreview));
     if (btn && btn.isConnected) closeSheet();
     renderHoldings();
+    // 本次预览已入库：重开导入时回到空态，避免同一批行被再次合并。
+    state.ocr.preview = [];
   } catch (e) {
     if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}（已填内容保留，可重试）</div>`;
   } finally {
@@ -2530,8 +2537,23 @@ function renderResearch() {
     ${aiReviewCardHtml()}
     <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
   } catch (err) {
-    pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页渲染失败（请把此信息反馈给开发者）</div></div>
-      <div class="rs-card error" style="white-space:pre-wrap">${esc(String(err && err.stack || err))}</div>`;
+    // A6：正文只给可行动的短句；堆栈默认折叠，需要时展开复制。
+    const detail = String(err && err.stack || err);
+    pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页暂时无法正常显示，请刷新或稍后重试。</div></div>
+      <details class="rs-card research-error">
+        <summary>查看技术细节</summary>
+        <pre class="err-detail">${esc(detail)}</pre>
+        <div class="setting-actions"><button class="btn btn-ghost btn-sm" id="btn-research-err-copy">复制技术细节</button><span class="settings-status" id="research-err-copy-status" role="status" aria-live="polite" aria-atomic="true"></span></div>
+      </details>`;
+    $("#btn-research-err-copy")?.addEventListener("click", async () => {
+      const st = $("#research-err-copy-status");
+      try {
+        await navigator.clipboard.writeText(detail);
+        if (st) { st.textContent = "已复制。"; st.className = "settings-status ok"; }
+      } catch (e) {
+        if (st) { st.textContent = "剪贴板不可用，请手动选择上方文本。"; st.className = "settings-status"; }
+      }
+    });
     if (window.console) console.error(err);
     return;
   }
@@ -3916,6 +3938,18 @@ async function loadQuotas(force = false) {
   }
 }
 
+/** A6：失败卡正文只给可行动的短句；原始错误放进折叠详情。 */
+function quotaShortNote(card) {
+  const text = String(card.status_text || "");
+  if (text.includes("网络错误")) return "网络连接失败，请检查网络或稍后重试。";
+  if (text.includes("Key 无效")) return "API Key 无效，请到设置 → 模型设置检查。";
+  if (/HTTP\s*\d+/.test(text)) return "厂商接口返回异常，可展开技术细节排查。";
+  if (text.includes("响应格式异常")) return "厂商返回格式异常，可展开技术细节排查。";
+  if (text.includes("失效") || text.includes("登录")) return "登录状态已失效，请重新登录。";
+  if (text.includes("未订阅")) return "当前账号没有该套餐订阅。";
+  return "读取失败，可展开技术细节查看原因。";
+}
+
 function renderQuotaCards(cards) {
   const grid = $("#quota-grid");
   if (!grid) return;
@@ -3946,10 +3980,19 @@ function renderQuotaCards(cards) {
       </div>`;
     }).join("");
     const account = c.account ? `<span class="q-account">· ${esc(c.account)}</span>` : "";
-    const note = c.note ? `<div class="q-note">${esc(c.note)}</div>` : "";
+    const isFailure = status === "error";
+    const noteText = c.note || "";
+    const details = isFailure && noteText
+      ? `<details class="q-note-more"><summary>查看技术细节</summary><pre>${esc(noteText)}</pre></details>`
+      : "";
+    const note = noteText
+      ? (isFailure
+        ? `<div class="q-note">${esc(quotaShortNote(c))}</div>${details}`
+        : `<div class="q-note">${esc(noteText)}</div>`)
+      : "";
     const body = wins
       ? `<div class="q-windows">${wins}</div>${note}`
-      : `<div class="q-empty-body">${esc(c.note || "暂无数据")}</div>`;
+      : `<div class="q-empty-body">${esc(isFailure ? quotaShortNote(c) : (noteText || "暂无数据"))}</div>${details}`;
     return `<div class="quota-card">
       <div class="q-head">
         <span class="q-logo ${meta.cls}">${esc(meta.mark)}</span>
