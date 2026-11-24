@@ -314,11 +314,7 @@
 #pf-review-body { padding-bottom: 12px; }
 
 .detail-panel {
-  position: sticky;
-  top: 0;
   min-width: 0;
-  max-height: calc(100dvh - 152px);
-  overflow-y: auto;
   padding: 15px 16px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-panel);
