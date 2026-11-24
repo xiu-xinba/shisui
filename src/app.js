@@ -1976,8 +1976,6 @@ function renderImportResult({ keepPreview = false } = {}) {
   const prev = $("#import-preview");
   if (!prev) return;
   const isFile = state.ocr.kind === "file";
-  // 预览计数直接仿真实际合并逻辑，避免无效行被误计成新增/更新。
-  const sim = HM.mergeOcr(state.rows, state.ocr.preview);
   // OCR 行的字段可能是「未识别」（null）：空输入框 + 待确认标记，
   // 与「识别为零」区分；必须补全后才能合并。
   const rowsHtml = state.ocr.preview.map((row, i) => {
@@ -2006,19 +2004,27 @@ function renderImportResult({ keepPreview = false } = {}) {
   // 数据日期未知时如实显示；文件修改时间单独命名，不冒充数据日期（A7）。
   const asOfText = isFile ? (state.ocr.as_of ? `数据截至 ${state.ocr.as_of}` : "数据截至 未知") : "";
   const modifiedText = isFile && state.ocr.file_modified ? `文件修改于 ${state.ocr.file_modified}` : "";
-  const pendingCount = state.ocr.preview.filter((r) =>
-    r.cost == null || !Number.isFinite(Number(r.cost)) || r.shares == null || !Number.isFinite(Number(r.shares))).length;
-  const unreviewedCount = state.ocr.preview.filter((r) => r.requires_manual_review && r.reviewed !== true).length;
-  const metaText = [
-    sourceText,
-    asOfText,
-    modifiedText,
-    `新增 ${sim.added}`,
-    `更新 ${sim.updated}`,
-    sim.skipped ? `跳过 ${sim.skipped} 行（未核对/无效）` : "",
-    pendingCount ? `待确认 ${pendingCount} 行` : "",
-    unreviewedCount ? `待核对 ${unreviewedCount} 行` : "",
-  ].filter(Boolean).join(" · ");
+  // B3：计数抽成函数，勾选/改字段后就地更新，不重建预览 DOM。
+  const buildCounts = () => {
+    const simNow = HM.mergeOcr(state.rows, state.ocr.preview);
+    const pending = state.ocr.preview.filter((r) =>
+      r.cost == null || !Number.isFinite(Number(r.cost)) || r.shares == null || !Number.isFinite(Number(r.shares))).length;
+    const unreviewed = state.ocr.preview.filter((r) => r.requires_manual_review && r.reviewed !== true).length;
+    const text = [
+      sourceText,
+      asOfText,
+      modifiedText,
+      `新增 ${simNow.added}`,
+      `更新 ${simNow.updated}`,
+      simNow.skipped ? `跳过 ${simNow.skipped} 行（未核对/无效）` : "",
+      pending ? `待确认 ${pending} 行` : "",
+      unreviewed ? `待核对 ${unreviewed} 行` : "",
+    ].filter(Boolean).join(" · ");
+    return { text, pending };
+  };
+  const initialCounts = buildCounts();
+  const metaText = initialCounts.text;
+  const pendingCount = initialCounts.pending;
   prev.innerHTML = `
     <div class="rs-card">
       <div class="card-head">
@@ -2031,8 +2037,22 @@ function renderImportResult({ keepPreview = false } = {}) {
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>核对</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
       ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
-      ${pendingCount ? `<div id="ocr-pending-hint" class="hint" style="margin-top:8px">有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。</div>` : ""}
+      <div id="ocr-pending-hint" class="hint" style="margin-top:8px"${pendingCount ? "" : " hidden"}>${pendingCount ? `有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。` : ""}</div>
     </div>`;
+
+  // B3：就地更新计数/提示，不重建行 DOM（焦点留在当前复选框）。
+  const updateCounts = () => {
+    const counts = buildCounts();
+    const sub = prev.querySelector(".card-sub");
+    if (sub) sub.textContent = counts.text || "可直接修改再入库";
+    const hint = prev.querySelector("#ocr-pending-hint");
+    if (hint) {
+      hint.hidden = counts.pending === 0;
+      hint.textContent = counts.pending
+        ? `有 ${counts.pending} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。`
+        : "";
+    }
+  };
 
   prev.querySelectorAll("input[data-i]").forEach((inp) => {
     inp.addEventListener("input", () => {
@@ -2053,6 +2073,14 @@ function renderImportResult({ keepPreview = false } = {}) {
         const cb = prev.querySelector(`input[data-review="${i}"]`);
         if (cb) cb.checked = false;
       }
+      // B3：行内待确认样式与计数同一帧更新，不重建表格。
+      const rowEl = inp.closest(".row-grid");
+      if (rowEl) {
+        const pending = row.cost == null || !Number.isFinite(Number(row.cost)) ||
+          row.shares == null || !Number.isFinite(Number(row.shares));
+        rowEl.classList.toggle("row-pending", pending);
+      }
+      updateCounts();
     });
   });
   prev.querySelectorAll("input[data-review]").forEach((cb) => {
@@ -2060,8 +2088,8 @@ function renderImportResult({ keepPreview = false } = {}) {
       const row = state.ocr.preview[+cb.dataset.review];
       if (!row) return;
       row.reviewed = cb.checked === true;
-      // 勾选/取消后立即重算新增/更新/跳过/待核对计数（重绘会保留 checked 状态）。
-      if (!importCommitPending) renderImportResult({ keepPreview: true });
+      // B3：勾选/取消只更新计数，不重建 DOM，焦点留在当前复选框。
+      updateCounts();
     });
   });
   prev.querySelectorAll("button[data-del]").forEach((btn) => {
