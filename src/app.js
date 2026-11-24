@@ -3263,7 +3263,7 @@ function renderKeysPanel(panel) {
     <h2>快捷键与帮助</h2>
     <div class="desc">与实际行为一致的速查；不新增快捷键。</div>
     <div class="settings-section">
-      <div class="rs-kv"><span class="k">Enter</span><span class="v">进入全屏</span></div>
+      <div class="rs-kv"><span class="k">F11</span><span class="v">切换全屏（弹层打开时不响应）</span></div>
       <div class="rs-kv"><span class="k">Esc</span><span class="v">退出最上层：弹层优先，其次详情面板，最后退出全屏</span></div>
       <div class="rs-kv"><span class="k">刷新按钮 / 顶部⟳</span><span class="v">重新抓取当日行情（历史缓存保留作回退）</span></div>
       <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
@@ -5164,14 +5164,8 @@ window.__TAURI__?.event?.listen?.("app-close-requested", async (e) => {
   }
 })();
 
-/* ---------- 全屏快捷键（Enter 进入 / Esc 退出） ---------- */
+/* ---------- 全屏快捷键（F11 切换 / Esc 退出） ---------- */
 let fullscreenKeyBusy = false;
-
-function isInteractiveOrEditable(el) {
-  return el instanceof Element && !!el.closest(
-    "input, textarea, select, button, a[href], summary, [contenteditable='true'], [role='button'], [role='tab'], [role='link'], [tabindex]"
-  );
-}
 
 // 捕获阶段注册：优先级为「弹层 > 详情面板 > 全屏 > 默认」。
 // 弹层内 Esc 只走 requestCloseSheet（可触发未保存确认），绝不退出全屏；
@@ -5207,16 +5201,14 @@ document.addEventListener("keydown", async (e) => {
     return;
   }
 
-  if (e.key !== "Enter") return;
+  if (e.key !== "F11") return;
+  // B5：F11 切换全屏；弹层打开时不穿透（也不触发浏览器默认行为）。
+  e.preventDefault();
   if (overlayEl.classList.contains("open")) return;
   if (fullscreenKeyBusy) return;
 
   fullscreenKeyBusy = true;
   try {
-    const active = await inv("is_fullscreen");
-    if (active) return;
-    if (overlayEl.classList.contains("open")) return;
-    if (isInteractiveOrEditable(document.activeElement)) return;
     await inv("toggle_fullscreen");
   } catch (err) {
     // 忽略快捷键失败
