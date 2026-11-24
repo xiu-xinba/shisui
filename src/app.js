@@ -1,8 +1,11 @@
 /* ============================================================
    拾穗 · 市场通书工作台
    ============================================================ */
-const inv = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+const inv = (cmd, args) => window.ShisuiBridge.invoke(cmd, args);
 const $ = (s) => document.querySelector(s);
+if (!window.ShisuiBridge) throw new Error("bridge.js 未加载");
+const WEB_PREVIEW = window.ShisuiBridge.isWeb === true;
+if (WEB_PREVIEW) document.documentElement.dataset.runtime = "web";
 const HM = window.ShisuiHoldingsModel;
 if (!HM) throw new Error("holdings-model.js 未加载");
 const RM = window.ShisuiResearchModel;
@@ -1836,6 +1839,25 @@ function renderImportShell(root = "#import-root") {
     setOcrSpin(true);
     setOcrStatus(state.ocr.kind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
   }
+  if (WEB_PREVIEW) applyWebImportMode();
+}
+
+/** 网页预览：文件导入可用，截图 OCR 明确置灰并说明仅桌面版可用。 */
+function applyWebImportMode() {
+  const pick = $("#btn-pick");
+  if (pick) {
+    pick.disabled = true;
+    pick.title = "截图 OCR 仅桌面版可用";
+    pick.setAttribute("aria-label", "选择持仓截图（截图 OCR 仅桌面版可用）");
+    pick.setAttribute("aria-describedby", "ocr-web-note");
+  }
+  if (!$("#ocr-web-note")) {
+    const note = document.createElement("span");
+    note.id = "ocr-web-note";
+    note.className = "hint";
+    note.textContent = "截图 OCR 仅桌面版可用";
+    $("#ocr-status")?.insertAdjacentElement("afterend", note);
+  }
 }
 
 function emptyImportHtml() {
@@ -1866,7 +1888,8 @@ function setOcrSpin(on) {
 function setPickDisabled(disabled) {
   ["#btn-pick-file", "#btn-pick"].forEach((selector) => {
     const btn = $(selector);
-    if (btn && btn.isConnected) btn.disabled = disabled;
+    // 网页预览没有 OCR：截图按钮始终保持禁用，即使导入流程结束时统一解禁。
+    if (btn && btn.isConnected) btn.disabled = disabled || (selector === "#btn-pick" && WEB_PREVIEW);
   });
 }
 
@@ -4269,6 +4292,7 @@ function renderDataPanel(panel) {
       <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports-dir">${icon("external")}打开报告目录</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
+      ${WEB_PREVIEW ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
     </div>
     <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
   const statusBox = $("#data-status");
@@ -4311,6 +4335,17 @@ function renderDataPanel(panel) {
   $("#btn-open-reports-dir")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
     setMsg("打开失败：" + e, "settings-status err");
   }));
+  if (WEB_PREVIEW) {
+    $("#btn-reset-demo")?.addEventListener("click", async () => {
+      if (!(await confirm("重置演示数据？将清空浏览器本地保存的持仓、资金纪律、关闭偏好与 AI 档案，并恢复初始演示数据。"))) return;
+      try {
+        await window.ShisuiBridge.resetDemoData();
+        location.reload();
+      } catch (e) {
+        setMsg("重置失败：" + e, "settings-status err");
+      }
+    });
+  }
 }
 
 let updateSheetRun = 0;
@@ -5160,6 +5195,15 @@ if (storedMotion === "reduced" || storedMotion === "full") {
 applyDisplayPrefs();
 applyTheme(storedTheme, false);
 watchSystemTheme();
+// 网页预览常驻标识：不可关闭，避免把演示行情误当实时数据。
+if (WEB_PREVIEW) {
+  const foot = $("#workspace-foot");
+  const chip = document.createElement("span");
+  chip.className = "hint web-demo-chip";
+  chip.textContent = "网页预览 · 演示数据";
+  chip.title = "行情、组合审阅与 AI/OCR 为演示或不可用；持仓与设置只保存在浏览器本地存储。";
+  foot?.insertBefore(chip, foot.querySelector(".spacer"));
+}
 $("#btn-theme").addEventListener("click", async () => {
   if (needsAiLeaveConfirm() && !(await confirmLeaveAiDirty())) return;
   // 快捷按钮只切显式深/浅；「跟随系统」只在外观设置里选择。
