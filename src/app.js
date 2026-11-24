@@ -518,6 +518,11 @@ function renderOverview() {
       : "";
   const temp = m.temperature;
   const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
+  // A7：后端缺失标记（旧缓存缺省 false），缺失时不把 0 当事实展示。
+  const priceMissing = m.price_missing === true;
+  const amountMissing = m.amount_missing === true;
+  const volMissing = m.vol_missing === true;
+  const tempMissing = m.temperature_missing === true || priceMissing || volMissing;
   const peRows = model.peRows;
   const risks = m.risks || [];
   const marketDate = m.trade_date || "";
@@ -625,10 +630,10 @@ function renderOverview() {
           <h2 id="ov-market-title">市场快照</h2>
           <span class="section-meta">${esc(m.trade_date || "日期未知")}</span>
         </div>
-        <div class="ov-kv"><span>市场温度</span><b class="num">${Number.isFinite(temp) ? `${temp.toFixed(1)} / 100` : "—"}</b><span class="ov-kv-sub">${esc(m.band)}${breadthCount > 0 ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%` : " · 涨跌家数缺失"}</span></div>
-        ${Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
-        <div class="ov-kv"><span>沪深300</span><b class="num">${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${fmtPct(m.last_pct)}</span></b><span class="ov-kv-sub">${model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
-        <div class="ov-kv"><span>两市成交额</span><b class="num">${fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">量能 120 日分位 ${(m.vol_pct * 100).toFixed(0)}%</span></div>
+        <div class="ov-kv"><span>市场温度</span><b class="num">${tempMissing || !Number.isFinite(temp) ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${tempMissing ? "行情数据缺失" : `${esc(m.band)}${breadthCount > 0 ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%` : " · 涨跌家数缺失"}`}</span></div>
+        ${!tempMissing && Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
+        <div class="ov-kv"><span>沪深300</span><b class="num">${priceMissing ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${m.pct_missing === true ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${priceMissing ? "行情数据缺失" : model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
+        <div class="ov-kv"><span>两市成交额</span><b class="num">${amountMissing ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountMissing ? "行情数据缺失" : `量能 120 日分位 ${volMissing ? "—" : `${(m.vol_pct * 100).toFixed(0)}%`}`}</span></div>
         <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
         <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${model.margin ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         ${risks.length
@@ -2687,17 +2692,20 @@ function rsValuation(model) {
 function rsSentiment(model) {
   const m = model.m;
   const sentimentObs = (model.marketObs || []).filter((o) => o.key.startsWith("sentiment:"));
+  // A7：价格/量能缺失时后端温度不可用；不画 0 值温度环。
+  const tempMissing = m.temperature_missing === true || m.price_missing === true || m.vol_missing === true;
+  const amountMissing = m.amount_missing === true;
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card rs-ring">
-        ${ringSvg(m.temperature, m.band)}
+        ${tempMissing ? `<div class="rs-note">市场温度不可用：行情数据缺失。</div>` : ringSvg(m.temperature, m.band)}
         <div class="ring-caption">温度越高，市场越热；反向指标</div>
       </section>
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">情绪与量能观察</span><span class="rs-card-sub">反向 · 与估值证据并列</span></div>
         <div class="check-list">${sentimentObs.map(condHtml).join("")}</div>
-        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${fmtAmount(m.amount_yi)}</span></div>
-        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${m.temperature.toFixed(1)} · ${esc(m.band)}</span></div>
+        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${amountMissing ? "—" : fmtAmount(m.amount_yi)}</span></div>
+        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${tempMissing ? "—" : `${m.temperature.toFixed(1)} · ${esc(m.band)}`}</span></div>
         <div class="rs-note">温度与量能是反向指标：冰点不等于立刻反转，过热也不等于马上下跌；情绪与估值是两个维度，冲突时两条事实都保留。</div>
       </section>
     </div>

@@ -120,6 +120,17 @@ pub struct MarketSnapshot {
     pub flat: u32,
     pub amount_yi: f64, // 两市成交额（亿元）
     pub vol_pct: f64,   // 上证量能 120 日分位 0..1
+    /// A7：行情缺失标记（旧缓存缺省 false，按“可用”处理，绝不把旧数据误判成缺失）。
+    #[serde(default)]
+    pub price_missing: bool,       // 沪深300 收盘序列缺失/非正
+    #[serde(default)]
+    pub pct_missing: bool,         // 沪深300 当日涨跌幅缺失
+    #[serde(default)]
+    pub amount_missing: bool,      // 两市成交额所需指数报价缺失
+    #[serde(default)]
+    pub vol_missing: bool,         // 上证量能序列缺失
+    #[serde(default)]
+    pub temperature_missing: bool, // 温度依赖的价格/量能缺失
     pub valuations: Vec<ValuationRow>,
     pub pe_rows: Vec<PeRow>,
     pub margin: Option<MarginInfo>,
@@ -1249,14 +1260,23 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let sh_index = sh_index_c.value;
 
     let amount_yi = turnover_yi(&quotes);
+    // A7：缺报价时 sum() 会落到 0；用标记把「真 0」与「缺失」分开。
+    let amount_missing = !quotes.iter().any(|q| q.name.trim() == "上证指数")
+        || !quotes.iter().any(|q| q.name.trim() == "深证成指");
     let mut last_pct = 0.0f64;
+    let mut pct_missing = true;
     for q in &quotes {
         if q.name.contains("沪深300") {
             // 新浪返回的涨跌幅为百分数（如 -0.59），统一换算为小数
             last_pct = q.pct / 100.0;
+            pct_missing = false;
         }
     }
     let last_price = hs300.last().map(|p| p.close).unwrap_or(0.0);
+    let price_missing = hs300
+        .last()
+        .map(|p| !(p.close.is_finite() && p.close > 0.0))
+        .unwrap_or(true);
 
     // 宽基指数快照（结构分化展示）
     let mut indices = Vec::new();
@@ -1369,6 +1389,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     // 量能分位：上证指数成交量 120 日分位
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
     let vol_pct = percentile_last(&vols[vols.len().saturating_sub(120)..]);
+    let vol_missing = vols.is_empty();
 
     // 5) 估值（10 年点位分位）
     let mut valuations = Vec::new();
@@ -1554,6 +1575,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let above_ma60 = sma_last(&closes, 60).map(|m| last_price > m).unwrap_or(false);
     let temperature = 0.4 * adv_ratio * 100.0 + 0.3 * vol_pct * 100.0 + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
     let temperature = (temperature * 10.0).round() / 10.0;
+    // 温度依赖沪深300 价格（MA60 判定）与量能分位；任一缺失即不做温度陈述。
+    let temperature_missing = price_missing || vol_missing;
     let risks = build_risks(&closes);
 
     // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
@@ -1629,6 +1652,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         flat: breadth.flat,
         amount_yi,
         vol_pct,
+        price_missing,
+        pct_missing,
+        amount_missing,
+        vol_missing,
+        temperature_missing,
         valuations,
         pe_rows,
         margin,
