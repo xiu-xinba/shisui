@@ -7,16 +7,19 @@
 | 层 | 文件 | 职责 |
 | --- | --- | --- |
 | 令牌与基础组件 | `src/styles.css` | 主题令牌、间距/圆角/字号令牌、按钮/输入/卡片/sheet/图标/全局 `.pos/.neg` |
-| 布局与页面 | `src/layout.css` | 应用骨架、日期轨、页头、组合指标账簿、持仓表格与详情、设置、密度和响应式 |
+| 布局与页面 | `src/layout.css` | 应用骨架与可折叠 rail、页头、组合指标账簿、持仓表格与详情、全幅设置、密度和响应式 |
 | 页面特有 | `src/research.css`、`src/quota.css` | 市场与研报页签、证据与财报录入、额度卡和额度条 |
 
 规则：禁止在页面级文件覆写全局组件的字面颜色/字号（图表运行时色除外）；新增组件先查 styles.css 是否已有等价类。
 
 ## 2. 导航与页面切换
 
-- 侧栏 `nav-item[data-nav]`：`aria-current="page"` 标记当前页；AI 额度与设置的激活态由 `syncNavAria` 统一维护（设置含分区）。
+- 顶级页面为四个：总览、持仓、研判、每日研判；设置是第五个入口但不参与内容分页。rail `nav-item[data-nav]` 的 `aria-current="page"` 由 `syncNavAria` 统一维护；设置分区按钮另外维护自己的 `aria-current`。
+- rail 单栏可折叠：展开 216px / 折叠 56px，折叠状态写入 `localStorage["cm-rail"]`，启动时恢复；折叠按钮 `aria-expanded` + `aria-controls="sidebar"`，切换后焦点留在按钮；不 hover 自动展开、不按窗口宽度强制折叠。
+- 设置页为全幅 `.settings-surface`：左列 204px 六个分区（外观 / 启动与托盘 / 快捷键与帮助 / 模型设置 / 数据与缓存 / 关于），右列内容最大 820px，两列独立滚动；进入设置时隐藏顶栏与页脚，离开恢复。
 - 切换页面：AI 配置未保存时先弹「放弃修改？」；切换后 pane 重置滚动并聚焦重建。
 - 图表生命周期：离开研判页 dispose `idxChart`；弹层关闭 dispose `sheetChart`；`resizeCharts` 监听窗口变化。
+- 每日研判页复用报告状态带、最近报告行、立即生成/打开报告文件夹与任务开关；网页预览点击这些系统操作时显示既有「网页预览不支持」提示。
 - 研判有「市场研判」与「研报工作台」两种工作区。两级页签均支持方向键及 Home/End。行情失败时，工作台仍可解析本地财报或导入研报。
 
 ## 3. 状态呈现（全应用统一）
@@ -55,6 +58,7 @@
 ## 7. 键盘与无障碍
 
 - 所有交互元素可 Tab 到达且 `:focus-visible` 有 2px 主色环；hover 提示不承载唯一信息。
+- rail 折叠按钮有 `aria-expanded`、`aria-controls="sidebar"` 与「折叠侧栏/展开侧栏」标签；折叠态隐藏文字后，导航/主题/设置按钮仍保留 `title` 与 `aria-label`，图标可独立点击。
 - 总览关注项和持仓名称为原生按钮，均可用 Enter/Space 打开指定标的详情。
 - 表单错误：错误容器 `role="alert"`，字段 `aria-describedby="hf-error"`，出错字段置 `aria-invalid="true"` 并聚焦。
 - 状态提示：`role="status" aria-live="polite"` 只用于真正需要播报的变化：导入状态、AI 状态、报告/数据面板消息；hold-notes 仅在文案变化时 polite（相同内容重渲染置 `aria-live="off"`）；搜索计数与组合审阅摘要不做 live 播报。
