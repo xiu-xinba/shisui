@@ -1751,8 +1751,15 @@ function renderImportShell(root = "#import-root") {
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   // 关闭再打开时保留上一轮未提交的结果：预览/计数/来源/原图都从 state.ocr 还原。
   // 新一轮解析/识别进行中不还原旧预览，避免与挂起请求混用。
-  if (!state.ocr.busy && state.ocr.preview.length) renderImportResult();
-  else $("#import-preview").innerHTML = emptyImportHtml();
+  // OCR 即使没有有效行，只要有识别文本也属于可还原的结果。
+  const hasRestorableResult = state.ocr.preview.length ||
+    (state.ocr.kind === "ocr" && Array.isArray(state.ocr.lines) && state.ocr.lines.length > 0);
+  if (!state.ocr.busy && hasRestorableResult) {
+    renderImportResult();
+    setOcrStatus(state.ocr.kind === "file" ? "解析完成（未合并）" : "识别完成（未合并）");
+  } else {
+    $("#import-preview").innerHTML = emptyImportHtml();
+  }
   // 弹层被重新渲染时，若上一次识别仍在进行，恢复“进行中”外观，避免按钮看似可用却无响应。
   if (state.ocr.busy) {
     setPickDisabled(true);
@@ -3947,16 +3954,33 @@ async function loadQuotas(force = false) {
   }
 }
 
-/** A6：失败卡正文只给可行动的短句；原始错误放进折叠详情。 */
-function quotaShortNote(card) {
+/** A6：区分额度状态与真实失败；只有传输/鉴权/解析失败才折叠原始 note。 */
+const QUOTA_TECHNICAL_KINDS = new Set(["network", "auth", "http", "parse", "unknown"]);
+
+function quotaStateKind(card) {
   const text = String(card.status_text || "");
-  if (text.includes("网络错误")) return "网络连接失败，请检查网络或稍后重试。";
-  if (text.includes("Key 无效")) return "API Key 无效，请到设置 → 模型设置检查。";
-  if (/HTTP\s*\d+/.test(text)) return "厂商接口返回异常，可展开技术细节排查。";
-  if (text.includes("响应格式异常")) return "厂商返回格式异常，可展开技术细节排查。";
-  if (text.includes("失效") || text.includes("登录")) return "登录状态已失效，请重新登录。";
-  if (text.includes("未订阅")) return "当前账号没有该套餐订阅。";
-  return "读取失败，可展开技术细节查看原因。";
+  if (text.includes("已用完")) return "used_up";
+  if (text.includes("无额度数据")) return "no_data";
+  if (text.includes("未订阅")) return "no_plan";
+  if (text.includes("网络错误")) return "network";
+  if (text.includes("Key 无效")) return "auth";
+  if (/HTTP\s*\d+/.test(text)) return "http";
+  if (text.includes("响应格式异常")) return "parse";
+  if (text.includes("失效") || text.includes("登录")) return "auth";
+  return card.status === "error" ? "unknown" : "none";
+}
+
+function quotaShortNote(card, kind) {
+  const k = kind || quotaStateKind(card);
+  if (k === "used_up") return "本期额度已用完，等待重置后可继续使用。";
+  if (k === "no_data") return "暂无额度数据。";
+  if (k === "no_plan") return "当前账号没有该套餐订阅。";
+  if (k === "network") return "网络连接失败，请检查网络或稍后重试。";
+  if (k === "auth") return "API Key 无效或登录已失效，请重新配置后重试。";
+  if (k === "http") return "厂商接口返回异常，可展开技术细节排查。";
+  if (k === "parse") return "厂商返回格式异常，可展开技术细节排查。";
+  if (k === "unknown") return "读取失败，可展开技术细节查看原因。";
+  return "";
 }
 
 function renderQuotaCards(cards) {
@@ -3989,19 +4013,19 @@ function renderQuotaCards(cards) {
       </div>`;
     }).join("");
     const account = c.account ? `<span class="q-account">· ${esc(c.account)}</span>` : "";
-    const isFailure = status === "error";
+    const kind = quotaStateKind(c);
+    const technical = QUOTA_TECHNICAL_KINDS.has(kind);
     const noteText = c.note || "";
-    const details = isFailure && noteText
+    const shortNote = kind === "none" ? "" : quotaShortNote(c, kind);
+    const details = technical && noteText
       ? `<details class="q-note-more"><summary>查看技术细节</summary><pre>${esc(noteText)}</pre></details>`
       : "";
-    const note = noteText
-      ? (isFailure
-        ? `<div class="q-note">${esc(quotaShortNote(c))}</div>${details}`
-        : `<div class="q-note">${esc(noteText)}</div>`)
-      : "";
+    const note = kind !== "none"
+      ? (shortNote ? `<div class="q-note">${esc(shortNote)}</div>${details}` : "")
+      : (noteText ? `<div class="q-note">${esc(noteText)}</div>` : "");
     const body = wins
       ? `<div class="q-windows">${wins}</div>${note}`
-      : `<div class="q-empty-body">${esc(isFailure ? quotaShortNote(c) : (noteText || "暂无数据"))}</div>${details}`;
+      : `<div class="q-empty-body">${esc(kind !== "none" ? shortNote : (noteText || "暂无数据"))}</div>${details}`;
     return `<div class="quota-card">
       <div class="q-head">
         <span class="q-logo ${meta.cls}">${esc(meta.mark)}</span>

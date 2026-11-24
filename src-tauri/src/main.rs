@@ -1280,6 +1280,11 @@ fn report_target_within(reports: &std::path::Path, path: &std::path::Path) -> Op
     }
 }
 
+/// A2：explorer 要求 `/select,<object>` 是单个开关参数，不能拆成两个参数。
+fn explorer_select_arg(path: &std::path::Path) -> String {
+    format!("/select,{}", path.display())
+}
+
 /// A2：在资源管理器中定位一份报告。前端传来的路径必须先 canonicalize
 /// 且仍位于 reports 目录内；越界/不存在一律退回打开 reports 目录。
 #[tauri::command]
@@ -1291,7 +1296,7 @@ fn reveal_report(path: String) -> Result<(), String> {
         let selected = report_target_within(&reports, std::path::Path::new(&path));
         let mut cmd = std::process::Command::new("explorer");
         if let Some(file) = selected {
-            cmd.arg("/select,").arg(file);
+            cmd.arg(explorer_select_arg(&file));
         } else {
             cmd.arg(&reports);
         }
@@ -1765,7 +1770,7 @@ mod ocr_preview_tests {
 
 #[cfg(test)]
 mod reveal_report_tests {
-    use super::report_target_within;
+    use super::{explorer_select_arg, report_target_within};
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1812,6 +1817,20 @@ mod reveal_report_tests {
             report_target_within(&reports, &reports).is_none(),
             "目录不能被“定位为文件”"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_switch_is_one_argument_starting_with_select_comma() {
+        let dir = scratch("select-arg");
+        let reports = dir.join("reports");
+        let file = reports.join("report_20261124.md");
+        std::fs::write(&file, "x").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let arg = explorer_select_arg(&canonical);
+        assert!(arg.starts_with("/select,"), "必须是单开关参数：{arg}");
+        assert_eq!(&arg["/select,".len()..], canonical.display().to_string());
+        assert!(arg.contains("report_20261124.md"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

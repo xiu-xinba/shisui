@@ -1575,8 +1575,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let above_ma60 = sma_last(&closes, 60).map(|m| last_price > m).unwrap_or(false);
     let temperature = 0.4 * adv_ratio * 100.0 + 0.3 * vol_pct * 100.0 + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
     let temperature = (temperature * 10.0).round() / 10.0;
-    // 温度依赖沪深300 价格（MA60 判定）与量能分位；任一缺失即不做温度陈述。
-    let temperature_missing = price_missing || vol_missing;
+    // 温度依赖沪深300 价格（MA60 判定）与量能分位；涨跌家数也缺失时同样不做温度陈述。
+    let temperature_missing = price_missing || vol_missing || total <= 0.0;
     let risks = build_risks(&closes);
 
     // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
