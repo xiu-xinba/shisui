@@ -585,7 +585,7 @@ function renderOverview() {
   const breadthCount = m.adv + m.dec;
 
   pane.innerHTML = `
-    ${pageHead("总览", { badge: `${m.trade_date || "数据日期未知"} · ${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
+    ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
     ${marketErrorBanner()}
 
     <section class="overview-ledger" aria-labelledby="ov-portfolio-title">
@@ -628,7 +628,6 @@ function renderOverview() {
       <section class="ov-card" aria-labelledby="ov-market-title">
         <div class="section-head">
           <h2 id="ov-market-title">市场快照</h2>
-          <span class="section-meta">${esc(m.trade_date || "日期未知")}</span>
         </div>
         <div class="ov-kv"><span>市场温度</span><b class="num">${tempMissing || !Number.isFinite(temp) ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${tempMissing ? "行情数据缺失" : `${esc(m.band)}${breadthCount > 0 ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%` : " · 涨跌家数缺失"}`}</span></div>
         ${!tempMissing && Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
