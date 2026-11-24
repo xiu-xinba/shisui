@@ -961,6 +961,14 @@ function renderHoldings() {
   if (!pane) return;
   const activeSearch = document.activeElement?.id === "holdings-search" ? document.activeElement : null;
   const searchPosition = activeSearch ? [activeSearch.selectionStart, activeSearch.selectionEnd] : null;
+  // B2：后台刷新会整页重建；记录焦点（表头排序/持仓详情）与滚动位置，渲染后恢复。
+  const activeEl = document.activeElement;
+  const activeSortKey = activeEl && pane.contains(activeEl) ? (activeEl.dataset?.sort || "") : "";
+  const activeHoldCode = activeEl && pane.contains(activeEl) && activeEl.classList?.contains("hold-id")
+    ? (activeEl.dataset.holdCode || "")
+    : "";
+  const paneScrollTop = pane.scrollTop;
+  const detailScrollTop = $("#detail-panel")?.scrollTop ?? 0;
   const reviewOpen = $("#pf-review")?.open;
   const tableScroll = pane.querySelector(".hold-table-scroll");
   const scrollTop = tableScroll?.scrollTop ?? 0;
@@ -1129,6 +1137,19 @@ function renderHoldings() {
     if (search && searchPosition) {
       search.focus({ preventScroll: true });
       search.setSelectionRange(...searchPosition);
+    }
+    // B2：恢复页面/详情滚动与表头、详情按钮焦点（搜索框优先，避免抢焦点）。
+    pane.scrollTop = paneScrollTop;
+    const detailPanelEl = $("#detail-panel");
+    if (detailPanelEl) detailPanelEl.scrollTop = detailScrollTop;
+    if (!searchPosition && (activeSortKey || activeHoldCode)) {
+      requestAnimationFrame(() => {
+        if (activeSortKey) {
+          document.querySelector(`[data-sort="${activeSortKey}"]`)?.focus({ preventScroll: true });
+        } else if (activeHoldCode) {
+          document.querySelector(`[data-hold-code="${CSS.escape(activeHoldCode)}"]`)?.focus({ preventScroll: true });
+        }
+      });
     }
     // A3/UX：列表已更新时，打开的详情模态必须同步当前数据，不能静默显示旧值。
     if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
