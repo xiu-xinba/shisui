@@ -3958,6 +3958,9 @@ async function loadQuotas(force = false) {
 const QUOTA_TECHNICAL_KINDS = new Set(["network", "auth", "http", "parse", "unknown"]);
 
 function quotaStateKind(card) {
+  // status="empty" 表示未配置/未登录（如「未检测到登录」「未配置 AI Key」「非 OpenCode 配置」），
+  // 不是失败；必须先于文本匹配返回，否则含「登录」的说明会被误判为鉴权失败。
+  if (card.status === "empty") return "none";
   const text = String(card.status_text || "");
   if (text.includes("已用完")) return "used_up";
   if (text.includes("无额度数据")) return "no_data";
