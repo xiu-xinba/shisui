@@ -4047,7 +4047,7 @@ function reportStatusHtml(st) {
     <div class="report-latest">
       <span class="rl-k">最近报告</span>
       <span class="rl-v">${fileName ? `${dateText} · <span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "还没有报告。"}</span>
-      ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest">打开</button>` : ""}
+      ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest" data-report-path="${esc(st.latest_report)}" title="在资源管理器中显示该报告">在文件夹中显示</button>` : ""}
     </div>
     ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}
     ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
@@ -4086,9 +4086,12 @@ function renderReportPanel(panel) {
         setMsg("更新失败：" + e, "settings-status err");
       }
     });
-    $("#btn-open-latest")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
-      setMsg("打开失败：" + e, "settings-status err");
-    }));
+    $("#btn-open-latest")?.addEventListener("click", () => {
+      const path = $("#btn-open-latest")?.dataset.reportPath || "";
+      inv("reveal_report", { path }).catch((e) => {
+        setMsg("定位失败：" + e, "settings-status err");
+      });
+    });
   };
   const refresh = async () => {
     try {

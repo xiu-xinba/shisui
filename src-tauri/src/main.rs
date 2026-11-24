@@ -1269,6 +1269,44 @@ fn open_folder(kind: String) -> Result<(), String> {
     }
 }
 
+/// A2：只接受 canonicalize 后仍在 reports 目录内的现有文件。
+fn report_target_within(reports: &std::path::Path, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let target = path.canonicalize().ok()?;
+    let dir = reports.canonicalize().ok()?;
+    if target.starts_with(&dir) && target.is_file() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// A2：在资源管理器中定位一份报告。前端传来的路径必须先 canonicalize
+/// 且仍位于 reports 目录内；越界/不存在一律退回打开 reports 目录。
+#[tauri::command]
+fn reveal_report(path: String) -> Result<(), String> {
+    let reports = core::store::data_dir().join("reports");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let selected = report_target_within(&reports, std::path::Path::new(&path));
+        let mut cmd = std::process::Command::new("explorer");
+        if let Some(file) = selected {
+            cmd.arg("/select,").arg(file);
+        } else {
+            cmd.arg(&reports);
+        }
+        cmd.creation_flags(0x08000000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开报告位置失败：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("仅支持 Windows".to_string())
+    }
+}
+
 fn main() {
     // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
     if std::env::args().skip(1).any(|a| a == "--report") {
@@ -1381,6 +1419,7 @@ fn main() {
             run_report_now,
             set_daily_task,
             open_folder,
+            reveal_report,
             get_portfolio_review,
             get_etf_metrics,
             get_discipline,
@@ -1720,6 +1759,59 @@ mod ocr_preview_tests {
             "报错时不应生成预览文件"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reveal_report_tests {
+    use super::report_target_within;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("reveal-report-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("reports")).expect("创建 reports");
+        dir
+    }
+
+    #[test]
+    fn accepts_file_inside_reports_only() {
+        let dir = scratch("inside");
+        let reports = dir.join("reports");
+        let inside = reports.join("report_20261124.md");
+        std::fs::write(&inside, "x").unwrap();
+        assert!(report_target_within(&reports, &inside).is_some());
+
+        let outside = dir.join("secret.md");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(
+            report_target_within(&reports, &outside).is_none(),
+            "目录外文件必须拒绝"
+        );
+
+        let missing = reports.join("missing.md");
+        assert!(
+            report_target_within(&reports, &missing).is_none(),
+            "不存在必须回退"
+        );
+
+        // .. 穿越仍被 canonicalize 拦回目录判断。
+        let traversal = reports.join("..").join("secret.md");
+        assert!(report_target_within(&reports, &traversal).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_directory_even_inside_reports() {
+        let dir = scratch("dir");
+        let reports = dir.join("reports");
+        assert!(
+            report_target_within(&reports, &reports).is_none(),
+            "目录不能被“定位为文件”"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
