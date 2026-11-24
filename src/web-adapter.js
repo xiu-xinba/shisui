@@ -171,7 +171,7 @@
       providers: [{
         id: "web-demo-opencode",
         name: "OpenCode Go（演示）",
-        base_url: "https://api.opencode.ai/v1",
+        base_url: "https://opencode.ai/zen/go/v1",
         model: "deepseek-v4.1-flash",
         api_key: "",
         updated_at: new Date().toISOString(),
@@ -207,10 +207,20 @@
         name: String(p.name ?? ""),
         base_url: String(p.base_url ?? ""),
         model: String(p.model ?? ""),
-        has_key: Boolean(String(p.api_key ?? "").trim()),
+        // 网页模式没有模型调用，Key 无用途；即使历史记录里残留 Key，
+        // 视图也一律按「未配置」展示，绝不把 Key 回显或当作可用凭据。
+        has_key: false,
         updated_at: String(p.updated_at ?? ""),
       })),
     };
+  }
+
+  /** 写入前清洗所有历史 Key：网页模式永不保存 api_key。 */
+  function scrubProviderKeys(store) {
+    (store.providers || []).forEach((provider) => {
+      if (provider && typeof provider === "object") provider.api_key = "";
+    });
+    return store;
   }
 
   function isPrivateHost(hostname) {
@@ -266,7 +276,6 @@
     const name = String(input.name ?? "").trim();
     const baseUrl = String(input.base_url ?? "").trim().replace(/\/+$/, "");
     const model = String(input.model ?? "").trim();
-    const apiKey = String(input.api_key ?? "").trim();
     if (!name) throw "请填写档案名称";
     if (!baseUrl) throw "请填写 API Base URL";
     validateBaseUrl(baseUrl);
@@ -277,15 +286,13 @@
     const id = existingIndex >= 0
       ? inputId
       : (inputId || `web-provider-${Date.now().toString(36)}-${++providerSeq}`);
-    const previous = existingIndex >= 0 ? store.providers[existingIndex] : null;
-    // 与任务书一致：留空保留旧 Key（桌面端换 Base URL 时的额外保护不在此复制）。
-    const effectiveKey = apiKey || (previous ? String(previous.api_key ?? "") : "");
     const record = {
       id,
       name,
       base_url: baseUrl,
       model,
-      api_key: effectiveKey,
+      // 网页模式不调用模型接口，Key 没有任何用途；无论输入什么都只写空值。
+      api_key: "",
       updated_at: new Date().toISOString(),
     };
     if (existingIndex >= 0) store.providers[existingIndex] = record;
@@ -293,7 +300,7 @@
     if (!store.active_id || !store.providers.some((p) => p.id === store.active_id)) {
       store.active_id = store.providers[0] ? store.providers[0].id : "";
     }
-    writeJson(KEYS.providers, store);
+    writeJson(KEYS.providers, scrubProviderKeys(store));
     return providerView(store);
   }
 
@@ -305,7 +312,7 @@
     if (store.active_id === id) {
       store.active_id = store.providers[0] ? store.providers[0].id : "";
     }
-    writeJson(KEYS.providers, store);
+    writeJson(KEYS.providers, scrubProviderKeys(store));
     return providerView(store);
   }
 
@@ -314,7 +321,7 @@
     const store = providerStore();
     if (!store.providers.some((p) => p.id === id)) throw "档案不存在或已被删除";
     store.active_id = id;
-    writeJson(KEYS.providers, store);
+    writeJson(KEYS.providers, scrubProviderKeys(store));
     return providerView(store);
   }
 

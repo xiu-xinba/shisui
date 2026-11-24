@@ -3430,6 +3430,10 @@ function aiProviderEditorHtml() {
   const keyHint = provider && provider.has_key
     ? "Key 已保存；留空表示保留"
     : "Key 未配置；可先保存，稍后再填";
+  const webKeyDisabled = WEB_PREVIEW ? " disabled aria-describedby=\"ai-key-web-note\"" : "";
+  const webKeyNote = WEB_PREVIEW
+    ? `<div class="rs-note" id="ai-key-web-note" style="margin-top:6px">网页预览不会使用或保存 API Key；模型调用仅桌面版支持。</div>`
+    : "";
   return `<div class="ai-editor-head">
       <div>
         <b>${draft.isNew ? "新增档案" : "编辑档案"}</b>
@@ -3438,7 +3442,7 @@ function aiProviderEditorHtml() {
     </div>
     <div class="form-row"><label for="ai-name">名称</label><input id="ai-name" maxlength="60" placeholder="例如：公司网关 / 我的 OpenAI" value="${esc(draft.name)}" autocomplete="off"></div>
     <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://api.example.com/v1" value="${esc(draft.base_url)}" autocomplete="off" spellcheck="false"></div>
-    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）"}" value="" autocomplete="off"></div>
+    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）"}" value="" autocomplete="off"${webKeyDisabled}>${webKeyNote}</div>
     <div class="form-row">
       <label for="ai-model">模型</label>
       <div class="model-row">
@@ -3557,9 +3561,12 @@ function openAiPresetSheet() {
 
 function renderAiPackagePanel(panel) {
   state.aiDirty = false;
+  const aiPanelDesc = WEB_PREVIEW
+    ? "管理多条 OpenAI 兼容接口档案；档案只保存在浏览器本地存储；网页预览不调用模型接口。"
+    : "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。";
   panel.innerHTML = `
     <h2>模型设置</h2>
-    <div class="desc">管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。</div>
+    <div class="desc">${aiPanelDesc}</div>
     <div class="ai-provider-layout">
       <aside class="ai-provider-side" aria-label="接口档案">
         <div class="ai-side-head">
