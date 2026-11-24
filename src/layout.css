@@ -202,15 +202,19 @@
 .ov-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
 .ov-pe-row {
   display: grid;
-  grid-template-columns: minmax(70px, .7fr) 52px minmax(0, 1fr) minmax(68px, .75fr);
+  grid-template-columns: minmax(70px, .7fr) 52px minmax(0, 1fr) minmax(112px, .9fr);
   gap: var(--space-2);
   align-items: center;
   padding: 8px 0;
   border-top: 1px solid var(--hairline);
   font-size: var(--font-aux);
 }
+/* 列名行：与数据行同网格，弱化颜色。 */
+.ov-pe-head { padding: 2px 0 6px; border-top: 0; color: var(--label-3); }
 /* 分档短语（历史中段/历史高位）整体换行，不拆词；数字表格体。 */
 .ov-pe-pct { text-align: end; word-break: keep-all; font-variant-numeric: tabular-nums; }
+/* 可用分档（68% · 历史中段）单行展示；不可用说明允许换行、不截断。 */
+.ov-pe-pct.single { white-space: nowrap; }
 .ov-pe-track { height: 3px; background: var(--track-bg); }
 .ov-pe-track i { display: block; height: 100%; background: var(--teal); }
 .ov-pe-track.warm i { background: var(--orange); }
@@ -359,7 +363,9 @@
   color: var(--red);
 }
 .market-banner .btn { margin-left: auto; }
-.rs-pe-row { display: grid; grid-template-columns: 82px 58px minmax(0, 1fr) 48px; gap: 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; }
+.rs-pe-row { display: grid; grid-template-columns: 82px 58px minmax(0, 1fr) minmax(112px, .9fr); gap: 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; }
+/* 列名行：与数据行同网格；不可用说明可换行，不被截断。 */
+.rs-pe-head { padding: 4px 0 6px; border-bottom: 0; color: var(--label-3); font-size: 11px; }
 .rs-pe-row:last-child { border-bottom: 0; }
 .rs-pe-track { height: 5px; background: var(--surface-3); border-radius: var(--radius-control); overflow: hidden; }
 .rs-pe-track i { display: block; height: 100%; border-radius: var(--radius-control); background: var(--teal); }

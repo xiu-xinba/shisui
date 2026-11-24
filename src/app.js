@@ -651,7 +651,8 @@ function renderOverview() {
           ? model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")
           : ""}
         <div class="ov-pe-block">
-          ${peRows.length ? peRows.map((p) => peEvidenceRow(p)).join("")
+          ${peRows.length ? `<div class="ov-pe-row ov-pe-head" aria-hidden="true"><span>指数</span><span>PE</span><span>历史分位</span><span>分位与分档</span></div>
+          ${peRows.map((p) => peEvidenceRow(p)).join("")}`
           : `<div class="ov-empty">PE 证据不可用（价值研判模块未运行或数据缺失）；点位分位仅作价格背景。</div>`}
         </div>
         <div class="ov-actions">
@@ -690,7 +691,7 @@ function peEvidenceRow(p) {
       <span class="ov-pe-name">${esc(p.name)}</span>
       <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
       <span class="ov-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
-      <span class="ov-pe-pct" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
+      <span class="ov-pe-pct single" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
     </div>`;
   }
   const why = {
@@ -2696,7 +2697,7 @@ function peEvidenceRowRs(p) {
       <span class="ov-pe-name">${esc(p.name)}</span>
       <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
       <span class="rs-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
-      <span class="ov-pe-pct" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
+      <span class="ov-pe-pct single" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
     </div>`;
   }
   const why = {
@@ -2747,7 +2748,7 @@ function rsValuation(model) {
     <div class="rs-grid">
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">PE 分位（每指数各算各的）</span><span class="rs-card-sub">近 5 个自然年 · 样本 ≥500</span></div>
-        ${peRows || `<div class="ov-empty">PE 证据不可用。</div>`}
+        ${(model.peRows || []).length ? `<div class="rs-pe-row rs-pe-head" aria-hidden="true"><span>指数</span><span>PE</span><span>历史分位</span><span>分位与分档</span></div>${peRows}` : `<div class="ov-empty">PE 证据不可用。</div>`}
         <div class="rs-note">口径：同指数、同口径的有限正 PE；只用评估日前可得历史；并列按「低于 + 0.5×等于」计。≤30% 历史低位、≥70% 历史高位，中间历史中段；样本不足或过期时不出分档。</div>
         <div class="rs-note">PE 截至：${(model.peRows || []).map((p) => `${esc(p.name)} ${esc(p.as_of || "—")}`).join(" · ") || "—"}</div>
       </section>
@@ -2876,7 +2877,7 @@ function rsChecklist(model) {
       </section>
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">估值证据（重复列示）</span><span class="rs-card-sub">状态 / 原因码</span></div>
-        ${peRowsHtml || `<div class="ov-empty">PE 证据不可用。</div>`}
+        ${pe.length ? `<div class="rs-pe-row rs-pe-head" aria-hidden="true"><span>指数</span><span>PE</span><span>历史分位</span><span>分位与分档</span></div>${peRowsHtml}` : `<div class="ov-empty">PE 证据不可用。</div>`}
         <div class="rs-note">完整口径见「估值证据」页签。</div>
       </section>
     </div>
