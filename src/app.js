@@ -4885,8 +4885,7 @@ async function openAiReview() {
         abandon("技术观察与当前持仓版本不一致，本次 AI 解读已取消；未发送旧指标。");
         return;
       }
-      const thisModel = modelOverride
-        || (cachedModels.length ? (document.getElementById("ai-this-model")?.value?.trim() || cfg.model) : cfg.model);
+      const thisModel = modelOverride || cfg.model;
       const text = await inv("ai_chat", {
         prompt: built.prompt,
         base_url: cfg.base_url,
@@ -4903,9 +4902,26 @@ async function openAiReview() {
       const setDefaultBtn = thisModel !== cfg.model
         ? `<button class="btn btn-ghost btn-sm" id="ai-set-default">设为默认</button>`
         : "";
+      // B4：首次生成不再阻塞；换模型重试放在结果区（不预先拦截）。
+      const retryHtml = cachedModels.length
+        ? `<div class="form-row"><label for="ai-retry-model">换模型重试</label><select id="ai-retry-model">
+            ${cachedModels.map((m) => `<option value="${esc(m)}" ${m === thisModel ? "selected" : ""}>${esc(m)}</option>`).join("")}
+            ${cachedModels.includes(thisModel) ? "" : `<option value="${esc(thisModel)}" selected>${esc(thisModel)}（本次）</option>`}
+          </select></div>`
+        : "";
       body.innerHTML = `<div class="ai-review">${esc(text)}</div>
         <div class="ai-meta">由 ${esc(thisModel)} 生成 · 分析仅供参考，不构成投资建议。</div>
-        <div class="sheet-actions">${setDefaultBtn}</div>`;
+        ${retryHtml}
+        <div class="sheet-actions">${cachedModels.length ? `<button class="btn btn-ghost btn-sm" id="ai-retry">用所选模型重试</button>` : ""}${setDefaultBtn}</div>`;
+      $("#ai-retry")?.addEventListener("click", () => {
+        if (!aiAllowed()) {
+          abandon("持仓已变化，本次 AI 解读已取消；未发送任何旧持仓内容。");
+          return;
+        }
+        const chosen = document.getElementById("ai-retry-model")?.value?.trim() || cfg.model;
+        body.innerHTML = `<div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>`;
+        runGeneration(chosen);
+      });
       $("#ai-set-default")?.addEventListener("click", async () => {
         const btn = $("#ai-set-default");
         if (btn) btn.disabled = true;
@@ -4940,25 +4956,7 @@ async function openAiReview() {
     }
   };
 
-  if (cachedModels.length) {
-    // 预选步骤：先选「本次模型」再开始（默认模型已预选，直接点开始即原样发送）。
-    if (loading && loading.isConnected) loading.remove();
-    body.innerHTML = `<div class="form-row"><label for="ai-this-model">本次模型</label><select id="ai-this-model">
-        ${cachedModels.map((m) => `<option value="${esc(m)}" ${m === cfg.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
-        ${cachedModels.includes(cfg.model) ? "" : `<option value="${esc(cfg.model)}" selected>${esc(cfg.model)}（当前默认）</option>`}
-      </select></div>
-      <div class="rs-note">选择只用于本次解读；想改默认模型，在结果区点「设为默认」，或到 设置 → 模型设置 保存。</div>
-      <div class="sheet-actions"><button class="btn btn-primary btn-sm" id="ai-start-review">${icon("sparkle")}开始解读</button></div>`;
-    $("#ai-start-review")?.addEventListener("click", () => {
-      if (!aiAllowed()) { abandon("持仓已变化，本次 AI 解读已取消；未发送任何旧持仓内容。"); return; }
-      // 先取值再替换 DOM（select 会随预选视图一起被清掉）。
-      const chosen = document.getElementById("ai-this-model")?.value?.trim() || cfg.model;
-      body.innerHTML = `<div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>`;
-      runGeneration(chosen);
-    });
-    return;
-  }
-
+  // B4：点击一次即开始生成；本次模型选择只保留在结果区的「换模型重试」。
   runGeneration();
 }
 
