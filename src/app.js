@@ -1017,7 +1017,9 @@ function renderHoldings() {
   const sortLabel = (key, text) => {
     const active = state.holdingsSort.key === key;
     const asc = state.holdingsSort.dir === "asc";
-    const dirText = active ? (asc ? "，当前升序" : "，当前降序") : "";
+    const dirText = active
+      ? (asc ? "，当前升序，再次点击切换为降序" : "，当前降序，再次点击恢复默认顺序")
+      : "";
     return `<th scope="col"${active ? ` aria-sort="${asc ? "ascending" : "descending"}"` : ""}>
       <button type="button" class="hold-sort${active ? ` ${asc ? "ascending" : "descending"}` : ""}"
         data-sort="${key}" aria-label="按${text}排序${dirText}">${text}${icon("chevron")}</button>
@@ -1145,7 +1147,12 @@ function renderHoldings() {
       const applySort = () => {
         const key = el.dataset.sort;
         if (state.holdingsSort.key === key) {
-          state.holdingsSort.dir = state.holdingsSort.dir === "asc" ? "desc" : "asc";
+          if (state.holdingsSort.dir === "asc") {
+            state.holdingsSort.dir = "desc";
+          } else {
+            // 第三次点击当前列：恢复默认（录入）顺序，并移除 aria-sort。
+            state.holdingsSort = { key: "default", dir: "asc" };
+          }
         } else {
           state.holdingsSort = { key, dir: "asc" };
         }
