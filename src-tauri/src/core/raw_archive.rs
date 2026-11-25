@@ -5,7 +5,10 @@
 //! 只归档市场数据；不保存任何请求头、Authorization、Cookie、API Key 或 AI prompt。
 //! 归档失败只忽略，不影响抓取与解析。
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Local, NaiveDate};
 use sha2::{Digest, Sha256};
@@ -50,6 +53,94 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 同目录唯一临时文件名；进程号 + 原子序号 + 纳秒时间避免并发冲突。
+fn temp_path_for(final_path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "raw".to_string());
+    final_path.with_file_name(format!(
+        ".{name}.{}.{seq}.{nanos}.tmp",
+        std::process::id()
+    ))
+}
+
+/// 写入临时文件并 sync；成功返回临时路径，失败自行清理。
+fn write_temp(final_path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let tmp = temp_path_for(final_path);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("写 raw 临时文件失败：{e}"))
+        }
+    }
+}
+
+/// bin 与 meta 都先落到唯一临时文件，再依次 rename；任一失败都不留半套。
+fn write_pair_atomic(
+    bin: &Path,
+    meta: &Path,
+    bin_bytes: &[u8],
+    meta_bytes: &[u8],
+) -> Result<(), String> {
+    let bin_tmp = write_temp(bin, bin_bytes)?;
+    let meta_tmp = match write_temp(meta, meta_bytes) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = std::fs::remove_file(&bin_tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&bin_tmp, bin) {
+        let _ = std::fs::remove_file(&bin_tmp);
+        let _ = std::fs::remove_file(&meta_tmp);
+        return Err(format!("落盘 raw 文件失败：{e}"));
+    }
+    if let Err(e) = std::fs::rename(&meta_tmp, meta) {
+        let _ = std::fs::remove_file(&bin_tmp);
+        let _ = std::fs::remove_file(&meta_tmp);
+        // 不留下“只有 bin”的半套；旧配对也一并移除，等待下次修复。
+        let _ = std::fs::remove_file(bin);
+        let _ = std::fs::remove_file(meta);
+        return Err(format!("落盘 raw meta 失败：{e}"));
+    }
+    Ok(())
+}
+
+/// 只有 bin+meta 都存在、meta 的 bytes/sha 与当前内容一致、且 bin 内容校验通过才算已归档。
+fn archive_is_current(bin: &Path, meta: &Path, sha: &str, len: u64) -> bool {
+    let Ok(meta_text) = std::fs::read_to_string(meta) else {
+        return false;
+    };
+    let Ok(existing_meta) = serde_json::from_str::<ArchiveMeta>(&meta_text) else {
+        return false;
+    };
+    if existing_meta.sha256 != sha || existing_meta.bytes != len {
+        return false;
+    }
+    let Ok(existing) = std::fs::read(bin) else {
+        return false;
+    };
+    existing.len() as u64 == len && sha256_hex(&existing) == sha
+}
+
 /// 生产入口：任何失败都静默忽略。
 pub fn archive_bytes_best_effort(
     source: &str,
@@ -61,7 +152,9 @@ pub fn archive_bytes_best_effort(
     let _ = archive_bytes_at(&raw_root(), Local::now(), source, dataset, url, content_type, bytes);
 }
 
-/// 可注入 now/root 的归档入口（测试用）。返回新建的 .bin 路径；重复内容返回 None。
+/// 可注入 now/root 的归档入口（测试用）。
+/// 返回新建/修复后的 .bin 路径；bin+meta 已完整且内容一致时返回 None。
+/// 归档写入使用同目录临时文件 + sync + rename：bin 存在但 meta 缺失或不匹配时会重写修复。
 pub fn archive_bytes_at(
     root: &Path,
     now: DateTime<Local>,
@@ -80,10 +173,9 @@ pub fn archive_bytes_at(
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 raw 目录失败：{e}"))?;
     let bin = dir.join(format!("{sha}.bin"));
     let meta = dir.join(format!("{sha}.meta.json"));
-    if bin.is_file() {
+    if archive_is_current(&bin, &meta, &sha, bytes.len() as u64) {
         return Ok(None);
     }
-    std::fs::write(&bin, bytes).map_err(|e| format!("写 raw 文件失败：{e}"))?;
     let meta_value = ArchiveMeta {
         source: source.to_string(),
         dataset: dataset.to_string(),
@@ -95,11 +187,7 @@ pub fn archive_bytes_at(
     };
     let text = serde_json::to_string_pretty(&meta_value)
         .map_err(|e| format!("raw meta 序列化失败：{e}"))?;
-    if let Err(e) = std::fs::write(&meta, text) {
-        // meta 写失败时不留半套文件。
-        let _ = std::fs::remove_file(&bin);
-        return Err(format!("写 raw meta 失败：{e}"));
-    }
+    write_pair_atomic(&bin, &meta, bytes, text.as_bytes())?;
     let _ = cleanup_with(root, now.date_naive(), KEEP_DAYS, MAX_BYTES);
     Ok(Some(bin))
 }
@@ -191,6 +279,23 @@ mod tests {
         Local.with_ymd_and_hms(y, m, d, 12, 0, 0).single().unwrap()
     }
 
+    fn assert_no_tmp_and_count(dir: &Path, expected: usize) {
+        let names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.ends_with(".tmp")),
+            "目录不得残留临时文件：{names:?}"
+        );
+        assert_eq!(names.len(), expected, "目录文件数不符：{names:?}");
+    }
+
+    fn read_meta(path: &Path) -> ArchiveMeta {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     #[test]
     fn archives_bytes_with_sha_and_safe_meta() {
         let root = scratch("write");
@@ -234,8 +339,115 @@ mod tests {
         )
         .unwrap();
         assert!(again.is_none(), "相同内容不得重复写");
-        let count = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
-        assert_eq!(count, 2, "只应有 bin + meta 两个文件");
+        assert_no_tmp_and_count(path.parent().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repairs_bin_only_and_writes_meta() {
+        let root = scratch("repair-bin-only");
+        let now = at(2026, 11, 25);
+        let body = b"bin-without-meta";
+        let sha = sha256_hex(body);
+        let dir = root.join("sina").join("IndexDaily").join("2026-11-25");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(format!("{sha}.bin"));
+        std::fs::write(&bin, body).unwrap();
+        assert_no_tmp_and_count(&dir, 1);
+        assert!(!dir.join(format!("{sha}.meta.json")).exists(), "预置条件：只有 bin");
+
+        let repaired = archive_bytes_at(
+            &root,
+            now,
+            "sina",
+            "IndexDaily",
+            "https://example.com/kline",
+            "application/json",
+            body,
+        )
+        .unwrap();
+        assert!(repaired.is_some(), "bin 存在而 meta 缺失时必须修复并返回 Some");
+        let meta_path = dir.join(format!("{sha}.meta.json"));
+        assert!(meta_path.is_file(), "必须补写 meta");
+        let meta = read_meta(&meta_path);
+        assert_eq!(meta.sha256, sha);
+        assert_eq!(meta.bytes, body.len() as u64);
+        assert_eq!(std::fs::read(&bin).unwrap(), body);
+        assert_no_tmp_and_count(&dir, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repairs_corrupt_bin_without_leaving_temps() {
+        let root = scratch("repair-bad-bin");
+        let now = at(2026, 11, 25);
+        let body = b"good-body";
+        let sha = sha256_hex(body);
+        let bin = archive_bytes_at(&root, now, "sina", "Quotes", "u", "t", body)
+            .unwrap()
+            .expect("首次写入");
+        let dir = bin.parent().unwrap().to_path_buf();
+        std::fs::write(&bin, b"corrupted!!").unwrap();
+        assert_ne!(
+            sha256_hex(&std::fs::read(&bin).unwrap()),
+            sha,
+            "预置条件：bin 内容与 meta 不一致"
+        );
+
+        let repaired = archive_bytes_at(&root, now, "sina", "Quotes", "u", "t", body).unwrap();
+        assert!(repaired.is_some(), "坏 bin 必须重写修复");
+        assert_eq!(std::fs::read(&bin).unwrap(), body, "bin 应恢复为原始 bytes");
+        let meta = read_meta(&dir.join(format!("{sha}.meta.json")));
+        assert_eq!(meta.sha256, sha);
+        assert_eq!(meta.bytes, body.len() as u64);
+        assert_no_tmp_and_count(&dir, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repairs_mismatched_meta() {
+        let root = scratch("repair-meta");
+        let now = at(2026, 11, 25);
+        let body = b"meta-mismatch";
+        let sha = sha256_hex(body);
+        let bin = archive_bytes_at(&root, now, "sina", "Quotes", "u", "t", body)
+            .unwrap()
+            .expect("首次写入");
+        let dir = bin.parent().unwrap().to_path_buf();
+        let meta_path = dir.join(format!("{sha}.meta.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        value["bytes"] = serde_json::json!(999);
+        value["sha256"] = serde_json::json!("deadbeef");
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let repaired = archive_bytes_at(&root, now, "sina", "Quotes", "u", "t", body).unwrap();
+        assert!(repaired.is_some(), "meta 与当前 bytes 不匹配时必须修复");
+        let meta = read_meta(&meta_path);
+        assert_eq!(meta.sha256, sha);
+        assert_eq!(meta.bytes, body.len() as u64);
+        assert_no_tmp_and_count(&dir, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_same_content_leaves_single_complete_pair() {
+        let root = scratch("concurrent");
+        let now = at(2026, 11, 25);
+        let body = b"concurrent-body";
+        let sha = sha256_hex(body);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    archive_bytes_at(&root, now, "sina", "Quotes", "u", "t", body)
+                        .expect("并发归档不得失败");
+                });
+            }
+        });
+        let dir = root.join("sina").join("Quotes").join("2026-11-25");
+        assert_no_tmp_and_count(&dir, 2);
+        assert_eq!(std::fs::read(dir.join(format!("{sha}.bin"))).unwrap(), body);
+        assert_eq!(read_meta(&dir.join(format!("{sha}.meta.json"))).sha256, sha);
         let _ = std::fs::remove_dir_all(&root);
     }
 
