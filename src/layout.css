@@ -160,8 +160,8 @@
 #workspace-foot { border-top: 1px solid var(--hairline); color: var(--label-3); font-size: 11px; white-space: nowrap; }
 #status-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #workspace-foot .hint { color: var(--label-2); }
-/* 网页预览常驻标识：不可关闭；用强调色与数据源说明区分。 */
-#workspace-foot .web-demo-chip {
+/* 非桌面端常驻标识：demo 演示数据 / serve 本机服务；不可关闭。 */
+#workspace-foot .runtime-chip {
   color: var(--accent-ink);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-control);

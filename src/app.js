@@ -4,8 +4,11 @@
 const inv = (cmd, args) => window.ShisuiBridge.invoke(cmd, args);
 const $ = (s) => document.querySelector(s);
 if (!window.ShisuiBridge) throw new Error("bridge.js 未加载");
-const WEB_PREVIEW = window.ShisuiBridge.isWeb === true;
-if (WEB_PREVIEW) document.documentElement.dataset.runtime = "web";
+const RUNTIME = window.ShisuiBridge.runtime;
+const IS_DEMO = RUNTIME === "demo";
+const IS_SERVE = RUNTIME === "serve";
+const IS_TAURI = RUNTIME === "tauri";
+document.documentElement.dataset.runtime = RUNTIME;
 const HM = window.ShisuiHoldingsModel;
 if (!HM) throw new Error("holdings-model.js 未加载");
 const RM = window.ShisuiResearchModel;
@@ -1851,23 +1854,26 @@ function renderImportShell(root = "#import-root") {
     setOcrSpin(true);
     setOcrStatus(state.ocr.kind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
   }
-  if (WEB_PREVIEW) applyWebImportMode();
+  if (!IS_TAURI) applyWebImportMode();
 }
 
-/** 网页预览：文件导入可用，截图 OCR 明确置灰并说明仅桌面版可用。 */
+/** 非桌面端：文件导入可用，截图 OCR 置灰并按运行态说明原因。 */
 function applyWebImportMode() {
   const pick = $("#btn-pick");
+  const ocrText = IS_SERVE
+    ? "本地服务模式暂不支持截图 OCR，请在桌面版使用"
+    : "截图 OCR 仅桌面版可用";
   if (pick) {
     pick.disabled = true;
-    pick.title = "截图 OCR 仅桌面版可用";
-    pick.setAttribute("aria-label", "选择持仓截图（截图 OCR 仅桌面版可用）");
+    pick.title = ocrText;
+    pick.setAttribute("aria-label", `选择持仓截图（${ocrText}）`);
     pick.setAttribute("aria-describedby", "ocr-web-note");
   }
   if (!$("#ocr-web-note")) {
     const note = document.createElement("span");
     note.id = "ocr-web-note";
     note.className = "hint";
-    note.textContent = "截图 OCR 仅桌面版可用";
+    note.textContent = ocrText;
     $("#ocr-status")?.insertAdjacentElement("afterend", note);
   }
 }
@@ -1900,8 +1906,8 @@ function setOcrSpin(on) {
 function setPickDisabled(disabled) {
   ["#btn-pick-file", "#btn-pick"].forEach((selector) => {
     const btn = $(selector);
-    // 网页预览没有 OCR：截图按钮始终保持禁用，即使导入流程结束时统一解禁。
-    if (btn && btn.isConnected) btn.disabled = disabled || (selector === "#btn-pick" && WEB_PREVIEW);
+    // 非桌面端没有 OCR：截图按钮始终保持禁用，即使导入流程结束时统一解禁。
+    if (btn && btn.isConnected) btn.disabled = disabled || (selector === "#btn-pick" && RUNTIME !== "tauri");
   });
 }
 
@@ -3438,21 +3444,26 @@ function aiProviderEditorHtml() {
     </div>`;
   }
   const isActive = !!draft.id && draft.id === view.active_id;
-  const keyHint = WEB_PREVIEW
+  const keyHint = IS_DEMO
     ? "网页预览不调用模型接口；档案只保存在浏览器本地存储。"
     : provider && provider.has_key
       ? "Key 已保存；留空表示保留"
       : "Key 未配置；可先保存，稍后再填";
-  const keyPlaceholder = WEB_PREVIEW
+  const keyPlaceholder = IS_DEMO
     ? "网页预览不保存 API Key"
     : (draft.id ? "留空表示保留已存 Key" : "粘贴 Key（可稍后再填）");
-  const modelListNote = WEB_PREVIEW
+  const modelListNote = IS_DEMO
     ? keyHint
     : `${keyHint}；可手动输入模型名，或点「获取模型」拉取列表。`;
-  const webKeyDisabled = WEB_PREVIEW ? " disabled aria-describedby=\"ai-key-web-note\"" : "";
-  const webKeyNote = WEB_PREVIEW
+  const keyDisabled = IS_DEMO ? " disabled aria-describedby=\"ai-key-web-note\"" : "";
+  const keyNote = IS_DEMO
     ? `<div class="rs-note" id="ai-key-web-note" style="margin-top:6px">网页预览不会使用或保存 API Key；模型调用仅桌面版支持。</div>`
-    : "";
+    : IS_SERVE
+      ? `<div class="rs-note" id="ai-key-serve-note" style="margin-top:6px">Key 只保存在本机数据目录 ai_config.json，界面与错误信息不会回显</div>`
+      : "";
+  const keyAttrs = IS_SERVE
+    ? `${keyDisabled} aria-describedby="ai-key-serve-note"`
+    : keyDisabled;
   return `<div class="ai-editor-head">
       <div>
         <b>${draft.isNew ? "新增档案" : "编辑档案"}</b>
@@ -3461,7 +3472,7 @@ function aiProviderEditorHtml() {
     </div>
     <div class="form-row"><label for="ai-name">名称</label><input id="ai-name" maxlength="60" placeholder="例如：公司网关 / 我的 OpenAI" value="${esc(draft.name)}" autocomplete="off"></div>
     <div class="form-row"><label for="ai-url">API Base URL</label><input id="ai-url" placeholder="https://api.example.com/v1" value="${esc(draft.base_url)}" autocomplete="off" spellcheck="false"></div>
-    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${keyPlaceholder}" value="" autocomplete="off"${webKeyDisabled}>${webKeyNote}</div>
+    <div class="form-row"><label for="ai-key">API Key</label><input id="ai-key" type="password" placeholder="${keyPlaceholder}" value="" autocomplete="off"${keyAttrs}>${keyNote}</div>
     <div class="form-row">
       <label for="ai-model">模型</label>
       <div class="model-row">
@@ -3580,9 +3591,11 @@ function openAiPresetSheet() {
 
 function renderAiPackagePanel(panel) {
   state.aiDirty = false;
-  const aiPanelDesc = WEB_PREVIEW
+  const aiPanelDesc = IS_DEMO
     ? "管理多条 OpenAI 兼容接口档案；档案只保存在浏览器本地存储；网页预览不调用模型接口。"
-    : "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。";
+    : IS_SERVE
+      ? "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机数据目录 ai_config.json，界面与错误信息不会回显。"
+      : "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。";
   panel.innerHTML = `
     <h2>模型设置</h2>
     <div class="desc">${aiPanelDesc}</div>
@@ -4218,6 +4231,9 @@ function reportStatusHtml(st) {
   const taskChip = st.task_enabled
     ? `<span class="chip chip-teal">已开启 · 工作日 16:10</span>`
     : `<span class="chip chip-dim">未开启</span>`;
+  const taskDisabled = IS_SERVE
+    ? ' disabled title="计划任务请在桌面版设置" aria-label="计划任务请在桌面版设置"'
+    : "";
   return `<div class="report-band">
       ${taskChip}
       <span class="rb-dot" aria-hidden="true">·</span>
@@ -4225,7 +4241,7 @@ function reportStatusHtml(st) {
       <span class="rb-dot" aria-hidden="true">·</span>
       <span class="rb-meta">历史报告 ${st.report_count} 份</span>
       <span class="spacer"></span>
-      <button class="btn btn-ghost btn-sm" id="btn-toggle-task">${st.task_enabled ? "关闭每日任务" : "开启每日任务"}</button>
+      <button class="btn btn-ghost btn-sm" id="btn-toggle-task"${taskDisabled}>${st.task_enabled ? "关闭每日任务" : "开启每日任务"}</button>
     </div>
     <div class="report-latest">
       <span class="rl-k">最近报告</span>
@@ -4258,6 +4274,10 @@ function wireReportPanel() {
   const bindStatusActions = () => {
     // 状态带内容每次刷新重建，按钮事件随内容重新绑定。
     $("#btn-toggle-task")?.addEventListener("click", async () => {
+      if (IS_SERVE) {
+        setMsg("计划任务请在桌面版设置", "settings-status err");
+        return;
+      }
       setMsg("正在更新计划任务…");
       try {
         const st = await loadAppStatus(true);
@@ -4313,10 +4333,12 @@ function wireReportPanel() {
 function renderReportPage() {
   const pane = $("#tab-report");
   if (!pane) return;
-  const reportDescription = WEB_PREVIEW
+  const reportDescription = IS_DEMO
     ? "网页预览不生成报告；桌面版收盘后生成 Markdown 报告并保存在本机 reports 目录。"
-    : "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。";
-  const reportCardSub = WEB_PREVIEW ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
+    : IS_SERVE
+      ? "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务请在桌面版设置。"
+      : "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。";
+  const reportCardSub = IS_DEMO ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
     <section class="rs-card">
@@ -4338,7 +4360,7 @@ function renderDataPanel(panel) {
       <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports-dir">${icon("external")}打开报告目录</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
-      ${WEB_PREVIEW ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
+      ${IS_DEMO ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
     </div>
     <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
   const statusBox = $("#data-status");
@@ -4381,7 +4403,7 @@ function renderDataPanel(panel) {
   $("#btn-open-reports-dir")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
     setMsg("打开失败：" + e, "settings-status err");
   }));
-  if (WEB_PREVIEW) {
+  if (IS_DEMO) {
     $("#btn-reset-demo")?.addEventListener("click", async () => {
       if (!(await confirm("重置演示数据？将清空浏览器本地保存的持仓、资金纪律、关闭偏好与 AI 档案，并恢复初始演示数据。"))) return;
       try {
@@ -4423,6 +4445,10 @@ function syncUpdateBadge() {
   const btn = $("#btn-update-badge");
   const text = $("#update-badge-text");
   if (!btn || !text) return;
+  if (IS_SERVE) {
+    btn.classList.remove("show", "warn");
+    return;
+  }
   const info = state.updateInfo;
   const last = relevantUpdateResult(info);
   const failed = Boolean(last && (last.status === "failed" || last.status === "running"));
@@ -4453,6 +4479,11 @@ function syncUpdateBadge() {
 function syncAboutUpdate() {
   const status = $("#update-status");
   if (!status) return;
+  if (IS_SERVE) {
+    status.className = "settings-status";
+    status.textContent = "本地服务模式不提供安装更新，请使用桌面版";
+    return;
+  }
   const info = state.updateInfo;
   const last = relevantUpdateResult(info);
   status.className = "settings-status";
@@ -4494,6 +4525,7 @@ function syncAboutUpdate() {
 }
 
 async function checkForUpdates({ silent = false } = {}) {
+  if (IS_SERVE) return state.updateInfo;
   if (state.updateChecking) return state.updateInfo;
   state.updateChecking = true;
   state.updateError = null;
@@ -4609,6 +4641,10 @@ async function runUpdateSheetCheck(token) {
 }
 
 function openUpdateSheet() {
+  if (IS_SERVE) {
+    syncAboutUpdate();
+    return;
+  }
   if (state.updateInstalling) return;
   const token = ++updateSheetRun;
   state.updatePhase = "idle";
@@ -4621,6 +4657,7 @@ function openUpdateSheet() {
 }
 
 async function startUpdateInstall(token) {
+  if (IS_SERVE) return;
   const info = state.updateInfo;
   if (!info?.available || state.updateInstalling || token !== updateSheetRun) return;
   let ok = false;
@@ -5244,13 +5281,15 @@ try { storedRail = localStorage.getItem("cm-rail"); } catch (e) {}
 applyRailState(storedRail, false);
 applyTheme(storedTheme, false);
 watchSystemTheme();
-// 网页预览常驻标识：不可关闭，避免把演示行情误当实时数据。
-if (WEB_PREVIEW) {
+// 非桌面端常驻标识：demo 标明演示数据，serve 标明本机服务。
+if (!IS_TAURI) {
   const foot = $("#workspace-foot");
   const chip = document.createElement("span");
-  chip.className = "hint web-demo-chip";
-  chip.textContent = "网页预览 · 演示数据";
-  chip.title = "行情、组合审阅与 AI/OCR 为演示或不可用；持仓与设置只保存在浏览器本地存储。";
+  chip.className = "hint runtime-chip";
+  chip.textContent = IS_SERVE ? "本地服务 · 本机数据" : "网页预览 · 演示数据";
+  chip.title = IS_SERVE
+    ? "数据来自本机 Rust 服务；行情与 AI 使用真实网络；截图 OCR、计划任务与安装更新请用桌面版"
+    : "行情、组合审阅与 AI/OCR 为演示或不可用；持仓与设置只保存在浏览器本地存储。";
   foot?.insertBefore(chip, foot.querySelector(".spacer"));
 }
 $("#btn-theme").addEventListener("click", async () => {
@@ -5266,7 +5305,14 @@ $("#rail-toggle")?.addEventListener("click", () => {
 setStatus();
 loadMarket();
 loadHoldings();
-loadAppStatus().then(() => checkForUpdates({ silent: true })).catch(() => {});
+loadAppStatus().then(() => {
+  if (IS_SERVE) {
+    syncUpdateBadge();
+    syncAboutUpdate();
+    return;
+  }
+  checkForUpdates({ silent: true });
+}).catch(() => {});
 loadClosePref().catch(() => {});
 // 原生窗口 X 的统一关闭协议：后端拦截关闭并转发意图（exit / tray / ask）。
 // 弹层打开时先走草稿保护：未保存会弹确认，用户取消则窗口与草稿都保持原状；
