@@ -470,10 +470,12 @@ fn today_yyyymmdd() -> String {
 }
 
 fn cache_dir() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(base)
-        .join("ashare-quant")
-        .join("cache");
+    cache_dir_from(&crate::core::store::data_dir())
+}
+
+/// P0.1：缓存根统一跟随 store 数据目录（含 --serve --data-dir 覆盖）。
+fn cache_dir_from(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let dir = data_dir.join("cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -2355,6 +2357,15 @@ mod cache_tests {
             std::fs::read_to_string(dir.path.join(format!("b_{today}.json"))).unwrap(),
             r#"{"v":20}"#
         );
+    }
+
+    /// P0.1：缓存根必须是 store 数据目录下的 cache，不再单独读 APPDATA。
+    #[test]
+    fn cache_dir_follows_store_data_dir() {
+        let dir = TempDir::new("store-root");
+        let cache = cache_dir_from(&dir.path);
+        assert_eq!(cache, dir.path.join("cache"));
+        assert!(cache.is_dir(), "cache 目录应被创建");
     }
 }
 
