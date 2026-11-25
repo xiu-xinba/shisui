@@ -7,7 +7,8 @@
 
 ## 0. 当前基线
 
-- 已发布版本：**1.3.14**（本机更新源 + `main`，未建 tag）。
+- 已发布版本：**1.3.14.1**（四段 bug-fix；本机更新源 + `main`，未建 tag）；上一版 1.3.14。
+- 1.3.14.1 构建：提交 `15a4f56`，SETUP 25,094,083 B，SHA256 `b6beb44a014c6d36fa34329132b63ec8f44b4fb1b80ea7be13ed93bdeb75e983`；运行期版本已验证 1.3.14.1。
 - 代码基线：P1a `--serve` 落地于 `2905aaf`；P1b 已完成并复核于 `da231f5`（bridge/adapter）+ `0b3d00f`（shell），HEAD `0b3d00f`。
 - 版本策略：功能轮升三段位并归零 `installer/version.4th`；微内容轮只升四段；四段版本不建 tag/Release，只 push `main`。
 - 当前不 bump 版本；是否发布在对应阶段验收后由总部署决定。
@@ -75,7 +76,7 @@
 
 **2026-11-25 批次复核**：P0.1/P0.3/P0.5/P1a.1 全部通过。P0.1 `0c70bbd` 独立 E2E：临时 APPDATA 为空、`--data-dir/cache` 12 个文件；P0.3 `976cc09` + `3df3d04`：最新行哨兵、`SPREAD_LATEST_INVALID`、`chg20` 改为约 20 个交易日窗口的最早有效值（测试 1.5 而非 0.2）；P0.5 `bd928fa`：`bond10.source=东方财富`；P1a.1 `ababcfe`：标准 unsupported。README 10Y 来源已同步。
 
-**P0.2 是唯一会改前端数据形状的项**：后端 `ebed002` + 网页 UI `25d8cbd` 均通过；统一 `cargo build --release` 成功，组合 serve E2E 6/6（正常总览/研判、null mock 全部“—”、缺失提示、无 demo 存储、临时 APPDATA 空）。数据层 P0 全部完成（P0.4 `c816919`）；1.3.14.1 发布中。
+**P0.2 是唯一会改前端数据形状的项**：后端 `ebed002` + 网页 UI `25d8cbd` 均通过；统一 `cargo build --release` 成功，组合 serve E2E 6/6（正常总览/研判、null mock 全部“—”、缺失提示、无 demo 存储、临时 APPDATA 空）。数据层 P0 全部完成（P0.4 `c816919`）；1.3.14.1 已发布。
 
 ### 2.3 P1 — 数据包 + Bronze + 日历（基础）
 
@@ -198,7 +199,7 @@
 ## 6. 发布节奏
 
 - 当前不更新安装版；P1b/P1b.1 是开发能力，P0.1/P0.3/P0.5 是后端语义修复。
-- **1.3.14.1**：P0.2（Margin 后端 + 网页 UI）通过复核后发布；四段 bug-fix，`installer/version.4th=1`，不建 tag/Release，只 push `main`。
+- **1.3.14.1**：已发布（2026-11-25）；四段 bug-fix，`installer/version.4th=1`，不建 tag/Release，只 push `main`。
 - **1.3.15**：P1 数据包/离线能力通过复核后发布；三段功能轮，`version.4th=0`。
 - 中间验证用隔离 `APPDATA` + `--data-dir` 跑 release exe，不覆盖安装版、不提前发布。
 
@@ -211,3 +212,4 @@
 - **2026-11-25**：软件 batch 复核：P0.1/P0.3/P0.5/P1a.1 全部通过；P0.3 `chg20` 修复合入（`3df3d04`，约 20 个交易日窗口的最早有效值），README 10Y 来源同步。
 - **2026-11-25**：P0.2 后端 `ebed002` 通过（Option + missing_fields、margin2 缓存、报告“—”）；网页 UI `25d8cbd` 通过（null→“—”、真 0 保留、缺失中文提示）；统一 release build + 组合 serve E2E 6/6。
 - **2026-11-25**：P0.4 CI 完成（`c816919`：5 个 web 运行时语法检查 + web-import 测试；`test.ps1` 同步 `update-ui.js`）；数据层 P0 全部完成，开始 1.3.14.1 发布。
+- **2026-11-25**：1.3.14.1 发布完成。构建提交 `15a4f56`；SETUP 25,094,083 B，SHA256 `b6beb44a014c6d36fa34329132b63ec8f44b4fb1b80ea7be13ed93bdeb75e983`；本机更新源 `latest.json` 已指向 1.3.14.1 并签名；运行期 `get_app_status.version=1.3.14.1`；push `main`（未建 tag）。
