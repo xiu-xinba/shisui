@@ -864,7 +864,9 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
     Ok(out)
 }
 
-/// P0.3：最新行股息率无效时不生成 DividendInfo；chg20 跳过历史 -1 哨兵。
+/// P0.3：最新行股息率无效时不生成 DividendInfo；chg20 的对照值取
+/// “距最新约 20 个交易日”的有效行（当前 XLS 约 20 行，即最早有效行），
+/// 跳过历史 -1 哨兵，不用上一有效日。
 fn dividend_info_from_rows(rows: &[(String, f64, f64)]) -> Option<DividendInfo> {
     if rows.len() < 2 {
         return None;
@@ -873,14 +875,14 @@ fn dividend_info_from_rows(rows: &[(String, f64, f64)]) -> Option<DividendInfo> 
     if !(last.2.is_finite() && last.2 >= 0.0) {
         return None;
     }
-    let prev = rows
+    // 最新行之外，向前最多 20 行作为对照窗口；哨兵行不参与。
+    let start = rows.len().saturating_sub(21);
+    let reference = rows[start..rows.len() - 1]
         .iter()
-        .rev()
-        .skip(1)
         .find(|(_, _, dy)| dy.is_finite() && *dy >= 0.0)?;
     Some(DividendInfo {
         dy: last.2,
-        chg20: last.2 - prev.2,
+        chg20: last.2 - reference.2,
         date: normalize_date(&last.0),
     })
 }
@@ -2401,17 +2403,28 @@ mod cache_tests {
         assert!(indicator_row("  ".into(), Some(1.0), Some(1.0)).is_none());
     }
 
-    /// P0.3：最新股息率无效时不生成 DividendInfo；chg20 跳过历史哨兵。
+    /// P0.3：最新股息率无效时不生成 DividendInfo；chg20 用“约 20 个交易日前”的
+    /// 最早有效值，而不是上一有效日；历史 -1 哨兵不参与。
     #[test]
     fn dividend_info_requires_latest_valid_and_filters_history() {
         let rows = vec![
-            ("20261120".to_string(), 10.0, -1.0),
-            ("20261121".to_string(), 11.0, 2.0),
+            ("20261101".to_string(), 10.0, 1.0),
+            ("20261120".to_string(), 11.0, 2.0),
+            ("20261121".to_string(), 11.5, 2.3),
             ("20261124".to_string(), 12.0, 2.5),
         ];
         let info = dividend_info_from_rows(&rows).expect("最新有效股息率应生成");
         assert!((info.dy - 2.5).abs() < 1e-9);
-        assert!((info.chg20 - 0.5).abs() < 1e-9, "不得用 -1 哨兵计算 chg20");
+        assert!(
+            (info.chg20 - 1.5).abs() < 1e-9,
+            "必须用最早有效值 1.0（chg20=1.5），不能是上一有效值 2.3（0.2）"
+        );
+
+        // 历史哨兵不参与：最早行为 -1 时取下一个有效值。
+        let mut sentinel_history = rows.clone();
+        sentinel_history[0].2 = -1.0;
+        let info2 = dividend_info_from_rows(&sentinel_history).expect("最新有效仍应生成");
+        assert!((info2.chg20 - 0.5).abs() < 1e-9, "对照窗口起点需跳过 -1 哨兵");
 
         let mut invalid = rows.clone();
         invalid.last_mut().unwrap().2 = -1.0;
