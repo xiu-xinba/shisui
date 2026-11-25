@@ -814,6 +814,17 @@ fn cell_f64(cell: &calamine::Data) -> Option<f64> {
 }
 
 /// 中证指数估值文件（含 PE1 与股息率1），文件仅含近约 20 个交易日
+/// P0.3：日期非空即保留该行；PE/股息率缺失或非法写 -1 哨兵，避免最新行被整行丢弃。
+fn indicator_row(date: String, pe: Option<f64>, dy: Option<f64>) -> Option<(String, f64, f64)> {
+    let date = date.trim().to_string();
+    if date.is_empty() {
+        return None;
+    }
+    let pe = pe.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(-1.0);
+    let dy = dy.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(-1.0);
+    Some((date, pe, dy))
+}
+
 fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
     use calamine::Reader;
     let url = format!(
@@ -842,8 +853,8 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
         };
         let pe = row.get(6).and_then(cell_f64);
         let dy = row.get(8).and_then(cell_f64);
-        if let (Some(pe), Some(dy)) = (pe, dy) {
-            out.push((date, pe, dy));
+        if let Some(kept) = indicator_row(date, pe, dy) {
+            out.push(kept);
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -851,6 +862,27 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
         return Err(anyhow!("{code} 估值文件无数据"));
     }
     Ok(out)
+}
+
+/// P0.3：最新行股息率无效时不生成 DividendInfo；chg20 跳过历史 -1 哨兵。
+fn dividend_info_from_rows(rows: &[(String, f64, f64)]) -> Option<DividendInfo> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let last = rows.last()?;
+    if !(last.2.is_finite() && last.2 >= 0.0) {
+        return None;
+    }
+    let prev = rows
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|(_, _, dy)| dy.is_finite() && *dy >= 0.0)?;
+    Some(DividendInfo {
+        dy: last.2,
+        chg20: last.2 - prev.2,
+        date: normalize_date(&last.0),
+    })
 }
 
 /// 解析两融历史：取最新一行，并用第 21 行计算 20 日变化。
@@ -1532,19 +1564,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             sources.push(failed_source("div_000300", "沪深300股息率", "中证指数", &format!("DIVIDEND_FETCH_FAILED: {e}")));
         }
     }
-    let dividend = dividend_c.and_then(|c| {
-        let rows = &c.value;
-        if rows.len() < 2 {
-            return None;
-        }
-        let last = rows.last()?;
-        let first = rows.first()?;
-        Some(DividendInfo {
-            dy: last.2,
-            chg20: last.2 - first.2,
-            date: normalize_date(&last.0),
-        })
-    });
+    let dividend = dividend_c.and_then(|c| dividend_info_from_rows(&c.value));
     let etf_err = etf_result.as_ref().err().map(|e| format!("{e:#}"));
     let etf_c = etf_result.ok();
     if let Some(c) = &etf_c {
@@ -1734,7 +1754,8 @@ pub fn csindex_indicator_with(
     code: &str,
     force: bool,
 ) -> Result<Cached<Vec<(String, f64, f64)>>> {
-    cached_json_with(&format!("div_{code}"), force, || {
+    // P0.3：schema 变更（保留缺失行并用 -1 哨兵）→ 新缓存键，避免旧过滤结果继续生效。
+    cached_json_with(&format!("div2_{code}"), force, || {
         csindex_indicator_uncached(code)
     })
 }
@@ -2366,6 +2387,35 @@ mod cache_tests {
         let cache = cache_dir_from(&dir.path);
         assert_eq!(cache, dir.path.join("cache"));
         assert!(cache.is_dir(), "cache 目录应被创建");
+    }
+
+    /// P0.3：最新行缺 PE/股息率也要保留日期，写 -1 哨兵。
+    #[test]
+    fn indicator_rows_keep_latest_date_with_sentinels() {
+        let missing_dy = indicator_row("20261124".into(), Some(12.3), None).unwrap();
+        assert_eq!(missing_dy, ("20261124".to_string(), 12.3, -1.0));
+        let missing_pe = indicator_row("20261124".into(), None, Some(2.1)).unwrap();
+        assert_eq!(missing_pe, ("20261124".to_string(), -1.0, 2.1));
+        let both_missing = indicator_row("20261124".into(), None, None).unwrap();
+        assert_eq!(both_missing, ("20261124".to_string(), -1.0, -1.0));
+        assert!(indicator_row("  ".into(), Some(1.0), Some(1.0)).is_none());
+    }
+
+    /// P0.3：最新股息率无效时不生成 DividendInfo；chg20 跳过历史哨兵。
+    #[test]
+    fn dividend_info_requires_latest_valid_and_filters_history() {
+        let rows = vec![
+            ("20261120".to_string(), 10.0, -1.0),
+            ("20261121".to_string(), 11.0, 2.0),
+            ("20261124".to_string(), 12.0, 2.5),
+        ];
+        let info = dividend_info_from_rows(&rows).expect("最新有效股息率应生成");
+        assert!((info.dy - 2.5).abs() < 1e-9);
+        assert!((info.chg20 - 0.5).abs() < 1e-9, "不得用 -1 哨兵计算 chg20");
+
+        let mut invalid = rows.clone();
+        invalid.last_mut().unwrap().2 = -1.0;
+        assert!(dividend_info_from_rows(&invalid).is_none(), "最新无效必须返回 None");
     }
 }
 

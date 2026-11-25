@@ -1377,6 +1377,21 @@ mod tests {
         }
     }
 
+    /// P0.3：最新共同候选日的股息率为 -1 哨兵（缺失）时，不得回退到更早日期。
+    #[test]
+    fn dividend_spread_latest_sentinel_does_not_fallback() {
+        let eval = date(2026, 11, 24);
+        let mut div = series_asc(30, 3.0, eval);
+        div.retain(|(d, _)| d != &ymd(eval));
+        div.push((ymd(eval), -1.0));
+        let bond = series_asc(30, 2.0, eval);
+        let s = dividend_spread(&div, &bond, eval);
+        assert_eq!(s.status, Status::Missing);
+        assert_eq!(s.reason, "SPREAD_LATEST_INVALID");
+        assert!(s.value.is_none(), "不得用较早日期冒充当期");
+        assert_eq!(s.as_of.as_deref(), Some(ymd(eval).as_str()));
+    }
+
     /// A5 反例：PE 最新日冲突后，下一日域外值（10001）不能把冲突掩盖成正常结论。
     #[test]
     fn pe_next_day_out_of_domain_does_not_mask_conflict() {
