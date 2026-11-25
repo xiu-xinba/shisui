@@ -431,16 +431,16 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             let as_of = if m.as_of.trim().is_empty() { "—" } else { m.as_of.as_str() };
             let _ = writeln!(
                 out,
-                "- 融资余额 {}，占流通市值 {:.2}%（截至 {}）",
-                amount(m.rzye_yi),
-                m.pct_float,
+                "- 融资余额 {}，占流通市值 {}（截至 {}）",
+                fmt_margin_amount(m.rzye_yi),
+                fmt_margin_pct(m.pct_float),
                 as_of
             );
             let _ = writeln!(
                 out,
-                "- 融资余额 20 日变化 {:+.1}%，近 10 日融资净买入 {:+.0} 亿元",
-                m.chg20 * 100.0,
-                m.net_buy_10d_yi
+                "- 融资余额 20 日变化 {}，近 10 日融资净买入 {}",
+                fmt_margin_chg20(m.chg20),
+                fmt_margin_net_buy(m.net_buy_10d_yi)
             );
         }
         None => {
@@ -768,6 +768,23 @@ fn amount(yi: f64) -> String {
     }
 }
 
+/// P0.2：两融字段缺失时统一显示「—」，不得对 None 做乘法/格式化。
+fn fmt_margin_amount(v: Option<f64>) -> String {
+    v.map(amount).unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_margin_pct(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.2}%")).unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_margin_chg20(v: Option<f64>) -> String {
+    v.map(|x| format!("{:+.1}%", x * 100.0)).unwrap_or_else(|| "—".to_string())
+}
+
+fn fmt_margin_net_buy(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:+.0} 亿元")).unwrap_or_else(|| "—".to_string())
+}
+
 fn shares_label(shares: f64) -> String {
     if shares <= 0.0 {
         "—".to_string()
@@ -1044,5 +1061,18 @@ mod tests {
     #[test]
     fn duration_import_used() {
         let _ = Duration::from_secs(0);
+    }
+
+    /// P0.2：两融 None 字段在报告中显示「—」，不得 panic 或显示 0。
+    #[test]
+    fn margin_missing_fields_render_as_dash() {
+        assert_eq!(fmt_margin_amount(None), "—");
+        assert_eq!(fmt_margin_pct(None), "—");
+        assert_eq!(fmt_margin_chg20(None), "—");
+        assert_eq!(fmt_margin_net_buy(None), "—");
+        assert_eq!(fmt_margin_amount(Some(12345.0)), "1.23 万亿元");
+        assert_eq!(fmt_margin_pct(Some(2.5)), "2.50%");
+        assert_eq!(fmt_margin_chg20(Some(0.05)), "+5.0%");
+        assert_eq!(fmt_margin_net_buy(Some(-15.0)), "-15 亿元");
     }
 }

@@ -56,12 +56,19 @@ pub struct PeRow {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarginInfo {
-    pub rzye_yi: f64,        // 融资余额（亿元）
-    pub pct_float: f64,      // 融资余额 / 流通市值（%）
-    pub chg20: f64,          // 融资余额 20 日变化（比例）
-    pub net_buy_10d_yi: f64, // 近 10 日融资净买入（亿元，负为净卖出）
+    /// P0.2：缺失用 None，不再用 0 填充；网页端按 null 显示「—」。
+    #[serde(default)]
+    pub rzye_yi: Option<f64>, // 融资余额（亿元）
+    #[serde(default)]
+    pub pct_float: Option<f64>, // 融资余额 / 流通市值（%）
+    #[serde(default)]
+    pub chg20: Option<f64>, // 融资余额 20 日变化（比例）
+    #[serde(default)]
+    pub net_buy_10d_yi: Option<f64>, // 近 10 日融资净买入（亿元，负为净卖出）
     #[serde(default)] // 兼容旧缓存中缺少该字段的 JSON
     pub as_of: String, // 最新一行 DIM_DATE 的日期（YYYY-MM-DD）
+    #[serde(default)]
+    pub missing_fields: Vec<String>, // 缺失数值字段名（不含 as_of）
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -889,8 +896,9 @@ fn dividend_info_from_rows(rows: &[(String, f64, f64)]) -> Option<DividendInfo> 
 
 /// 解析两融历史：取最新一行，并用第 21 行计算 20 日变化。
 ///
-/// 接口返回空数组或缺少 result.data 时返回 Err，绝不对 rows[0] 直接索引，
-/// 避免 panic 把整个行情请求/报告进程带崩。
+/// P0.2：每个数值字段独立判定；缺失/非法 → None 并记入 missing_fields，
+/// 不再用 0 兜底（0 对 rzye/pct 视为缺失，net_buy 允许真 0/负数）。
+/// 接口返回空数组或缺少 result.data 时返回 Err，绝不对 rows[0] 直接索引。
 fn parse_margin(v: &Value) -> Result<MarginInfo> {
     let rows = v["result"]["data"]
         .as_array()
@@ -898,22 +906,50 @@ fn parse_margin(v: &Value) -> Result<MarginInfo> {
     let latest = rows
         .first()
         .ok_or_else(|| anyhow!("两融数据为空"))?;
-    let rzye = latest["RZYE"].as_f64().unwrap_or(0.0);
-    let pct_float = latest["RZYEZB"].as_f64().unwrap_or(0.0);
-    let net_buy_10d = latest["RZJME10D"].as_f64().unwrap_or(0.0);
-    let as_of = normalize_date(latest["DIM_DATE"].as_str().unwrap_or_default());
+    let mut missing = Vec::new();
+
+    let rzye_raw = latest["RZYE"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0);
+    if rzye_raw.is_none() {
+        missing.push("rzye_yi".to_string());
+    }
+    let pct_float = latest["RZYEZB"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0);
+    if pct_float.is_none() {
+        missing.push("pct_float".to_string());
+    }
+    let net_buy_10d = latest["RZJME10D"]
+        .as_f64()
+        .filter(|v| v.is_finite());
+    if net_buy_10d.is_none() {
+        missing.push("net_buy_10d_yi".to_string());
+    }
+    // 20 日变化必须有满 21 行且第 21 行融资余额有效；不得用当前值回填成 0。
     let chg20 = if rows.len() >= 21 {
-        let old = rows[20]["RZYE"].as_f64().unwrap_or(rzye);
-        if old > 0.0 { rzye / old - 1.0 } else { 0.0 }
+        let old = rows[20]["RZYE"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        match (rzye_raw, old) {
+            (Some(cur), Some(old)) => Some(cur / old - 1.0),
+            _ => None,
+        }
     } else {
-        0.0
+        None
     };
+    if chg20.is_none() {
+        missing.push("chg20".to_string());
+    }
+    let as_of = normalize_date(latest["DIM_DATE"].as_str().unwrap_or_default());
+
     Ok(MarginInfo {
-        rzye_yi: rzye / 1e8,
+        rzye_yi: rzye_raw.map(|v| v / 1e8),
         pct_float,
         chg20,
-        net_buy_10d_yi: net_buy_10d / 1e8,
+        net_buy_10d_yi: net_buy_10d.map(|v| v / 1e8),
         as_of,
+        missing_fields: missing,
     })
 }
 
@@ -1744,7 +1780,7 @@ pub fn margin_info() -> Result<Cached<MarginInfo>> {
 }
 
 pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
-    cached_json_with("margin", force, margin_info_uncached)
+    cached_json_with("margin2", force, margin_info_uncached)
 }
 
 #[allow(dead_code)]
@@ -1846,18 +1882,20 @@ mod tests {
         }
         let v = serde_json::json!({"result": {"data": rows}});
         let info = parse_margin(&v).expect("合法 fixture 应解析成功");
-        assert!((info.rzye_yi - 20.0).abs() < 1e-9);
-        assert!((info.pct_float - 2.5).abs() < 1e-9);
-        assert!((info.net_buy_10d_yi + 15.0).abs() < 1e-9);
-        assert!((info.chg20 - 0.25).abs() < 1e-9);
+        assert!((info.rzye_yi.unwrap() - 20.0).abs() < 1e-9);
+        assert!((info.pct_float.unwrap() - 2.5).abs() < 1e-9);
+        assert!((info.net_buy_10d_yi.unwrap() + 15.0).abs() < 1e-9);
+        assert!((info.chg20.unwrap() - 0.25).abs() < 1e-9);
         assert_eq!(info.as_of, "2026-11-12");
+        assert!(info.missing_fields.is_empty(), "完整数据不应有缺失标记");
 
         let short = serde_json::json!({"result": {"data": [
             {"RZYE": 100_000_000.0, "RZYEZB": 1.0, "RZJME10D": 0.0}
         ]}});
         let one = parse_margin(&short).expect("单行也应解析成功");
-        assert!((one.rzye_yi - 1.0).abs() < 1e-9);
-        assert_eq!(one.chg20, 0.0);
+        assert!((one.rzye_yi.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(one.chg20, None, "不足 21 行必须缺失，不能回填 0");
+        assert!(one.missing_fields.contains(&"chg20".to_string()));
         assert_eq!(one.as_of, "");
     }
 
@@ -2109,7 +2147,7 @@ mod tests {
         assert_eq!(a[0].close, 5.0);
         assert_eq!(b[0].close, 5.0, "同一次刷新两端必须复用 5 元");
     }
-    /// 旧缓存里的 MarginInfo 没有 as_of，反序列化必须继续可用。
+    /// 旧缓存里的 MarginInfo 没有 as_of/missing_fields，反序列化必须继续可用。
     #[test]
     fn margin_info_old_cache_without_as_of_still_loads() {
         let old = serde_json::json!({
@@ -2120,6 +2158,73 @@ mod tests {
         });
         let info: MarginInfo = serde_json::from_value(old).expect("旧缓存应可反序列化");
         assert_eq!(info.as_of, "");
+        assert_eq!(info.rzye_yi, Some(20.0));
+        assert_eq!(info.pct_float, Some(2.5));
+        assert_eq!(info.chg20, Some(0.25));
+        assert_eq!(info.net_buy_10d_yi, Some(-15.0));
+        assert!(info.missing_fields.is_empty());
+    }
+
+    /// P0.2：缺失字段 None + missing_fields；0 对 rzye/pct 视为缺失，net_buy 的真 0 保留。
+    #[test]
+    fn parse_margin_marks_missing_fields_without_zero_fallback() {
+        let partial = serde_json::json!({
+            "result": { "data": [
+                { "RZYE": 1.2e12, "RZYEZB": 0.0, "RZJME10D": 0.0, "DIM_DATE": "2026-11-25" }
+            ]}
+        });
+        let m = parse_margin(&partial).expect("应可解析");
+        assert!(m.rzye_yi.unwrap() > 0.0);
+        assert_eq!(m.pct_float, None, "RZYEZB=0 视为缺失");
+        assert_eq!(m.chg20, None, "不足 21 行不得回填 0");
+        assert_eq!(m.net_buy_10d_yi, Some(0.0), "净买入真 0 是事实");
+        assert!(m.missing_fields.contains(&"pct_float".to_string()));
+        assert!(m.missing_fields.contains(&"chg20".to_string()));
+        assert!(!m.missing_fields.contains(&"net_buy_10d_yi".to_string()));
+        assert_eq!(m.as_of, "2026-11-25");
+        assert!(!m.missing_fields.contains(&"as_of".to_string()));
+
+        let all_missing = serde_json::json!({
+            "result": { "data": [ { "RZYE": 0.0, "RZYEZB": -1.0, "DIM_DATE": "" } ]}
+        });
+        let m2 = parse_margin(&all_missing).expect("应可解析");
+        assert_eq!(m2.rzye_yi, None);
+        assert_eq!(m2.pct_float, None);
+        assert_eq!(m2.chg20, None);
+        assert_eq!(m2.net_buy_10d_yi, None);
+        for key in ["rzye_yi", "pct_float", "chg20", "net_buy_10d_yi"] {
+            assert!(m2.missing_fields.iter().any(|x| x == key), "缺 {key}");
+        }
+        assert_eq!(m2.as_of, "");
+    }
+
+    /// P0.2：第 21 行 RZYE 无效/缺失 → chg20 None + missing，不得用当前值算成 0。
+    #[test]
+    fn parse_margin_chg20_requires_valid_21st_row() {
+        let mut rows = Vec::new();
+        for i in 0..21 {
+            let rzye = if i == 20 { 0.0 } else { 100.0 + (20 - i) as f64 };
+            rows.push(serde_json::json!({
+                "RZYE": rzye * 1e8,
+                "RZYEZB": 2.5,
+                "RZJME10D": -1.5e8,
+                "DIM_DATE": "2026-11-25",
+            }));
+        }
+        let v = serde_json::json!({ "result": { "data": rows } });
+        let m = parse_margin(&v).expect("应可解析");
+        assert_eq!(m.chg20, None);
+        assert!(m.missing_fields.contains(&"chg20".to_string()));
+
+        let mut rows_ok = Vec::new();
+        for i in 0..21 {
+            let rzye = if i == 20 { 100.0 } else { 110.0 };
+            rows_ok.push(serde_json::json!({ "RZYE": rzye * 1e8, "RZYEZB": 2.5, "RZJME10D": 0.0, "DIM_DATE": "2026-11-25" }));
+        }
+        let m_ok = parse_margin(&serde_json::json!({ "result": { "data": rows_ok } })).unwrap();
+        let chg = m_ok.chg20.expect("21 行有效应计算 chg20");
+        assert!((chg - 0.1).abs() < 1e-9);
+        assert!(!m_ok.missing_fields.contains(&"chg20".to_string()));
     }
 }
 
@@ -2429,6 +2534,45 @@ mod cache_tests {
         let mut invalid = rows.clone();
         invalid.last_mut().unwrap().2 = -1.0;
         assert!(dividend_info_from_rows(&invalid).is_none(), "最新无效必须返回 None");
+    }
+
+    /// P0.2：margin2 新键不读取旧 margin_*.json（旧缓存可能把缺失写成 0）。
+    #[test]
+    fn new_margin_key_does_not_read_old_margin_cache() {
+        let dir = TempDir::new("margin-key");
+        let today = today_yyyymmdd();
+        write_cache(
+            &dir,
+            "margin",
+            &today,
+            r#"{"rzye_yi":0.0,"pct_float":0.0,"chg20":0.0,"net_buy_10d_yi":0.0,"as_of":""}"#,
+        );
+        let called = std::cell::Cell::new(false);
+        let value = cached_json_in(
+            &dir.path,
+            "margin2",
+            || {
+                called.set(true);
+                Ok(MarginInfo {
+                    rzye_yi: None,
+                    pct_float: None,
+                    chg20: None,
+                    net_buy_10d_yi: None,
+                    as_of: String::new(),
+                    missing_fields: vec!["rzye_yi".into()],
+                })
+            },
+            false,
+        )
+        .expect("margin2 缓存应可用");
+        assert!(called.get(), "旧 margin 文件不得命中 margin2");
+        assert_eq!(value.value.rzye_yi, None, "新代码不得把旧 0 读成 Some(0)");
+        let new_file = dir.path.join(format!("margin2_{today}.json"));
+        assert!(new_file.is_file(), "应写入 margin2 缓存");
+        assert!(
+            dir.path.join(format!("margin_{today}.json")).is_file(),
+            "旧文件保留不删"
+        );
     }
 }
 
