@@ -26,6 +26,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = "0.25"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
 calamine = "0.38.0"
+# --serve 本机 HTTP（P1a）：与 Tauri 共用同一进程；均为 lock 内已缓存版本。
+hyper = { version = "1.12", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "fs"] }
+getrandom = "0.2"
 
 [profile.release]
 opt-level = 2
