@@ -436,9 +436,18 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
                     .timeout(std::time::Duration::from_secs(15))
                     .call()
                     .map_err(|e| anyhow::anyhow!("净值序列拉取失败：{e}"))?;
-                let raw = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+                let content_type = resp.header("content-type").unwrap_or("").to_string();
+                let raw = core::data::read_body_limited(resp.into_reader(), 20 * 1024 * 1024)
                     .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                Ok(raw)
+                // P1.2：净值原始响应旁路归档（不含任何凭据/请求头）。
+                core::raw_archive::archive_bytes_best_effort(
+                    "eastmoney_fund",
+                    core::source_registry::DatasetId::EtfNav.as_str(),
+                    &nav_url,
+                    &content_type,
+                    &raw,
+                );
+                Ok(String::from_utf8_lossy(&raw).into_owned())
             },
         );
         let dividend_dates = match &nav_cached {

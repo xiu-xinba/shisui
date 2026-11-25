@@ -9,6 +9,7 @@ pub mod holdings_import;
 pub mod ocr;
 pub mod portfolio;
 pub mod quota;
+pub mod raw_archive;
 pub mod report;
 pub mod research;
 pub mod research_cmd;

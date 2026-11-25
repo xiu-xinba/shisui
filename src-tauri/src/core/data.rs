@@ -170,7 +170,7 @@ pub fn read_body_limited_str<R: Read>(reader: R, limit: u64) -> Result<String> {
 }
 
 /// 限制响应体大小：超限返回明确错误，不得静默截断。
-fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     reader
         .take(limit + 1)
@@ -183,7 +183,16 @@ fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
 }
 
 // ---------- HTTP ----------
-fn http_text(url: &str, referer: Option<&str>) -> Result<String> {
+fn archive_http(source: &str, dataset: crate::core::source_registry::DatasetId, url: &str, content_type: &str, raw: &[u8]) {
+    crate::core::raw_archive::archive_bytes_best_effort(source, dataset.as_str(), url, content_type, raw);
+}
+
+fn http_text(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
     let mut req = ureq::get(url)
         .set("User-Agent", UA)
         .timeout(Duration::from_secs(15));
@@ -191,12 +200,19 @@ fn http_text(url: &str, referer: Option<&str>) -> Result<String> {
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
-fn http_text_gbk(url: &str, referer: Option<&str>) -> Result<String> {
+fn http_text_gbk(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
     let mut req = ureq::get(url)
         .set("User-Agent", UA)
         .timeout(Duration::from_secs(15));
@@ -204,10 +220,23 @@ fn http_text_gbk(url: &str, referer: Option<&str>) -> Result<String> {
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
     let (text, _, _) = encoding_rs::GBK.decode(&raw);
     Ok(text.into_owned())
+}
+
+/// ETF 与指数共用 K 线通道：按代码前缀判断归档数据集（只影响 raw 标签）。
+fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
+    use crate::core::source_registry::DatasetId;
+    let code = symbol.trim_start_matches(|c: char| !c.is_ascii_digit());
+    if code.starts_with("51") || code.starts_with("15") || code.starts_with("56") || code.starts_with("58") {
+        DatasetId::EtfDaily
+    } else {
+        DatasetId::IndexDaily
+    }
 }
 
 // ---------- 新浪：K线 ----------
@@ -222,7 +251,7 @@ pub fn kline_url(symbol: &str, datalen: u32) -> String {
 /// 腾讯行情备源：不复权日线（与新浪同口径）。仅在主源失败/坏正文时调用。
 fn tencent_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
     let url = format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},day,,,{datalen}");
-    let text = http_text(&url, None)?;
+    let text = http_text(&url, None, "tencent", kline_dataset(symbol))?;
     parse_tencent_kline(&text, symbol)
 }
 
@@ -260,7 +289,7 @@ fn sina_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
 
 fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
     let url = kline_url(symbol, datalen);
-    let text = http_text(&url, Some("https://finance.sina.com.cn/"))?;
+    let text = http_text(&url, Some("https://finance.sina.com.cn/"), "sina", kline_dataset(symbol))?;
     let arr: Value = serde_json::from_str(text.trim())
         .with_context(|| format!("sina kline 解析失败: {}", text.chars().take(80).collect::<String>()))?;
     let mut out = Vec::new();
@@ -290,7 +319,12 @@ pub struct SinaQuote {
 /// symbols 形如 s_sh000001（简称行情：名称,现价,涨跌,涨跌幅,成交量(手),成交额(万元)）
 fn sina_quotes_uncached(symbols: &[&str]) -> Result<Vec<SinaQuote>> {
     let url = format!("https://hq.sinajs.cn/list={}", symbols.join(","));
-    let text = http_text_gbk(&url, Some("https://finance.sina.com.cn/"))?;
+    let text = http_text_gbk(
+        &url,
+        Some("https://finance.sina.com.cn/"),
+        "sina",
+        crate::core::source_registry::DatasetId::Quotes,
+    )?;
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(start) = line.find('"') else { continue };
@@ -336,7 +370,12 @@ pub struct Breadth {
 
 pub fn breadth_em() -> Result<Breadth> {
     let url = "https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt";
-    let text = http_text(url, Some("https://quote.eastmoney.com/"))?;
+    let text = http_text(
+        url,
+        Some("https://quote.eastmoney.com/"),
+        "eastmoney",
+        crate::core::source_registry::DatasetId::Breadth,
+    )?;
     let v: Value = serde_json::from_str(&text)?;
     let data = v.get("data").ok_or_else(|| anyhow!("push2ex 无 data"))?;
     let qdate = data["qdate"].as_i64().unwrap_or(0);
@@ -452,6 +491,8 @@ pub fn breadth_legu() -> Result<Breadth> {
     let html = http_text(
         "https://legulegu.com/stockdata/market-activity",
         Some("https://legulegu.com/"),
+        "legu",
+        crate::core::source_registry::DatasetId::Breadth,
     )?;
     let cap = |label: &str| -> Option<u32> {
         let pat = format!("{label}</td>");
@@ -776,7 +817,12 @@ fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
     let url = format!(
         "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate=20050101&endDate={end}"
     );
-    let text = http_text(&url, Some("https://www.csindex.com.cn/"))?;
+    let text = http_text(
+        &url,
+        Some("https://www.csindex.com.cn/"),
+        "csindex",
+        crate::core::source_registry::DatasetId::IndexPe,
+    )?;
     parse_csindex_pe_payload(&text)
 }
 
@@ -808,7 +854,12 @@ pub(crate) fn parse_bond10_payload(text: &str) -> Result<Vec<(String, f64)>> {
 /// 10 年期国债收益率序列（东方财富，近期，降序接口转升序）
 fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
     let url = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&sortColumns=SOLAR_DATE&sortTypes=-1&pageNumber=1&pageSize=5000";
-    let text = http_text(url, Some("https://data.eastmoney.com/"))?;
+    let text = http_text(
+        url,
+        Some("https://data.eastmoney.com/"),
+        "eastmoney",
+        crate::core::source_registry::DatasetId::Bond10,
+    )?;
     parse_bond10_payload(&text)
 }
 
@@ -842,8 +893,16 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
         .timeout(Duration::from_secs(20))
         .call()
         .map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
     let bytes = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(
+        "csindex",
+        crate::core::source_registry::DatasetId::IndexDividend,
+        &url,
+        &content_type,
+        &bytes,
+    );
     let mut wb = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("xls 解析失败: {e}"))?;
     let range = wb
@@ -956,7 +1015,12 @@ fn parse_margin(v: &Value) -> Result<MarginInfo> {
 /// 两融：融资余额（亿）、占流通市值、20 日变化
 fn margin_info_uncached() -> Result<MarginInfo> {
     let url = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ&columns=ALL&sortColumns=dim_date&sortTypes=-1&pageNumber=1&pageSize=30";
-    let text = http_text(url, Some("https://data.eastmoney.com/"))?;
+    let text = http_text(
+        url,
+        Some("https://data.eastmoney.com/"),
+        "eastmoney",
+        crate::core::source_registry::DatasetId::Margin,
+    )?;
     let v: Value = serde_json::from_str(&text)?;
     parse_margin(&v)
 }
@@ -2573,6 +2637,28 @@ mod cache_tests {
             dir.path.join(format!("margin_{today}.json")).is_file(),
             "旧文件保留不删"
         );
+    }
+
+    /// P1.2：归档的原始响应足以重放现有解析器（CSIndex PE）。
+    #[test]
+    fn archived_raw_can_replay_csindex_parser() {
+        let dir = TempDir::new("raw-replay");
+        let body = br#"{"data":[{"tradeDate":"2026-11-24","peg":12.3}]}"#;
+        let path = crate::core::raw_archive::archive_bytes_at(
+            &dir.path,
+            chrono::Local::now(),
+            "csindex",
+            "IndexPe",
+            "https://www.csindex.com.cn/csindex-home/perf/index-perf",
+            "application/json",
+            body,
+        )
+        .expect("归档应成功")
+        .expect("首次应写文件");
+        let raw = std::fs::read(&path).expect("读取归档文件");
+        let rows = parse_csindex_pe_payload(&String::from_utf8_lossy(&raw)).expect("归档内容应可解析");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, 12.3);
     }
 }
 
