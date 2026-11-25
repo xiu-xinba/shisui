@@ -265,7 +265,12 @@ async fn handle(
             }
         };
         let args = parsed.get("args").cloned().unwrap_or(serde_json::Value::Null);
-        let result = crate::commands::dispatch(&cmd, args).await;
+        // P1a.1：serve 不操作真实计划任务；桌面端 dispatch 分支保持可用。
+        let result = if cmd == "set_daily_task" {
+            Err("--serve 模式暂不支持：set_daily_task".to_string())
+        } else {
+            crate::commands::dispatch(&cmd, args).await
+        };
         let payload = match result {
             Ok(data) => serde_json::json!({ "ok": true, "data": data }),
             Err(error) => serde_json::json!({ "ok": false, "error": error }),
@@ -600,5 +605,18 @@ mod tests {
         assert_eq!(status, 415, "非 JSON Content-Type 必须 415");
         let (status, _) = raw_request(addr, "OPTIONS", "/api/invoke", &[], None, None);
         assert_eq!(status, 405, "OPTIONS 必须 405");
+    }
+
+    #[test]
+    fn set_daily_task_is_rejected_by_serve() {
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(addr, &cfg, "set_daily_task", serde_json::json!({ "enabled": true }));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], false);
+        assert_eq!(
+            value["error"].as_str(),
+            Some("--serve 模式暂不支持：set_daily_task")
+        );
     }
 }
