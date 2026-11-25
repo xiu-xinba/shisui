@@ -32,6 +32,7 @@ impl DatasetId {
         }
     }
 
+    #[allow(dead_code)] // 测试与后续接线使用。
     pub fn all() -> &'static [DatasetId] {
         &[
             DatasetId::IndexDaily,
@@ -48,6 +49,7 @@ impl DatasetId {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // P1.1 登记结构；抓取顺序接线前仅测试读取。
 pub struct SourceSpec {
     pub id: &'static str,
     pub datasets: &'static [DatasetId],
@@ -59,6 +61,7 @@ pub struct SourceSpec {
     pub enabled: bool,
 }
 
+#[allow(dead_code)] // P1.1 静态登记；抓取顺序接线前仅测试读取。
 pub static SOURCES: &[SourceSpec] = &[
     SourceSpec {
         id: "sina",
@@ -117,6 +120,7 @@ pub static SOURCES: &[SourceSpec] = &[
 ];
 
 /// 某数据集内启用的源，按 priority 升序（0 最高优先）。
+#[allow(dead_code)] // 抓取顺序接线前仅测试读取。
 pub fn sources_for(dataset: DatasetId) -> Vec<&'static SourceSpec> {
     let mut list: Vec<&'static SourceSpec> = SOURCES
         .iter()
@@ -126,6 +130,7 @@ pub fn sources_for(dataset: DatasetId) -> Vec<&'static SourceSpec> {
     list
 }
 
+#[allow(dead_code)] // P1.1 静态登记，抓取顺序接线前仅测试读取。
 pub fn find_source(id: &str) -> Option<&'static SourceSpec> {
     SOURCES.iter().find(|s| s.id == id)
 }
