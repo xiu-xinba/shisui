@@ -73,7 +73,7 @@ impl FileV2 {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderInput {
     #[serde(default)]
     pub id: String,

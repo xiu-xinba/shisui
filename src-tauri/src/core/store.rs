@@ -4,7 +4,7 @@
 //! `holdings.json.bak`；读取遇到损坏 JSON 时显式报错，不再静默当成空持仓。
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 /// 进程内串行化 holdings.json 的读写；跨进程由 rename 的原子性保证读者不会看到半个文件。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// --serve --data-dir 的进程级覆盖；必须在任何 store 调用前设置。
+static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Holding {
@@ -29,7 +32,16 @@ pub struct Holding {
     pub as_of: Option<String>,
 }
 
+/// --serve：设置进程级数据目录（只允许一次）。返回是否首次设置成功。
+pub fn set_data_dir_override(path: PathBuf) -> bool {
+    DATA_DIR_OVERRIDE.set(path).is_ok()
+}
+
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = DATA_DIR_OVERRIDE.get() {
+        let _ = std::fs::create_dir_all(dir);
+        return dir.clone();
+    }
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
     let dir = PathBuf::from(base).join("ashare-quant");
     let _ = std::fs::create_dir_all(&dir);

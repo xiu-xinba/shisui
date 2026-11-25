@@ -1,0 +1,258 @@
+//! `--serve` 与 Tauri 共用的命令分发层（P1a）。
+//!
+//! 所有业务实现仍在 main.rs 的既有 `#[tauri::command]` 函数里；本模块只做
+//! `cmd + args(JSON) -> Value` 的解析、调用与序列化，避免两份业务逻辑。
+//! Tauri 的命令名由本模块同名包装函数提供（`commands::foo`）。
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+fn pick<'a>(args: &'a Value, names: &[&str]) -> Option<&'a Value> {
+    names
+        .iter()
+        .find_map(|n| args.get(*n).filter(|v| !v.is_null()))
+}
+
+fn req<T: DeserializeOwned>(args: &Value, names: &[&str], label: &str) -> Result<T, String> {
+    let raw = args
+        .get(names[0])
+        .or_else(|| names.iter().skip(1).find_map(|n| args.get(*n)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if raw.is_null() {
+        return Err(format!("参数缺失：{label}"));
+    }
+    serde_json::from_value(raw).map_err(|e| format!("参数 {label} 无效：{e}"))
+}
+
+fn opt<T: DeserializeOwned>(args: &Value, names: &[&str], label: &str) -> Result<Option<T>, String> {
+    match pick(args, names) {
+        None => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("参数 {label} 无效：{e}")),
+    }
+}
+
+fn out<T: Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|e| format!("响应序列化失败：{e}"))
+}
+
+fn unsupported(cmd: &str) -> Result<Value, String> {
+    Err(format!("--serve 模式暂不支持：{cmd}"))
+}
+
+/// 唯一分发入口：serve 直接调用；Tauri 的包装函数也调用它。
+pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
+    let args = if args.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        args
+    };
+    if !args.is_object() {
+        return Err("args 必须是对象".to_string());
+    }
+    match cmd {
+        "fetch_market" => {
+            let force: Option<bool> = opt(&args, &["force"], "force")?;
+            out(crate::fetch_market(force).await?)
+        }
+        "load_holdings" => out(crate::load_holdings()?),
+        "save_holdings" => {
+            let holdings: Vec<crate::core::store::Holding> =
+                req(&args, &["holdings"], "holdings")?;
+            out(crate::save_holdings(holdings)?)
+        }
+        "get_quote_snapshot" => {
+            let holdings: Vec<crate::core::store::Holding> =
+                req(&args, &["holdings"], "holdings")?;
+            out(crate::get_quote_snapshot(holdings).await?)
+        }
+        "compute_signals" => {
+            let holdings: Vec<crate::core::store::Holding> =
+                req(&args, &["holdings"], "holdings")?;
+            let quotes: Option<Vec<crate::core::data::QuotePoint>> =
+                opt(&args, &["quotes"], "quotes")?;
+            out(crate::compute_signals(holdings, quotes).await?)
+        }
+        "get_portfolio_review" => {
+            let holdings: Vec<crate::core::store::Holding> =
+                req(&args, &["holdings"], "holdings")?;
+            let quotes: Option<Vec<crate::core::data::QuotePoint>> =
+                opt(&args, &["quotes"], "quotes")?;
+            out(crate::get_portfolio_review(holdings, quotes).await?)
+        }
+        "get_etf_metrics" => {
+            let fund_code: String = req(&args, &["fundCode", "fund_code"], "fundCode")?;
+            out(crate::get_etf_metrics(fund_code).await?)
+        }
+        "get_close_pref" => out(crate::get_close_pref()),
+        "save_close_pref" => {
+            let action: String = req(&args, &["action"], "action")?;
+            out(crate::save_close_pref(action)?)
+        }
+        "get_start_hidden" => out(crate::get_start_hidden()),
+        "set_start_hidden" => {
+            let value: bool = req(&args, &["value"], "value")?;
+            out(crate::set_start_hidden(value)?)
+        }
+        "get_discipline" => out(crate::get_discipline()),
+        "save_discipline" => {
+            let field: String = req(&args, &["field"], "field")?;
+            let value: bool = req(&args, &["value"], "value")?;
+            out(crate::save_discipline(field, value).await?)
+        }
+        "clear_data_cache" => {
+            crate::clear_data_cache();
+            Ok(Value::Null)
+        }
+        "list_ai_providers" => out(crate::list_ai_providers().await?),
+        "save_ai_provider" => {
+            let provider: crate::core::ai_providers::ProviderInput =
+                req(&args, &["provider"], "provider")?;
+            out(crate::save_ai_provider(provider).await?)
+        }
+        "delete_ai_provider" => {
+            let id: String = req(&args, &["id"], "id")?;
+            out(crate::delete_ai_provider(id).await?)
+        }
+        "set_active_ai_provider" => {
+            let id: String = req(&args, &["id"], "id")?;
+            out(crate::set_active_ai_provider(id).await?)
+        }
+        "fetch_ai_models" => {
+            let base_url: String = req(&args, &["baseUrl", "base_url"], "baseUrl")?;
+            let api_key: String = req(&args, &["apiKey", "api_key"], "apiKey")?;
+            let provider_id: Option<String> =
+                opt(&args, &["providerId", "provider_id"], "providerId")?;
+            out(crate::fetch_ai_models(base_url, api_key, provider_id).await?)
+        }
+        "ai_chat" => {
+            let prompt: String = req(&args, &["prompt"], "prompt")?;
+            let base_url: String = req(&args, &["base_url", "baseUrl"], "base_url")?;
+            let api_key: String = req(&args, &["api_key", "apiKey"], "api_key")?;
+            let model: String = req(&args, &["model"], "model")?;
+            let provider_id: Option<String> =
+                opt(&args, &["provider_id", "providerId"], "provider_id")?;
+            out(crate::ai_chat(prompt, base_url, api_key, model, provider_id).await?)
+        }
+        "fetch_quotas" => out(crate::fetch_quotas().await),
+        "get_app_status" => out(crate::get_app_status().await?),
+        "check_update" => out(crate::check_update().await?),
+        "run_report_now" => out(crate::run_report_now().await?),
+        "set_daily_task" => {
+            let enabled: bool = req(&args, &["enabled"], "enabled")?;
+            out(crate::set_daily_task(enabled).await?)
+        }
+        "open_folder" => {
+            let kind: String = req(&args, &["kind"], "kind")?;
+            out(crate::open_folder(kind)?)
+        }
+        "reveal_report" => {
+            let path: String = req(&args, &["path"], "path")?;
+            out(crate::reveal_report(path)?)
+        }
+        // 窗口相关：桌面端由 Tauri 原生命令处理；serve 返回空操作。
+        "set_window_theme" | "is_fullscreen" | "toggle_fullscreen" | "exit_fullscreen" => {
+            Ok(Value::Null)
+        }
+        "dev_ocr_test" => Ok(Value::Null),
+        "pick_holdings_file" | "parse_holdings_file" | "pick_image" | "run_ocr"
+        | "read_ocr_preview" | "build_research_snapshot" | "generate_research_report"
+        | "save_research_bundle" | "export_research_bundle" | "export_evidence_pack"
+        | "import_research_bundle" | "parse_financial_text" | "save_financial_report"
+        | "prepare_update" | "install_update" | "exit_app" | "hide_to_tray" => {
+            unsupported(cmd)
+        }
+        other => Err(format!("未知命令：{other}")),
+    }
+}
+
+macro_rules! wrapper {
+    ($name:ident $(, $arg:ident : $ty:ty)* $(,)?) => {
+        #[tauri::command]
+        pub async fn $name($($arg: $ty),*) -> Result<serde_json::Value, String> {
+            #[allow(unused_mut)]
+            let mut args = serde_json::Map::new();
+            $(
+                args.insert(
+                    stringify!($arg).to_string(),
+                    serde_json::to_value($arg).map_err(|e| format!("参数序列化失败：{e}"))?,
+                );
+            )*
+            dispatch(stringify!($name), Value::Object(args)).await
+        }
+    };
+}
+
+wrapper!(fetch_market, force: Option<bool>);
+wrapper!(load_holdings);
+wrapper!(save_holdings, holdings: Vec<crate::core::store::Holding>);
+wrapper!(get_quote_snapshot, holdings: Vec<crate::core::store::Holding>);
+wrapper!(
+    compute_signals,
+    holdings: Vec<crate::core::store::Holding>,
+    quotes: Option<Vec<crate::core::data::QuotePoint>>
+);
+wrapper!(
+    get_portfolio_review,
+    holdings: Vec<crate::core::store::Holding>,
+    quotes: Option<Vec<crate::core::data::QuotePoint>>
+);
+wrapper!(get_etf_metrics, fund_code: String);
+wrapper!(get_close_pref);
+wrapper!(save_close_pref, action: String);
+wrapper!(get_start_hidden);
+wrapper!(set_start_hidden, value: bool);
+wrapper!(get_discipline);
+wrapper!(save_discipline, field: String, value: bool);
+wrapper!(clear_data_cache);
+wrapper!(list_ai_providers);
+wrapper!(
+    save_ai_provider,
+    provider: crate::core::ai_providers::ProviderInput
+);
+wrapper!(delete_ai_provider, id: String);
+wrapper!(set_active_ai_provider, id: String);
+wrapper!(fetch_quotas);
+wrapper!(get_app_status);
+wrapper!(check_update);
+wrapper!(run_report_now);
+wrapper!(set_daily_task, enabled: bool);
+wrapper!(open_folder, kind: String);
+wrapper!(reveal_report, path: String);
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn fetch_ai_models(
+    base_url: String,
+    api_key: String,
+    provider_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    dispatch(
+        "fetch_ai_models",
+        json!({ "base_url": base_url, "api_key": api_key, "provider_id": provider_id }),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ai_chat(
+    prompt: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    provider_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    dispatch(
+        "ai_chat",
+        json!({
+            "prompt": prompt,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "provider_id": provider_id,
+        }),
+    )
+    .await
+}

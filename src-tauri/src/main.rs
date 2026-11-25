@@ -1,7 +1,9 @@
 //! 《拾穗》Tauri 2 桌面版 —— Rust 核心 + Web 前端
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
 mod core;
+mod serve;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,22 +33,19 @@ struct OcrResponse {
     preview: Vec<OcrPreviewRow>,
 }
 
-#[tauri::command]
 async fn fetch_market(force: Option<bool>) -> Result<MarketSnapshot, String> {
     let force = force.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         core::data::fetch_market(force).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
 fn load_holdings() -> Result<Vec<Holding>, String> {
     core::store::load_holdings().map_err(|e| format!("{e:#}"))
 }
 
-#[tauri::command]
 fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
     core::store::save_holdings(&holdings).map_err(|e| format!("{e:#}"))
 }
@@ -58,9 +57,8 @@ struct QuoteSnapshot {
     quotes: Vec<core::data::QuotePoint>,
 }
 
-#[tauri::command]
 async fn get_quote_snapshot(holdings: Vec<Holding>) -> Result<QuoteSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
         let quotes = core::data::holding_quotes(&codes, false);
         let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f").to_string();
@@ -68,9 +66,8 @@ async fn get_quote_snapshot(holdings: Vec<Holding>) -> Result<QuoteSnapshot, Str
     }).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
 async fn compute_signals(holdings: Vec<Holding>, quotes: Option<Vec<core::data::QuotePoint>>) -> Result<Vec<SignalView>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // 约定（与前端/报告一致）：每一条输入持仓都返回一条结果，按输入顺序输出。
         // 代码为空的行返回「代码为空」错误，而不是被静默跳过——单只无效持仓
         // 不能让其他持仓消失，也不能引发越界。每个下标都会被写满。
@@ -158,7 +155,7 @@ async fn compute_signals(holdings: Vec<Holding>, quotes: Option<Vec<core::data::
 
 #[tauri::command]
 async fn run_ocr(path: String) -> Result<OcrResponse, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // 走进程级缓存入口：Environment 与 OcrEngine 都只初始化一次，后续导入直接复用。
         let (lines, preview) = core::ocr::with_ocr_engine(|engine| {
             let lines = engine
@@ -343,12 +340,11 @@ fn create_tray(app: &tauri::AppHandle) -> Result<(), String> {
 
 /// 组合审阅（1.2.14）：映射绑定、同指数暴露、覆盖与研究优先状态。
 /// 报价用当日缓存 K 线；估值证据有效性由后端 PE 评估决定，不由前端传入。
-#[tauri::command]
 async fn get_portfolio_review(
     holdings: Vec<Holding>,
     quotes: Option<Vec<core::data::QuotePoint>>,
 ) -> Result<core::portfolio::PortfolioReview, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // B3.2：优先消费同一次刷新已冻结的报价快照；没有时才自行取价。
         let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
         let quote_list = quotes.unwrap_or_else(|| core::data::holding_quotes(&codes, false));
@@ -394,9 +390,8 @@ async fn get_portfolio_review(
 /// ETF 核验指标（1.2.15，1.2.18 分项降级）：映射绑定/费率 + 折溢价（同日）+
 /// 跟踪偏离与误差。净值、ETF 收盘价、指数行情各自独立获取：单项失败不丢档案，
 /// 指数失败时同日折溢价仍可用；每项带自己的日期、缓存回退与来源状态。
-#[tauri::command]
 async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetricsWithBinding, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         use core::etf_metrics::EtfSourceInfo;
         use core::valuation::Status;
 
@@ -596,31 +591,27 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
     .map_err(|e| format!("ETF 核验指标线程异常退出：{e}"))?
 }
 
-#[tauri::command]
 fn get_discipline() -> core::app_prefs::DisciplinePrefs {
     core::app_prefs::discipline()
 }
 
 /// B4：按字段保存资金纪律——前端只送 field+value，后端基于磁盘最新
 /// 内容读改写，避免旧整份快照回写覆盖并发确认。
-#[tauri::command]
 async fn save_discipline(
     field: String,
     value: bool,
 ) -> Result<core::app_prefs::DisciplinePrefs, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         core::app_prefs::set_discipline_field(&field, value)
     })
     .await
     .map_err(|e| format!("保存资金纪律线程异常退出：{e}"))?
 }
 
-#[tauri::command]
 fn get_close_pref() -> Option<core::app_prefs::CloseAction> {
     core::app_prefs::close_action()
 }
 
-#[tauri::command]
 fn save_close_pref(
     action: String,
 ) -> Result<Option<core::app_prefs::CloseAction>, String> {
@@ -731,7 +722,7 @@ fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, Stri
 #[tauri::command]
 async fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let Some(picked) = app
             .dialog()
             .file()
@@ -758,7 +749,7 @@ async fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
 #[tauri::command]
 async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let Some(picked) = app
             .dialog()
             .file()
@@ -782,7 +773,7 @@ async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, Str
 async fn parse_holdings_file(
     path: String,
 ) -> Result<core::holdings_import::ParsedHoldings, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         core::holdings_import::parse_holdings_file(Path::new(&path)).map_err(|e| format!("{e:#}"))
     })
     .await
@@ -791,39 +782,34 @@ async fn parse_holdings_file(
 
 // ---------- AI 解读（OpenAI 兼容 API） ----------
 
-#[tauri::command]
 fn clear_data_cache() {
     core::data::clear_cache();
 }
 
 // 读取/迁移/脱敏统一在 core::ai_providers（ai_config.json v2 多档案）。
 
-#[tauri::command]
 async fn list_ai_providers() -> Result<core::ai_providers::ProvidersView, String> {
-    tauri::async_runtime::spawn_blocking(core::ai_providers::view)
+    tokio::task::spawn_blocking(core::ai_providers::view)
         .await
         .map_err(|e| format!("读取 AI 档案线程异常退出：{e}"))?
 }
 
-#[tauri::command]
 async fn save_ai_provider(
     provider: core::ai_providers::ProviderInput,
 ) -> Result<core::ai_providers::ProvidersView, String> {
-    tauri::async_runtime::spawn_blocking(move || core::ai_providers::save_provider(provider))
+    tokio::task::spawn_blocking(move || core::ai_providers::save_provider(provider))
         .await
         .map_err(|e| format!("保存 AI 档案线程异常退出：{e}"))?
 }
 
-#[tauri::command]
 async fn delete_ai_provider(id: String) -> Result<core::ai_providers::ProvidersView, String> {
-    tauri::async_runtime::spawn_blocking(move || core::ai_providers::delete_provider(&id))
+    tokio::task::spawn_blocking(move || core::ai_providers::delete_provider(&id))
         .await
         .map_err(|e| format!("删除 AI 档案线程异常退出：{e}"))?
 }
 
-#[tauri::command]
 async fn set_active_ai_provider(id: String) -> Result<core::ai_providers::ProvidersView, String> {
-    tauri::async_runtime::spawn_blocking(move || core::ai_providers::set_active(&id))
+    tokio::task::spawn_blocking(move || core::ai_providers::set_active(&id))
         .await
         .map_err(|e| format!("切换当前档案线程异常退出：{e}"))?
 }
@@ -878,7 +864,6 @@ pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &st
         })
 }
 
-#[tauri::command(rename_all = "snake_case")]
 async fn ai_chat(
     prompt: String,
     base_url: String,
@@ -886,7 +871,7 @@ async fn ai_chat(
     model: String,
     provider_id: Option<String>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (base, key, model) = core::ai_providers::resolve_request(
             provider_id.as_deref(),
             &base_url,
@@ -899,9 +884,8 @@ async fn ai_chat(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
 async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
-    tauri::async_runtime::spawn_blocking(core::quota::fetch_quotas)
+    tokio::task::spawn_blocking(core::quota::fetch_quotas)
         .await
         .unwrap_or_default()
 }
@@ -910,13 +894,12 @@ async fn fetch_quotas() -> Vec<core::quota::QuotaCard> {
 /// provider_id 指定档案；base_url / api_key 显式覆盖（草稿可用），留空回退档案值。
 /// 只允许公网 http/https（与 ai_request 共用 core::ai_endpoint 校验）；
 /// 错误信息一律不携带 Key。
-#[tauri::command(rename_all = "camelCase")]
 async fn fetch_ai_models(
     base_url: String,
     api_key: String,
     provider_id: Option<String>,
 ) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (base, key, _model) = core::ai_providers::resolve_request(
             provider_id.as_deref(),
             &base_url,
@@ -958,12 +941,10 @@ async fn fetch_ai_models(
 }
 
 /// 「启动时最小化到托盘」：读取 / 保存（即时保存，下次启动生效）。
-#[tauri::command]
 fn get_start_hidden() -> bool {
     core::app_prefs::start_hidden()
 }
 
-#[tauri::command]
 fn set_start_hidden(value: bool) -> Result<bool, String> {
     core::app_prefs::set_start_hidden(value)?;
     Ok(value)
@@ -1110,24 +1091,22 @@ fn app_status() -> AppStatus {
     }
 }
 
-#[tauri::command]
 async fn get_app_status() -> Result<AppStatus, String> {
-    tauri::async_runtime::spawn_blocking(app_status)
+    tokio::task::spawn_blocking(app_status)
         .await
         .map_err(|e| e.to_string())
 }
 
 /// 检查更新（清单解析 + 安装包 SHA-256 哈希属于重操作，移出主线程）。
-#[tauri::command]
 async fn check_update() -> Result<core::update::UpdateInfo, String> {
-    tauri::async_runtime::spawn_blocking(core::update::check)
+    tokio::task::spawn_blocking(core::update::check)
         .await
         .map_err(|e| format!("检查更新线程异常退出：{e}"))
 }
 
 #[tauri::command]
 async fn prepare_update() -> Result<core::update::PreparedUpdate, String> {
-    tauri::async_runtime::spawn_blocking(core::update::prepare)
+    tokio::task::spawn_blocking(core::update::prepare)
         .await
         .map_err(|e| format!("校验更新线程异常退出：{e}"))?
 }
@@ -1137,7 +1116,7 @@ async fn install_update(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
 ) -> Result<String, String> {
-    let message = tauri::async_runtime::spawn_blocking(core::update::install)
+    let message = tokio::task::spawn_blocking(core::update::install)
         .await
         .map_err(|e| format!("启动更新线程异常退出：{e}"))??;
     // 先记住窗口几何，再让主程序主动退出；更新助手会等待本进程结束后再启动安装器。
@@ -1149,10 +1128,9 @@ async fn install_update(
     Ok(message)
 }
 
-#[tauri::command]
 async fn run_report_now() -> Result<String, String> {
     let result =
-        tauri::async_runtime::spawn_blocking(core::report::generate_daily_report).await;
+        tokio::task::spawn_blocking(core::report::generate_daily_report).await;
     match result {
         Ok(Ok(path)) => {
             let _ = record_report_success(&path);
@@ -1175,7 +1153,6 @@ async fn run_report_now() -> Result<String, String> {
 static TASK_OP_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[tauri::command]
 async fn set_daily_task(enabled: bool) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     // compare_exchange 抢占，失败即拒绝重复提交。
@@ -1186,7 +1163,7 @@ async fn set_daily_task(enabled: bool) -> Result<String, String> {
         return Err("正在更新计划任务，请稍候…".to_string());
     }
     #[cfg(windows)]
-    let result = tauri::async_runtime::spawn_blocking(move || set_daily_task_blocking(enabled))
+    let result = tokio::task::spawn_blocking(move || set_daily_task_blocking(enabled))
         .await
         .map_err(|e| format!("计划任务线程异常退出：{e}"));
     #[cfg(not(windows))]
@@ -1245,7 +1222,6 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
     }
 }
 
-#[tauri::command]
 fn open_folder(kind: String) -> Result<(), String> {
     let data_dir = core::store::data_dir();
     let dir = match kind.as_str() {
@@ -1297,7 +1273,6 @@ fn explorer_select_arg(path: &std::path::Path) -> String {
 
 /// A2：在资源管理器中定位一份报告。前端传来的路径必须先 canonicalize
 /// 且仍位于 reports 目录内；越界/不存在一律退回打开 reports 目录。
-#[tauri::command]
 fn reveal_report(path: String) -> Result<(), String> {
     let reports = core::store::data_dir().join("reports");
     #[cfg(windows)]
@@ -1324,6 +1299,15 @@ fn reveal_report(path: String) -> Result<(), String> {
 }
 
 fn main() {
+    // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().skip(1).any(|a| a == "--serve") {
+        if let Err(e) = serve::run_from_args(&argv) {
+            eprintln!("--serve 启动失败：{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
     if std::env::args().skip(1).any(|a| a == "--report") {
         run_report_mode();
@@ -1406,11 +1390,11 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            fetch_market,
-            get_quote_snapshot,
-            load_holdings,
-            save_holdings,
-            compute_signals,
+            commands::fetch_market,
+            commands::get_quote_snapshot,
+            commands::load_holdings,
+            commands::save_holdings,
+            commands::compute_signals,
             run_ocr,
             read_ocr_preview,
             pick_image,
@@ -1421,24 +1405,24 @@ fn main() {
             is_fullscreen,
             exit_fullscreen,
             set_window_theme,
-            clear_data_cache,
-            list_ai_providers,
-            save_ai_provider,
-            delete_ai_provider,
-            set_active_ai_provider,
-            ai_chat,
-            fetch_quotas,
-            fetch_ai_models,
-            get_start_hidden,
-            set_start_hidden,
-            get_app_status,
-            run_report_now,
-            set_daily_task,
-            open_folder,
-            reveal_report,
-            get_portfolio_review,
-            get_etf_metrics,
-            get_discipline,
+            commands::clear_data_cache,
+            commands::list_ai_providers,
+            commands::save_ai_provider,
+            commands::delete_ai_provider,
+            commands::set_active_ai_provider,
+            commands::ai_chat,
+            commands::fetch_quotas,
+            commands::fetch_ai_models,
+            commands::get_start_hidden,
+            commands::set_start_hidden,
+            commands::get_app_status,
+            commands::run_report_now,
+            commands::set_daily_task,
+            commands::open_folder,
+            commands::reveal_report,
+            commands::get_portfolio_review,
+            commands::get_etf_metrics,
+            commands::get_discipline,
             core::research_cmd::build_research_snapshot,
             core::research_cmd::generate_research_report,
             core::research_cmd::save_research_bundle,
@@ -1450,12 +1434,12 @@ fn main() {
             core::research_cmd::parse_financial_text,
             core::research_cmd::save_financial_report,
             core::research_cmd::list_financial_reports,
-            save_discipline,
-            get_close_pref,
-            save_close_pref,
+            commands::save_discipline,
+            commands::get_close_pref,
+            commands::save_close_pref,
             hide_to_tray,
             exit_app,
-            check_update,
+            commands::check_update,
             prepare_update,
             install_update
         ])

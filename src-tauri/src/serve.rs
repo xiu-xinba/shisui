@@ -1,0 +1,604 @@
+//! `--serve`：本机 HTTP 服务（P1a）。
+//!
+//! 同一进程提供 src/ 静态页与 /api/invoke；只绑 127.0.0.1，启动生成随机 token，
+//! 静态页注入 token meta，API 校验 token/Host/Origin；不做 CORS。
+//! 业务命令统一走 [`crate::commands::dispatch`]。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const TOKEN_HEADER: &str = "x-shisui-token";
+
+pub struct ServeConfig {
+    pub web_dir: PathBuf,
+    pub token: String,
+    pub port: u16,
+}
+
+pub fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("生成 serve token 失败：{e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Full::new(Bytes::from(msg.to_string())))
+        .unwrap()
+}
+
+fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn percent_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn mime_for(ext: &str) -> &'static str {
+    match ext {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+fn allowed_ext(ext: &str) -> bool {
+    matches!(ext, "html" | "css" | "js" | "png" | "ico" | "svg" | "json" | "woff2")
+}
+
+async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
+    let raw_path = path.split(['?', '#']).next().unwrap_or("/");
+    if raw_path.contains('\\') || raw_path.contains('\0') {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let decoded = match percent_decode(raw_path) {
+        Some(v) => v,
+        None => return text(StatusCode::NOT_FOUND, "文件不存在"),
+    };
+    let decoded = match String::from_utf8(decoded) {
+        Ok(s) => s,
+        Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+    };
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let rel = decoded.trim_start_matches('/');
+    if rel.split('/').any(|seg| seg == "..") {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    // 目录请求（含根路径）落到 index.html。
+    let rel = if rel.is_empty() || rel.ends_with('/') {
+        format!("{rel}index.html")
+    } else {
+        rel.to_string()
+    };
+    let candidate = cfg.web_dir.join(&rel);
+    let canonical = match tokio::fs::canonicalize(&candidate).await {
+        Ok(p) => p,
+        Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+    };
+    if !canonical.starts_with(&cfg.web_dir) {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let is_file = tokio::fs::metadata(&canonical).await.map(|m| m.is_file()).unwrap_or(false);
+    if !is_file {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_ext(&ext) {
+        return text(StatusCode::NOT_FOUND, "文件不存在");
+    }
+    let mut body = match tokio::fs::read(&canonical).await {
+        Ok(b) => b,
+        Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+    };
+    // GET /：index.html 注入 token meta。
+    if rel.is_empty() || rel == "index.html" {
+        let mut html = String::from_utf8_lossy(&body).into_owned();
+        let meta = format!(
+            "<meta name=\"shisui-serve-token\" content=\"{}\">",
+            cfg.token
+        );
+        html = match html.find("</head>") {
+            Some(idx) => {
+                let mut out = String::with_capacity(html.len() + meta.len());
+                out.push_str(&html[..idx]);
+                out.push_str(&meta);
+                out.push_str(&html[idx..]);
+                out
+            }
+            None => format!("{meta}{html}"),
+        };
+        body = html.into_bytes();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime_for(&ext))
+        .header(CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn host_ok(cfg: &ServeConfig, host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    let v4 = format!("127.0.0.1:{}", cfg.port);
+    let name = format!("localhost:{}", cfg.port);
+    host.eq_ignore_ascii_case(&v4) || host.eq_ignore_ascii_case(&name)
+}
+
+fn origin_ok(cfg: &ServeConfig, origin: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    origin == format!("http://127.0.0.1:{}", cfg.port) || origin == format!("http://localhost:{}", cfg.port)
+}
+
+async fn handle(
+    req: Request<Incoming>,
+    cfg: Arc<ServeConfig>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
+    if !host_ok(&cfg, host) {
+        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+    }
+    let origin = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok());
+    if !origin_ok(&cfg, origin) {
+        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+    }
+    let path = req.uri().path().to_string();
+    if req.method() == Method::OPTIONS {
+        return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+    }
+    if path.starts_with("/api/") {
+        if req.method() != Method::POST || path != "/api/invoke" {
+            return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+        }
+        let token = req
+            .headers()
+            .get(TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_eq(token, &cfg.token) {
+            return Ok(text(StatusCode::UNAUTHORIZED, "未授权"));
+        }
+        let content_type = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type.to_ascii_lowercase().starts_with("application/json") {
+            return Ok(text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "仅接受 application/json"));
+        }
+        let (mut body, mut size) = (Vec::new(), 0usize);
+        let mut incoming = req.into_body();
+        while let Some(frame) = incoming.frame().await {
+            let frame = match frame {
+                Ok(f) => f,
+                Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "读取请求体失败")),
+            };
+            if let Some(data) = frame.data_ref() {
+                size += data.len();
+                if size > MAX_BODY {
+                    return Ok(text(StatusCode::PAYLOAD_TOO_LARGE, "请求体超过 2MB"));
+                }
+                body.extend_from_slice(data);
+            }
+        }
+        let text_body = match String::from_utf8(body) {
+            Ok(s) => s,
+            Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "请求体必须是 UTF-8 JSON")),
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&text_body) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    format!("{{\"ok\":false,\"error\":{}}}", serde_json::to_string(&format!("请求 JSON 无效：{e}")).unwrap()),
+                ))
+            }
+        };
+        let cmd = match parsed.get("cmd").and_then(|v| v.as_str()) {
+            Some(c) if !c.is_empty() => c.to_string(),
+            _ => {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    "{\"ok\":false,\"error\":\"缺少 cmd\"}".to_string(),
+                ))
+            }
+        };
+        let args = parsed.get("args").cloned().unwrap_or(serde_json::Value::Null);
+        let result = crate::commands::dispatch(&cmd, args).await;
+        let payload = match result {
+            Ok(data) => serde_json::json!({ "ok": true, "data": data }),
+            Err(error) => serde_json::json!({ "ok": false, "error": error }),
+        };
+        return Ok(json_response(StatusCode::OK, payload.to_string()));
+    }
+    if req.method() != Method::GET {
+        return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+    }
+    Ok(static_file(&cfg, &path).await)
+}
+
+pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("serve accept 失败：{e}");
+                continue;
+            }
+        };
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req| {
+                let cfg = cfg.clone();
+                async move { handle(req, cfg).await }
+            });
+            if let Err(e) = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await
+            {
+                eprintln!("[serve] connection error: {e}");
+            }
+        });
+    }
+}
+
+struct ServeArgs {
+    port: u16,
+    web_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    open: bool,
+}
+
+fn parse_args(raw: &[String]) -> Result<ServeArgs, String> {
+    let mut port = 0u16;
+    let mut web_dir = std::env::current_dir()
+        .map_err(|e| format!("读取当前目录失败：{e}"))?
+        .join("src");
+    let mut data_dir = None;
+    let mut open = false;
+    let mut i = raw.iter().position(|a| a == "--serve").map(|i| i + 1).unwrap_or(raw.len());
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--port" => {
+                let value = raw.get(i + 1).ok_or("--port 缺少参数")?;
+                port = value.parse::<u16>().map_err(|_| format!("--port 无效：{value}"))?;
+                i += 2;
+            }
+            "--web-dir" => {
+                let value = raw.get(i + 1).ok_or("--web-dir 缺少参数")?;
+                web_dir = PathBuf::from(value);
+                i += 2;
+            }
+            "--data-dir" => {
+                let value = raw.get(i + 1).ok_or("--data-dir 缺少参数")?;
+                data_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--open" => {
+                open = true;
+                i += 1;
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+    }
+    Ok(ServeArgs { port, web_dir, data_dir, open })
+}
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// 命令行入口：解析参数、设置数据目录、绑定 127.0.0.1、进入服务循环。
+pub fn run_from_args(raw: &[String]) -> Result<(), String> {
+    let args = parse_args(raw)?;
+    if !args.web_dir.exists() || !args.web_dir.is_dir() {
+        return Err(format!("--web-dir 不存在或不是目录：{}", args.web_dir.display()));
+    }
+    let web_dir = std::fs::canonicalize(&args.web_dir)
+        .map_err(|e| format!("canonicalize --web-dir 失败：{e}"))?;
+    if let Some(dir) = &args.data_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+        let dir = std::fs::canonicalize(dir).map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+        if !crate::core::store::set_data_dir_override(dir) {
+            return Err("数据目录覆盖已被设置，不能重复指定".to_string());
+        }
+    } else {
+        println!("[serve] 未指定 --data-dir：使用真实 %APPDATA%\\ashare-quant；不要同时运行桌面版，两者会并发写同一份数据");
+    }
+    let token = random_token()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建 tokio 运行时失败：{e}"))?;
+    rt.block_on(async move {
+        let listener = TcpListener::bind(("127.0.0.1", args.port))
+            .await
+            .map_err(|e| format!("绑定 127.0.0.1:{} 失败：{e}", args.port))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let cfg = Arc::new(ServeConfig { web_dir, token, port });
+        let url = format!("http://127.0.0.1:{port}/");
+        println!("SHISUI_SERVE_READY {url}");
+        if args.open {
+            open_browser(&url);
+        }
+        serve(listener, cfg).await;
+        Ok::<(), String>(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::OnceLock;
+
+    static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    fn init_data_dir() {
+        let dir = TEST_DIR.get_or_init(|| {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-tmp")
+                .join(format!("serve-p1a-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("创建 serve 测试数据目录");
+            dir
+        });
+        let _ = crate::core::store::set_data_dir_override(dir.clone());
+    }
+
+    fn start_server() -> (Arc<ServeConfig>, SocketAddr) {
+        init_data_dir();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("本地地址");
+        let web_dir = std::fs::canonicalize(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("src"),
+        )
+        .expect("src 目录");
+        let cfg = Arc::new(ServeConfig {
+            web_dir,
+            token: random_token().expect("测试 token"),
+            port: addr.port(),
+        });
+        let cfg2 = cfg.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::from_std(listener).expect("tokio listener");
+                serve(listener, cfg2).await;
+            });
+        });
+        (cfg, addr)
+    }
+
+    fn raw_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+        host: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("连接测试服务");
+        let host = host.map(str::to_string).unwrap_or_else(|| format!("127.0.0.1:{}", addr.port()));
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(body) = body {
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        } else {
+            req.push_str("\r\n");
+        }
+        stream.write_all(req.as_bytes()).expect("写入请求");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("读取响应");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    }
+
+    fn invoke(addr: SocketAddr, cfg: &ServeConfig, cmd: &str, args: serde_json::Value) -> (u16, String) {
+        let body = serde_json::json!({ "cmd": cmd, "args": args }).to_string();
+        raw_request(
+            addr,
+            "POST",
+            "/api/invoke",
+            &[
+                ("Content-Type", "application/json"),
+                (TOKEN_HEADER, &cfg.token),
+            ],
+            Some(&body),
+            None,
+        )
+    }
+
+    #[test]
+    fn api_requires_token_and_load_holdings_returns_array() {
+        let (cfg, addr) = start_server();
+        let body = r#"{"cmd":"load_holdings","args":{}}"#;
+        let (status, _) = raw_request(
+            addr,
+            "POST",
+            "/api/invoke",
+            &[("Content-Type", "application/json")],
+            Some(body),
+            None,
+        );
+        assert_eq!(status, 401, "无 token 必须 401");
+
+        let (status, body) = invoke(addr, &cfg, "load_holdings", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON 响应");
+        assert_eq!(value["ok"], true);
+        assert!(value["data"].is_array(), "load_holdings 必须返回数组：{body}");
+    }
+
+    #[test]
+    fn bad_host_and_origin_are_forbidden() {
+        let (cfg, addr) = start_server();
+        let body = r#"{"cmd":"load_holdings","args":{}}"#;
+        let (status, _) = raw_request(
+            addr,
+            "POST",
+            "/api/invoke",
+            &[
+                ("Content-Type", "application/json"),
+                (TOKEN_HEADER, &cfg.token),
+            ],
+            Some(body),
+            Some("evil.example"),
+        );
+        assert_eq!(status, 403, "错误 Host 必须 403");
+
+        let (status, _) = raw_request(
+            addr,
+            "POST",
+            "/api/invoke",
+            &[
+                ("Content-Type", "application/json"),
+                (TOKEN_HEADER, &cfg.token),
+                ("Origin", "http://evil.example"),
+            ],
+            Some(body),
+            None,
+        );
+        assert_eq!(status, 403, "错误 Origin 必须 403");
+    }
+
+    #[test]
+    fn static_index_has_token_and_traversal_is_rejected() {
+        let (cfg, addr) = start_server();
+        let (status, body) = raw_request(addr, "GET", "/", &[], None, None);
+        assert_eq!(status, 200);
+        assert!(
+            body.contains(&format!(
+                "<meta name=\"shisui-serve-token\" content=\"{}\">",
+                cfg.token
+            )),
+            "index 必须注入 token meta"
+        );
+        let (status, _) = raw_request(addr, "GET", "/../Cargo.toml", &[], None, None);
+        assert!(status == 404 || status == 403, "明文穿越必须拒绝，实际 {status}");
+        let (status, _) = raw_request(addr, "GET", "/%2e%2e/Cargo.toml", &[], None, None);
+        assert!(status == 404 || status == 403, "编码穿越必须拒绝，实际 {status}");
+    }
+
+    #[test]
+    fn save_and_load_use_override_data_dir() {
+        let (cfg, addr) = start_server();
+        let holdings = serde_json::json!([
+            { "code": "510300", "name": "沪深300ETF", "cost": 4.0, "shares": 100.0 }
+        ]);
+        let (status, body) = invoke(addr, &cfg, "save_holdings", serde_json::json!({ "holdings": holdings }));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true, "{body}");
+        let file = TEST_DIR.get().unwrap().join("holdings.json");
+        assert!(file.is_file(), "必须写入 --data-dir 覆盖目录");
+
+        let (status, body) = invoke(addr, &cfg, "load_holdings", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["data"].as_array().map(|a| a.len()), Some(1));
+    }
+
+    #[test]
+    fn content_type_and_options_are_enforced() {
+        let (cfg, addr) = start_server();
+        let body = r#"{"cmd":"load_holdings","args":{}}"#;
+        let (status, _) = raw_request(
+            addr,
+            "POST",
+            "/api/invoke",
+            &[(TOKEN_HEADER, &cfg.token), ("Content-Type", "text/plain")],
+            Some(body),
+            None,
+        );
+        assert_eq!(status, 415, "非 JSON Content-Type 必须 415");
+        let (status, _) = raw_request(addr, "OPTIONS", "/api/invoke", &[], None, None);
+        assert_eq!(status, 405, "OPTIONS 必须 405");
+    }
+}
