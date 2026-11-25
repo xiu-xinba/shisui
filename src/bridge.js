@@ -1,7 +1,7 @@
 /* 桌面 / 本地服务 / 静态预览三态调用桥：app.js 只依赖 window.ShisuiBridge。
    - tauri：window.__TAURI__.core.invoke；
    - serve：本机 --serve 页面（带 serve-token meta），POST /api/invoke；
-   - demo：file:// 静态预览，走 web-adapter 的演示数据。
+   - demo：普通浏览器（file:// 或无 token 的 http 静态页），走 web-adapter 的演示数据。
    token 只在加载时从 meta 读取一次，保存在闭包里；不写存储、不打印、不拼 URL。 */
 (function () {
   "use strict";
@@ -72,9 +72,9 @@
       }
       return postInvoke(cmd, args);
     }
-    // demo：只有 file:// 静态预览会初始化 web-adapter；普通 http 静态页明确拒绝。
+    // demo：普通浏览器走 web-adapter；脚本缺失时明确报错，不伪造成功。
     if (!window.ShisuiWebAdapter) {
-      return Promise.reject("演示数据仅在 file:// 预览可用；请通过 --serve 或桌面版打开。");
+      return Promise.reject("web-adapter.js 未加载；请刷新页面或检查脚本是否完整");
     }
     return window.ShisuiWebAdapter.invoke(cmd, args);
   }
@@ -85,7 +85,7 @@
       return Promise.reject("本地服务模式不提供演示数据重置");
     }
     if (!window.ShisuiWebAdapter) {
-      return Promise.reject("演示数据仅在 file:// 预览可用；请通过 --serve 或桌面版打开。");
+      return Promise.reject("web-adapter.js 未加载；请刷新页面或检查脚本是否完整");
     }
     return Promise.resolve(window.ShisuiWebAdapter.resetDemoData());
   }

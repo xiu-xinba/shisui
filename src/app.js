@@ -4338,7 +4338,7 @@ function renderReportPage() {
     : IS_SERVE
       ? "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务请在桌面版设置。"
       : "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。";
-  const reportCardSub = IS_DEMO ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
+  const reportCardSub = IS_DEMO || IS_SERVE ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
     <section class="rs-card">

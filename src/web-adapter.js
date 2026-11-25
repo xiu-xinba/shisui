@@ -1,13 +1,12 @@
-/* 浏览器本地适配器：演示数据（file://）与 --serve 的本地 File/Fullscreen 能力。
-   桌面端加载时直接返回；普通 http 静态页（无 serve token）也不初始化。
-   --serve 页面只允许本文件的本地命令，其余命令必须由 bridge 走 /api/invoke。 */
+/* 浏览器本地适配器：普通浏览器 demo（含 file:// 与无 token 的 http 静态页）与
+   --serve 的本地 File/Fullscreen 能力。
+   桌面端加载时直接返回；serve 页面只允许本文件的本地命令，
+   其余命令必须由 bridge 走 /api/invoke，且不得读写演示 localStorage。 */
 (function () {
   "use strict";
   if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) return;
   const serveTokenMeta = document.querySelector('meta[name="shisui-serve-token"]');
-  const isFilePreview = window.location.protocol === "file:";
   const serveLocalOnly = Boolean(serveTokenMeta);
-  if (!isFilePreview && !serveLocalOnly) return;
 
   const LOCAL_COMMANDS = new Set([
     "pick_holdings_file",
