@@ -4313,12 +4313,16 @@ function wireReportPanel() {
 function renderReportPage() {
   const pane = $("#tab-report");
   if (!pane) return;
+  const reportDescription = WEB_PREVIEW
+    ? "网页预览不生成报告；桌面版收盘后生成 Markdown 报告并保存在本机 reports 目录。"
+    : "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。";
+  const reportCardSub = WEB_PREVIEW ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
   pane.innerHTML = `
-    ${pageHead("每日研判", { description: "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。" })}
-    <section class="rs-card report-page-card">
+    ${pageHead("每日研判", { description: reportDescription })}
+    <section class="rs-card">
       <div class="rs-card-head">
         <span class="rs-card-title">任务与最近报告</span>
-        <span class="rs-card-sub">工作日 16:10 · Markdown</span>
+        <span class="rs-card-sub">${reportCardSub}</span>
       </div>
       ${reportPanelHtml()}
     </section>`;

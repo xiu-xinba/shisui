@@ -26,5 +26,5 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
 
 ## Components
 
-Buttons 2px radius, 1px hairline, 12px/600; primary solid vermilion; no glow. Inputs 2px radius, ink ground, 2px focus ring. Chips/verdicts are 2px stamps. Tabs are underline tabs with vermilion current rule. Cards are flat 1px sections, 2px radius; tables are ruled rows. Sheets 2px radius with serif title. Date rail is the signature: 56px, year vertical, day large, month/week; it reflects the market trade date.
+Buttons 2px radius, 1px hairline, 12px/600; primary solid vermilion; no glow. Inputs 2px radius, ink ground, 2px focus ring. Chips/verdicts are 2px stamps. Tabs are underline tabs with vermilion current rule. Cards are flat 1px sections, 2px radius; tables are ruled rows. Sheets 2px radius with serif title. Date rail — 单栏可折叠：展开 216px / 折叠 56px；展开时小字年份 + 大号日号 + 月/周，折叠时只留日号与月/周；反映行情交易日。
 
