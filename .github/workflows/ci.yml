@@ -71,6 +71,15 @@ jobs:
         shell: pwsh
         run: node --check src/ai-providers-model.js
 
+      - name: Frontend syntax (web runtime)
+        shell: pwsh
+        run: |
+          node --check src/bridge.js
+          node --check src/web-adapter.js
+          node --check src/web-fixtures.js
+          node --check src/web-import-model.js
+          node --check src/update-ui.js
+
       - name: Holdings model tests
         shell: pwsh
         run: node --test tests/holdings-model.test.js
@@ -86,3 +95,7 @@ jobs:
       - name: AI providers model tests
         shell: pwsh
         run: node --test tests/ai-providers-model.test.js
+
+      - name: Web import model tests
+        shell: pwsh
+        run: node --test tests/web-import-model.test.js

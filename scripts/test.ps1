@@ -187,6 +187,10 @@ try {
     & $nodeExe --check (Join-Path $repoRoot "src\web-import-model.js")
     Assert-LastExit "node --check src/web-import-model.js"
 
+    Write-Step "前端语法检查（node --check src/update-ui.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\update-ui.js")
+    Assert-LastExit "node --check src/update-ui.js"
+
     foreach ($testFile in $nodeTestFiles) {
         Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"
         & $nodeExe --test $testFile
