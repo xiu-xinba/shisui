@@ -100,7 +100,7 @@ pub struct SourceStatus {
     pub cache_date: Option<String>,
     /// 是否使用了旧日期缓存。
     pub stale: bool,
-    /// 数据源说明（新浪K线/东财/乐咕/中证/中债等）。
+    /// 数据源说明（新浪K线/东财/乐咕/中证等）。
     pub source: String,
     /// 成功/回退/失败原因（失败项也保留在列表中）。
     pub reason: String,
@@ -773,7 +773,7 @@ fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
     parse_csindex_pe_payload(&text)
 }
 
-/// 中债 10 年期国债收益率解析（生产入口与测试共用）。
+/// 10 年期国债收益率解析：实际数据源为东方财富 RPTA_WEB_TREASURYYIELD（生产入口与测试共用）。
 pub(crate) fn parse_bond10_payload(text: &str) -> Result<Vec<(String, f64)>> {
     let v: Value = serde_json::from_str(text)?;
     let mut out = Vec::new();
@@ -798,7 +798,7 @@ pub(crate) fn parse_bond10_payload(text: &str) -> Result<Vec<(String, f64)>> {
     Ok(out)
 }
 
-/// 中债 10 年期国债收益率序列（近期，降序接口转升序）
+/// 10 年期国债收益率序列（东方财富，近期，降序接口转升序）
 fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
     let url = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&sortColumns=SOLAR_DATE&sortTypes=-1&pageNumber=1&pageSize=5000";
     let text = http_text(url, Some("https://data.eastmoney.com/"))?;
@@ -1516,12 +1516,12 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             "10年期国债",
             c.value.last().map(|(d, _)| normalize_date(d)).unwrap_or_default(),
             c,
-            "中债/中证",
+            "东方财富",
         ));
     }
     if bond_c.is_none() {
         if let Some(e) = &bond_err {
-            sources.push(failed_source("bond10", "10年期国债", "中债/中证", &format!("BOND_FETCH_FAILED: {e}")));
+            sources.push(failed_source("bond10", "10年期国债", "东方财富", &format!("BOND_FETCH_FAILED: {e}")));
         }
     }
     let bond_series = bond_c.map(|c| c.value);

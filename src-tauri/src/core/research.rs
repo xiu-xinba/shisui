@@ -175,7 +175,7 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
             let val = s.get("value").and_then(|x| x.as_f64());
             let mut it = item(
                 &format!("spread:{key}"), "valuation", label,
-                val.map(|x| format!("{x:+.2}")), unit, as_of_of(s), "中证指数/中债",
+                val.map(|x| format!("{x:+.2}")), unit, as_of_of(s), "中证指数/东方财富",
                 &status, &reason_of(s),
             );
             it.sample = s.get("history_len").and_then(|x| x.as_u64()).map(|x| x as usize);
@@ -184,7 +184,7 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
                 items.push(item(
                     &format!("spread:{key}:history"), "valuation", format!("{label}（较早参考）"),
                     Some(format!("{h:+.2}")), unit, s.get("history_as_of").and_then(|x| x.as_str()).map(|x| x.to_string()),
-                    "中证指数/中债", "stale", "CURRENT_CONFLICT",
+                    "中证指数/东方财富", "stale", "CURRENT_CONFLICT",
                 ));
             }
             if status != "available" { gaps.push(format!("{label}：{}", reason_of(s))); }
