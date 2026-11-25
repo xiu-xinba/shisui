@@ -13,6 +13,7 @@ pub mod report;
 pub mod research;
 pub mod research_cmd;
 pub mod signals;
+pub mod source_registry;
 pub mod store;
 pub mod update;
 pub mod valuation;
