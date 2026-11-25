@@ -1137,13 +1137,26 @@ async fn install_update(
     Ok(message)
 }
 
+/// 手动“立即生成”遇到非交易日时的错误文案（纯函数，便于测试）。
+fn report_now_error_message(gate: &core::trading_calendar::ReportGate) -> Option<String> {
+    gate.manual_message().map(str::to_string)
+}
+
 async fn run_report_now() -> Result<String, String> {
+    let decision = core::trading_calendar::today_report_decision();
+    if let Some(message) = report_now_error_message(&decision.gate) {
+        return Err(message);
+    }
+    let note = decision.gate.note().map(str::to_string);
     let result =
         tokio::task::spawn_blocking(core::report::generate_daily_report).await;
     match result {
         Ok(Ok(path)) => {
-            let _ = record_report_success(&path);
-            Ok(path.display().to_string())
+            let _ = record_report_success(&path, note.as_deref());
+            Ok(match note {
+                Some(note) => format!("{}（{note}）", path.display()),
+                None => path.display().to_string(),
+            })
         }
         Ok(Err(e)) => {
             let msg = format!("{e:#}");
@@ -1181,6 +1194,27 @@ async fn set_daily_task(enabled: bool) -> Result<String, String> {
     result?
 }
 
+/// 计划任务名称与文案：每日 16:10 触发，--report 自己判断是否交易日。
+const DAILY_TASK_NAME: &str = "Shisui Daily Report";
+const DAILY_TASK_ON_MESSAGE: &str =
+    "已开启每日自动研判（每个交易日 16:10；非交易日自动跳过）";
+
+/// schtasks 创建参数（纯函数，便于测试；不执行计划任务）。
+fn daily_task_create_args(task_name: &str, command: &str) -> Vec<String> {
+    vec![
+        "/Create".to_string(),
+        "/F".to_string(),
+        "/TN".to_string(),
+        task_name.to_string(),
+        "/TR".to_string(),
+        command.to_string(),
+        "/SC".to_string(),
+        "DAILY".to_string(),
+        "/ST".to_string(),
+        "16:10".to_string(),
+    ]
+}
+
 /// schtasks 创建/删除计划任务（阻塞等待进程结束，必须放在 spawn_blocking 里跑）。
 #[cfg(windows)]
 fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
@@ -1188,26 +1222,14 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let tr = format!("\"{}\" --report", exe.display());
+        let args = daily_task_create_args(DAILY_TASK_NAME, &tr);
         let out = std::process::Command::new("schtasks")
-            .args([
-                "/Create",
-                "/F",
-                "/TN",
-                "Shisui Daily Report",
-                "/TR",
-                tr.as_str(),
-                "/SC",
-                "WEEKLY",
-                "/D",
-                "MON,TUE,WED,THU,FRI",
-                "/ST",
-                "16:10",
-            ])
+            .args(&args)
             .creation_flags(0x08000000)
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {
-            Ok("已开启每日自动研判（工作日 16:10）".to_string())
+            Ok(DAILY_TASK_ON_MESSAGE.to_string())
         } else {
             Err(format!(
                 "开启失败：{}",
@@ -1216,7 +1238,7 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
         }
     } else {
         let out = std::process::Command::new("schtasks")
-            .args(["/Delete", "/F", "/TN", "Shisui Daily Report"])
+            .args(["/Delete", "/F", "/TN", DAILY_TASK_NAME])
             .creation_flags(0x08000000)
             .output()
             .map_err(|e| e.to_string())?;
@@ -1462,22 +1484,30 @@ fn reports_dir() -> std::path::PathBuf {
 
 /// 成功状态：写 last_run.txt，并删除旧的 last_error.txt。
 /// 状态写入失败只返回 io::Error，由调用方忽略，不掩盖报告本身的错误。
+/// `note` 用于把“日历未知/按工作日兜底”等说明一并写入最近运行记录。
 fn record_report_success_in(
     dir: &std::path::Path,
     path: &std::path::Path,
+    note: Option<&str>,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let run_path = dir.join("last_run.txt");
-    if let Err(e) = core::store::write_atomic(&run_path, format!("OK {}", path.display()).as_bytes())
-    {
+    let text = match note {
+        Some(note) => format!("OK {}（{note}）", path.display()),
+        None => format!("OK {}", path.display()),
+    };
+    if let Err(e) = core::store::write_atomic(&run_path, text.as_bytes()) {
         return Err(std::io::Error::other(format!("{e:#}")));
     }
     let _ = std::fs::remove_file(dir.join("last_error.txt"));
     Ok(())
 }
 
-fn record_report_success(path: &std::path::Path) -> std::io::Result<()> {
-    record_report_success_in(&reports_dir(), path)
+fn record_report_success(
+    path: &std::path::Path,
+    note: Option<&str>,
+) -> std::io::Result<()> {
+    record_report_success_in(&reports_dir(), path, note)
 }
 
 /// 失败状态：写 last_error.txt，并删除旧的 last_run.txt。
@@ -1506,13 +1536,23 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 
 /// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。
 /// 用 catch_unwind 兜住 panic，保证 --report 无界面运行时也能落盘失败原因并退出 1。
+/// 生成前先读交易日历：Closed 直接跳过（exit 0）；Unknown 仅工作日兜底并明确记录。
 fn run_report_mode() {
+    let decision = core::trading_calendar::today_report_decision();
+    if let Some(message) = decision.gate.cli_message() {
+        println!("{message}");
+        return;
+    }
+    let note = decision.gate.note().map(str::to_string);
+    if let Some(note) = &note {
+        eprintln!("{note}");
+    }
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         core::report::generate_daily_report,
     ));
     match outcome {
         Ok(Ok(path)) => {
-            let _ = record_report_success(&path);
+            let _ = record_report_success(&path, note.as_deref());
         }
         Ok(Err(e)) => {
             let _ = record_report_failure(&format!("{e:#}"));
@@ -1587,7 +1627,7 @@ mod report_status_tests {
         std::fs::write(dir.join("last_error.txt"), "旧错误").unwrap();
         std::fs::write(dir.join("last_run.txt"), "OK 旧").unwrap();
 
-        record_report_success_in(&dir, Path::new("D:/reports/report_20261113.md")).unwrap();
+        record_report_success_in(&dir, Path::new("D:/reports/report_20261113.md"), None).unwrap();
 
         let run = std::fs::read_to_string(dir.join("last_run.txt")).unwrap();
         assert!(run.starts_with("OK "), "last_run 应保留 OK 前缀：{run}");
@@ -1599,6 +1639,21 @@ mod report_status_tests {
             !dir.join("last_error.txt").exists(),
             "成功后应删除旧的 last_error.txt"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn success_note_is_written_to_last_run() {
+        let dir = scratch("success-note");
+        record_report_success_in(
+            &dir,
+            Path::new("D:/reports/report_20261125.md"),
+            Some("日历未知（按工作日尝试生成）"),
+        )
+        .unwrap();
+        let run = std::fs::read_to_string(dir.join("last_run.txt")).unwrap();
+        assert!(run.starts_with("OK "), "last_run 应保留 OK 前缀：{run}");
+        assert!(run.contains("日历未知"), "未知日历说明应落盘：{run}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1854,6 +1909,67 @@ mod reveal_report_tests {
         assert!(arg_spaced.ends_with('"'), "空格路径：{arg_spaced}");
         assert_eq!(arg_spaced.matches('"').count(), 2, "空格路径只允许一对引号：{arg_spaced}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod report_gate_tests {
+    use super::report_now_error_message;
+    use crate::core::trading_calendar::{report_gate, DayStatus};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn manual_report_on_closed_day_returns_explicit_error() {
+        let weekday = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
+        let gate = report_gate(DayStatus::Closed, weekday);
+        assert_eq!(
+            report_now_error_message(&gate).as_deref(),
+            Some("今天不是交易日，未生成报告")
+        );
+    }
+}
+
+#[cfg(test)]
+mod daily_task_tests {
+    use super::{daily_task_create_args, DAILY_TASK_NAME, DAILY_TASK_ON_MESSAGE};
+
+    #[test]
+    fn create_args_use_daily_schedule_at_1610() {
+        let args = daily_task_create_args(DAILY_TASK_NAME, "\"C:\\Shisui\\shisui.exe\" --report");
+        assert_eq!(args.first().map(String::as_str), Some("/Create"));
+        assert!(args.iter().any(|a| a == "/F"), "必须 /F 覆盖旧任务");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "/TN" && w[1] == DAILY_TASK_NAME),
+            "任务名参数：{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "/TR" && w[1].ends_with("--report")),
+            "/TR 应传入 --report：{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "/SC" && w[1] == "DAILY"),
+            "必须每日触发：{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "/ST" && w[1] == "16:10"),
+            "必须 16:10 触发：{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "WEEKLY"
+                || a == "MON,TUE,WED,THU,FRI"
+                || a == "/D"),
+            "不得再使用每周工作日触发：{args:?}"
+        );
+    }
+
+    #[test]
+    fn enabled_message_mentions_trading_day_skip() {
+        assert_eq!(
+            DAILY_TASK_ON_MESSAGE,
+            "已开启每日自动研判（每个交易日 16:10；非交易日自动跳过）"
+        );
     }
 }
 
