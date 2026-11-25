@@ -651,7 +651,7 @@ function renderOverview() {
         <div class="ov-kv"><span>沪深300</span><b class="num">${priceMissing ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${m.pct_missing === true ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${priceMissing ? "行情数据缺失" : model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
         <div class="ov-kv"><span>两市成交额</span><b class="num">${amountMissing ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountMissing ? "行情数据缺失" : `量能 120 日分位 ${volMissing ? "—" : `${(m.vol_pct * 100).toFixed(0)}%`}`}</span></div>
         <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
-        <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${model.margin ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
+        <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         ${risks.length
           ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
           : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
@@ -2904,15 +2904,32 @@ function rsStructure(model) {
 function rsLeverage(model) {
   const margin = model.margin;
   const etf = model.etfVol;
+  // P0.2：margin 各数值字段可为 null；0 是有效事实，只有 null 显示「—」。
+  const marginLabels = {
+    rzye_yi: "融资余额",
+    pct_float: "占流通市值",
+    chg20: "20 日变化",
+    net_buy_10d_yi: "近 10 日净买入",
+  };
+  const missingFields = margin && Array.isArray(margin.missing_fields) ? margin.missing_fields : [];
+  const missingLabels = [...new Set(missingFields.map((field) => marginLabels[field]).filter(Boolean))];
+  const missingNote = missingFields.length
+    ? `<div class="rs-note">部分字段缺失${missingLabels.length ? `：${esc(missingLabels.join("、"))}` : ""}</div>`
+    : "";
+  const marginValue = (value, format) => Number.isFinite(value) ? format(value) : "—";
+  const asOfText = margin
+    ? (margin.as_of ? `数据截至 ${esc(margin.as_of)}` : "数据日期未知")
+    : "东财日频";
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">两融杠杆</span><span class="rs-card-sub">${margin ? `数据截至 ${esc(margin.as_of || "—")}` : "东财日频"}</span></div>
+        <div class="rs-card-head"><span class="rs-card-title">两融杠杆</span><span class="rs-card-sub">${asOfText}</span></div>
         ${margin ? `
-          <div class="rs-kv"><span class="k">融资余额</span><span class="v">${(margin.rzye_yi / 10000).toFixed(2)}万亿</span></div>
-          <div class="rs-kv"><span class="k">占流通市值</span><span class="v">${margin.pct_float.toFixed(2)}%</span></div>
-          <div class="rs-kv"><span class="k">20 日变化</span><span class="v">${(margin.chg20 * 100).toFixed(1)}%</span></div>
-          <div class="rs-kv"><span class="k">近 10 日净买入</span><span class="v">${margin.net_buy_10d_yi >= 0 ? "+" : ""}${margin.net_buy_10d_yi.toFixed(0)} 亿</span></div>
+          <div class="rs-kv"><span class="k">融资余额</span><span class="v">${marginValue(margin.rzye_yi, (value) => `${(value / 10000).toFixed(2)}万亿`)}</span></div>
+          <div class="rs-kv"><span class="k">占流通市值</span><span class="v">${marginValue(margin.pct_float, (value) => `${value.toFixed(2)}%`)}</span></div>
+          <div class="rs-kv"><span class="k">20 日变化</span><span class="v">${marginValue(margin.chg20, (value) => `${(value * 100).toFixed(1)}%`)}</span></div>
+          <div class="rs-kv"><span class="k">近 10 日净买入</span><span class="v">${marginValue(margin.net_buy_10d_yi, (value) => `${value >= 0 ? "+" : ""}${value.toFixed(0)} 亿`)}</span></div>
+          ${missingNote}
         ` : `<div class="ov-empty">两融数据不可用。</div>`}
         <div class="rs-note">杠杆是顶部预警变量之一；底部特征通常是杠杆出清。当前只展示水平，不代替书中“去杠杆/加杠杆”的政策判断。</div>
       </section>
