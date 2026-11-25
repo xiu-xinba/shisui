@@ -1,9 +1,21 @@
-/* 网页预览适配器：把桌面端 Tauri 命令映射为浏览器可用的实现。
-   仅在非 Tauri 环境生效；桌面端加载时第一行逻辑直接返回，不注册任何东西。
-   所有命令集中在本文件的 HANDLERS / UNSUPPORTED 表里，禁止散落到别处。 */
+/* 浏览器本地适配器：演示数据（file://）与 --serve 的本地 File/Fullscreen 能力。
+   桌面端加载时直接返回；普通 http 静态页（无 serve token）也不初始化。
+   --serve 页面只允许本文件的本地命令，其余命令必须由 bridge 走 /api/invoke。 */
 (function () {
   "use strict";
   if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) return;
+  const serveTokenMeta = document.querySelector('meta[name="shisui-serve-token"]');
+  const isFilePreview = window.location.protocol === "file:";
+  const serveLocalOnly = Boolean(serveTokenMeta);
+  if (!isFilePreview && !serveLocalOnly) return;
+
+  const LOCAL_COMMANDS = new Set([
+    "pick_holdings_file",
+    "parse_holdings_file",
+    "is_fullscreen",
+    "toggle_fullscreen",
+    "exit_fullscreen",
+  ]);
 
   const KEYS = {
     holdings: "shisui.web.holdings.v1",
@@ -383,7 +395,7 @@
   async function parseHoldingsFile(args) {
     const token = String(args && args.path ? args.path : "");
     const file = fileTokens.get(token);
-    if (!file) throw "网页预览：请重新选择持仓文件（文件会话已失效）";
+    if (!file) throw "请重新选择持仓文件（文件会话已失效）";
     if (file.size === 0) throw "持仓文件为空";
     const buffer = await file.arrayBuffer();
     const api = importer();
@@ -490,6 +502,9 @@
 
   async function invoke(cmd, args) {
     try {
+      if (serveLocalOnly && !LOCAL_COMMANDS.has(cmd)) {
+        throw "本地服务模式下该命令必须通过 /api/invoke 执行";
+      }
       const handler = HANDLERS[cmd];
       if (typeof handler === "function") return await handler(args || {});
       if (UNSUPPORTED[cmd]) {
@@ -503,6 +518,7 @@
   }
 
   function resetDemoData() {
+    if (serveLocalOnly) throw "本地服务模式不提供演示数据重置";
     const area = storage();
     Object.values(KEYS).forEach((key) => area.removeItem(key));
     fileTokens.clear();
