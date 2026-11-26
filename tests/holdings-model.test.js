@@ -553,3 +553,122 @@ test("B1 OCR manual review gates merge until confirmed", () => {
   assert.equal(merged.updated, 1);
   assert.equal(merged.rows[0].name, "沪深300ETF");
 });
+
+/* ---------- Audit A-2：持仓 revision 与跨窗口冲突 ---------- */
+
+test("checked queue passes expected revision and advances it only after save succeeds", async () => {
+  let rows = [{ code: "510300", name: "甲", cost: 1, shares: 100 }];
+  let revision = "sha256:r1";
+  const saves = [];
+  const q = HM.createCommitQueue({
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+    getRevision: () => revision,
+    setRevision: (next) => { revision = next; },
+    save: async (next, expected) => {
+      saves.push({ rows: next, expected });
+      return "sha256:r2";
+    },
+  });
+
+  await q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510500", name: "乙", cost: 2, shares: 200 },
+  ]));
+
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].expected, "sha256:r1");
+  assert.equal(saves[0].rows.length, 2);
+  assert.equal(revision, "sha256:r2", "成功后必须写回后端返回的 revision");
+  assert.equal(rows.length, 2);
+});
+
+test("load result revision is stored even when save=false", async () => {
+  let rows = [];
+  let revision = null;
+  const q = HM.createCommitQueue({
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+    getRevision: () => revision,
+    setRevision: (next) => { revision = next; },
+  });
+
+  await q.commit(() => ({
+    rows: [{ code: "510300", name: "甲", cost: 1, shares: 100 }],
+    revision: "sha256:loaded",
+  }), { save: false });
+
+  assert.equal(revision, "sha256:loaded");
+  assert.equal(rows.length, 1);
+});
+
+test("HOLDINGS_CONFLICT rejects without changing rows or revision", async () => {
+  const original = [{ code: "510300", name: "甲", cost: 1, shares: 100 }];
+  let rows = original.map((r) => ({ ...r }));
+  const before = JSON.stringify(rows);
+  let revision = "sha256:r1";
+  const q = HM.createCommitQueue({
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+    getRevision: () => revision,
+    setRevision: (next) => { revision = next; },
+    save: async () => {
+      throw new Error("HOLDINGS_CONFLICT: 持仓已在另一个窗口更新，请重新读取后再提交");
+    },
+  });
+
+  await assert.rejects(
+    q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+      { code: "510500", name: "乙", cost: 2, shares: 200 },
+    ])),
+    /HOLDINGS_CONFLICT/,
+  );
+  assert.equal(JSON.stringify(rows), before, "冲突时内存 rows 不得改变");
+  assert.equal(revision, "sha256:r1", "冲突时 revision 不得前进");
+});
+
+test("two tabs loaded at the same revision: stale second submit conflicts and keeps first tab's write", async () => {
+  const seed = [{ code: "510300", name: "甲", cost: 1, shares: 100 }];
+  let stored = seed.map((r) => ({ ...r }));
+  let storedRevision = "sha256:r1";
+  let seq = 1;
+
+  const makeTab = () => {
+    let rows = seed.map((r) => ({ ...r }));
+    let revision = "sha256:r1";
+    const q = HM.createCommitQueue({
+      getRows: () => rows,
+      setRows: (next) => { rows = next; },
+      getRevision: () => revision,
+      setRevision: (next) => { revision = next; },
+      save: async (next, expected) => {
+        if (expected !== storedRevision) {
+          throw new Error("HOLDINGS_CONFLICT: 持仓已在另一个窗口更新，请重新读取后再提交");
+        }
+        stored = next;
+        seq += 1;
+        storedRevision = "sha256:r" + seq;
+        return storedRevision;
+      },
+    });
+    return { q, rows: () => rows, revision: () => revision };
+  };
+
+  const tabA = makeTab();
+  const tabB = makeTab();
+  await tabA.q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+    { code: "510500", name: "乙", cost: 2, shares: 200 },
+  ]));
+  const beforeB = JSON.stringify(tabB.rows());
+  await assert.rejects(
+    tabB.q.commit((rowsNow) => HM.mergeOcr(rowsNow, [
+      { code: "510880", name: "丙", cost: 3, shares: 300 },
+    ])),
+    /HOLDINGS_CONFLICT/,
+  );
+
+  assert.equal(JSON.stringify(tabB.rows()), beforeB, "冲突标签页的 rows 不得改变");
+  assert.equal(tabB.revision(), "sha256:r1", "冲突标签页必须重新读取才能获得新 revision");
+  assert.deepEqual(stored.map((r) => r.code).sort(), ["510300", "510500"],
+    "第二个标签页不得覆盖第一个标签页的写入");
+});
+

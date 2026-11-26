@@ -91,13 +91,16 @@
     return out;
   }
 
-  function loadHoldings() {
-    const raw = readRaw(KEYS.holdings);
+  function ensureHoldingsRaw() {
+    let raw = readRaw(KEYS.holdings);
     if (raw == null) {
-      const seeded = fixtures().demoHoldings();
-      writeJson(KEYS.holdings, seeded);
-      return seeded;
+      writeJson(KEYS.holdings, fixtures().demoHoldings());
+      raw = readRaw(KEYS.holdings);
     }
+    return raw;
+  }
+
+  function parseHoldingsRaw(raw) {
     let rows;
     try {
       rows = JSON.parse(raw);
@@ -108,6 +111,66 @@
       throw "浏览器本地存储中的持仓数据格式无效；可在「设置 → 数据与缓存」重置演示数据。";
     }
     return rows.map(normalizeStoredHolding);
+  }
+
+  function loadHoldings() {
+    return parseHoldingsRaw(ensureHoldingsRaw());
+  }
+
+  /* 演示模式也实现与后端一致的内容修订：基于 localStorage 中 holdings JSON 的
+     稳定哈希。crypto.subtle 不可用时退回确定性哈希；两者都不依赖内存状态，
+     因此两个标签页可以对同一份存储做冲突检测。 */
+  const ABSENT_REVISION = "sha256:absent";
+  const HOLDINGS_CONFLICT = "HOLDINGS_CONFLICT: 持仓已在另一个窗口更新，请重新读取后再提交";
+
+  function fallbackRevision(text) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+    }
+    const hex = (n) => (n >>> 0).toString(16).padStart(8, "0");
+    return "fallback:" + hex(h1) + hex(h2);
+  }
+
+  async function holdingsRevision(raw) {
+    const text = String(raw ?? "");
+    try {
+      if (window.crypto && window.crypto.subtle && typeof TextEncoder === "function") {
+        const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+        return "sha256:" + Array.from(new Uint8Array(digest))
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+      }
+    } catch (e) {
+      // 非安全上下文或浏览器限制：退回确定性内容指纹，语义仍是“内容变了”。
+    }
+    return fallbackRevision(text);
+  }
+
+  async function loadHoldingsState() {
+    const raw = ensureHoldingsRaw();
+    return {
+      holdings: parseHoldingsRaw(raw),
+      revision: await holdingsRevision(raw),
+    };
+  }
+
+  /** 与后端 save_holdings_checked 对齐：revision 不匹配时拒绝写入且不返回新数据。 */
+  async function saveHoldingsChecked(args) {
+    const rows = args && Array.isArray(args.holdings) ? args.holdings : null;
+    if (!rows) throw "缺少持仓数据";
+    const expected = args && typeof args.expected_revision === "string"
+      ? args.expected_revision
+      : "";
+    const raw = readRaw(KEYS.holdings);
+    const current = raw == null ? ABSENT_REVISION : await holdingsRevision(raw);
+    if (!expected || expected !== current) throw HOLDINGS_CONFLICT;
+    const clean = rows.map(normalizeStoredHolding);
+    writeJson(KEYS.holdings, clean);
+    return { revision: await holdingsRevision(JSON.stringify(clean)) };
   }
 
   function saveHoldings(args) {
@@ -460,7 +523,9 @@
 
   const HANDLERS = {
     load_holdings: () => loadHoldings(),
+    load_holdings_state: () => loadHoldingsState(),
     save_holdings: (args) => saveHoldings(args),
+    save_holdings_checked: (args) => saveHoldingsChecked(args),
     get_quote_snapshot: (args) => fixtures().buildQuoteSnapshot(args && args.holdings),
     get_close_pref: () => getClosePref(),
     save_close_pref: (args) => saveClosePref(args),

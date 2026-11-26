@@ -45,6 +45,9 @@ const state = {
   holdingsLoaded: false,
   holdingsLoadState: "loading",
   holdingsError: null,
+  // 后端返回的持仓内容修订（sha256:<hex> / sha256:absent）。null 表示当前后端
+  // 仍是旧协议（serve 旧二进制），保存只能走兼容命令且无法检测跨窗口冲突。
+  holdingsRevision: null,
   // 持仓数据版本：state.rows 每次被替换时递增；信号结果绑定版本，
   // 旧请求的结果不得覆盖新版本的数据。
   holdingsRev: 0,
@@ -724,14 +727,35 @@ function peEvidenceRow(p) {
 }
 
 /* ---------- 持仓 ---------- */
+/** 旧 --serve 二进制没有 A-1 命令；只有明确的“未知命令”才回退旧协议。 */
+function isRevisionCommandUnavailable(error, cmd) {
+  const text = String(error ?? "");
+  return text.includes(cmd) &&
+    (text.includes("未知命令") || text.includes("暂不支持") ||
+     text.includes("unknown command") || text.includes("not found"));
+}
+
 async function loadHoldings() {
   // 重新读取也走提交队列（save=false）：避免读取与进行中的保存互相覆盖。
   state.holdingsLoadState = "loading";
   state.holdingsError = null;
   try {
     await commitHoldings(async () => {
-      const rows = await inv("load_holdings");
-      return { rows: rows.map(normHolding) };
+      try {
+        const loaded = await inv("load_holdings_state");
+        if (!loaded || !Array.isArray(loaded.holdings) || typeof loaded.revision !== "string") {
+          throw new Error("load_holdings_state 返回格式异常");
+        }
+        return {
+          rows: loaded.holdings.map(normHolding),
+          revision: loaded.revision,
+        };
+      } catch (e) {
+        if (!isRevisionCommandUnavailable(e, "load_holdings_state")) throw e;
+        // 兼容旧本地服务二进制：可继续使用，但本次会话无法检测冲突。
+        const rows = await inv("load_holdings");
+        return { rows: rows.map(normHolding), revision: null };
+      }
     }, { save: false });
     state.holdingsError = null;
     state.holdingsLoaded = true;
@@ -771,6 +795,25 @@ const commitQueue = HM.createCommitQueue({
   invoke: (cmd, args) => inv(cmd, args),
   getRows: () => state.rows,
   canSave: () => state.holdingsLoadState === "ready",
+  getRevision: () => state.holdingsRevision,
+  setRevision: (revision) => {
+    state.holdingsRevision = revision == null ? null : String(revision);
+  },
+  save: async (holdings, expectedRevision) => {
+    // 旧协议（加载时回退过 load_holdings）没有 revision：保留兼容保存路径。
+    if (expectedRevision == null) {
+      await inv("save_holdings", { holdings });
+      return null;
+    }
+    const saved = await inv("save_holdings_checked", {
+      holdings,
+      expected_revision: expectedRevision,
+    });
+    if (!saved || typeof saved.revision !== "string") {
+      throw new Error("save_holdings_checked 返回格式异常（缺少 revision）");
+    }
+    return saved.revision;
+  },
   setRows: (rows) => {
     state.rows = rows;
     bumpHoldingsRev();
@@ -793,6 +836,35 @@ function commitHoldings(op, { save = true, recompute = true } = {}) {
     onChanged: () => {
       if (recompute) computeSignals();
     },
+  });
+}
+
+/* 跨窗口冲突：只提示并允许重新读取；不自动合并、不清空草稿、不静默覆盖。 */
+function isHoldingsConflictError(error) {
+  return String(error ?? "").startsWith("HOLDINGS_CONFLICT:");
+}
+
+function holdingsConflictNoticeHtml() {
+  return `<div class="error">持仓已在另一个窗口更新，请重新读取后再提交
+    <div class="setting-actions" style="margin-top:8px">
+      <button type="button" class="btn btn-ghost btn-sm" data-holdings-conflict-reload>重新读取</button>
+    </div>
+  </div>`;
+}
+
+function wireHoldingsConflictReload(root) {
+  const btn = root?.querySelector("[data-holdings-conflict-reload]");
+  btn?.addEventListener("click", async () => {
+    if (btn.disabled || !root.isConnected) return;
+    btn.disabled = true;
+    btn.textContent = "重新读取中…";
+    await loadHoldings();
+    if (!root.isConnected) return;
+    if (state.holdingsLoadState === "ready") {
+      root.innerHTML = `<div class="settings-status ok">已重新读取，请再次提交。</div>`;
+    } else {
+      root.innerHTML = `<div class="error">重新读取失败：${esc(state.holdingsError || "未知错误")}</div>`;
+    }
   });
 }
 
@@ -1317,6 +1389,15 @@ function openHoldingForm(index) {
     const target = field ? $(`#hf-${field}`) : null;
     if (target && msg) target.setAttribute("aria-invalid", "true");
   };
+  const showConflict = () => {
+    // 冲突不是字段校验错误：保留表单/输入，只给重新读取入口。
+    showError("");
+    if (errorBox && errorBox.isConnected) {
+      errorBox.innerHTML = holdingsConflictNoticeHtml();
+      errorBox.hidden = false;
+      wireHoldingsConflictReload(errorBox);
+    }
+  };
   const focusField = (field) => {
     const id = { code: "#hf-code", cost: "#hf-cost", shares: "#hf-shares" }[field];
     if (id) $(id)?.focus();
@@ -1391,7 +1472,8 @@ function openHoldingForm(index) {
       renderHoldings();
     } catch (e) {
       // 保存失败：state.rows 未变，弹层输入仍在，可修改后重试。
-      showError("保存失败：" + e);
+      if (isHoldingsConflictError(e)) showConflict();
+      else showError("保存失败：" + e);
     } finally {
       busy = false;
       setBusy(false);
@@ -1421,16 +1503,17 @@ function openHoldingForm(index) {
     }
     showError("");
     try {
-      // 按代码定位删除目标：点击后行序可能变化，不能沿用旧下标盲删。
-      await commitHoldings(() => {
-        const idx = state.rows.findIndex((x) => String(x.code ?? "").trim() === deleteCode);
+      // 按代码定位删除目标：出队时读取最新 rows，不能用旧下标盲删。
+      await commitHoldings((rowsNow) => {
+        const idx = rowsNow.findIndex((x) => String(x.code ?? "").trim() === deleteCode);
         if (idx < 0) return { rows: null, error: "该持仓已不存在，请刷新后重试" };
-        return HM.remove(state.rows, idx);
+        return HM.remove(rowsNow, idx);
       });
       if (saveBtn && saveBtn.isConnected) closeSheet();
       renderHoldings();
     } catch (e) {
-      showError("删除失败：" + e);
+      if (isHoldingsConflictError(e)) showConflict();
+      else showError("删除失败：" + e);
     } finally {
       busy = false;
       setBusy(false);
@@ -2295,7 +2378,15 @@ async function mergePreview() {
     // 本次预览已入库：重开导入时回到空态，避免同一批行被再次合并。
     state.ocr.preview = [];
   } catch (e) {
-    if (notice && notice.isConnected) notice.innerHTML = `<div class="error">保存失败：${esc(e)}（已填内容保留，可重试）</div>`;
+    if (notice && notice.isConnected) {
+      if (isHoldingsConflictError(e)) {
+        // 冲突：保留冻结前的预览与勾选，只提供重新读取；不自动合并。
+        notice.innerHTML = holdingsConflictNoticeHtml();
+        wireHoldingsConflictReload(notice);
+      } else {
+        notice.innerHTML = `<div class="error">保存失败：${esc(e)}（已填内容保留，可重试）</div>`;
+      }
+    }
   } finally {
     importCommitPending = false;
     if (btn && btn.isConnected) {

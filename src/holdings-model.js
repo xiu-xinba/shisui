@@ -145,12 +145,27 @@
   /* ---------- 持仓提交队列（A2，生产函数） ----------
      新增/编辑/删除/导入统一经此串行落盘：
      - 每个操作在出队时才通过 getRows() 读取最新持仓，再用调用方冻结的输入合并；
-     - save=true 时调用 invoke("save_holdings")，成功后才 setRows + onChanged；
-     - 保存失败：磁盘与内存不变，后续操作继续，调用方可重试；
+     - save=true 时默认调用 invoke("save_holdings")；生产端可注入 save(rows,
+       expectedRevision)，用 load_holdings_state/save_holdings_checked 做冲突检测；
+     - save 成功后才 setRows + onChanged；返回值作为新 revision 写回；
+     - 保存失败（含 HOLDINGS_CONFLICT）：磁盘、内存与 revision 都不变，后续操作继续，
+       调用方可重新读取后重试；
      - 测试与生产共用同一实现（Node 下 module.exports）。 */
-  function createCommitQueue({ invoke, getRows, setRows, onChanged, canSave }) {
+  function createCommitQueue({
+    invoke,
+    getRows,
+    setRows,
+    onChanged,
+    canSave,
+    save,
+    getRevision,
+    setRevision,
+  }) {
     let busy = false;
     const queue = [];
+    const saveFn = typeof save === "function"
+      ? save
+      : (rows) => invoke("save_holdings", { holdings: rows });
 
     function drain() {
       if (busy) return;
@@ -171,9 +186,19 @@
                 continue;
               }
               // 断言点：测试用 fake invoke 记录这里真正送给后端的内容。
-              await invoke("save_holdings", { holdings: res.rows });
+              const expectedRevision = typeof getRevision === "function" ? getRevision() : undefined;
+              const nextRevision = await saveFn(res.rows, expectedRevision);
+              // save 返回 undefined 表示旧协议（无 revision），保持原值不变。
+              if (nextRevision !== undefined && typeof setRevision === "function") {
+                setRevision(nextRevision);
+              }
             }
             setRows(res.rows);
+            // load_holdings_state 同时带回 revision；即使 save=false 也要更新。
+            if (Object.prototype.hasOwnProperty.call(res, "revision") &&
+                typeof setRevision === "function") {
+              setRevision(res.revision);
+            }
             if (typeof item.onChanged === "function") item.onChanged();
             item.resolve(res.rows);
             if (item.recompute) item.recompute();
