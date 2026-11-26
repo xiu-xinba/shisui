@@ -4246,7 +4246,7 @@ function reportStatusHtml(st) {
     ? st.latest_report.split(/[\\/]/).pop()
     : "";
   const taskChip = st.task_enabled
-    ? `<span class="chip chip-teal">已开启 · 工作日 16:10</span>`
+    ? `<span class="chip chip-teal">已开启 · 每个交易日 16:10</span>`
     : `<span class="chip chip-dim">未开启</span>`;
   const taskDisabled = IS_SERVE
     ? ' disabled title="计划任务请在桌面版设置" aria-label="计划任务请在桌面版设置"'
@@ -4351,11 +4351,11 @@ function renderReportPage() {
   const pane = $("#tab-report");
   if (!pane) return;
   const reportDescription = IS_DEMO
-    ? "网页预览不生成报告；桌面版收盘后生成 Markdown 报告并保存在本机 reports 目录。"
+    ? "网页预览不生成报告；桌面版每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告并保存在本机 reports 目录。"
     : IS_SERVE
-      ? "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务请在桌面版设置。"
-      : "收盘后生成 Markdown 报告，保存在本机 reports 目录；计划任务为工作日 16:10。";
-  const reportCardSub = IS_DEMO || IS_SERVE ? "计划任务仅桌面版" : "工作日 16:10 · Markdown";
+      ? "每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告，保存在本机 reports 目录；计划任务请在桌面版设置。"
+      : "每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告，保存在本机 reports 目录。";
+  const reportCardSub = "每个交易日 16:10 · Markdown";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
     <section class="rs-card">
