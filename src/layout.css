@@ -26,20 +26,49 @@
 .brand-name { font: 600 21px/1.15 var(--serif); letter-spacing: -.02em; }
 .brand-sub { margin-top: 3px; color: var(--label-3); font-size: 11px; white-space: nowrap; }
 .rail-date {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: auto auto;
+  grid-template-rows: auto auto;
+  justify-content: start;
+  align-items: baseline;
+  column-gap: 10px;
   min-width: 0;
-  padding: 4px 14px 14px;
+  padding: 6px 14px 15px;
   color: var(--label-3);
   font-variant-numeric: tabular-nums;
 }
-.rail-date-year { margin-bottom: 4px; font-size: 10px; letter-spacing: .1em; }
-.rail-date-main { display: flex; align-items: baseline; gap: 9px; }
-.rail-date-day { font: 600 30px/1 var(--serif); color: var(--label); }
-.rail-date-mw { display: flex; flex-direction: column; font-size: 11px; line-height: 1.45; }
+.rail-date-year {
+  grid-column: 1;
+  grid-row: 1;
+  font-size: 10px;
+  letter-spacing: .12em;
+  color: var(--label-3);
+}
+.rail-date-main, .rail-date-mw { display: contents; }
+.rail-date-day {
+  grid-column: 1;
+  grid-row: 2;
+  font: 600 33px/.92 var(--serif);
+  letter-spacing: -.025em;
+  color: var(--label);
+}
 .rail-date-mw em { font-style: normal; }
+.rail-date-mw em:first-child {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  font-size: 10.5px;
+  letter-spacing: .08em;
+  color: var(--label-3);
+}
+.rail-date-mw em:last-child {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: end;
+  font-size: 11px;
+  letter-spacing: .06em;
+  color: var(--label-2);
+}
 .rail-divider { height: 1px; margin: 0 10px 10px; background: var(--hairline); }
 .rail-nav { display: flex; flex-direction: column; gap: 3px; }
 .nav-label { padding: 4px 16px; font-size: 11px; color: var(--label-3); letter-spacing: .02em; }
@@ -103,10 +132,30 @@
 #app[data-rail="collapsed"] .rail-version,
 #app[data-rail="collapsed"] .rail-date-year { display: none; }
 #app[data-rail="collapsed"] .rail-brand { justify-content: center; padding: 14px 0 8px; }
-#app[data-rail="collapsed"] .rail-date { align-items: center; padding: 2px 0 12px; }
-#app[data-rail="collapsed"] .rail-date-main { flex-direction: column; align-items: center; gap: 2px; }
-#app[data-rail="collapsed"] .rail-date-day { font-size: 26px; }
-#app[data-rail="collapsed"] .rail-date-mw { align-items: center; font-size: 10.5px; }
+#app[data-rail="collapsed"] .rail-date {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 0 12px;
+}
+#app[data-rail="collapsed"] .rail-date-main {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+#app[data-rail="collapsed"] .rail-date-day { font-size: 26px; line-height: 1; }
+#app[data-rail="collapsed"] .rail-date-mw {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 10.5px;
+}
+#app[data-rail="collapsed"] .rail-date-mw em:first-child,
+#app[data-rail="collapsed"] .rail-date-mw em:last-child {
+  justify-self: auto;
+}
 #app[data-rail="collapsed"] .nav-item { width: 40px; margin: 0 auto 3px; justify-content: center; padding: 0; }
 #app[data-rail="collapsed"] .rail-toggle .ic { transform: none; }
 
