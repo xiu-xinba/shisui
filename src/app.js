@@ -66,9 +66,17 @@ const state = {
     preview: [],
     lines: [],
     runId: 0,
+    // 已提交的导入批次：整批替换时递增；旧批次（含图片异步读取）看到 id
+    // 变化就不再回填，避免新图配旧行/旧勾选。
+    batchId: 0,
+    // 当前正在选择/解析/识别的类型；与已提交批次的 kind 分开，避免旧批次
+    // 的 kind 把新一轮请求的状态文案带错。
+    pendingKind: null,
+    error: "",
     busy: false,
     source: null,
     as_of: null,
+    as_of_known: false,
     file_modified: null,
   },
   idxPeriod: 245,
@@ -1920,22 +1928,31 @@ function renderImportShell(root = "#import-root") {
     <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>`;
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
-  // 关闭再打开时保留上一轮未提交的结果：预览/计数/来源/原图都从 state.ocr 还原。
-  // 新一轮解析/识别进行中不还原旧预览，避免与挂起请求混用。
-  // OCR 即使没有有效行，只要有识别文本也属于可还原的结果。
-  const hasRestorableResult = state.ocr.preview.length ||
-    (state.ocr.kind === "ocr" && Array.isArray(state.ocr.lines) && state.ocr.lines.length > 0);
-  if (!state.ocr.busy && hasRestorableResult) {
-    renderImportResult();
-    setOcrStatus(state.ocr.kind === "file" ? "解析完成（未合并）" : "识别完成（未合并）");
-  } else {
-    $("#import-preview").innerHTML = emptyImportHtml();
+  // 关闭再打开时保留上一轮未提交的整批结果：预览/计数/来源/原图都从
+  // state.ocr 还原。失败后若已有上一批，恢复上一批并显示错误；没有上一批
+  // 则显示空态 + 错误。绝不让新路径与旧预览/勾选拼在一起。
+  if (!state.ocr.busy) {
+    if (hasOcrBatch()) {
+      renderImportResult();
+      if (state.ocr.error) {
+        showImportError(`上次导入失败，已保留上一批结果：${state.ocr.error}`);
+        setOcrStatus("上次导入失败，已保留上一批结果");
+      } else {
+        setOcrStatus(state.ocr.kind === "file" ? "解析完成（未合并）" : "识别完成（未合并）");
+      }
+    } else {
+      $("#import-preview").innerHTML = emptyImportHtml();
+      if (state.ocr.error) {
+        showImportError(state.ocr.error);
+        setOcrStatus("上次导入失败");
+      }
+    }
   }
   // 弹层被重新渲染时，若上一次识别仍在进行，恢复“进行中”外观，避免按钮看似可用却无响应。
   if (state.ocr.busy) {
     setPickDisabled(true);
     setOcrSpin(true);
-    setOcrStatus(state.ocr.kind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
+    setOcrStatus(state.ocr.pendingKind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
   }
   if (!IS_TAURI) applyWebImportMode();
 }
@@ -1969,11 +1986,44 @@ function emptyImportHtml() {
   </div>`;
 }
 
-/* OCR 每次识别分配递增 run id：弹层关闭/清空/新请求都会作废旧请求的回填。 */
+/* OCR 每次选择/识别分配递增 run id：弹层关闭/清空/新请求都会作废旧请求的回填。
+   已提交批次另有 batchId：整批替换/清空时递增，图片等异步读取也按它丢弃旧结果。 */
 let ocrRunSeq = 0;
 
-function isCurrentOcrRun(runId, path) {
-  return state.ocr.runId === runId && state.ocr.path === path;
+function hasOcrBatch() {
+  return state.ocr.kind === "file" || state.ocr.kind === "ocr";
+}
+
+function emptyOcrBatch() {
+  return {
+    kind: null,
+    path: null,
+    preview: [],
+    lines: [],
+    source: null,
+    as_of: null,
+    as_of_known: false,
+    file_modified: null,
+  };
+}
+
+/** 整批替换：所有字段一次写入，batchId 递增；旧请求/旧图片读取据此丢弃。 */
+function setOcrBatch(batch) {
+  const next = batch || emptyOcrBatch();
+  state.ocr.batchId += 1;
+  state.ocr.kind = next.kind ?? null;
+  state.ocr.path = next.path ?? null;
+  state.ocr.preview = Array.isArray(next.preview) ? next.preview : [];
+  state.ocr.lines = Array.isArray(next.lines) ? next.lines : [];
+  state.ocr.source = next.source ?? null;
+  state.ocr.as_of = next.as_of ?? null;
+  state.ocr.as_of_known = next.as_of_known === true;
+  state.ocr.file_modified = next.file_modified ?? null;
+  state.ocr.error = "";
+}
+
+function isCurrentOcrRun(runId) {
+  return state.ocr.runId === runId;
 }
 
 function setOcrStatus(text) {
@@ -1994,10 +2044,35 @@ function setPickDisabled(disabled) {
   });
 }
 
-/** 弹层关闭时作废进行中的识别，避免旧请求回填已销毁的 DOM。 */
+function clearImportError() {
+  const box = $("#import-error");
+  if (box) box.innerHTML = "";
+}
+
+/** 失败后恢复已提交批次（没有批次则显示空态）；错误提示由调用方展示。 */
+function restoreOcrBatchView() {
+  const prev = $("#import-preview");
+  if (hasOcrBatch()) {
+    renderImportResult();
+    return;
+  }
+  if (prev) prev.innerHTML = emptyImportHtml();
+  const img = $("#import-image");
+  if (img) img.innerHTML = "";
+  const raw = $("#import-raw");
+  if (raw) raw.innerHTML = "";
+}
+
+function idleOcrStatus() {
+  if (!hasOcrBatch()) return "文件导入优先 · OCR 备用";
+  return state.ocr.kind === "file" ? "解析完成（未合并）" : "识别完成（未合并）";
+}
+
+/** 弹层关闭时作废进行中的识别，避免旧请求回填已销毁的 DOM；已提交批次保留。 */
 function invalidateOcrRun() {
   ocrRunSeq += 1;
   state.ocr.runId = 0;
+  state.ocr.pendingKind = null;
   state.ocr.busy = false;
 }
 
@@ -2005,103 +2080,111 @@ async function pickAndRecognize() {
   if (state.ocr.busy || importCommitPending) return;
   // 文件对话框期间也占位，避免连续点击弹出多个选择框；先绑定代次，旧对话框返回不得启动 OCR。
   state.ocr.busy = true;
+  state.ocr.pendingKind = "ocr";
+  state.ocr.error = "";
   setPickDisabled(true);
-  const pickSeq = ++ocrRunSeq;
-  state.ocr.runId = pickSeq;
-  state.ocr.path = null;
+  setOcrStatus("正在选择持仓截图…");
+  clearImportError();
+  const runId = ++ocrRunSeq;
+  state.ocr.runId = runId;
   let path = null;
   try {
     path = await inv("pick_image");
   } catch (e) {
-    if (!importCommitPending && state.ocr.runId === pickSeq) showImportError("选择/准备预览图失败：" + e);
+    if (!importCommitPending && isCurrentOcrRun(runId)) {
+      state.ocr.error = "选择/准备预览图失败：" + e;
+      showImportError(state.ocr.error);
+      setOcrStatus("选择截图失败");
+    }
   } finally {
-    if (!path && !importCommitPending && state.ocr.runId === pickSeq) {
+    if (!path && !importCommitPending && isCurrentOcrRun(runId)) {
       state.ocr.busy = false;
+      state.ocr.pendingKind = null;
       setPickDisabled(false);
+      setOcrSpin(false);
+      restoreOcrBatchView();
+      if (!state.ocr.error) setOcrStatus(idleOcrStatus());
     }
   }
   if (!path) return;
-  if (importCommitPending || state.ocr.runId !== pickSeq) return;
-  await runOcr(path);
+  if (importCommitPending || !isCurrentOcrRun(runId)) return;
+  await runOcr(path, runId);
 }
 
 async function pickAndParseHoldingsFile() {
   if (state.ocr.busy || importCommitPending) return;
   state.ocr.busy = true;
+  state.ocr.pendingKind = "file";
+  state.ocr.error = "";
   setPickDisabled(true);
   setOcrSpin(false);
   setOcrStatus("正在选择持仓文件…");
+  clearImportError();
   const runId = ++ocrRunSeq;
   state.ocr.runId = runId;
   let path = null;
   try {
     path = await inv("pick_holdings_file");
     if (!path) {
-      if (!importCommitPending && state.ocr.runId === runId) setOcrStatus("文件导入优先 · OCR 备用");
+      // 取消选择：不改动已提交批次。
+      if (!importCommitPending && isCurrentOcrRun(runId)) setOcrStatus(idleOcrStatus());
       return;
     }
     // A2：保存期间或已开启新选择/关闭重开时，旧对话框返回不得换文件或重启合并。
-    if (importCommitPending || state.ocr.runId !== runId) return;
-    state.ocr.path = path;
+    if (importCommitPending || !isCurrentOcrRun(runId)) return;
+    // 选择后先不写 state.ocr.path：解析成功才整批替换，失败保留上一批。
     const res = await inv("parse_holdings_file", { path });
-    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
-    state.ocr.kind = "file";
-    state.ocr.path = path;
-    state.ocr.preview = res.rows.map(normHolding);
-    state.ocr.lines = [];
-    state.ocr.source = res.source;
-    state.ocr.as_of = res.as_of || null;
-    state.ocr.as_of_known = res.as_of_known === true;
-    state.ocr.file_modified = res.file_modified || null;
-    // B1：每行带上「数据日期已知与否」标记——未知时合并会连同新来源清除旧日期。
-    state.ocr.preview = state.ocr.preview.map((r) => ({
+    if (importCommitPending || !isCurrentOcrRun(runId)) return;
+    const asOfKnown = res.as_of_known === true;
+    const preview = (Array.isArray(res.rows) ? res.rows : []).map(normHolding).map((r) => ({
       ...r,
-      as_of_known: state.ocr.as_of_known,
+      // B1：每行带上「数据日期已知与否」标记——未知时合并会连同新来源清除旧日期。
+      as_of_known: asOfKnown,
     }));
+    setOcrBatch({
+      kind: "file",
+      path,
+      preview,
+      lines: [],
+      source: res.source ?? null,
+      as_of: res.as_of || null,
+      as_of_known: asOfKnown,
+      file_modified: res.file_modified || null,
+    });
     setOcrSpin(false);
-    setOcrStatus(`解析完成：${res.rows.length} 行${res.skipped ? ` · 跳过 ${res.skipped} 行` : ""}`);
-    const errBox = $("#import-error");
-    if (errBox) errBox.innerHTML = "";
-    const prev = $("#import-preview");
-    if (prev) prev.innerHTML = "";
+    setOcrStatus(`解析完成：${preview.length} 行${res.skipped ? ` · 跳过 ${res.skipped} 行` : ""}`);
+    clearImportError();
     renderImportResult();
   } catch (e) {
-    // 当前请求失败：即使已有草稿（state.ocr.path 非空）也要显示错误、保留草稿并解除忙碌。
-    if (importCommitPending || state.ocr.runId !== runId) return;
+    // 当前请求失败：上一批（若存在）原样保留；没有上一批则空态 + 错误。
+    if (importCommitPending || !isCurrentOcrRun(runId)) return;
+    state.ocr.error = String(e);
     showImportError(e);
     setOcrSpin(false);
     setOcrStatus("文件解析失败");
+    restoreOcrBatchView();
   } finally {
-    if (!importCommitPending && state.ocr.runId === runId) {
+    if (!importCommitPending && isCurrentOcrRun(runId)) {
       state.ocr.busy = false;
+      state.ocr.pendingKind = null;
       setPickDisabled(false);
       setOcrSpin(false);
     }
   }
 }
 
-async function runOcr(path) {
-  const runId = ++ocrRunSeq;
-  state.ocr.runId = runId;
-  state.ocr.path = path;
-  state.ocr.kind = "ocr";
-  state.ocr.source = null;
-  state.ocr.as_of = null;
-  // OCR 结果没有券商文件日期：不能继承上一次文件导入的「日期已知」标记。
-  state.ocr.as_of_known = false;
-  state.ocr.file_modified = null;
+async function runOcr(path, runId) {
+  if (importCommitPending || !isCurrentOcrRun(runId)) return;
+  state.ocr.pendingKind = "ocr";
   setOcrSpin(true);
   setOcrStatus("识别中（PP-OCRv4）…");
-  const errBox = $("#import-error");
-  if (errBox) errBox.innerHTML = "";
-  const prev = $("#import-preview");
-  if (prev) prev.innerHTML = "";
+  clearImportError();
   try {
     const res = await inv("run_ocr", { path });
     // 旧请求（弹层已关闭、已清空、已发起新导入或正在保存）：丢弃结果。
-    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
+    if (importCommitPending || !isCurrentOcrRun(runId)) return;
     // OCR 行的 cost/shares 可能是 null（未识别），不能经过 normHolding 变成 0。
-    state.ocr.preview = res.preview.map((row) => ({
+    const preview = (Array.isArray(res.preview) ? res.preview : []).map((row) => ({
       code: String(row.code ?? "").trim(),
       name: String(row.name ?? "").trim(),
       cost: row.cost == null || !Number.isFinite(Number(row.cost)) ? null : Number(row.cost),
@@ -2109,16 +2192,32 @@ async function runOcr(path) {
       requires_manual_review: row.requires_manual_review !== false,
       reviewed: false,
     }));
-    state.ocr.lines = res.lines;
-    setOcrStatus(`识别完成：${res.lines.length} 行文本`);
+    const lines = Array.isArray(res.lines) ? res.lines : [];
+    // 整批替换：图片路径、文本、行、来源/日期、勾选状态一次更新。
+    setOcrBatch({
+      kind: "ocr",
+      path,
+      preview,
+      lines,
+      source: null,
+      as_of: null,
+      // OCR 结果没有券商文件日期：不能继承上一次文件导入的「日期已知」标记。
+      as_of_known: false,
+      file_modified: null,
+    });
+    setOcrStatus(`识别完成：${lines.length} 行文本`);
     renderImportResult();
   } catch (e) {
-    if (importCommitPending || !isCurrentOcrRun(runId, path)) return;
+    if (importCommitPending || !isCurrentOcrRun(runId)) return;
+    state.ocr.error = String(e);
     showImportError(e);
     setOcrStatus("识别失败");
+    // 失败只显示上一批；新截图路径从未写入 state.ocr。
+    restoreOcrBatchView();
   } finally {
-    if (!importCommitPending && state.ocr.runId === runId) {
+    if (!importCommitPending && isCurrentOcrRun(runId)) {
       state.ocr.busy = false;
+      state.ocr.pendingKind = null;
       setPickDisabled(false);
       setOcrSpin(false);
     }
@@ -2132,7 +2231,7 @@ function showImportError(msg) {
 }
 
 function showPreviewFailure(img, detail = "") {
-  if (!img) return;
+  if (!img || !img.isConnected) return;
   const disabled = importCommitPending ? " disabled" : "";
   img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">预览载入失败</span></div><div class="error">无法载入识别截图；请确认文件仍在应用允许的预览目录内，或重新选择截图。${detail ? `（${esc(detail)}）` : ""}</div><div class="sheet-actions"><button class="btn btn-ghost btn-sm" id="btn-repick-image"${disabled}>重新选择截图</button></div></div>`;
   $("#btn-repick-image")?.addEventListener("click", () => { if (!importCommitPending) pickAndRecognize(); });
@@ -2141,6 +2240,10 @@ function showPreviewFailure(img, detail = "") {
 function renderImportResult({ keepPreview = false } = {}) {
   const prev = $("#import-preview");
   if (!prev) return;
+  if (!hasOcrBatch()) {
+    prev.innerHTML = emptyImportHtml();
+    return;
+  }
   const isFile = state.ocr.kind === "file";
   // OCR 行的字段可能是「未识别」（null）：空输入框 + 待确认标记，
   // 与「识别为零」区分；必须补全后才能合并。
@@ -2269,16 +2372,11 @@ function renderImportResult({ keepPreview = false } = {}) {
     // 清空即作废已启动的选择/解析/OCR；迟到的成功或失败不得回填。
     state.ocr.runId = ++ocrRunSeq;
     state.ocr.busy = false;
+    state.ocr.pendingKind = null;
     setPickDisabled(false);
     setOcrSpin(false);
-    state.ocr.kind = null;
-    state.ocr.path = null;
-    state.ocr.preview = [];
-    state.ocr.lines = [];
-    state.ocr.source = null;
-    state.ocr.as_of = null;
-    state.ocr.as_of_known = false;
-    state.ocr.file_modified = null;
+    setOcrBatch(emptyOcrBatch());
+    clearImportError();
     const pv = $("#import-preview");
     if (pv) pv.innerHTML = emptyImportHtml();
     const imgBox = $("#import-image");
@@ -2294,18 +2392,20 @@ function renderImportResult({ keepPreview = false } = {}) {
   const raw = $("#import-raw");
   if (!isFile) {
     const previewPath = state.ocr.path;
+    const batchId = state.ocr.batchId;
     if (!(keepPreview && img.querySelector("img.preview-img"))) {
     img.innerHTML = `<div class="rs-card"><div class="card-head"><span class="card-title">原图</span><span class="card-sub">正在载入预览…</span></div></div>`;
     // A2：通过 IPC 读回 data URL，不依赖 asset 协议目录作用域；隔离 APPDATA 下也可核对原图。
     (async () => {
       try {
         const dataUrl = await inv("read_ocr_preview", { path: previewPath });
-        if (!img.isConnected || state.ocr.path !== previewPath) return;
+        // 批次已整批替换/清空，或弹层已关闭：旧图不得回填到新批次。
+        if (!img.isConnected || state.ocr.batchId !== batchId) return;
         img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${dataUrl}" alt="持仓截图预览"></div>`;
         const previewImg = img.querySelector("img.preview-img");
         previewImg?.addEventListener("error", () => showPreviewFailure(img));
       } catch (e) {
-        if (!img.isConnected || state.ocr.path !== previewPath) return;
+        if (!img.isConnected || state.ocr.batchId !== batchId) return;
         showPreviewFailure(img, String(e));
       }
     })();
@@ -2373,10 +2473,12 @@ async function mergePreview() {
     // 队列执行时才基于最新 state.rows 与「冻结的输入」合并：导入不会覆盖
     // 期间的其他修改，期间改预览也不会泄入本次提交。
     await commitHoldings((rowsNow) => HM.mergeOcr(rowsNow, frozenPreview));
-    if (btn && btn.isConnected) closeSheet();
+    // 整批入库成功：先清批次状态，再关闭工作面（关闭会销毁预览 DOM，
+    // 其中包含当前按钮）；重开导入必须是空态，不能残留「未合并」。
+    setOcrBatch(emptyOcrBatch());
+    setOcrStatus("文件导入优先 · OCR 备用");
+    closeSheet();
     renderHoldings();
-    // 本次预览已入库：重开导入时回到空态，避免同一批行被再次合并。
-    state.ocr.preview = [];
   } catch (e) {
     if (notice && notice.isConnected) {
       if (isHoldingsConflictError(e)) {
