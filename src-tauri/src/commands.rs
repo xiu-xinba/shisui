@@ -43,6 +43,14 @@ fn unsupported(cmd: &str) -> Result<Value, String> {
     Err(format!("--serve 模式暂不支持：{cmd}"))
 }
 
+fn expected_revision_arg(args: &Value) -> Result<String, String> {
+    req(
+        args,
+        &["expected_revision", "expectedRevision"],
+        "expected_revision",
+    )
+}
+
 /// 唯一分发入口：serve 直接调用；Tauri 的包装函数也调用它。
 pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
     let args = if args.is_null() {
@@ -63,6 +71,13 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             let holdings: Vec<crate::core::store::Holding> =
                 req(&args, &["holdings"], "holdings")?;
             out(crate::save_holdings(holdings)?)
+        }
+        "load_holdings_state" => out(crate::load_holdings_state()?),
+        "save_holdings_checked" => {
+            let holdings: Vec<crate::core::store::Holding> =
+                req(&args, &["holdings"], "holdings")?;
+            let expected_revision = expected_revision_arg(&args)?;
+            out(crate::save_holdings_checked(holdings, expected_revision)?)
         }
         "get_quote_snapshot" => {
             let holdings: Vec<crate::core::store::Holding> =
@@ -189,6 +204,7 @@ macro_rules! wrapper {
 wrapper!(fetch_market, force: Option<bool>);
 wrapper!(load_holdings);
 wrapper!(save_holdings, holdings: Vec<crate::core::store::Holding>);
+wrapper!(load_holdings_state);
 wrapper!(get_quote_snapshot, holdings: Vec<crate::core::store::Holding>);
 wrapper!(
     compute_signals,
@@ -223,6 +239,22 @@ wrapper!(set_daily_task, enabled: bool);
 wrapper!(open_folder, kind: String);
 wrapper!(reveal_report, path: String);
 
+/// checked save 的契约参数使用 snake_case；serve dispatch 同时接受 expectedRevision。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_holdings_checked(
+    holdings: Vec<crate::core::store::Holding>,
+    expected_revision: String,
+) -> Result<serde_json::Value, String> {
+    dispatch(
+        "save_holdings_checked",
+        json!({
+            "holdings": holdings,
+            "expected_revision": expected_revision,
+        }),
+    )
+    .await
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub async fn fetch_ai_models(
     base_url: String,
@@ -255,4 +287,27 @@ pub async fn ai_chat(
         }),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_save_requires_expected_revision() {
+        let err = expected_revision_arg(&json!({ "holdings": [] })).unwrap_err();
+        assert!(err.contains("expected_revision"), "{err}");
+    }
+
+    #[test]
+    fn checked_save_accepts_snake_and_camel_case_revision() {
+        assert_eq!(
+            expected_revision_arg(&json!({ "expected_revision": "sha256:absent" })).unwrap(),
+            "sha256:absent"
+        );
+        assert_eq!(
+            expected_revision_arg(&json!({ "expectedRevision": "sha256:absent" })).unwrap(),
+            "sha256:absent"
+        );
+    }
 }

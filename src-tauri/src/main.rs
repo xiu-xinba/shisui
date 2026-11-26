@@ -50,6 +50,18 @@ fn save_holdings(holdings: Vec<Holding>) -> Result<(), String> {
     core::store::save_holdings(&holdings).map_err(|e| format!("{e:#}"))
 }
 
+fn load_holdings_state() -> Result<core::store::HoldingsState, String> {
+    core::store::load_holdings_state().map_err(|e| format!("{e:#}"))
+}
+
+fn save_holdings_checked(
+    holdings: Vec<Holding>,
+    expected_revision: String,
+) -> Result<core::store::HoldingsRevision, String> {
+    core::store::save_holdings_checked(&holdings, &expected_revision)
+        .map_err(|e| format!("{e:#}"))
+}
+
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 struct QuoteSnapshot {
     id: String,
@@ -1428,6 +1440,8 @@ fn main() {
             commands::get_quote_snapshot,
             commands::load_holdings,
             commands::save_holdings,
+            commands::load_holdings_state,
+            commands::save_holdings_checked,
             commands::compute_signals,
             run_ocr,
             read_ocr_preview,

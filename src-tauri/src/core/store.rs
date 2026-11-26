@@ -9,12 +9,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// 进程内串行化 holdings.json 的读写；跨进程由 rename 的原子性保证读者不会看到半个文件。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// --serve --data-dir 的进程级覆盖；必须在任何 store 调用前设置。
 static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 无 holdings.json 时的 revision 哨兵；不用 mtime，避免时间精度/时区影响。
+pub const ABSENT_REVISION: &str = "sha256:absent";
+
+/// 网页端 checked save 的稳定冲突前缀。
+pub const HOLDINGS_CONFLICT: &str =
+    "HOLDINGS_CONFLICT: 持仓已在另一个窗口更新，请重新读取后再提交";
+
+const REVISION_PREFIX: &str = "sha256:";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Holding {
@@ -30,6 +40,19 @@ pub struct Holding {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
+}
+
+/// load_holdings_state 的返回：持仓内容 + 与文件原始字节一致的 revision。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HoldingsState {
+    pub holdings: Vec<Holding>,
+    pub revision: String,
+}
+
+/// save_holdings_checked 的返回：写入成功后的新 revision。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HoldingsRevision {
+    pub revision: String,
 }
 
 /// --serve：设置进程级数据目录（只允许一次）。返回是否首次设置成功。
@@ -52,18 +75,34 @@ fn holdings_path() -> PathBuf {
     data_dir().join("holdings.json")
 }
 
-pub fn load_holdings() -> Result<Vec<Holding>> {
+fn with_store_lock<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let _guard = STORE_LOCK
         .lock()
         .map_err(|_| anyhow!("持仓存储锁已损坏，请重启软件"))?;
-    load_holdings_from(&holdings_path())
+    f()
+}
+
+pub fn load_holdings() -> Result<Vec<Holding>> {
+    with_store_lock(|| load_holdings_from(&holdings_path()))
 }
 
 pub fn save_holdings(holdings: &[Holding]) -> Result<()> {
-    let _guard = STORE_LOCK
-        .lock()
-        .map_err(|_| anyhow!("持仓存储锁已损坏，请重启软件"))?;
-    save_holdings_to(&holdings_path(), holdings)
+    with_store_lock(|| save_holdings_to(&holdings_path(), holdings))
+}
+
+/// 读取持仓 + 当前 revision；首次使用（文件不存在）返回空数组和 `sha256:absent`。
+pub fn load_holdings_state() -> Result<HoldingsState> {
+    with_store_lock(|| load_holdings_state_from(&holdings_path()))
+}
+
+/// 带基线 revision 的保存：在 STORE_LOCK 内重新读取当前 revision 并比较。
+pub fn save_holdings_checked(
+    holdings: &[Holding],
+    expected_revision: &str,
+) -> Result<HoldingsRevision> {
+    with_store_lock(|| {
+        save_holdings_checked_to(&holdings_path(), holdings, expected_revision)
+    })
 }
 
 /// 读取指定文件：不存在视为首次使用（空列表）；存在但读取/解析失败时返回错误，
@@ -88,10 +127,102 @@ fn load_holdings_from(path: &Path) -> Result<Vec<Holding>> {
     }
 }
 
+fn revision_for_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{REVISION_PREFIX}{hex}")
+}
+
+/// 读取指定文件的持仓与原始字节 revision；不存在返回 absent 哨兵。
+fn load_holdings_state_from(path: &Path) -> Result<HoldingsState> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let holdings = serde_json::from_slice::<Vec<Holding>>(&bytes).with_context(|| {
+                format!(
+                    "{} 损坏，无法解析；可从 {}.bak 恢复",
+                    path.display(),
+                    path.display()
+                )
+            })?;
+            Ok(HoldingsState {
+                holdings,
+                revision: revision_for_bytes(&bytes),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HoldingsState {
+            holdings: Vec::new(),
+            revision: ABSENT_REVISION.to_string(),
+        }),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "读取 {} 失败；若文件损坏，可从 {}.bak 恢复",
+                path.display(),
+                path.display()
+            )
+        }),
+    }
+}
+
+/// 只读取当前文件字节的 revision；不解析内容，损坏文件也能得到其基线哈希。
+fn current_revision_from(path: &Path) -> Result<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(revision_for_bytes(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ABSENT_REVISION.to_string())
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "读取 {} 失败；若文件损坏，可从 {}.bak 恢复",
+                path.display(),
+                path.display()
+            )
+        }),
+    }
+}
+
+fn normalize_expected_revision(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value == ABSENT_REVISION {
+        return Ok(ABSENT_REVISION.to_string());
+    }
+    let Some(hex) = value.strip_prefix(REVISION_PREFIX) else {
+        return Err(anyhow!(
+            "expected_revision 无效：必须为 sha256:<64位十六进制> 或 sha256:absent"
+        ));
+    };
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!(
+            "expected_revision 无效：必须为 sha256:<64位十六进制> 或 sha256:absent"
+        ));
+    }
+    Ok(format!("{REVISION_PREFIX}{}", hex.to_ascii_lowercase()))
+}
+
+/// checked save 的核心；调用方必须已持有 STORE_LOCK。
+fn save_holdings_checked_to(
+    path: &Path,
+    holdings: &[Holding],
+    expected_revision: &str,
+) -> Result<HoldingsRevision> {
+    let expected = normalize_expected_revision(expected_revision)?;
+    let current = current_revision_from(path)?;
+    if current != expected {
+        return Err(anyhow!(HOLDINGS_CONFLICT));
+    }
+    let revision = save_holdings_to_revision(path, holdings)?;
+    Ok(HoldingsRevision { revision })
+}
+
 /// 原子写入指定文件：备份旧文件 → 写同目录唯一临时文件并 sync_all → rename 覆盖。
 /// 任一步失败都会清理临时文件，目标文件保持原样。
 fn save_holdings_to(path: &Path, holdings: &[Holding]) -> Result<()> {
+    save_holdings_to_revision(path, holdings).map(|_| ())
+}
+
+/// 与 [`save_holdings_to`] 相同的原子写，成功后返回实际写入字节的 revision。
+fn save_holdings_to_revision(path: &Path, holdings: &[Holding]) -> Result<String> {
     let data = serde_json::to_vec_pretty(holdings)?;
+    let revision = revision_for_bytes(&data);
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("持仓路径无效：{}", path.display()))?;
@@ -138,7 +269,7 @@ fn save_holdings_to(path: &Path, holdings: &[Holding]) -> Result<()> {
             )
         });
     }
-    Ok(())
+    Ok(revision)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -450,5 +581,145 @@ mod tests {
         let path = dir.holdings();
         save_holdings_to(&path, &[]).unwrap();
         assert!(load_holdings_from(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn state_uses_absent_sentinel_and_revision_tracks_written_bytes() {
+        let dir = TempDir::new("revision");
+        let path = dir.holdings();
+        let initial = load_holdings_state_from(&path).unwrap();
+        assert_eq!(initial.revision, ABSENT_REVISION);
+        assert!(initial.holdings.is_empty());
+
+        let first_items = vec![sample("510300", "沪深300ETF", 3.9, 1000.0)];
+        let first = save_holdings_checked_to(&path, &first_items, ABSENT_REVISION).unwrap();
+        assert_eq!(
+            first.revision,
+            revision_for_bytes(&std::fs::read(&path).unwrap()),
+            "返回 revision 必须与最终写入字节一致"
+        );
+        let state = load_holdings_state_from(&path).unwrap();
+        assert_eq!(state.revision, first.revision);
+        assert_eq!(state.holdings[0].code, "510300");
+
+        let same = save_holdings_checked_to(&path, &first_items, &first.revision).unwrap();
+        assert_eq!(same.revision, first.revision, "相同内容 revision 应稳定");
+
+        let changed_items = vec![sample("159915", "创业板ETF", 2.0, 200.0)];
+        let changed =
+            save_holdings_checked_to(&path, &changed_items, &first.revision).unwrap();
+        assert_ne!(changed.revision, first.revision);
+        assert_eq!(
+            load_holdings_state_from(&path).unwrap().revision,
+            changed.revision
+        );
+    }
+
+    #[test]
+    fn checked_save_conflict_keeps_first_result_on_disk() {
+        let dir = TempDir::new("conflict");
+        let path = dir.holdings();
+        save_holdings_to(&path, &[sample("510300", "初始", 1.0, 100.0)]).unwrap();
+        let baseline = load_holdings_state_from(&path).unwrap().revision;
+
+        let first = save_holdings_checked_to(
+            &path,
+            &[sample("510300", "第一个", 2.0, 200.0)],
+            &baseline,
+        )
+        .unwrap();
+        let err = save_holdings_checked_to(
+            &path,
+            &[sample("159915", "第二个", 3.0, 300.0)],
+            &baseline,
+        )
+        .expect_err("旧 revision 必须冲突");
+        let msg = format!("{err:#}");
+        assert!(msg.starts_with(HOLDINGS_CONFLICT), "错误前缀不符：{msg}");
+
+        let state = load_holdings_state_from(&path).unwrap();
+        assert_eq!(state.revision, first.revision);
+        assert_eq!(state.holdings[0].code, "510300", "磁盘保留第一个成功结果");
+        assert_eq!(state.holdings[0].name, "第一个");
+    }
+
+    #[test]
+    fn concurrent_checked_save_allows_exactly_one_writer() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir::new("concurrent-checked");
+        let path = dir.holdings();
+        save_holdings_to(&path, &[sample("510300", "初始", 1.0, 100.0)]).unwrap();
+        let baseline = load_holdings_state_from(&path).unwrap().revision;
+        let barrier = Arc::new(Barrier::new(2));
+        let submissions = [("510300", "线程一"), ("159915", "线程二")];
+
+        let handles: Vec<_> = submissions
+            .iter()
+            .map(|(code, name)| {
+                let path = path.clone();
+                let expected = baseline.clone();
+                let barrier = Arc::clone(&barrier);
+                let item = vec![sample(code, name, 2.0, 200.0)];
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    with_store_lock(|| save_holdings_checked_to(&path, &item, &expected))
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("线程不应 panic"))
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "同一 expected_revision 只能有一个成功：{outcomes:?}"
+        );
+        let loser = outcomes
+            .iter()
+            .find(|r| r.is_err())
+            .expect("必须有一个冲突");
+        let msg = format!("{:#}", loser.as_ref().unwrap_err());
+        assert!(msg.starts_with(HOLDINGS_CONFLICT), "冲突前缀不符：{msg}");
+
+        let winner_index = outcomes.iter().position(|r| r.is_ok()).unwrap();
+        let disk = load_holdings_from(&path).unwrap();
+        assert_eq!(disk[0].code, submissions[winner_index].0);
+    }
+
+    #[test]
+    fn invalid_expected_revision_is_rejected_without_writing() {
+        let dir = TempDir::new("bad-revision");
+        let path = dir.holdings();
+        let items = [sample("510300", "沪深300ETF", 3.9, 1000.0)];
+        for bad in ["", "sha256:", "sha256:abc", "not-a-revision"] {
+            let err = save_holdings_checked_to(&path, &items, bad)
+                .expect_err("非法 expected_revision 必须报错");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("expected_revision"),
+                "错误应点名 expected_revision：{msg}"
+            );
+        }
+        assert!(!path.exists(), "非法 revision 不得写盘");
+    }
+
+    #[test]
+    fn checked_save_still_refuses_corrupt_target_when_revision_matches() {
+        let dir = TempDir::new("checked-corrupt");
+        let path = dir.holdings();
+        std::fs::write(&path, b"{bad").unwrap();
+        let corrupt_revision = revision_for_bytes(b"{bad");
+
+        let err = save_holdings_checked_to(
+            &path,
+            &[sample("510300", "新持仓", 3.9, 1000.0)],
+            &corrupt_revision,
+        )
+        .expect_err("损坏目标必须拒绝覆盖");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("拒绝覆盖"), "错误应说明拒绝覆盖：{msg}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
     }
 }
