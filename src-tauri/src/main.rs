@@ -1194,13 +1194,14 @@ async fn set_daily_task(enabled: bool) -> Result<String, String> {
     result?
 }
 
-/// 计划任务名称与文案：每日 16:10 触发，--report 自己判断是否交易日。
+/// 计划任务名称与文案：周一至周五 16:10 触发，--report 自己判断是否交易日。
 const DAILY_TASK_NAME: &str = "Shisui Daily Report";
 const DAILY_TASK_ON_MESSAGE: &str =
     "已开启每日自动研判（每个交易日 16:10；非交易日自动跳过）";
 
 /// schtasks 创建参数（纯函数，便于测试；不执行计划任务）。
-fn daily_task_create_args(task_name: &str, command: &str) -> Vec<String> {
+/// A 股周末及调休补班日均休市，因此按周一至周五触发；节假日由 --report 跳过。
+fn weekly_task_create_args(task_name: &str, command: &str) -> Vec<String> {
     vec![
         "/Create".to_string(),
         "/F".to_string(),
@@ -1209,7 +1210,9 @@ fn daily_task_create_args(task_name: &str, command: &str) -> Vec<String> {
         "/TR".to_string(),
         command.to_string(),
         "/SC".to_string(),
-        "DAILY".to_string(),
+        "WEEKLY".to_string(),
+        "/D".to_string(),
+        "MON,TUE,WED,THU,FRI".to_string(),
         "/ST".to_string(),
         "16:10".to_string(),
     ]
@@ -1222,7 +1225,7 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let tr = format!("\"{}\" --report", exe.display());
-        let args = daily_task_create_args(DAILY_TASK_NAME, &tr);
+        let args = weekly_task_create_args(DAILY_TASK_NAME, &tr);
         let out = std::process::Command::new("schtasks")
             .args(&args)
             .creation_flags(0x08000000)
@@ -1931,11 +1934,12 @@ mod report_gate_tests {
 
 #[cfg(test)]
 mod daily_task_tests {
-    use super::{daily_task_create_args, DAILY_TASK_NAME, DAILY_TASK_ON_MESSAGE};
+    use super::{weekly_task_create_args, DAILY_TASK_NAME, DAILY_TASK_ON_MESSAGE};
 
     #[test]
-    fn create_args_use_daily_schedule_at_1610() {
-        let args = daily_task_create_args(DAILY_TASK_NAME, "\"C:\\Shisui\\shisui.exe\" --report");
+    fn create_args_use_weekdays_at_1610() {
+        let args =
+            weekly_task_create_args(DAILY_TASK_NAME, "\"C:\\Shisui\\shisui.exe\" --report");
         assert_eq!(args.first().map(String::as_str), Some("/Create"));
         assert!(args.iter().any(|a| a == "/F"), "必须 /F 覆盖旧任务");
         assert!(
@@ -1949,18 +1953,22 @@ mod daily_task_tests {
             "/TR 应传入 --report：{args:?}"
         );
         assert!(
-            args.windows(2).any(|w| w[0] == "/SC" && w[1] == "DAILY"),
-            "必须每日触发：{args:?}"
+            args.windows(2)
+                .any(|w| w[0] == "/SC" && w[1] == "WEEKLY"),
+            "必须每周触发：{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "/D" && w[1] == "MON,TUE,WED,THU,FRI"),
+            "必须周一至周五触发：{args:?}"
         );
         assert!(
             args.windows(2).any(|w| w[0] == "/ST" && w[1] == "16:10"),
             "必须 16:10 触发：{args:?}"
         );
         assert!(
-            !args.iter().any(|a| a == "WEEKLY"
-                || a == "MON,TUE,WED,THU,FRI"
-                || a == "/D"),
-            "不得再使用每周工作日触发：{args:?}"
+            !args.iter().any(|a| a == "DAILY"),
+            "不得使用每日触发：{args:?}"
         );
     }
 
