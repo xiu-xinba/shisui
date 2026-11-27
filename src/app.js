@@ -5559,9 +5559,14 @@ window.__TAURI__?.event?.listen?.("app-close-requested", async (e) => {
     if (!p) return;
     openImportSheet();
     if (state.ocr.busy) return;
+    // dev 钩子也必须先分配当前 run id；否则 runOcr 的代次校验会把请求
+    // 当成陈旧响应丢弃，state.ocr.busy 永远停在 true。
+    const runId = ++ocrRunSeq;
+    state.ocr.runId = runId;
+    state.ocr.pendingKind = "ocr";
     state.ocr.busy = true;
     setPickDisabled(true);
-    await runOcr(p);
+    await runOcr(p, runId);
   } catch (e) {
     if (window.console) console.error(e);
   }
