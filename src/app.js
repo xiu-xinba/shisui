@@ -1350,12 +1350,16 @@ function signalsStale() {
 function openHoldingForm(index) {
   const editing = index !== null && index !== undefined;
   const r = editing ? state.rows[index] : { code: "", name: "", cost: 0, shares: 0 };
+  if (editing && !r) return;
+  // 编辑表单从打开起锁定原始证券代码：后续行序变化、冲突重读都只按这个
+  // 代码找目标，绝不沿用打开时的下标。
+  const originalCode = editing ? String(r.code ?? "").trim() : null;
   // 编辑输入保留原始精度（A6）：只读展示才用 toFixed(3)。
   // B1：零成本与有限负成本必须忠实回显；只有缺失（NaN）才留空。
   const costInput = editing && Number.isFinite(Number(r.cost))
     ? String(Number(r.cost))
     : "";
-  const deleteCode = editing ? String(r.code ?? "").trim() : null;
+  const deleteCode = originalCode;
   openSheet(`${sheetHead(editing ? "编辑持仓" : "添加持仓")}
     <div id="hf-error" class="error" role="alert" hidden style="margin-bottom:10px"></div>
     <div class="form-row"><label for="hf-code">ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" aria-describedby="hf-error" value="${esc(r.code)}"></div>
@@ -1443,15 +1447,16 @@ function openHoldingForm(index) {
       cost: $("#hf-cost")?.value ?? "",
       shares: $("#hf-shares")?.value ?? "",
     };
-    // A2：编辑按原证券标识定位——排队期间行序可能变化，不能用旧下标修改别的行。
-    const targetCode = editing ? String(state.rows[index]?.code ?? "").trim() : null;
-    const locateTarget = (rowsNow) => {
-      if (!editing) return null;
-      const idx = rowsNow.findIndex((x) => String(x.code ?? "").trim() === targetCode);
-      if (idx < 0) return -1;
-      return idx;
-    };
-    const res = HM.upsert(state.rows, row, editing ? index : null);
+    // A2：编辑身份是打开表单时的原始代码；不能用 state.rows[index] 重新推导，
+    // 因为冲突重读/其他窗口增删后，旧下标可能已指向另一只证券。
+    const targetIndex = editing
+      ? state.rows.findIndex((x) => String(x.code ?? "").trim() === originalCode)
+      : null;
+    if (editing && targetIndex < 0) {
+      showError("原持仓已不存在或代码已变更，请关闭表单后复核目标行（未写入任何数据）");
+      return;
+    }
+    const res = HM.upsert(state.rows, row, editing ? targetIndex : null);
     if (res.error) {
       showError(res.error, res.field);
       focusField(res.field);
@@ -1461,11 +1466,13 @@ function openHoldingForm(index) {
     showError("");
     setBusy(true, "保存中…");
     try {
-      // 提交队列执行时才读取最新 state.rows：按原证券标识找目标行；
-      // 目标已不存在或代码已变更时提示复核，不用旧下标修改别的行。
+      // 提交队列执行时才读取最新 state.rows：仍按原始代码查找目标；目标已
+      // 不存在或代码已变更时拒绝，不用旧下标修改别的行。
       const rows = await commitHoldings((rowsNow) => {
-        const idx = locateTarget(rowsNow);
-        if (idx === -1) {
+        const idx = editing
+          ? rowsNow.findIndex((x) => String(x.code ?? "").trim() === originalCode)
+          : -1;
+        if (editing && idx < 0) {
           return {
             rows: null,
             error: "原持仓已不存在或代码已变更，请关闭表单后复核目标行（未写入任何数据）",
