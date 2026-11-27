@@ -1,5 +1,6 @@
 //! 数据层：新浪（主）+ 东方财富 push2ex / 乐咕（备）直连，无 Python 依赖。
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
 
@@ -1169,6 +1170,43 @@ fn turnover_yi(quotes: &[SinaQuote]) -> f64 {
         .sum()
 }
 
+/// 规范化日期后的收盘序列；重复日期以输入中最后一条为准（确定性规则）。
+fn spread_closes(points: &[IndexPoint]) -> BTreeMap<String, f64> {
+    let mut closes = BTreeMap::new();
+    for p in points {
+        let date = normalize_date(&p.date);
+        if date.is_empty() || !p.close.is_finite() || p.close <= 0.0 {
+            continue;
+        }
+        closes.insert(date, p.close);
+    }
+    closes
+}
+
+/// 20 日结构分化：两侧先取规范化日期的交集，以最新共同日为终点；
+/// 至少 21 个共同交易日才计算，不把两侧各自窗口拼接，也不使用未来日期。
+fn aligned_spread20(a: &[IndexPoint], b: &[IndexPoint]) -> Option<f64> {
+    let a = spread_closes(a);
+    let b = spread_closes(b);
+    let common: Vec<(&String, f64, f64)> = a
+        .iter()
+        .filter_map(|(date, a_close)| b.get(date).map(|b_close| (date, *a_close, *b_close)))
+        .collect();
+    if common.len() < 21 {
+        return None;
+    }
+    let window = &common[common.len() - 21..];
+    let (_, a_start, b_start) = window.first()?;
+    let (_, a_end, b_end) = window.last()?;
+    let a_ret = a_end / a_start - 1.0;
+    let b_ret = b_end / b_start - 1.0;
+    if a_ret.is_finite() && b_ret.is_finite() {
+        Some(a_ret - b_ret)
+    } else {
+        None
+    }
+}
+
 /// 记录一次 Cached 结果的回退信息；stale 结果的缓存日期会汇入 dates。
 fn note_stale<T>(cached: &Cached<T>, dates: &mut Vec<String>) {
     if cached.stale {
@@ -1536,14 +1574,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         )
     });
 
-    // 20 日结构分化：上证50 相对 创业板50 的收益差
-    let ret20 = |points: &[IndexPoint]| -> Option<f64> {
-        if points.len() >= 21 {
-            Some(points[points.len() - 1].close / points[points.len() - 21].close - 1.0)
-        } else {
-            None
-        }
-    };
+    // 20 日结构分化：上证50 相对 创业板50 的收益差（同一共同交易日窗口）
     // B2：结构分化的两条日线分别登记；一侧失败/回退不影响另一侧来源记录。
     let mut spread_a_points: Option<Vec<IndexPoint>> = None;
     let mut spread_b_points: Option<Vec<IndexPoint>> = None;
@@ -1564,10 +1595,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         Err(e) => sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}"))),
     }
     let spread20 = match (spread_a_points.as_deref(), spread_b_points.as_deref()) {
-        (Some(a), Some(b)) => match (ret20(a), ret20(b)) {
-            (Some(ra), Some(rb)) => Some(ra - rb),
-            _ => None,
-        },
+        (Some(a), Some(b)) => aligned_spread20(a, b),
         _ => None,
     };
 
@@ -1971,6 +1999,75 @@ mod tests {
             amount_wan,
             ..Default::default()
         }
+    }
+
+    /// 20 日结构分化必须使用最新共同交易日；一侧多出的未来日期不得参与。
+    #[test]
+    fn spread20_uses_latest_common_date_and_21_common_days() {
+        let dates = spread_days(22);
+        let a = spread_points(&dates, 1.0);
+        let b = spread_points(&dates[..21], 2.0);
+        let expected = (a[20].close / a[0].close - 1.0) - (b[20].close / b[0].close - 1.0);
+        let got = aligned_spread20(&a, &b).expect("21 个共同日应可计算");
+        assert!((got - expected).abs() < 1e-12, "got={got}, expected={expected}");
+    }
+
+    /// 中间缺日时按交集取最近的 21 个共同交易日。
+    #[test]
+    fn spread20_uses_intersection_when_middle_day_missing() {
+        let dates = spread_days(22);
+        let a = spread_points(&dates, 1.0);
+        let b = spread_points(&dates[1..], 2.0);
+        let expected = (a[21].close / a[1].close - 1.0) - (b[20].close / b[0].close - 1.0);
+        let got = aligned_spread20(&a, &b).expect("交集仍有 21 日");
+        assert!((got - expected).abs() < 1e-12, "got={got}, expected={expected}");
+    }
+
+    #[test]
+    fn spread20_requires_21_common_days() {
+        let dates = spread_days(22);
+        let a = spread_points(&dates[..20], 1.0);
+        let b = spread_points(&dates[..20], 2.0);
+        assert!(aligned_spread20(&a, &b).is_none(), "20 个共同日不足");
+    }
+
+    /// 重复日期的确定规则：输入中最后一条覆盖前一条。
+    #[test]
+    fn spread20_duplicate_date_last_value_wins() {
+        let dates = spread_days(21);
+        let mut a = spread_points(&dates, 1.0);
+        a.push(IndexPoint {
+            date: dates[20].clone(),
+            close: 999.0,
+            volume: 1.0,
+        });
+        let b = spread_points(&dates, 2.0);
+        let expected = (999.0 / a[0].close - 1.0) - (b[20].close / b[0].close - 1.0);
+        let got = aligned_spread20(&a, &b).expect("去重后仍有 21 日");
+        assert!((got - expected).abs() < 1e-12, "got={got}, expected={expected}");
+    }
+
+    fn spread_days(n: usize) -> Vec<String> {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        (0..n)
+            .map(|i| {
+                (start + chrono::Duration::days(i as i64))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn spread_points(dates: &[String], base: f64) -> Vec<IndexPoint> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, date)| IndexPoint {
+                date: date.clone(),
+                close: base + i as f64,
+                volume: 1.0,
+            })
+            .collect()
     }
 
     /// 两市成交额只算上证指数 + 深证成指，不得把上证50 重复计入。
