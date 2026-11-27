@@ -123,6 +123,101 @@
     return key === "dividend" ? "股息率差" : "盈利收益率差";
   }
 
+  /* ---------- H3：缺失/过期证据契约（网页端展示映射） ----------
+     后端逐项给出 missing/stale 标记与原因码；这里只做状态归并与原因码翻译，
+     不复算任何市场结论。全局“部分数据为旧缓存”提示不参与单条证据判定。 */
+  const EVIDENCE_REASON_LABELS = {
+    TEMPERATURE_INPUT_MISSING: "温度输入缺失",
+    TEMPERATURE_INPUT_STALE: "温度输入过期",
+    PRICE_MISSING: "价格缺失",
+    PRICE_STALE: "价格来自旧缓存",
+    VOLUME_SERIES_EMPTY: "量能序列为空",
+    VOLUME_STALE: "量能来自旧缓存",
+    BREADTH_UNAVAILABLE: "涨跌家数不可用",
+    BREADTH_STALE: "涨跌家数为旧日期",
+    BREADTH_DATE_MISSING: "涨跌家数日期缺失",
+    BREADTH_CORE_DATE_MISSING: "核心行情日缺失",
+    BREADTH_DATE_MISMATCH: "涨跌家数日期不一致",
+    pct_missing: "涨跌幅缺失",
+    core_quote_stale: "核心报价来自旧缓存",
+    amount_missing: "两市成交额所需指数报价缺失",
+  };
+
+  /** 原因码 → 原因码（中文说明）；后端没有中文时仍保留原码。 */
+  function evidenceReasonLabel(code) {
+    const raw = String(code ?? "").trim();
+    return EVIDENCE_REASON_LABELS[raw] || "";
+  }
+
+  /** 展示用原因码：`A+B` 逐段翻译；未知码原样透出，不自造语义。 */
+  function evidenceNote(code) {
+    const raw = String(code ?? "").trim();
+    if (!raw) return "";
+    return raw
+      .split("+")
+      .map((part) => {
+        const token = part.trim();
+        if (!token) return "";
+        const label = EVIDENCE_REASON_LABELS[token];
+        return label ? `${token}（${label}）` : token;
+      })
+      .filter(Boolean)
+      .join(" + ");
+  }
+
+  function evidenceStatus(missing, stale, reason, missingCode, staleCode) {
+    if (missing === true) {
+      return { unavailable: true, status: "missing", reason: reason || missingCode };
+    }
+    if (stale === true) {
+      return { unavailable: true, status: "stale", reason: reason || staleCode };
+    }
+    return { unavailable: false, status: "available", reason: "" };
+  }
+
+  /** 总览/情绪共用的逐项证据状态；旧缓存缺省 false 仍按可用处理。 */
+  function marketEvidence(market) {
+    const m = market && typeof market === "object" ? market : {};
+    return {
+      temperature: evidenceStatus(
+        m.temperature_missing === true,
+        m.temperature_stale === true,
+        m.temperature_reason,
+        "TEMPERATURE_INPUT_MISSING",
+        "TEMPERATURE_INPUT_STALE"
+      ),
+      volume: evidenceStatus(
+        m.vol_missing === true,
+        m.vol_stale === true,
+        m.vol_reason,
+        "VOLUME_SERIES_EMPTY",
+        "VOLUME_STALE"
+      ),
+      breadth: evidenceStatus(
+        m.breadth_missing === true,
+        m.breadth_stale === true,
+        m.breadth_reason,
+        "BREADTH_UNAVAILABLE",
+        "BREADTH_STALE"
+      ),
+      hs300Price: evidenceStatus(
+        m.price_missing === true,
+        m.price_stale === true,
+        "",
+        "PRICE_MISSING",
+        "PRICE_STALE"
+      ),
+      hs300Pct: evidenceStatus(
+        m.pct_missing === true,
+        m.core_quote_stale === true,
+        "",
+        "pct_missing",
+        "core_quote_stale"
+      ),
+      amount: evidenceStatus(m.amount_missing === true, false, "", "amount_missing", ""),
+    };
+  }
+
   /**
    * 组合统计（纯算术）：市值/成本/浮盈各自覆盖有效字段；缺成本不当 0 成本。
    * 现价/市值统一使用后端共享报价（v.quote.price）；技术观察只用于覆盖率，
@@ -262,5 +357,8 @@
     spreadSentence,
     portfolioStats,
     reviewSummary,
+    evidenceReasonLabel,
+    evidenceNote,
+    marketEvidence,
   };
 });

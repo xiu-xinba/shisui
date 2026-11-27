@@ -239,6 +239,11 @@ function fmtAmount(yi) {
     : `${Math.round(yi)}<span class="unit">亿</span>`;
 }
 
+/** H3：原因码展示；后端未给原因码时才退回可读兜底文案。 */
+function evidenceNoteText(code, fallback = "") {
+  return RM.evidenceNote(code) || fallback;
+}
+
 /* ---------- 导航 ---------- */
 const PAGE_META = {
   overview: { root: "工作台", title: "总览" },
@@ -544,11 +549,15 @@ function renderOverview() {
       : "";
   const temp = m.temperature;
   const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
-  // A7：后端缺失标记（旧缓存缺省 false），缺失时不把 0 当事实展示。
-  const priceMissing = m.price_missing === true;
-  const amountMissing = m.amount_missing === true;
-  const volMissing = m.vol_missing === true;
-  const tempMissing = m.temperature_missing === true || priceMissing || volMissing;
+  // H3：缺失/过期都来自后端逐项标记；全局“部分数据为旧缓存”提示不得反过来
+  // 把单条证据当可用。stale 数值一律不展示，也不画温度条。
+  const ev = RM.marketEvidence(m);
+  const tempUnavailable = ev.temperature.unavailable || !Number.isFinite(temp);
+  const volumeUnavailable = ev.volume.unavailable;
+  const amountUnavailable = ev.amount.unavailable;
+  const breadthUnavailable = ev.breadth.unavailable;
+  const hs300PriceUnavailable = ev.hs300Price.unavailable;
+  const hs300PctUnavailable = ev.hs300Pct.unavailable;
   const peRows = model.peRows;
   const risks = m.risks || [];
   const marketDate = m.trade_date || "";
@@ -611,6 +620,33 @@ function renderOverview() {
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
   const breadthCount = m.adv + m.dec;
+  const breadthReasonText = evidenceNoteText(ev.breadth.reason, "涨跌家数不可用");
+  const breadthNote = breadthUnavailable
+    ? ` · ${breadthReasonText}`
+    : breadthCount > 0
+      ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%`
+      : " · 涨跌家数缺失";
+  const temperatureReasonText = evidenceNoteText(ev.temperature.reason, "行情数据缺失");
+  const breadthReasonAlreadyShown = breadthUnavailable &&
+    String(ev.temperature.reason || "").includes(String(ev.breadth.reason || ""));
+  const temperatureSub = tempUnavailable
+    ? `— · ${temperatureReasonText}${breadthUnavailable && !breadthReasonAlreadyShown ? ` · ${breadthReasonText}` : ""}`
+    : `${esc(m.band)}${breadthNote}`;
+  const hs300Notes = [];
+  if (hs300PriceUnavailable) {
+    hs300Notes.push(evidenceNoteText(ev.hs300Price.reason, "行情数据缺失"));
+  } else {
+    hs300Notes.push(model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足");
+  }
+  if (hs300PctUnavailable) {
+    hs300Notes.push(evidenceNoteText(ev.hs300Pct.reason, "涨跌幅不可用"));
+  }
+  const amountNote = amountUnavailable
+    ? evidenceNoteText(ev.amount.reason, "两市成交额不可用")
+    : `量能 120 日分位 ${volumeUnavailable ? "—" : `${(m.vol_pct * 100).toFixed(0)}%`}`;
+  const volumeNote = volumeUnavailable
+    ? ` · ${evidenceNoteText(ev.volume.reason, "量能不可用")}`
+    : "";
 
   pane.innerHTML = `
     ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
@@ -657,10 +693,10 @@ function renderOverview() {
         <div class="section-head">
           <h2 id="ov-market-title">市场快照</h2>
         </div>
-        <div class="ov-kv"><span>市场温度</span><b class="num">${tempMissing || !Number.isFinite(temp) ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${tempMissing ? "行情数据缺失" : `${esc(m.band)}${breadthCount > 0 ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%` : " · 涨跌家数缺失"}`}</span></div>
-        ${!tempMissing && Number.isFinite(temp) ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
-        <div class="ov-kv"><span>沪深300</span><b class="num">${priceMissing ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${m.pct_missing === true ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${priceMissing ? "行情数据缺失" : model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足"}</span></div>
-        <div class="ov-kv"><span>两市成交额</span><b class="num">${amountMissing ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountMissing ? "行情数据缺失" : `量能 120 日分位 ${volMissing ? "—" : `${(m.vol_pct * 100).toFixed(0)}%`}`}</span></div>
+        <div class="ov-kv"><span>市场温度</span><b class="num">${tempUnavailable ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${temperatureSub}</span></div>
+        ${!tempUnavailable ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
+        <div class="ov-kv"><span>沪深300</span><b class="num">${hs300PriceUnavailable ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${hs300PctUnavailable ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${hs300Notes.join(" · ")}</span></div>
+        <div class="ov-kv"><span>两市成交额</span><b class="num">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountNote}${volumeNote}</span></div>
         <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
         <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         ${risks.length
@@ -3039,20 +3075,27 @@ function rsValuation(model) {
 function rsSentiment(model) {
   const m = model.m;
   const sentimentObs = (model.marketObs || []).filter((o) => o.key.startsWith("sentiment:"));
-  // A7：价格/量能缺失时后端温度不可用；不画 0 值温度环。
-  const tempMissing = m.temperature_missing === true || m.price_missing === true || m.vol_missing === true;
-  const amountMissing = m.amount_missing === true;
+  // H3：温度缺失或关键输入过期都不画环、不出 0 值；原因码直接来自后端。
+  const ev = RM.marketEvidence(m);
+  const tempUnavailable = ev.temperature.unavailable;
+  const volumeUnavailable = ev.volume.unavailable;
+  const amountUnavailable = ev.amount.unavailable;
+  const temperatureText = tempUnavailable
+    ? `— · ${evidenceNoteText(ev.temperature.reason, "行情数据缺失")}`
+    : `${m.temperature.toFixed(1)} · ${esc(m.band)}`;
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card rs-ring">
-        ${tempMissing ? `<div class="rs-note">市场温度不可用：行情数据缺失。</div>` : ringSvg(m.temperature, m.band)}
+        ${tempUnavailable ? `<div class="rs-note">市场温度不可用：${evidenceNoteText(ev.temperature.reason, "行情数据缺失")}</div>` : ringSvg(m.temperature, m.band)}
         <div class="ring-caption">温度越高，市场越热；反向指标</div>
       </section>
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">情绪与量能观察</span><span class="rs-card-sub">反向 · 与估值证据并列</span></div>
         <div class="check-list">${sentimentObs.map(condHtml).join("")}</div>
-        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${amountMissing ? "—" : fmtAmount(m.amount_yi)}</span></div>
-        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${tempMissing ? "—" : `${m.temperature.toFixed(1)} · ${esc(m.band)}`}</span></div>
+        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</span></div>
+        ${amountUnavailable ? `<div class="rs-note">两市成交额不可用：${evidenceNoteText(ev.amount.reason, "amount_missing")}</div>` : ""}
+        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${temperatureText}</span></div>
+        ${volumeUnavailable ? `<div class="rs-note">量能 120 日分位：—（${evidenceNoteText(ev.volume.reason, "量能不可用")}）</div>` : ""}
         <div class="rs-note">温度与量能是反向指标：冰点不等于立刻反转，过热也不等于马上下跌；情绪与估值是两个维度，冲突时两条事实都保留。</div>
       </section>
     </div>

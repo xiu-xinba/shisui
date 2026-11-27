@@ -222,6 +222,81 @@ test("reviewSummary degrades gracefully when module missing", () => {
   assert.ok(ok.includes("市场观察") || ok.length > 0);
 });
 
+/* ---------- H3：缺失/过期证据契约（网页端展示映射） ---------- */
+
+test("marketEvidence treats missing flags as unavailable and keeps backend reasons", () => {
+  const ev = RM.marketEvidence({
+    temperature_missing: true,
+    temperature_reason: "PRICE_MISSING+VOLUME_SERIES_EMPTY",
+    vol_missing: true,
+    vol_reason: "VOLUME_SERIES_EMPTY",
+    breadth_missing: true,
+    breadth_reason: "BREADTH_UNAVAILABLE",
+    price_missing: true,
+    pct_missing: true,
+    amount_missing: true,
+  });
+  assert.equal(ev.temperature.unavailable, true);
+  assert.equal(ev.temperature.status, "missing");
+  assert.equal(ev.temperature.reason, "PRICE_MISSING+VOLUME_SERIES_EMPTY");
+  assert.equal(ev.volume.unavailable, true);
+  assert.equal(ev.volume.reason, "VOLUME_SERIES_EMPTY");
+  assert.equal(ev.breadth.unavailable, true);
+  assert.equal(ev.breadth.reason, "BREADTH_UNAVAILABLE");
+  assert.equal(ev.hs300Price.unavailable, true);
+  assert.equal(ev.hs300Price.reason, "PRICE_MISSING");
+  assert.equal(ev.hs300Pct.unavailable, true);
+  assert.equal(ev.hs300Pct.reason, "pct_missing");
+  assert.equal(ev.amount.unavailable, true);
+  assert.equal(ev.amount.reason, "amount_missing");
+});
+
+test("marketEvidence treats stale flags as unavailable and keeps stale reasons", () => {
+  const ev = RM.marketEvidence({
+    temperature_stale: true,
+    temperature_reason: "PRICE_STALE+VOLUME_STALE",
+    vol_stale: true,
+    vol_reason: "VOLUME_STALE",
+    breadth_stale: true,
+    breadth_reason: "BREADTH_STALE",
+    price_stale: true,
+    core_quote_stale: true,
+  });
+  assert.equal(ev.temperature.unavailable, true);
+  assert.equal(ev.temperature.status, "stale");
+  assert.equal(ev.temperature.reason, "PRICE_STALE+VOLUME_STALE");
+  assert.equal(ev.volume.unavailable, true);
+  assert.equal(ev.volume.reason, "VOLUME_STALE");
+  assert.equal(ev.breadth.unavailable, true);
+  assert.equal(ev.breadth.reason, "BREADTH_STALE");
+  assert.equal(ev.hs300Price.unavailable, true);
+  assert.equal(ev.hs300Price.reason, "PRICE_STALE");
+  assert.equal(ev.hs300Pct.unavailable, true);
+  assert.equal(ev.hs300Pct.reason, "core_quote_stale");
+});
+
+test("marketEvidence keeps available evidence usable without global stale note", () => {
+  const ev = RM.marketEvidence({ stale: true });
+  for (const key of ["temperature", "volume", "breadth", "hs300Price", "hs300Pct", "amount"]) {
+    assert.equal(ev[key].unavailable, false, `${key} 不得被全局 stale 提示拖成不可用`);
+    assert.equal(ev[key].reason, "");
+  }
+});
+
+test("evidenceNote maps backend reason codes and passes unknown codes through", () => {
+  assert.equal(
+    RM.evidenceNote("TEMPERATURE_INPUT_MISSING"),
+    "TEMPERATURE_INPUT_MISSING（温度输入缺失）"
+  );
+  assert.equal(
+    RM.evidenceNote("PRICE_MISSING+VOLUME_STALE"),
+    "PRICE_MISSING（价格缺失） + VOLUME_STALE（量能来自旧缓存）"
+  );
+  assert.equal(RM.evidenceNote(""), "");
+  assert.equal(RM.evidenceNote(null), "");
+  assert.equal(RM.evidenceNote("UNKNOWN_CODE"), "UNKNOWN_CODE");
+});
+
 /* ---------- A3：AI 请求体由生产函数构造 ---------- */
 
 /** 合成技术观察信号（与后端 tech 输出同形的最小子集）。 */
