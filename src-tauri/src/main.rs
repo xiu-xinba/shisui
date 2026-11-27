@@ -1160,8 +1160,9 @@ async fn run_report_now() -> Result<String, String> {
         return Err(message);
     }
     let note = decision.gate.note().map(str::to_string);
+    let target_date = decision.date;
     let result =
-        tokio::task::spawn_blocking(core::report::generate_daily_report).await;
+        tokio::task::spawn_blocking(move || core::report::generate_daily_report(target_date)).await;
     match result {
         Ok(Ok(path)) => {
             let _ = record_report_success(&path, note.as_deref());
@@ -1561,12 +1562,13 @@ fn run_report_mode() {
         return;
     }
     let note = decision.gate.note().map(str::to_string);
+    let target_date = decision.date;
     if let Some(note) = &note {
         eprintln!("{note}");
     }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        core::report::generate_daily_report,
-    ));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        core::report::generate_daily_report(target_date)
+    }));
     match outcome {
         Ok(Ok(path)) => {
             let _ = record_report_success(&path, note.as_deref());

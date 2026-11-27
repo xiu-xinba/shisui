@@ -120,6 +120,12 @@ pub struct SourceStatus {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MarketSnapshot {
     pub trade_date: String,
+    /// 核心行情日（沪深300 日线最后日期）；报告目标日必须与它一致。
+    #[serde(default)]
+    pub core_date: String,
+    /// 涨跌家数自身的日期；不得用它决定报告文件名。
+    #[serde(default)]
+    pub breadth_date: String,
     pub idx_points: Vec<IndexPoint>,
     pub last_price: f64,
     pub last_pct: f64,
@@ -1873,10 +1879,14 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         None
     };
 
-    let trade_date = if !breadth_date.is_empty() {
-        breadth_date.clone()
+    let core_date = hs300
+        .last()
+        .map(|p| normalize_date(&p.date))
+        .unwrap_or_default();
+    let trade_date = if !core_date.is_empty() {
+        core_date.clone()
     } else {
-        hs300.last().map(|p| p.date.clone()).unwrap_or_default()
+        breadth_date.clone()
     };
     // 本次抓取是否用到了旧日期缓存；回退日期在 source_note 里如实标注。
     let stale = !stale_dates.is_empty();
@@ -1887,6 +1897,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
 
     Ok(MarketSnapshot {
         trade_date,
+        core_date,
+        breadth_date,
         idx_points: hs300,
         last_price,
         last_pct,

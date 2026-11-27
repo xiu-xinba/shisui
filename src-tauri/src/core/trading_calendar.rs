@@ -564,6 +564,7 @@ pub fn report_gate(status: DayStatus, date: NaiveDate) -> ReportGate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportDecision {
+    pub date: NaiveDate,
     pub day: DayInfo,
     pub gate: ReportGate,
 }
@@ -601,7 +602,7 @@ pub fn report_decision(root: &Path, date: NaiveDate) -> ReportDecision {
     {
         *note = format!("{note}：{reason}");
     }
-    ReportDecision { day, gate }
+    ReportDecision { date, day, gate }
 }
 
 pub fn calendar_dir() -> PathBuf {
@@ -965,10 +966,12 @@ mod tests {
     fn report_decision_skips_closed_day_and_falls_back_on_unknown_weekday() {
         let root = scratch("decision");
         let decision = report_decision(&root, date("2026-10-01"));
+        assert_eq!(decision.date, date("2026-10-01"));
         assert_eq!(decision.day.status, DayStatus::Closed);
         assert_eq!(decision.gate.manual_message(), Some("今天不是交易日，未生成报告"));
 
         let unknown = report_decision(&root, date("2027-01-05"));
+        assert_eq!(unknown.date, date("2027-01-05"));
         assert_eq!(unknown.day.status, DayStatus::Unknown);
         assert!(unknown.gate.is_generate());
         let note = unknown.gate.note().expect("Unknown 工作日应有说明");

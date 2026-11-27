@@ -4,9 +4,10 @@
 //! 1.2.13 起市场结论全部来自 `valuation::MarketReview`（规则版本/状态/原因码），
 //! 本文件只负责排版；技术指标归入「技术观察」，不输出加减仓或仓位比例。
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use chrono::NaiveDate;
 
 use crate::core::data::{self, MarketSnapshot};
 use crate::core::signals::{self, TechView};
@@ -57,8 +58,10 @@ impl PortfolioTotals {
 
 /// 拉取最新行情（强刷绕过当日缓存读取，缓存文件保留到新内容原子覆盖；
 /// 失败时回退到最后好数据并标记 stale），生成报告。
-pub fn generate_daily_report() -> Result<PathBuf> {
+pub fn generate_daily_report(target_date: NaiveDate) -> Result<PathBuf> {
+    let target = target_date.format("%Y-%m-%d").to_string();
     let snap = data::fetch_market(true).context("行情拉取失败")?;
+    ensure_target_matches_core(&target, &snap.core_date)?;
 
     let mut results = Vec::new();
     for h in store::load_holdings().context("读取持仓失败")? {
@@ -129,10 +132,34 @@ pub fn generate_daily_report() -> Result<PathBuf> {
             r.quote_source = Some(if let Some(e) = &q.error { format!("{}：{e}", q.source) } else { q.source.clone() });
         }
     }
-    let md = render(&snap, &results);
+    let md = render(&target, &snap, &results);
     let dir = store::data_dir().join("reports");
-    std::fs::create_dir_all(&dir).context("创建 reports 目录失败")?;
-    let path = dir.join(format!("report_{}.md", snap.trade_date.replace('-', "")));
+    write_report_files(&dir, &target, &md)
+}
+
+/// 报告文件名只由目标交易日决定；涨跌家数/核心行情日不得参与命名。
+fn report_file_name(target: &str) -> String {
+    format!("report_{}.md", target.replace('-', ""))
+}
+
+/// 目标日必须与沪深300核心行情日一致；不一致时拒绝生成，绝不静默写错日报告。
+fn ensure_target_matches_core(target: &str, core: &str) -> Result<()> {
+    let core = core.trim();
+    if core.is_empty() {
+        return Err(anyhow!("核心行情日缺失，未生成报告（目标日 {target}）"));
+    }
+    if core != target {
+        return Err(anyhow!(
+            "报告目标日 {target} 与核心行情日 {core} 不一致，未生成报告"
+        ));
+    }
+    Ok(())
+}
+
+/// 写入目标日报告并更新 latest.md；其他交易日文件保持原样。
+fn write_report_files(dir: &Path, target: &str, md: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).context("创建 reports 目录失败")?;
+    let path = dir.join(report_file_name(target));
     store::write_atomic(&path, md.as_bytes())
         .with_context(|| format!("写入 {} 失败", path.display()))?;
     // latest.md 更新失败不能完全静默：失败原因落盘 latest_error.txt，
@@ -228,9 +255,9 @@ fn tone_label(t: signals::TechTone) -> &'static str {
     }
 }
 
-fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
+fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# 拾穗 · 每日研判 {}", snap.trade_date);
+    let _ = writeln!(out, "# 拾穗 · 每日研判 {}", report_date);
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -286,6 +313,8 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| 指标 | 数值 |");
     let _ = writeln!(out, "| --- | --- |");
+    let _ = writeln!(out, "| 报告目标日 | {} |", report_date);
+    let _ = writeln!(out, "| 核心行情日 | {} |", if snap.core_date.is_empty() { "—" } else { &snap.core_date });
     let _ = writeln!(out, "| 数据日期 | {} |", snap.trade_date);
     let temperature_missing =
         snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature <= 0.0;
@@ -321,12 +350,18 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
             snap.vol_pct * 100.0
         );
     }
-    let _ = writeln!(
-        out,
-        "| 沪深300 | {:.2}（{:+.2}%） |",
-        snap.last_price,
-        snap.last_pct * 100.0
-    );
+    if snap.price_missing || !snap.last_price.is_finite() || snap.last_price <= 0.0 {
+        let _ = writeln!(out, "| 沪深300 | —（PRICE_MISSING） |");
+    } else if snap.pct_missing {
+        let _ = writeln!(out, "| 沪深300 | {:.2}（PCT_MISSING） |", snap.last_price);
+    } else {
+        let _ = writeln!(
+            out,
+            "| 沪深300 | {:.2}（{:+.2}%） |",
+            snap.last_price,
+            snap.last_pct * 100.0
+        );
+    }
     if let Some(spread) = snap.spread20 {
         let _ = writeln!(
             out,
@@ -961,6 +996,8 @@ mod tests {
         let snap = MarketSnapshot {
             review,
             trade_date: "2026-11-25".into(),
+            price_missing: true,
+            pct_missing: true,
             temperature_missing: true,
             temperature_reason: "PRICE_MISSING+VOLUME_SERIES_EMPTY+BREADTH_UNAVAILABLE".into(),
             breadth_missing: true,
@@ -969,14 +1006,68 @@ mod tests {
             vol_reason: "VOLUME_SERIES_EMPTY".into(),
             ..MarketSnapshot::default()
         };
-        let md = render(&snap, &[]);
+        let md = render("2026-11-18", &snap, &[]);
         assert!(md.contains("| 市场温度 | —（PRICE_MISSING+VOLUME_SERIES_EMPTY+BREADTH_UNAVAILABLE） |"));
         assert!(md.contains("| 涨跌家数 | —（BREADTH_UNAVAILABLE） |"));
         assert!(md.contains("| 量能 120 日分位 | —（VOLUME_SERIES_EMPTY） |"));
+        assert!(md.contains("| 沪深300 | —（PRICE_MISSING） |"));
         assert!(!md.contains("| 市场温度 | 0.0"));
         assert!(!md.contains("上涨 0 / 下跌 0"));
+        assert!(!md.contains("| 沪深300 | 0.00"));
         assert!(md.contains("市场温度：数据缺失"));
         assert!(md.contains("BREADTH_UNAVAILABLE"));
+    }
+
+    #[test]
+    fn report_filename_and_header_use_target_not_breadth_date() {
+        let snap = MarketSnapshot {
+            trade_date: "2026-11-24".into(),
+            core_date: "2026-11-25".into(),
+            breadth_date: "2026-11-20".into(),
+            ..MarketSnapshot::default()
+        };
+        assert_eq!(report_file_name("2026-11-25"), "report_20261125.md");
+        let md = render("2026-11-25", &snap, &[]);
+        assert!(md.starts_with("# 拾穗 · 每日研判 2026-11-25"), "{md}");
+        assert!(md.contains("| 报告目标日 | 2026-11-25 |"));
+        assert!(md.contains("| 核心行情日 | 2026-11-25 |"));
+    }
+
+    #[test]
+    fn target_core_date_mismatch_is_rejected() {
+        assert!(ensure_target_matches_core("2026-11-25", "2026-11-25").is_ok());
+        let err = ensure_target_matches_core("2026-11-25", "2026-11-24").unwrap_err();
+        assert!(err.to_string().contains("不一致"), "{err}");
+        let err = ensure_target_matches_core("2026-11-25", "").unwrap_err();
+        assert!(err.to_string().contains("核心行情日缺失"), "{err}");
+    }
+
+    #[test]
+    fn writing_a_new_day_keeps_existing_reports_and_updates_latest() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("report-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report_20261124.md"), "旧报告").unwrap();
+
+        let path = write_report_files(&dir, "2026-11-25", "新报告").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("report_20261125.md")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("report_20261124.md")).unwrap(),
+            "旧报告",
+            "不得覆盖其他交易日报告"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("latest.md")).unwrap(),
+            "新报告",
+            "latest.md 只作为最近一次入口"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "新报告");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1047,7 +1138,7 @@ mod tests {
     /// 最低验收：任何渠道都不得出现「加仓/减仓/仓位比例」；估值未知仍只写未知。
     #[test]
     fn render_never_contains_directional_verdicts() {
-        let md = render(&snapshot_with_review(), &[]);
+        let md = render("2026-11-18", &snapshot_with_review(), &[]);
         assert!(!md.contains("加仓"), "不得出现加仓：{md}");
         assert!(!md.contains("减仓"), "不得出现减仓：{md}");
         assert!(!md.contains("仓位比例"), "不得出现仓位比例：{md}");
@@ -1064,21 +1155,21 @@ mod tests {
     #[test]
     fn report_table_uses_shared_quote_and_never_tech_fallback() {
         let results = vec![failed_tech_with_quote("510300", 3.0, 100.0, 5.0)];
-        let md = render(&snapshot_with_review(), &results);
+        let md = render("2026-11-18", &snapshot_with_review(), &results);
         assert!(md.contains("| 510300 |"), "明细缺代码：{md}");
         assert!(md.contains("| 5.000 | 3.000 | 100 | +66.7% |"), "共享报价未进入明细：{md}");
         assert!(md.contains("报价来源：510300 2026-11-18"), "报价日期/来源未展示：{md}");
 
         let mut shared_wins = ok_row("510300", 3.0, 100.0, 4.0, TechTone::Neutral);
         shared_wins.price = Some(5.0);
-        let md = render(&snapshot_with_review(), &[shared_wins]);
+        let md = render("2026-11-18", &snapshot_with_review(), &[shared_wins]);
         assert!(md.contains("| 5.000 | 3.000 | 100 | +66.7% |"), "共享报价必须压过技术尾价 4：{md}");
 
         let mut healthy = ok_row("510300", 3.0, 100.0, 4.0, TechTone::Neutral);
         healthy.price = None;
         healthy.quote_date = None;
         healthy.quote_source = None;
-        let md = render(&snapshot_with_review(), &[healthy]);
+        let md = render("2026-11-18", &snapshot_with_review(), &[healthy]);
         assert!(md.contains("| — | 3.000 | 100 | — |"), "无共享报价时不得暗取技术收盘价：{md}");
         assert!(!md.contains("+33.3%"), "无共享报价时不得用技术价算浮盈：{md}");
     }
@@ -1095,13 +1186,13 @@ mod tests {
     fn missing_pe_keeps_valuation_unknown_but_tech_still_shown() {
         let snap = snapshot_with_review();
         let results = vec![ok_row("A", 3.0, 1000.0, 4.0, TechTone::Weak)];
-        let md = render(&snap, &results);
+        let md = render("2026-11-18", &snap, &results);
         assert!(md.contains("技术语气"));
         assert!(md.contains("偏弱"));
         // 估值分档存在（合成快照有 PE）——换成无 PE 快照验证未知：
         let mut no_pe = snap;
         no_pe.review.pe.clear();
-        let md2 = render(&no_pe, &results);
+        let md2 = render("2026-11-18", &no_pe, &results);
         assert!(md2.contains("估值证据不可用") || md2.contains("未知"));
         assert!(!md2.contains("加仓"));
     }
