@@ -137,7 +137,15 @@ pub struct MarketSnapshot {
     #[serde(default)]
     pub vol_missing: bool,         // 上证量能序列缺失
     #[serde(default)]
-    pub temperature_missing: bool, // 温度依赖的价格/量能缺失
+    pub vol_reason: String,        // 量能缺失原因码
+    #[serde(default)]
+    pub temperature_missing: bool, // 温度依赖的价格/量能/涨跌家数缺失
+    #[serde(default)]
+    pub temperature_reason: String, // 温度缺失原因码（+ 拼接）
+    #[serde(default)]
+    pub breadth_missing: bool,     // 涨跌家数缺失（双源均失败/无有效 bucket）
+    #[serde(default)]
+    pub breadth_reason: String,    // 涨跌家数缺失原因码
     pub valuations: Vec<ValuationRow>,
     pub pe_rows: Vec<PeRow>,
     pub margin: Option<MarginInfo>,
@@ -377,6 +385,11 @@ pub fn breadth_em() -> Result<Breadth> {
         crate::core::source_registry::DatasetId::Breadth,
     )?;
     let v: Value = serde_json::from_str(&text)?;
+    parse_breadth_em(&v)
+}
+
+/// 解析东财涨跌分布；空数组、无效 bucket、全 0 都视为缺失，不返回伪造的 0/0/0。
+fn parse_breadth_em(v: &Value) -> Result<Breadth> {
     let data = v.get("data").ok_or_else(|| anyhow!("push2ex 无 data"))?;
     let qdate = data["qdate"].as_i64().unwrap_or(0);
     let date = if qdate > 0 {
@@ -393,20 +406,33 @@ pub fn breadth_em() -> Result<Breadth> {
         .as_array()
         .ok_or_else(|| anyhow!("push2ex 无 fenbu"))?;
     let (mut adv, mut dec, mut flat) = (0u32, 0u32, 0u32);
+    let mut valid_buckets = 0usize;
+    let mut total_count = 0u64;
     for bucket in fenbu {
-        if let Some(obj) = bucket.as_object() {
-            for (k, val) in obj {
-                let n = val.as_u64().unwrap_or(0) as u32;
-                let key: i32 = k.parse().unwrap_or(0);
-                if key > 0 {
-                    adv += n;
-                } else if key < 0 {
-                    dec += n;
-                } else {
-                    flat += n;
-                }
+        let Some(obj) = bucket.as_object() else {
+            continue;
+        };
+        for (k, val) in obj {
+            let Ok(key) = k.parse::<i32>() else {
+                continue;
+            };
+            let Some(n) = val.as_u64() else {
+                continue;
+            };
+            valid_buckets += 1;
+            total_count = total_count.saturating_add(n);
+            let n = n.min(u32::MAX as u64) as u32;
+            if key > 0 {
+                adv = adv.saturating_add(n);
+            } else if key < 0 {
+                dec = dec.saturating_add(n);
+            } else {
+                flat = flat.saturating_add(n);
             }
         }
+    }
+    if valid_buckets == 0 || total_count == 0 {
+        return Err(anyhow!("push2ex 无有效 fenbu bucket"));
     }
     Ok(Breadth { adv, dec, flat, date })
 }
@@ -506,7 +532,7 @@ pub fn breadth_legu() -> Result<Breadth> {
     };
     let adv = cap("上涨").ok_or_else(|| anyhow!("legu 无上涨家数"))?;
     let dec = cap("下跌").ok_or_else(|| anyhow!("legu 无下跌家数"))?;
-    let flat = cap("平盘").unwrap_or(0);
+    let flat = cap("平盘").ok_or_else(|| anyhow!("legu 无平盘家数"))?;
     let date = parse_legu_date(&html).unwrap_or_default();
     Ok(Breadth { adv, dec, flat, date })
 }
@@ -1372,18 +1398,41 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     note_stale(&quotes_c, &mut stale_dates);
     sources.push(source_status("quotes", "宽基快照", String::new(), &quotes_c, "新浪快照"));
     let quotes = quotes_c.value;
-    let (breadth, breadth_note) = breadth_result?;
-    notes.push(breadth_note.to_string());
-    sources.push(SourceStatus {
-        key: "breadth".into(),
-        label: "涨跌家数".into(),
-        data_date: normalize_date(&breadth.date),
-        cache_date: None,
-        stale: false,
-        source: breadth_note.into(),
-        reason: "OK".into(),
-        status: "available".into(),
-    });
+    let (breadth, breadth_source, breadth_failure) = match breadth_result {
+        Ok((b, source)) => (Some(b), source.to_string(), String::new()),
+        Err(e) => (None, "东方财富/乐咕".to_string(), format!("{e:#}")),
+    };
+    let breadth_missing = breadth.is_none();
+    let breadth_reason = if breadth_missing {
+        "BREADTH_UNAVAILABLE".to_string()
+    } else {
+        String::new()
+    };
+    let (breadth_adv, breadth_dec, breadth_flat, breadth_date) = match &breadth {
+        Some(b) => (b.adv, b.dec, b.flat, normalize_date(&b.date)),
+        None => (0, 0, 0, String::new()),
+    };
+    if breadth.is_some() {
+        notes.push(breadth_source.clone());
+        sources.push(SourceStatus {
+            key: "breadth".into(),
+            label: "涨跌家数".into(),
+            data_date: breadth_date.clone(),
+            cache_date: None,
+            stale: false,
+            source: breadth_source,
+            reason: "OK".into(),
+            status: "available".into(),
+        });
+    } else {
+        notes.push(format!("涨跌家数缺失（{breadth_failure}）"));
+        sources.push(failed_source(
+            "breadth",
+            "涨跌家数",
+            "东方财富/乐咕",
+            &format!("BREADTH_UNAVAILABLE: {breadth_failure}"),
+        ));
+    }
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
     sources.push(source_status(
@@ -1524,8 +1573,17 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
 
     // 量能分位：上证指数成交量 120 日分位
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
-    let vol_pct = percentile_last(&vols[vols.len().saturating_sub(120)..]);
     let vol_missing = vols.is_empty();
+    let vol_pct = if vol_missing {
+        0.0
+    } else {
+        percentile_last(&vols[vols.len().saturating_sub(120)..])
+    };
+    let vol_reason = if vol_missing {
+        "VOLUME_SERIES_EMPTY".to_string()
+    } else {
+        String::new()
+    };
 
     // 5) 估值（10 年点位分位）
     let mut valuations = Vec::new();
@@ -1693,14 +1751,35 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     });
 
     // 6) 温度与风险
-    let total = (breadth.adv + breadth.dec) as f64;
-    let adv_ratio = if total > 0.0 { breadth.adv as f64 / total } else { 0.5 };
+    let total = (breadth_adv as u64 + breadth_dec as u64) as f64;
+    let breadth_available = !breadth_missing && total > 0.0;
+    let adv_ratio = if breadth_available {
+        breadth_adv as f64 / total
+    } else {
+        0.0
+    };
     let closes: Vec<f64> = hs300.iter().map(|p| p.close).collect();
     let above_ma60 = sma_last(&closes, 60).map(|m| last_price > m).unwrap_or(false);
-    let temperature = 0.4 * adv_ratio * 100.0 + 0.3 * vol_pct * 100.0 + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
-    let temperature = (temperature * 10.0).round() / 10.0;
-    // 温度依赖沪深300 价格（MA60 判定）与量能分位；涨跌家数也缺失时同样不做温度陈述。
-    let temperature_missing = price_missing || vol_missing || total <= 0.0;
+    let mut temperature_reasons: Vec<&str> = Vec::new();
+    if price_missing {
+        temperature_reasons.push("PRICE_MISSING");
+    }
+    if vol_missing {
+        temperature_reasons.push("VOLUME_SERIES_EMPTY");
+    }
+    if !breadth_available {
+        temperature_reasons.push("BREADTH_UNAVAILABLE");
+    }
+    let temperature_missing = !temperature_reasons.is_empty();
+    let temperature = if temperature_missing {
+        0.0
+    } else {
+        let value = 0.4 * adv_ratio * 100.0
+            + 0.3 * vol_pct * 100.0
+            + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
+        (value * 10.0).round() / 10.0
+    };
+    let temperature_reason = temperature_reasons.join("+");
     let risks = build_risks(&closes);
 
     // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
@@ -1723,10 +1802,22 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             .collect(),
         dividend_rows: dividend_review_rows.as_slice(),
         bond: bond_series.as_deref().unwrap_or(empty_rows.as_slice()),
-        temperature,
-        vol_pct,
-        adv: breadth.adv,
-        dec: breadth.dec,
+        temperature: if temperature_missing {
+            None
+        } else {
+            Some(temperature)
+        },
+        vol_pct: if vol_missing { None } else { Some(vol_pct) },
+        adv: if breadth_available {
+            Some(breadth_adv)
+        } else {
+            None
+        },
+        dec: if breadth_available {
+            Some(breadth_dec)
+        } else {
+            None
+        },
         spread20,
         hs300_price_pct,
     });
@@ -1754,8 +1845,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         None
     };
 
-    let trade_date = if !breadth.date.is_empty() {
-        breadth.date.clone()
+    let trade_date = if !breadth_date.is_empty() {
+        breadth_date.clone()
     } else {
         hs300.last().map(|p| p.date.clone()).unwrap_or_default()
     };
@@ -1771,16 +1862,20 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         idx_points: hs300,
         last_price,
         last_pct,
-        adv: breadth.adv,
-        dec: breadth.dec,
-        flat: breadth.flat,
+        adv: breadth_adv,
+        dec: breadth_dec,
+        flat: breadth_flat,
         amount_yi,
         vol_pct,
         price_missing,
         pct_missing,
         amount_missing,
         vol_missing,
+        vol_reason,
         temperature_missing,
+        temperature_reason,
+        breadth_missing,
+        breadth_reason,
         valuations,
         pe_rows,
         margin,
@@ -1792,7 +1887,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         indices,
         spread20,
         temperature,
-        band: temp_band(temperature),
+        band: if temperature_missing {
+            "数据缺失"
+        } else {
+            temp_band(temperature)
+        },
         risks,
         source_note: notes.join(" · "),
         stale,
@@ -1961,6 +2060,25 @@ mod tests {
         assert_eq!(one.chg20, None, "不足 21 行必须缺失，不能回填 0");
         assert!(one.missing_fields.contains(&"chg20".to_string()));
         assert_eq!(one.as_of, "");
+    }
+
+    /// 东财空 fenbu/无效 bucket 必须报缺失，不能返回 0/0/0。
+    #[test]
+    fn parse_breadth_em_rejects_empty_or_invalid_buckets() {
+        for bad in [
+            serde_json::json!({"data": {"qdate": 20261125, "fenbu": []}}),
+            serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{}]}}),
+            serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 0}]}}),
+            serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"not-a-key": 3}]}}),
+            serde_json::json!({"data": {}}),
+        ] {
+            assert!(parse_breadth_em(&bad).is_err(), "应判缺失：{bad}");
+        }
+
+        let ok = serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 5, "-1": 3, "0": 2}]}});
+        let b = parse_breadth_em(&ok).expect("合法 bucket 应解析");
+        assert_eq!((b.adv, b.dec, b.flat), (5, 3, 2));
+        assert_eq!(b.date, "2026-11-25");
     }
 
     /// 中证 PE 返回 20261111，两融 DIM_DATE 带时间，均在展示前统一为 YYYY-MM-DD。

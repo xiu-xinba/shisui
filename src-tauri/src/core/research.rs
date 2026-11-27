@@ -145,7 +145,6 @@ fn as_of_of(v: &serde_json::Value) -> Option<String> {
 
 fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>, gaps: &mut Vec<String>) {
     let review = market.get("review").unwrap_or(&serde_json::Value::Null);
-    let eval = review.get("eval_date").and_then(|x| x.as_str()).unwrap_or("");
     if let Some(pe) = review.get("pe").and_then(|x| x.as_array()) {
         for p in pe {
             let code = p.get("index_code").and_then(|x| x.as_str()).unwrap_or("");
@@ -190,22 +189,42 @@ fn build_market_items(market: &serde_json::Value, items: &mut Vec<EvidenceItem>,
             if status != "available" { gaps.push(format!("{label}：{}", reason_of(s))); }
         }
     }
-    if let Some(t) = market.get("temperature").and_then(|x| x.as_f64()) {
-        items.push(item("sentiment:temperature", "sentiment", "市场温度", Some(format!("{t:.1}")), "index", Some(eval.into()), "拾穗实验参数", "available", "OK"));
-        for (k, label) in [("adv", "上涨家数"), ("dec", "下跌家数")] {
-            if let Some(n) = market.get(k).and_then(|x| x.as_u64()) {
-                items.push(item(&format!("breadth:{k}"), "sentiment", label, Some(n.to_string()), "count", Some(eval.into()), "东方财富/乐咕", "available", "OK"));
+    if let Some(obs) = review.get("market").and_then(|x| x.as_array()) {
+        for o in obs {
+            let key = o.get("key").and_then(|x| x.as_str()).unwrap_or("market:unknown");
+            let label = o.get("label").and_then(|x| x.as_str()).unwrap_or(key);
+            let status = status_of(o);
+            let value = o
+                .get("value")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
+            let as_of = as_of_of(o);
+            let source = o.get("source").and_then(|x| x.as_str()).unwrap_or("拾穗实验参数");
+            let reason = reason_of(o);
+            let (category, unit) = match key {
+                "sentiment:temperature" => ("sentiment", "index"),
+                "sentiment:volume" => ("sentiment", "percent"),
+                "sentiment:breadth" => ("sentiment", "count"),
+                "structure:spread20" => ("structure", "percentage_point"),
+                _ => ("sentiment", "text"),
+            };
+            items.push(item(
+                key,
+                category,
+                label,
+                value,
+                unit,
+                as_of,
+                source,
+                &status,
+                &reason,
+            ));
+            if status != "available" {
+                gaps.push(format!("{label}：{reason}"));
             }
         }
-        if let Some(v) = market.get("vol_pct").and_then(|x| x.as_f64()) {
-            items.push(item("sentiment:volume", "sentiment", "成交量 120 日分位", Some(format!("{:.1}%", v * 100.0)), "percent", Some(eval.into()), "新浪", "available", "OK"));
-        }
-    }
-    if let Some(s) = market.get("spread20").and_then(|x| x.as_f64()) {
-        items.push(item("structure:spread20", "structure", "上证50 − 创业板50 20 日收益差",
-            Some(format!("{:+.2}", s * 100.0)), "percentage_point", None, "新浪", "available", "OK"));
     } else {
-        gaps.push("结构分化：两侧日线不足或不可比".into());
+        gaps.push("市场观察缺失：快照没有 review.market".into());
     }
     if let Some(src) = market.get("sources").and_then(|x| x.as_array()) {
         for s in src {
@@ -451,6 +470,39 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert!(a.items.iter().any(|i| i.id == "pe:000300"));
         assert_eq!(a.coverage.available, a.items.iter().filter(|i| i.status == "available").count());
+    }
+
+    #[test]
+    fn missing_market_observation_is_exported_as_missing_not_zero() {
+        let s = build_snapshot(
+            "market",
+            Some(serde_json::json!({
+                "review": {
+                    "eval_date": "2026-11-20",
+                    "market": [
+                        {"key":"sentiment:temperature","label":"市场温度：数据不可用","status":"missing","value":null,"reason":"TEMPERATURE_INPUT_MISSING","source":"exp:shisui"},
+                        {"key":"sentiment:volume","label":"量能 120 日分位：数据不可用","status":"missing","value":null,"reason":"VOLUME_SERIES_EMPTY","source":"exp:shisui"},
+                        {"key":"sentiment:breadth","label":"上涨 / 下跌家数：数据不可用","status":"missing","value":null,"reason":"BREADTH_UNAVAILABLE","source":"proxy:etf-agent"}
+                    ]
+                }
+            })),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let temp = s
+            .items
+            .iter()
+            .find(|i| i.id == "sentiment:temperature")
+            .expect("温度证据项必须保留");
+        assert_eq!(temp.status, "missing");
+        assert!(temp.value.is_none(), "缺失证据不得输出 0 值");
+        assert_eq!(temp.reason, "TEMPERATURE_INPUT_MISSING");
+        assert!(s.gaps.iter().any(|g| g.contains("BREADTH_UNAVAILABLE")));
+        assert_eq!(
+            s.coverage.missing,
+            s.items.iter().filter(|i| i.status == "missing").count()
+        );
     }
 
     #[test]

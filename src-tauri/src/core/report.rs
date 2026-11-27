@@ -212,6 +212,14 @@ fn status_label(s: Status) -> &'static str {
     }
 }
 
+fn reason_or_fallback<'a>(reason: &'a str, fallback: &'a str) -> &'a str {
+    if reason.trim().is_empty() {
+        fallback
+    } else {
+        reason
+    }
+}
+
 fn tone_label(t: signals::TechTone) -> &'static str {
     match t {
         signals::TechTone::Strong => "偏强",
@@ -279,18 +287,40 @@ fn render(snap: &MarketSnapshot, results: &[HoldingResult]) -> String {
     let _ = writeln!(out, "| 指标 | 数值 |");
     let _ = writeln!(out, "| --- | --- |");
     let _ = writeln!(out, "| 数据日期 | {} |", snap.trade_date);
-    let _ = writeln!(out, "| 市场温度 | {:.1} / 100（{}） |", snap.temperature, snap.band);
-    let _ = writeln!(
-        out,
-        "| 涨跌家数 | 上涨 {} / 下跌 {} / 平盘 {} |",
-        snap.adv, snap.dec, snap.flat
-    );
-    let _ = writeln!(
-        out,
-        "| 两市成交额 | {}（量能 120 日分位 {:.0}%） |",
-        amount(snap.amount_yi),
-        snap.vol_pct * 100.0
-    );
+    let temperature_missing =
+        snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature <= 0.0;
+    if temperature_missing {
+        let reason = reason_or_fallback(&snap.temperature_reason, "TEMPERATURE_INPUT_MISSING");
+        let _ = writeln!(out, "| 市场温度 | —（{}） |", reason);
+    } else {
+        let _ = writeln!(out, "| 市场温度 | {:.1} / 100（{}） |", snap.temperature, snap.band);
+    }
+    let breadth_missing = snap.breadth_missing || (snap.adv == 0 && snap.dec == 0);
+    if breadth_missing {
+        let reason = reason_or_fallback(&snap.breadth_reason, "BREADTH_UNAVAILABLE");
+        let _ = writeln!(out, "| 涨跌家数 | —（{}） |", reason);
+    } else {
+        let _ = writeln!(
+            out,
+            "| 涨跌家数 | 上涨 {} / 下跌 {} / 平盘 {} |",
+            snap.adv, snap.dec, snap.flat
+        );
+    }
+    if snap.amount_missing {
+        let _ = writeln!(out, "| 两市成交额 | —（AMOUNT_MISSING） |");
+    } else {
+        let _ = writeln!(out, "| 两市成交额 | {} |", amount(snap.amount_yi));
+    }
+    if snap.vol_missing {
+        let reason = reason_or_fallback(&snap.vol_reason, "VOLUME_SERIES_EMPTY");
+        let _ = writeln!(out, "| 量能 120 日分位 | —（{}） |", reason);
+    } else {
+        let _ = writeln!(
+            out,
+            "| 量能 120 日分位 | {:.0}% |",
+            snap.vol_pct * 100.0
+        );
+    }
     let _ = writeln!(
         out,
         "| 沪深300 | {:.2}（{:+.2}%） |",
@@ -900,10 +930,10 @@ mod tests {
             pe_series: vec![("000300", "沪深300", Some(&pe[..]))],
             dividend_rows: &div,
             bond: &bond,
-            temperature: 50.0,
-            vol_pct: 0.5,
-            adv: 1500,
-            dec: 1500,
+            temperature: Some(50.0),
+            vol_pct: Some(0.5),
+            adv: Some(1500),
+            dec: Some(1500),
             spread20: Some(0.01),
             hs300_price_pct: None,
         });
@@ -911,6 +941,42 @@ mod tests {
             review,
             ..MarketSnapshot::default()
         }
+    }
+
+    #[test]
+    fn missing_soft_data_renders_dashes_and_reason_codes() {
+        let eval = chrono::Local::now().date_naive();
+        let review = valuation::build_review(&ReviewInput {
+            eval,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: None,
+            vol_pct: None,
+            adv: None,
+            dec: None,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        let snap = MarketSnapshot {
+            review,
+            trade_date: "2026-11-25".into(),
+            temperature_missing: true,
+            temperature_reason: "PRICE_MISSING+VOLUME_SERIES_EMPTY+BREADTH_UNAVAILABLE".into(),
+            breadth_missing: true,
+            breadth_reason: "BREADTH_UNAVAILABLE".into(),
+            vol_missing: true,
+            vol_reason: "VOLUME_SERIES_EMPTY".into(),
+            ..MarketSnapshot::default()
+        };
+        let md = render(&snap, &[]);
+        assert!(md.contains("| 市场温度 | —（PRICE_MISSING+VOLUME_SERIES_EMPTY+BREADTH_UNAVAILABLE） |"));
+        assert!(md.contains("| 涨跌家数 | —（BREADTH_UNAVAILABLE） |"));
+        assert!(md.contains("| 量能 120 日分位 | —（VOLUME_SERIES_EMPTY） |"));
+        assert!(!md.contains("| 市场温度 | 0.0"));
+        assert!(!md.contains("上涨 0 / 下跌 0"));
+        assert!(md.contains("市场温度：数据缺失"));
+        assert!(md.contains("BREADTH_UNAVAILABLE"));
     }
 
     #[test]

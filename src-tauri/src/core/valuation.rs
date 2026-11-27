@@ -736,13 +736,13 @@ pub struct ReviewInput<'a> {
     pub dividend_rows: &'a [(String, f64)],
     /// 10Y 国债序列 (日期, 收益率%)
     pub bond: &'a [(String, f64)],
-    /// 市场温度（0..100）
-    pub temperature: f64,
-    /// 量能 120 日分位（0..1）
-    pub vol_pct: f64,
-    /// 涨/跌家数
-    pub adv: u32,
-    pub dec: u32,
+    /// 市场温度（0..100）；None=价格/量能/涨跌家数缺失，不计算温度。
+    pub temperature: Option<f64>,
+    /// 量能 120 日分位（0..1）；None=上证量能序列缺失。
+    pub vol_pct: Option<f64>,
+    /// 涨/跌家数；None=涨跌家数缺失。
+    pub adv: Option<u32>,
+    pub dec: Option<u32>,
     /// 结构分化（上证50 − 创业板50 近 20 日收益差；None=不可用）
     pub spread20: Option<f64>,
     /// 沪深300 点位分位（价格背景；None=不可用）
@@ -778,57 +778,103 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     }
 
     let mut market: Vec<Observation> = Vec::new();
-    // 情绪（温度）
-    let temp_band: &str = if input.temperature > 70.0 {
-        "交易偏热（温度 >70）"
-    } else if input.temperature < 30.0 {
-        "情绪冰点（温度 <30）"
-    } else {
-        "情绪与量能常态"
+    // 情绪（温度）：输入缺失时只给 Missing，不用默认值伪造温度。
+    let temp_observation = match input.temperature {
+        Some(temperature) => {
+            let temp_band = if temperature > 70.0 {
+                "交易偏热（温度 >70）"
+            } else if temperature < 30.0 {
+                "情绪冰点（温度 <30）"
+            } else {
+                "情绪与量能常态"
+            };
+            Observation {
+                key: "sentiment:temperature".into(),
+                label: format!("市场温度 {:.1}：{}", temperature, temp_band),
+                status: Status::Available,
+                value: Some(format!("{:.1}", temperature)),
+                as_of: None,
+                band: None,
+                detail: "温度=0.4×上涨占比+0.3×量能分位+0.3×MA60 相对位（拾穗实验参数，反向指标）。"
+                    .into(),
+                source: "exp:shisui".to_string(),
+                reason: "OK".to_string(),
+            }
+        }
+        None => Observation {
+            key: "sentiment:temperature".into(),
+            label: "市场温度：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "缺少有效的沪深300价格、量能分位或涨跌家数，未计算温度。".into(),
+            source: "exp:shisui".to_string(),
+            reason: "TEMPERATURE_INPUT_MISSING".to_string(),
+        },
     };
-    market.push(Observation {
-        key: "sentiment:temperature".into(),
-        label: format!("市场温度 {:.1}：{}", input.temperature, temp_band),
-        status: Status::Available,
-        value: Some(format!("{:.1}", input.temperature)),
-        as_of: None,
-        band: None,
-        detail: "温度=0.4×上涨占比+0.3×量能分位+0.3×MA60 相对位（拾穗实验参数，反向指标）。"
-            .into(),
-        source: "exp:shisui".to_string(),
-        reason: "OK".to_string(),
-    });
+    market.push(temp_observation);
     // 量能
-    let vol_band: &str = if input.vol_pct < 0.30 {
-        "量能地量（分位 <30%）"
-    } else if input.vol_pct > 0.70 {
-        "量能放量（分位 >70%）"
-    } else {
-        "量能常态"
+    let volume_observation = match input.vol_pct {
+        Some(vol_pct) => {
+            let vol_band = if vol_pct < 0.30 {
+                "量能地量（分位 <30%）"
+            } else if vol_pct > 0.70 {
+                "量能放量（分位 >70%）"
+            } else {
+                "量能常态"
+            };
+            Observation {
+                key: "sentiment:volume".into(),
+                label: format!("量能 120 日分位 {:.0}%：{}", vol_pct * 100.0, vol_band),
+                status: Status::Available,
+                value: Some(format!("{:.0}%", vol_pct * 100.0)),
+                as_of: None,
+                band: None,
+                detail: "上证指数成交量 120 日分位（拾穗实验参数，反向指标）。".into(),
+                source: "exp:shisui".to_string(),
+                reason: "OK".to_string(),
+            }
+        }
+        None => Observation {
+            key: "sentiment:volume".into(),
+            label: "量能 120 日分位：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "上证指数成交量序列为空，无法计算量能分位。".into(),
+            source: "exp:shisui".to_string(),
+            reason: "VOLUME_SERIES_EMPTY".to_string(),
+        },
     };
-    market.push(Observation {
-        key: "sentiment:volume".into(),
-        label: format!("量能 120 日分位 {:.0}%：{}", input.vol_pct * 100.0, vol_band),
-        status: Status::Available,
-        value: Some(format!("{:.0}%", input.vol_pct * 100.0)),
-        as_of: None,
-        band: None,
-        detail: "上证指数成交量 120 日分位（拾穗实验参数，反向指标）。".into(),
-        source: "exp:shisui".to_string(),
-        reason: "OK".to_string(),
-    });
-    // 涨跌家数（事实）
-    market.push(Observation {
-        key: "sentiment:breadth".into(),
-        label: format!("上涨 {} 家 / 下跌 {} 家", input.adv, input.dec),
-        status: Status::Available,
-        value: Some(format!("{}/{}", input.adv, input.dec)),
-        as_of: None,
-        band: None,
-        detail: "东财/乐咕涨跌分布（当日事实，不参与估值判定）。".into(),
-        source: "proxy:etf-agent".to_string(),
-        reason: "OK".to_string(),
-    });
+    market.push(volume_observation);
+    // 涨跌家数（事实）：0/0 不作为有效事实；缺失时只给 Missing。
+    let breadth_observation = match (input.adv, input.dec) {
+        (Some(adv), Some(dec)) if adv as u64 + dec as u64 > 0 => Observation {
+            key: "sentiment:breadth".into(),
+            label: format!("上涨 {} 家 / 下跌 {} 家", adv, dec),
+            status: Status::Available,
+            value: Some(format!("{adv}/{dec}")),
+            as_of: None,
+            band: None,
+            detail: "东财/乐咕涨跌分布（当日事实，不参与估值判定）。".into(),
+            source: "proxy:etf-agent".to_string(),
+            reason: "OK".to_string(),
+        },
+        _ => Observation {
+            key: "sentiment:breadth".into(),
+            label: "上涨 / 下跌家数：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "东财与乐咕均未返回有效涨跌分布，0/0/0 不当作有效事实。".into(),
+            source: "proxy:etf-agent".to_string(),
+            reason: "BREADTH_UNAVAILABLE".to_string(),
+        },
+    };
+    market.push(breadth_observation);
     // 结构分化
     match input.spread20 {
         Some(s) => {
@@ -868,25 +914,50 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     let mut conflicts: Vec<String> = Vec::new();
     let pe_low = pe.iter().any(|p| p.band.as_deref() == Some("历史低位"));
     let pe_high = pe.iter().any(|p| p.band.as_deref() == Some("历史高位"));
-    if input.temperature > 70.0 && pe_low {
-        conflicts.push(
-            "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
-        );
-    }
-    if input.temperature < 30.0 && pe_high {
-        conflicts.push(
-            "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
-        );
+    if let Some(temperature) = input.temperature {
+        if temperature > 70.0 && pe_low {
+            conflicts.push(
+                "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
+            );
+        }
+        if temperature < 30.0 && pe_high {
+            conflicts.push(
+                "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
+            );
+        }
     }
 
-    // 徽标：只由情绪与量能组成（绝不夹带估值断言）。
-    let badge = match (input.temperature > 70.0, input.temperature < 30.0, input.vol_pct > 0.70, input.vol_pct < 0.30) {
-        (true, _, _, _) => "交易偏热".to_string(),
-        (_, true, _, true) => "情绪冰点 · 量能地量".to_string(),
-        (_, true, _, _) => "情绪冰点".to_string(),
-        (false, false, true, _) => "量能放量".to_string(),
-        (false, false, _, true) => "量能地量".to_string(),
-        _ => "情绪与量能常态".to_string(),
+    // 徽标：只由情绪与量能组成（绝不夹带估值断言）；缺失时明确写缺失。
+    let badge = match (input.temperature, input.vol_pct) {
+        (Some(temperature), Some(vol_pct)) => {
+            match (temperature > 70.0, temperature < 30.0, vol_pct > 0.70, vol_pct < 0.30) {
+                (true, _, _, _) => "交易偏热".to_string(),
+                (_, true, _, true) => "情绪冰点 · 量能地量".to_string(),
+                (_, true, _, _) => "情绪冰点".to_string(),
+                (false, false, true, _) => "量能放量".to_string(),
+                (false, false, _, true) => "量能地量".to_string(),
+                _ => "情绪与量能常态".to_string(),
+            }
+        }
+        (Some(temperature), None) => {
+            if temperature > 70.0 {
+                "交易偏热 · 量能缺失".to_string()
+            } else if temperature < 30.0 {
+                "情绪冰点 · 量能缺失".to_string()
+            } else {
+                "情绪常态 · 量能缺失".to_string()
+            }
+        }
+        (None, Some(vol_pct)) => {
+            if vol_pct > 0.70 {
+                "量能放量 · 温度缺失".to_string()
+            } else if vol_pct < 0.30 {
+                "量能地量 · 温度缺失".to_string()
+            } else {
+                "量能常态 · 温度缺失".to_string()
+            }
+        }
+        (None, None) => "情绪与量能数据缺失".to_string(),
     };
 
     // 事实摘要：把各观察拼成一段可读文本（无指令、无固定百分比）。
@@ -928,9 +999,29 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
         }
         _ => summary.push_str("；盈利收益率差：数据缺失，未知"),
     }
+    let mut sentiment_summary = String::new();
+    match input.temperature {
+        Some(temperature) => {
+            let band = if temperature > 70.0 {
+                "交易偏热"
+            } else if temperature < 30.0 {
+                "情绪冰点"
+            } else {
+                "情绪与量能常态"
+            };
+            sentiment_summary.push_str(&format!("市场温度 {:.1}，{}", temperature, band));
+        }
+        None => sentiment_summary.push_str("市场温度：数据缺失，未知"),
+    }
+    if input.vol_pct.is_none() {
+        sentiment_summary.push_str("；量能：数据缺失，未知");
+    }
+    if input.adv.is_none() || input.dec.is_none() {
+        sentiment_summary.push_str("；涨跌家数：数据缺失，未知");
+    }
     summary.push_str(&format!(
         "；{}。估值与情绪证据并列展示；本工具只陈述证据与缺口，不提供任何交易建议。",
-        temp_band
+        sentiment_summary
     ));
 
     MarketReview {
@@ -1157,10 +1248,10 @@ mod tests {
             pe_series: vec![("000300", "沪深300", Some(&up_pe[..]))],
             dividend_rows: &div,
             bond: &bond,
-            temperature: 20.0,
-            vol_pct: 0.2,
-            adv: 1000,
-            dec: 2000,
+            temperature: Some(20.0),
+            vol_pct: Some(0.2),
+            adv: Some(1000),
+            dec: Some(2000),
             spread20: Some(0.03),
             hs300_price_pct: Some(0.10),
         });
@@ -1181,10 +1272,10 @@ mod tests {
             pe_series: vec![("000300", "沪深300", Some(&down_pe[..]))],
             dividend_rows: &div,
             bond: &bond,
-            temperature: 80.0,
-            vol_pct: 0.8,
-            adv: 3000,
-            dec: 300,
+            temperature: Some(80.0),
+            vol_pct: Some(0.8),
+            adv: Some(3000),
+            dec: Some(300),
             spread20: None,
             hs300_price_pct: None,
         });
@@ -1194,16 +1285,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_soft_data_is_explicitly_missing_not_zero_or_defaults() {
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: None,
+            vol_pct: None,
+            adv: None,
+            dec: None,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        for (key, reason) in [
+            ("sentiment:temperature", "TEMPERATURE_INPUT_MISSING"),
+            ("sentiment:volume", "VOLUME_SERIES_EMPTY"),
+            ("sentiment:breadth", "BREADTH_UNAVAILABLE"),
+        ] {
+            let o = review
+                .market
+                .iter()
+                .find(|o| o.key == key)
+                .unwrap_or_else(|| panic!("缺少 {key}"));
+            assert_eq!(o.status, Status::Missing, "{key}");
+            assert!(o.value.is_none(), "{key} 不得给默认值");
+            assert_eq!(o.reason, reason, "{key}");
+            assert!(!o.label.contains("0 家"), "{key} 不得展示 0/0：{}", o.label);
+        }
+        assert!(review.summary.contains("市场温度：数据缺失"));
+        assert!(review.summary.contains("量能：数据缺失"));
+        assert!(review.summary.contains("涨跌家数：数据缺失"));
+        assert_eq!(review.badge, "情绪与量能数据缺失");
+    }
+
+    #[test]
     fn review_pe_missing_keeps_valuation_unknown_and_no_directives() {
         let review = build_review(&ReviewInput {
             eval: EVAL,
             pe_series: vec![("000300", "沪深300", None)],
             dividend_rows: &[],
             bond: &[],
-            temperature: 50.0,
-            vol_pct: 0.5,
-            adv: 1500,
-            dec: 1500,
+            temperature: Some(50.0),
+            vol_pct: Some(0.5),
+            adv: Some(1500),
+            dec: Some(1500),
             spread20: None,
             hs300_price_pct: None,
         });
