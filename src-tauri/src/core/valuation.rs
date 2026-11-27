@@ -738,11 +738,17 @@ pub struct ReviewInput<'a> {
     pub bond: &'a [(String, f64)],
     /// 市场温度（0..100）；None=价格/量能/涨跌家数缺失，不计算温度。
     pub temperature: Option<f64>,
+    /// 温度关键输入（价格/量能/涨跌家数）来自旧缓存/旧日期。
+    pub temperature_stale: bool,
     /// 量能 120 日分位（0..1）；None=上证量能序列缺失。
     pub vol_pct: Option<f64>,
+    /// 上证量能来自旧缓存。
+    pub vol_stale: bool,
     /// 涨/跌家数；None=涨跌家数缺失。
     pub adv: Option<u32>,
     pub dec: Option<u32>,
+    /// 涨跌家数日期早于核心行情日。
+    pub breadth_stale: bool,
     /// 结构分化（上证50 − 创业板50 近 20 日收益差；None=不可用）
     pub spread20: Option<f64>,
     /// 沪深300 点位分位（价格背景；None=不可用）
@@ -780,7 +786,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     let mut market: Vec<Observation> = Vec::new();
     // 情绪（温度）：输入缺失时只给 Missing，不用默认值伪造温度。
     let temp_observation = match input.temperature {
-        Some(temperature) => {
+        Some(temperature) if !input.temperature_stale => {
             let temp_band = if temperature > 70.0 {
                 "交易偏热（温度 >70）"
             } else if temperature < 30.0 {
@@ -801,6 +807,17 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 reason: "OK".to_string(),
             }
         }
+        Some(_) => Observation {
+            key: "sentiment:temperature".into(),
+            label: "市场温度：数据过期".into(),
+            status: Status::Stale,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "温度关键输入来自旧缓存/旧日期，不把冻结数据当作当日证据。".into(),
+            source: "exp:shisui".to_string(),
+            reason: "TEMPERATURE_INPUT_STALE".to_string(),
+        },
         None => Observation {
             key: "sentiment:temperature".into(),
             label: "市场温度：数据不可用".into(),
@@ -816,7 +833,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     market.push(temp_observation);
     // 量能
     let volume_observation = match input.vol_pct {
-        Some(vol_pct) => {
+        Some(vol_pct) if !input.vol_stale => {
             let vol_band = if vol_pct < 0.30 {
                 "量能地量（分位 <30%）"
             } else if vol_pct > 0.70 {
@@ -836,6 +853,17 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 reason: "OK".to_string(),
             }
         }
+        Some(_) => Observation {
+            key: "sentiment:volume".into(),
+            label: "量能 120 日分位：数据过期".into(),
+            status: Status::Stale,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "上证指数成交量来自旧缓存，不把冻结量能当作当日证据。".into(),
+            source: "exp:shisui".to_string(),
+            reason: "VOLUME_STALE".to_string(),
+        },
         None => Observation {
             key: "sentiment:volume".into(),
             label: "量能 120 日分位：数据不可用".into(),
@@ -851,16 +879,29 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     market.push(volume_observation);
     // 涨跌家数（事实）：0/0 不作为有效事实；缺失时只给 Missing。
     let breadth_observation = match (input.adv, input.dec) {
-        (Some(adv), Some(dec)) if adv as u64 + dec as u64 > 0 => Observation {
+        (Some(adv), Some(dec)) if adv as u64 + dec as u64 > 0 && !input.breadth_stale => {
+            Observation {
+                key: "sentiment:breadth".into(),
+                label: format!("上涨 {} 家 / 下跌 {} 家", adv, dec),
+                status: Status::Available,
+                value: Some(format!("{adv}/{dec}")),
+                as_of: None,
+                band: None,
+                detail: "东财/乐咕涨跌分布（当日事实，不参与估值判定）。".into(),
+                source: "proxy:etf-agent".to_string(),
+                reason: "OK".to_string(),
+            }
+        }
+        _ if input.breadth_stale => Observation {
             key: "sentiment:breadth".into(),
-            label: format!("上涨 {} 家 / 下跌 {} 家", adv, dec),
-            status: Status::Available,
-            value: Some(format!("{adv}/{dec}")),
+            label: "上涨 / 下跌家数：数据过期".into(),
+            status: Status::Stale,
+            value: None,
             as_of: None,
             band: None,
-            detail: "东财/乐咕涨跌分布（当日事实，不参与估值判定）。".into(),
+            detail: "涨跌家数日期早于核心行情日，不把冻结分布当作当日事实。".into(),
             source: "proxy:etf-agent".to_string(),
-            reason: "OK".to_string(),
+            reason: "BREADTH_STALE".to_string(),
         },
         _ => Observation {
             key: "sentiment:breadth".into(),
@@ -915,21 +956,27 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     let pe_low = pe.iter().any(|p| p.band.as_deref() == Some("历史低位"));
     let pe_high = pe.iter().any(|p| p.band.as_deref() == Some("历史高位"));
     if let Some(temperature) = input.temperature {
-        if temperature > 70.0 && pe_low {
-            conflicts.push(
-                "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
-            );
-        }
-        if temperature < 30.0 && pe_high {
-            conflicts.push(
-                "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
-            );
+        if !input.temperature_stale {
+            if temperature > 70.0 && pe_low {
+                conflicts.push(
+                    "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
+                );
+            }
+            if temperature < 30.0 && pe_high {
+                conflicts.push(
+                    "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
+                );
+            }
         }
     }
 
-    // 徽标：只由情绪与量能组成（绝不夹带估值断言）；缺失时明确写缺失。
-    let badge = match (input.temperature, input.vol_pct) {
-        (Some(temperature), Some(vol_pct)) => {
+    // 徽标：只由可用情绪与量能组成；缺失/过期都不当作可用事实。
+    let temperature_usable = input.temperature.is_some() && !input.temperature_stale;
+    let volume_usable = input.vol_pct.is_some() && !input.vol_stale;
+    let badge = match (temperature_usable, volume_usable) {
+        (true, true) => {
+            let temperature = input.temperature.unwrap_or_default();
+            let vol_pct = input.vol_pct.unwrap_or_default();
             match (temperature > 70.0, temperature < 30.0, vol_pct > 0.70, vol_pct < 0.30) {
                 (true, _, _, _) => "交易偏热".to_string(),
                 (_, true, _, true) => "情绪冰点 · 量能地量".to_string(),
@@ -939,7 +986,8 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 _ => "情绪与量能常态".to_string(),
             }
         }
-        (Some(temperature), None) => {
+        (true, false) => {
+            let temperature = input.temperature.unwrap_or_default();
             if temperature > 70.0 {
                 "交易偏热 · 量能缺失".to_string()
             } else if temperature < 30.0 {
@@ -948,7 +996,8 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 "情绪常态 · 量能缺失".to_string()
             }
         }
-        (None, Some(vol_pct)) => {
+        (false, true) => {
+            let vol_pct = input.vol_pct.unwrap_or_default();
             if vol_pct > 0.70 {
                 "量能放量 · 温度缺失".to_string()
             } else if vol_pct < 0.30 {
@@ -957,7 +1006,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 "量能常态 · 温度缺失".to_string()
             }
         }
-        (None, None) => "情绪与量能数据缺失".to_string(),
+        (false, false) => "情绪与量能数据缺失".to_string(),
     };
 
     // 事实摘要：把各观察拼成一段可读文本（无指令、无固定百分比）。
@@ -1001,7 +1050,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     }
     let mut sentiment_summary = String::new();
     match input.temperature {
-        Some(temperature) => {
+        Some(temperature) if !input.temperature_stale => {
             let band = if temperature > 70.0 {
                 "交易偏热"
             } else if temperature < 30.0 {
@@ -1011,13 +1060,18 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
             };
             sentiment_summary.push_str(&format!("市场温度 {:.1}，{}", temperature, band));
         }
+        Some(_) => sentiment_summary.push_str("市场温度：数据过期"),
         None => sentiment_summary.push_str("市场温度：数据缺失，未知"),
     }
     if input.vol_pct.is_none() {
         sentiment_summary.push_str("；量能：数据缺失，未知");
+    } else if input.vol_stale {
+        sentiment_summary.push_str("；量能：数据过期");
     }
     if input.adv.is_none() || input.dec.is_none() {
         sentiment_summary.push_str("；涨跌家数：数据缺失，未知");
+    } else if input.breadth_stale {
+        sentiment_summary.push_str("；涨跌家数：数据过期");
     }
     summary.push_str(&format!(
         "；{}。估值与情绪证据并列展示；本工具只陈述证据与缺口，不提供任何交易建议。",
@@ -1249,9 +1303,12 @@ mod tests {
             dividend_rows: &div,
             bond: &bond,
             temperature: Some(20.0),
+            temperature_stale: false,
             vol_pct: Some(0.2),
+            vol_stale: false,
             adv: Some(1000),
             dec: Some(2000),
+            breadth_stale: false,
             spread20: Some(0.03),
             hs300_price_pct: Some(0.10),
         });
@@ -1273,9 +1330,12 @@ mod tests {
             dividend_rows: &div,
             bond: &bond,
             temperature: Some(80.0),
+            temperature_stale: false,
             vol_pct: Some(0.8),
+            vol_stale: false,
             adv: Some(3000),
             dec: Some(300),
+            breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
         });
@@ -1292,9 +1352,12 @@ mod tests {
             dividend_rows: &[],
             bond: &[],
             temperature: None,
+            temperature_stale: false,
             vol_pct: None,
+            vol_stale: false,
             adv: None,
             dec: None,
+            breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
         });
@@ -1320,6 +1383,76 @@ mod tests {
     }
 
     #[test]
+    fn stale_key_inputs_are_never_available() {
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: Some(80.0),
+            temperature_stale: true,
+            vol_pct: Some(0.8),
+            vol_stale: true,
+            adv: Some(3000),
+            dec: Some(300),
+            breadth_stale: true,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        for (key, reason) in [
+            ("sentiment:temperature", "TEMPERATURE_INPUT_STALE"),
+            ("sentiment:volume", "VOLUME_STALE"),
+            ("sentiment:breadth", "BREADTH_STALE"),
+        ] {
+            let o = review
+                .market
+                .iter()
+                .find(|o| o.key == key)
+                .unwrap_or_else(|| panic!("缺少 {key}"));
+            assert_eq!(o.status, Status::Stale, "{key}");
+            assert!(o.value.is_none(), "{key} 过期时不得输出冻结数值");
+            assert_eq!(o.reason, reason, "{key}");
+        }
+        assert!(review.summary.contains("市场温度：数据过期"));
+        assert!(review.summary.contains("量能：数据过期"));
+        assert!(review.summary.contains("涨跌家数：数据过期"));
+        assert!(review.conflicts.is_empty(), "冻结温度不得触发情绪/估值冲突");
+    }
+
+    #[test]
+    fn partial_stale_only_disables_that_observation() {
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: Some(50.0),
+            temperature_stale: false,
+            vol_pct: None,
+            vol_stale: false,
+            adv: Some(1500),
+            dec: Some(1500),
+            breadth_stale: true,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        let volume = review
+            .market
+            .iter()
+            .find(|o| o.key == "sentiment:volume")
+            .unwrap();
+        let breadth = review
+            .market
+            .iter()
+            .find(|o| o.key == "sentiment:breadth")
+            .unwrap();
+        assert_eq!(volume.status, Status::Missing);
+        assert_eq!(breadth.status, Status::Stale);
+        assert!(breadth.value.is_none());
+        assert!(review.badge.contains("量能缺失"));
+    }
+
+    #[test]
     fn review_pe_missing_keeps_valuation_unknown_and_no_directives() {
         let review = build_review(&ReviewInput {
             eval: EVAL,
@@ -1327,9 +1460,12 @@ mod tests {
             dividend_rows: &[],
             bond: &[],
             temperature: Some(50.0),
+            temperature_stale: false,
             vol_pct: Some(0.5),
+            vol_stale: false,
             adv: Some(1500),
             dec: Some(1500),
+            breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
         });

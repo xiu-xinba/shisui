@@ -506,6 +506,34 @@ mod tests {
     }
 
     #[test]
+    fn stale_market_observation_is_exported_as_stale_not_available() {
+        let s = build_snapshot(
+            "market",
+            Some(serde_json::json!({
+                "review": {
+                    "eval_date": "2026-11-20",
+                    "market": [
+                        {"key":"sentiment:temperature","label":"市场温度：数据过期","status":"stale","value":null,"reason":"TEMPERATURE_INPUT_STALE","source":"exp:shisui"},
+                        {"key":"sentiment:breadth","label":"上涨 / 下跌家数：数据过期","status":"stale","value":null,"reason":"BREADTH_STALE","source":"proxy:etf-agent"}
+                    ]
+                }
+            })),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let temp = s
+            .items
+            .iter()
+            .find(|i| i.id == "sentiment:temperature")
+            .expect("温度证据项必须保留");
+        assert_eq!(temp.status, "stale");
+        assert!(temp.value.is_none(), "过期证据不得输出冻结数值");
+        assert_eq!(temp.reason, "TEMPERATURE_INPUT_STALE");
+        assert!(s.gaps.iter().any(|g| g.contains("BREADTH_STALE")));
+    }
+
+    #[test]
     fn deterministic_report_refs_exist() {
         let s = snap(); let r = deterministic_report(&s);
         assert!(r.references.iter().all(|id| s.items.iter().any(|i| &i.id == id)));

@@ -318,15 +318,25 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     let _ = writeln!(out, "| 数据日期 | {} |", snap.trade_date);
     let temperature_missing =
         snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature <= 0.0;
-    if temperature_missing {
-        let reason = reason_or_fallback(&snap.temperature_reason, "TEMPERATURE_INPUT_MISSING");
+    if temperature_missing || snap.temperature_stale {
+        let fallback = if snap.temperature_stale {
+            "TEMPERATURE_INPUT_STALE"
+        } else {
+            "TEMPERATURE_INPUT_MISSING"
+        };
+        let reason = reason_or_fallback(&snap.temperature_reason, fallback);
         let _ = writeln!(out, "| 市场温度 | —（{}） |", reason);
     } else {
         let _ = writeln!(out, "| 市场温度 | {:.1} / 100（{}） |", snap.temperature, snap.band);
     }
     let breadth_missing = snap.breadth_missing || (snap.adv == 0 && snap.dec == 0);
-    if breadth_missing {
-        let reason = reason_or_fallback(&snap.breadth_reason, "BREADTH_UNAVAILABLE");
+    if breadth_missing || snap.breadth_stale {
+        let fallback = if snap.breadth_stale {
+            "BREADTH_STALE"
+        } else {
+            "BREADTH_UNAVAILABLE"
+        };
+        let reason = reason_or_fallback(&snap.breadth_reason, fallback);
         let _ = writeln!(out, "| 涨跌家数 | —（{}） |", reason);
     } else {
         let _ = writeln!(
@@ -340,8 +350,13 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     } else {
         let _ = writeln!(out, "| 两市成交额 | {} |", amount(snap.amount_yi));
     }
-    if snap.vol_missing {
-        let reason = reason_or_fallback(&snap.vol_reason, "VOLUME_SERIES_EMPTY");
+    if snap.vol_missing || snap.vol_stale {
+        let fallback = if snap.vol_stale {
+            "VOLUME_STALE"
+        } else {
+            "VOLUME_SERIES_EMPTY"
+        };
+        let reason = reason_or_fallback(&snap.vol_reason, fallback);
         let _ = writeln!(out, "| 量能 120 日分位 | —（{}） |", reason);
     } else {
         let _ = writeln!(
@@ -350,10 +365,14 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
             snap.vol_pct * 100.0
         );
     }
-    if snap.price_missing || !snap.last_price.is_finite() || snap.last_price <= 0.0 {
+    if snap.price_stale {
+        let _ = writeln!(out, "| 沪深300 | —（PRICE_STALE） |");
+    } else if snap.price_missing || !snap.last_price.is_finite() || snap.last_price <= 0.0 {
         let _ = writeln!(out, "| 沪深300 | —（PRICE_MISSING） |");
     } else if snap.pct_missing {
         let _ = writeln!(out, "| 沪深300 | {:.2}（PCT_MISSING） |", snap.last_price);
+    } else if snap.core_quote_stale {
+        let _ = writeln!(out, "| 沪深300 | {:.2}（CORE_QUOTE_STALE） |", snap.last_price);
     } else {
         let _ = writeln!(
             out,
@@ -966,9 +985,12 @@ mod tests {
             dividend_rows: &div,
             bond: &bond,
             temperature: Some(50.0),
+            temperature_stale: false,
             vol_pct: Some(0.5),
+            vol_stale: false,
             adv: Some(1500),
             dec: Some(1500),
+            breadth_stale: false,
             spread20: Some(0.01),
             hs300_price_pct: None,
         });
@@ -987,9 +1009,12 @@ mod tests {
             dividend_rows: &[],
             bond: &[],
             temperature: None,
+            temperature_stale: false,
             vol_pct: None,
+            vol_stale: false,
             adv: None,
             dec: None,
+            breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
         });
@@ -1068,6 +1093,47 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "新报告");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_key_inputs_render_dashes_not_frozen_facts() {
+        let eval = chrono::Local::now().date_naive();
+        let review = valuation::build_review(&ReviewInput {
+            eval,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: Some(80.0),
+            temperature_stale: true,
+            vol_pct: Some(0.8),
+            vol_stale: true,
+            adv: Some(3000),
+            dec: Some(300),
+            breadth_stale: true,
+            spread20: None,
+            hs300_price_pct: None,
+        });
+        let snap = MarketSnapshot {
+            review,
+            trade_date: "2026-11-25".into(),
+            temperature_stale: true,
+            temperature_reason: "PRICE_STALE+VOLUME_STALE+BREADTH_STALE".into(),
+            breadth_stale: true,
+            breadth_reason: "BREADTH_STALE".into(),
+            vol_stale: true,
+            vol_reason: "VOLUME_STALE".into(),
+            price_stale: true,
+            core_quote_stale: true,
+            ..MarketSnapshot::default()
+        };
+        let md = render("2026-11-25", &snap, &[]);
+        assert!(md.contains("| 市场温度 | —（PRICE_STALE+VOLUME_STALE+BREADTH_STALE） |"));
+        assert!(md.contains("| 涨跌家数 | —（BREADTH_STALE） |"));
+        assert!(md.contains("| 量能 120 日分位 | —（VOLUME_STALE） |"));
+        assert!(md.contains("| 沪深300 | —（PRICE_STALE） |"));
+        assert!(!md.contains("| 市场温度 | 80.0"));
+        assert!(!md.contains("上涨 3000 / 下跌 300"));
+        assert!(!md.contains("| 量能 120 日分位 | 80%"));
     }
 
     #[test]

@@ -144,15 +144,25 @@ pub struct MarketSnapshot {
     #[serde(default)]
     pub vol_missing: bool,         // 上证量能序列缺失
     #[serde(default)]
-    pub vol_reason: String,        // 量能缺失原因码
+    pub vol_reason: String,        // 量能缺失/过期原因码
+    #[serde(default)]
+    pub vol_stale: bool,           // 上证量能来自旧缓存
     #[serde(default)]
     pub temperature_missing: bool, // 温度依赖的价格/量能/涨跌家数缺失
     #[serde(default)]
-    pub temperature_reason: String, // 温度缺失原因码（+ 拼接）
+    pub temperature_reason: String, // 温度缺失/过期原因码（+ 拼接）
     #[serde(default)]
-    pub breadth_missing: bool,     // 涨跌家数缺失（双源均失败/无有效 bucket）
+    pub temperature_stale: bool,   // 温度关键输入来自旧缓存/旧日期
+    #[serde(default)]
+    pub breadth_missing: bool,     // 涨跌家数缺失（双源均失败/无有效 bucket/日期不可对齐）
     #[serde(default)]
     pub breadth_reason: String,    // 涨跌家数缺失原因码
+    #[serde(default)]
+    pub breadth_stale: bool,       // 涨跌家数日期早于核心行情日
+    #[serde(default)]
+    pub price_stale: bool,         // 沪深300价格来自旧缓存
+    #[serde(default)]
+    pub core_quote_stale: bool,    // 核心报价快照来自旧缓存
     pub valuations: Vec<ValuationRow>,
     pub pe_rows: Vec<PeRow>,
     pub margin: Option<MarginInfo>,
@@ -1389,6 +1399,24 @@ fn format_cache_date(yyyymmdd: &str) -> String {
     }
 }
 
+/// 涨跌家数日期与核心行情日的证据语义：
+/// 早于核心日 = stale；晚于核心日/缺日期/核心日缺失 = missing；一致 = 可用。
+fn breadth_evidence_status(breadth_date: &str, core_date: &str) -> (bool, bool, &'static str) {
+    if breadth_date.is_empty() {
+        return (true, false, "BREADTH_DATE_MISSING");
+    }
+    if core_date.is_empty() {
+        return (true, false, "BREADTH_CORE_DATE_MISSING");
+    }
+    if breadth_date < core_date {
+        return (false, true, "BREADTH_STALE");
+    }
+    if breadth_date > core_date {
+        return (true, false, "BREADTH_DATE_MISMATCH");
+    }
+    (false, false, "")
+}
+
 /// force=true 时绕过当日缓存重新抓取（强制刷新 / 报告生成）。
 /// B2：不再预删当日缓存——今日旧快照保留到新内容原子覆盖成功为止；
 /// 抓取失败时当日好数据仍是回退候选（标记 stale 如实呈现），显式
@@ -1429,6 +1457,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
 
     let hs300_c = hs300_result?;
     note_stale(&hs300_c, &mut stale_dates);
+    let price_stale = hs300_c.stale;
     sources.push(source_status(
         "kline_sh000300_2500",
         "沪深300日线",
@@ -1437,26 +1466,63 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         "新浪K线",
     ));
     let hs300 = hs300_c.value;
+    let core_date = hs300
+        .last()
+        .map(|p| normalize_date(&p.date))
+        .unwrap_or_default();
     notes.push("新浪K线".to_string());
     let quotes_c = quotes_result?;
     note_stale(&quotes_c, &mut stale_dates);
+    let core_quote_stale = quotes_c.stale;
     sources.push(source_status("quotes", "宽基快照", String::new(), &quotes_c, "新浪快照"));
     let quotes = quotes_c.value;
     let (breadth, breadth_source, breadth_failure) = match breadth_result {
         Ok((b, source)) => (Some(b), source.to_string(), String::new()),
         Err(e) => (None, "东方财富/乐咕".to_string(), format!("{e:#}")),
     };
-    let breadth_missing = breadth.is_none();
-    let breadth_reason = if breadth_missing {
-        "BREADTH_UNAVAILABLE".to_string()
-    } else {
-        String::new()
-    };
     let (breadth_adv, breadth_dec, breadth_flat, breadth_date) = match &breadth {
         Some(b) => (b.adv, b.dec, b.flat, normalize_date(&b.date)),
         None => (0, 0, 0, String::new()),
     };
-    if breadth.is_some() {
+    let (breadth_date_missing, breadth_date_stale, breadth_date_reason) =
+        breadth_evidence_status(&breadth_date, &core_date);
+    let mut breadth_missing = breadth.is_none() || breadth_date_missing;
+    let breadth_stale = !breadth_missing && breadth_date_stale;
+    let mut breadth_reason = if breadth.is_none() {
+        "BREADTH_UNAVAILABLE".to_string()
+    } else {
+        String::new()
+    };
+    if !breadth.is_none() && !breadth_date_reason.is_empty() {
+        breadth_missing = true;
+        breadth_reason = breadth_date_reason.to_string();
+    }
+    if breadth_missing {
+        let detail = if breadth_failure.is_empty() {
+            breadth_date_reason.to_string()
+        } else {
+            breadth_failure
+        };
+        notes.push(format!("涨跌家数缺失（{detail}）"));
+        sources.push(failed_source(
+            "breadth",
+            "涨跌家数",
+            "东方财富/乐咕",
+            &format!("{}: {detail}", breadth_reason),
+        ));
+    } else if breadth_stale {
+        notes.push(format!("涨跌家数为旧日期（{breadth_date}）"));
+        sources.push(SourceStatus {
+            key: "breadth".into(),
+            label: "涨跌家数".into(),
+            data_date: breadth_date.clone(),
+            cache_date: None,
+            stale: true,
+            source: breadth_source,
+            reason: "BREADTH_STALE".into(),
+            status: "stale".into(),
+        });
+    } else {
         notes.push(breadth_source.clone());
         sources.push(SourceStatus {
             key: "breadth".into(),
@@ -1468,14 +1534,6 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             reason: "OK".into(),
             status: "available".into(),
         });
-    } else {
-        notes.push(format!("涨跌家数缺失（{breadth_failure}）"));
-        sources.push(failed_source(
-            "breadth",
-            "涨跌家数",
-            "东方财富/乐咕",
-            &format!("BREADTH_UNAVAILABLE: {breadth_failure}"),
-        ));
     }
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
@@ -1608,6 +1666,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     // 量能分位：上证指数成交量 120 日分位
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
     let vol_missing = vols.is_empty();
+    let vol_stale = sh_index_c.stale;
     let vol_pct = if vol_missing {
         0.0
     } else {
@@ -1615,6 +1674,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     };
     let vol_reason = if vol_missing {
         "VOLUME_SERIES_EMPTY".to_string()
+    } else if vol_stale {
+        "VOLUME_STALE".to_string()
     } else {
         String::new()
     };
@@ -1786,7 +1847,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
 
     // 6) 温度与风险
     let total = (breadth_adv as u64 + breadth_dec as u64) as f64;
-    let breadth_available = !breadth_missing && total > 0.0;
+    let breadth_available = !breadth_missing && !breadth_stale && total > 0.0;
     let adv_ratio = if breadth_available {
         breadth_adv as f64 / total
     } else {
@@ -1795,17 +1856,25 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let closes: Vec<f64> = hs300.iter().map(|p| p.close).collect();
     let above_ma60 = sma_last(&closes, 60).map(|m| last_price > m).unwrap_or(false);
     let mut temperature_reasons: Vec<&str> = Vec::new();
+    let mut temperature_stale_reasons: Vec<&str> = Vec::new();
     if price_missing {
         temperature_reasons.push("PRICE_MISSING");
+    } else if price_stale {
+        temperature_stale_reasons.push("PRICE_STALE");
     }
     if vol_missing {
         temperature_reasons.push("VOLUME_SERIES_EMPTY");
+    } else if vol_stale {
+        temperature_stale_reasons.push("VOLUME_STALE");
     }
-    if !breadth_available {
+    if breadth_missing {
         temperature_reasons.push("BREADTH_UNAVAILABLE");
+    } else if breadth_stale {
+        temperature_stale_reasons.push("BREADTH_STALE");
     }
     let temperature_missing = !temperature_reasons.is_empty();
-    let temperature = if temperature_missing {
+    let temperature_stale = !temperature_missing && !temperature_stale_reasons.is_empty();
+    let temperature = if temperature_missing || temperature_stale {
         0.0
     } else {
         let value = 0.4 * adv_ratio * 100.0
@@ -1813,7 +1882,12 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
         (value * 10.0).round() / 10.0
     };
-    let temperature_reason = temperature_reasons.join("+");
+    let temperature_reason = temperature_reasons
+        .iter()
+        .chain(temperature_stale_reasons.iter())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("+");
     let risks = build_risks(&closes);
 
     // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
@@ -1841,7 +1915,9 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         } else {
             Some(temperature)
         },
+        temperature_stale,
         vol_pct: if vol_missing { None } else { Some(vol_pct) },
+        vol_stale,
         adv: if breadth_available {
             Some(breadth_adv)
         } else {
@@ -1852,6 +1928,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         } else {
             None
         },
+        breadth_stale,
         spread20,
         hs300_price_pct,
     });
@@ -1879,10 +1956,6 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         None
     };
 
-    let core_date = hs300
-        .last()
-        .map(|p| normalize_date(&p.date))
-        .unwrap_or_default();
     let trade_date = if !core_date.is_empty() {
         core_date.clone()
     } else {
@@ -1912,10 +1985,15 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         amount_missing,
         vol_missing,
         vol_reason,
+        vol_stale,
         temperature_missing,
         temperature_reason,
+        temperature_stale,
         breadth_missing,
         breadth_reason,
+        breadth_stale,
+        price_stale,
+        core_quote_stale,
         valuations,
         pe_rows,
         margin,
@@ -1929,6 +2007,8 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         temperature,
         band: if temperature_missing {
             "数据缺失"
+        } else if temperature_stale {
+            "数据过期"
         } else {
             temp_band(temperature)
         },
@@ -2169,6 +2249,28 @@ mod tests {
         assert_eq!(one.chg20, None, "不足 21 行必须缺失，不能回填 0");
         assert!(one.missing_fields.contains(&"chg20".to_string()));
         assert_eq!(one.as_of, "");
+    }
+
+    /// 旧 breadth 日期早于核心日必须标 stale；新日期/缺日期按缺失处理。
+    #[test]
+    fn breadth_evidence_status_separates_stale_from_missing() {
+        assert_eq!(breadth_evidence_status("2026-11-25", "2026-11-25"), (false, false, ""));
+        assert_eq!(
+            breadth_evidence_status("2026-11-24", "2026-11-25"),
+            (false, true, "BREADTH_STALE")
+        );
+        assert_eq!(
+            breadth_evidence_status("2026-11-26", "2026-11-25"),
+            (true, false, "BREADTH_DATE_MISMATCH")
+        );
+        assert_eq!(
+            breadth_evidence_status("", "2026-11-25"),
+            (true, false, "BREADTH_DATE_MISSING")
+        );
+        assert_eq!(
+            breadth_evidence_status("2026-11-25", ""),
+            (true, false, "BREADTH_CORE_DATE_MISSING")
+        );
     }
 
     /// 东财空 fenbu/无效 bucket 必须报缺失，不能返回 0/0/0。
