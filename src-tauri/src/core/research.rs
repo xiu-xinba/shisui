@@ -372,19 +372,42 @@ pub fn deterministic_report(s: &EvidenceSnapshot) -> ResearchReport {
 pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
     let allowed: std::collections::BTreeSet<&str> = s.items.iter().map(|i| i.id.as_str()).collect();
     let mut errs = Vec::new();
-    if r.snapshot_id != s.id { errs.push("快照标识不匹配".into()); }
-    if r.findings.len() > 20 { errs.push("发现条目过多".into()); }
+    if r.snapshot_id != s.id {
+        errs.push("快照标识不匹配".into());
+    }
+    if r.findings.len() > 20 {
+        errs.push("发现条目过多".into());
+    }
     for f in &mut r.findings {
+        let invalid_ids: Vec<&String> = f
+            .evidence_ids
+            .iter()
+            .filter(|id| !allowed.contains(id.as_str()))
+            .collect();
+        if !invalid_ids.is_empty() {
+            let ids = invalid_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(",");
+            errs.push(format!("发现包含无效引用（{ids}）：{}", f.text));
+        }
         f.evidence_ids.retain(|id| allowed.contains(id.as_str()));
-        if f.evidence_ids.is_empty() { errs.push(format!("发现缺少有效引用：{}", f.text)); }
-        if f.text.chars().count() > 500 { errs.push("发现条目过长".into()); }
+        if f.evidence_ids.is_empty() {
+            errs.push(format!("发现缺少有效引用：{}", f.text));
+        }
+        if f.text.chars().count() > 500 {
+            errs.push("发现条目过长".into());
+        }
     }
     let banned = ["买入", "卖出", "加仓", "减仓", "目标价", "收益预测", "保证收益"];
     let all = format!("{} {} {}", r.overview, r.findings.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "), r.disclaimer);
-    for b in banned { if all.contains(b) { errs.push(format!("包含禁止表述：{b}")); } }
+    for b in banned {
+        if all.contains(b) {
+            errs.push(format!("包含禁止表述：{b}"));
+        }
+    }
     r.references = r.findings.iter().flat_map(|f| f.evidence_ids.clone()).collect();
     r.validation_errors = errs;
-    if !r.validation_errors.is_empty() && r.mode != "deterministic" { r.mode = "ai_degraded".into(); }
+    if !r.validation_errors.is_empty() && r.mode != "deterministic" {
+        r.mode = "ai_degraded".into();
+    }
 }
 
 pub fn parse_financial_json(text: &str) -> Result<FinancialReport, String> {
@@ -446,6 +469,11 @@ pub fn report_markdown(r: &ResearchReport, s: &EvidenceSnapshot) -> String {
     let mut out = format!("# {}\n\n- 快照：{}（{}）\n- 范围：{}\n- 生成：{} / {}\n- 数据截至：{}\n- 规则：{}\n\n{}\n\n## 主要发现\n\n",
         r.title, s.id, s.structure_version, r.scope, r.generated_at, r.mode, s.eval_date, s.rule_version, r.overview);
     for f in &r.findings { out.push_str(&format!("- {} [{}]\n", f.text, f.evidence_ids.join(", "))); }
+    if !r.validation_errors.is_empty() {
+        out.push_str("\n## 校验错误\n\n");
+        for e in &r.validation_errors { out.push_str(&format!("- {e}\n")); }
+        out.push_str("\n> 校验错误未清零的报告不得保存或导出；本节仅供排查。\n");
+    }
     if !r.contradictions.is_empty() { out.push_str("\n## 矛盾\n\n"); for c in &r.contradictions { out.push_str(&format!("- {c}\n")); } }
     if !r.gaps.is_empty() { out.push_str("\n## 缺口\n\n"); for g in &r.gaps { out.push_str(&format!("- {g}\n")); } }
     out.push_str("\n## 待核对\n\n"); for c in &r.checklist { out.push_str(&format!("- {c}\n")); }

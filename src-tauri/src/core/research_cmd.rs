@@ -5,6 +5,26 @@ fn reports_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("re
 fn financials_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("financials") }
 fn exports_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("exports") }
 
+/// 生成 / 保存 / 导出 / 导入共用的研报门槛：校验错误非空一律拒绝。
+fn ensure_bundle_valid(bundle: &mut R::ResearchBundle) -> Result<(), String> {
+    R::validate_report(&mut bundle.report, &bundle.snapshot);
+    if bundle.report.validation_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "研报校验未通过：{}",
+            bundle.report.validation_errors.join("；")
+        ))
+    }
+}
+
+/// 生成入口的最终包装；AI/本地模板都必须经过同一门槛。
+fn bundle_from_report(report: R::ResearchReport, snapshot: R::EvidenceSnapshot) -> Result<R::ResearchBundle, String> {
+    let mut bundle = R::ResearchBundle { report, snapshot };
+    ensure_bundle_valid(&mut bundle)?;
+    Ok(bundle)
+}
+
 #[tauri::command]
 pub fn build_research_snapshot(
     scope: String,
@@ -71,7 +91,7 @@ fn ai_report(text: &str, snapshot: &R::EvidenceSnapshot) -> Option<R::ResearchRe
 pub async fn generate_research_report(snapshot: R::EvidenceSnapshot, scope: String) -> Result<R::ResearchBundle, String> {
     if scope != snapshot.scope { return Err("研报范围与快照范围不一致".into()); }
     let cfg = super::ai_providers::active_or_default();
-    let mut report = if cfg.api_key.trim().is_empty() || cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+    let report = if cfg.api_key.trim().is_empty() || cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         R::deterministic_report(&snapshot)
     } else {
         let allowed: Vec<&str> = snapshot.items.iter().map(|i| i.id.as_str()).collect();
@@ -94,22 +114,29 @@ pub async fn generate_research_report(snapshot: R::EvidenceSnapshot, scope: Stri
             }
         }
     };
-    R::validate_report(&mut report, &snapshot);
-    Ok(R::ResearchBundle { report, snapshot })
+    bundle_from_report(report, snapshot)
 }
 
 #[tauri::command]
 pub fn save_research_bundle(bundle: R::ResearchBundle) -> Result<String, String> {
+    let mut bundle = bundle;
+    ensure_bundle_valid(&mut bundle)?;
     let dir = reports_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建研报目录失败：{e}"))?;
+    let path = save_research_bundle_in(&dir, &mut bundle)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+fn save_research_bundle_in(dir: &std::path::Path, bundle: &mut R::ResearchBundle) -> Result<std::path::PathBuf, String> {
+    ensure_bundle_valid(bundle)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建研报目录失败：{e}"))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let id = format!("{}-{}", bundle.snapshot.id, stamp);
     let path = dir.join(format!("{id}.json"));
-    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
     crate::core::store::write_atomic(&path, json.as_bytes()).map_err(|e| format!("保存研报失败：{e:#}"))?;
     let md = R::report_markdown(&bundle.report, &bundle.snapshot);
     let _ = crate::core::store::write_atomic(&dir.join(format!("{id}.md")), md.as_bytes());
-    Ok(path.to_string_lossy().to_string())
+    Ok(path)
 }
 
 #[tauri::command]
@@ -149,17 +176,25 @@ pub fn load_research_bundle(id: String) -> Result<R::ResearchBundle, String> {
 
 #[tauri::command]
 pub fn export_research_bundle(bundle: R::ResearchBundle) -> Result<Vec<String>, String> {
+    let mut bundle = bundle;
+    ensure_bundle_valid(&mut bundle)?;
     let dir = exports_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    let paths = export_research_bundle_in(&dir, &mut bundle)?;
+    Ok(paths.into_iter().map(|p| p.to_string_lossy().to_string()).collect())
+}
+
+fn export_research_bundle_in(dir: &std::path::Path, bundle: &mut R::ResearchBundle) -> Result<Vec<std::path::PathBuf>, String> {
+    ensure_bundle_valid(bundle)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let base = format!("shisui-report-{}-{}", bundle.snapshot.id, stamp);
     let json_path = dir.join(format!("{base}.json"));
     let md_path = dir.join(format!("{base}.md"));
-    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
     crate::core::store::write_atomic(&json_path, json.as_bytes()).map_err(|e| format!("导出 JSON 失败：{e:#}"))?;
     let md = R::report_markdown(&bundle.report, &bundle.snapshot);
     crate::core::store::write_atomic(&md_path, md.as_bytes()).map_err(|e| format!("导出 Markdown 失败：{e:#}"))?;
-    Ok(vec![json_path.to_string_lossy().to_string(), md_path.to_string_lossy().to_string()])
+    Ok(vec![json_path, md_path])
 }
 
 #[tauri::command]
@@ -216,4 +251,135 @@ pub fn list_financial_reports() -> Result<Vec<R::FinancialReport>, String> {
     }
     out.sort_by(|a, b| b.period.cmp(&a.period));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn market_snapshot() -> R::EvidenceSnapshot {
+        R::build_snapshot(
+            "market",
+            Some(serde_json::json!({
+                "review": {"eval_date":"2026-11-20","pe":[{"index_code":"000300","name":"沪深300","pe":12.5,"pct":0.25,"status":"available","reason":"OK","as_of":"2026-11-20","sample":500,"window_start":"2021-11-20","window_end":"2026-11-20"}],"dividend_spread":{"value":0.5,"status":"available","reason":"OK","as_of":"2026-11-20"},"earnings_spread":{"value":7.5,"status":"available","reason":"OK","as_of":"2026-11-20"}},
+                "temperature": 50.0,
+                "adv": 2000,
+                "dec": 2000,
+                "vol_pct": 0.5,
+                "spread20": 0.01
+            })),
+            vec![],
+            None,
+        )
+        .expect("测试快照应可构建")
+    }
+
+    fn make_bundle() -> R::ResearchBundle {
+        let snapshot = market_snapshot();
+        R::ResearchBundle {
+            report: R::deterministic_report(&snapshot),
+            snapshot,
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("research-cmd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建研报测试目录");
+        dir
+    }
+
+    fn assert_no_files(dir: &std::path::Path) {
+        let count = std::fs::read_dir(dir).map(|rd| rd.flatten().count()).unwrap_or(0);
+        assert_eq!(count, 0, "校验失败后不得写文件");
+    }
+
+    #[test]
+    fn generate_gate_rejects_invalid_snapshot_id_and_banned_text() {
+        let mut invalid_id = make_bundle();
+        invalid_id.report.snapshot_id = "../evil".into();
+        let err = bundle_from_report(invalid_id.report, invalid_id.snapshot).unwrap_err();
+        assert!(err.contains("快照标识不匹配"), "{err}");
+
+        let mut banned = make_bundle();
+        banned.report.overview = "建议立即买入".into();
+        let err = bundle_from_report(banned.report, banned.snapshot).unwrap_err();
+        assert!(err.contains("包含禁止表述：买入"), "{err}");
+    }
+
+    #[test]
+    fn generate_gate_rejects_invalid_ids_and_limited_findings() {
+        let mut bad_refs = make_bundle();
+        bad_refs.report.findings.insert(
+            0,
+            R::ReportFinding {
+                text: "无效引用".into(),
+                evidence_ids: vec!["../evil".into(), "not-in-snapshot".into()],
+            },
+        );
+        let err = bundle_from_report(bad_refs.report, bad_refs.snapshot).unwrap_err();
+        assert!(err.contains("无效引用"), "{err}");
+        assert!(err.contains("缺少有效引用"), "{err}");
+
+        let mut too_many = make_bundle();
+        let valid_id = too_many.snapshot.items.first().expect("有证据").id.clone();
+        too_many.report.findings.clear();
+        for _ in 0..21 {
+            too_many.report.findings.push(R::ReportFinding {
+                text: "有效引用".into(),
+                evidence_ids: vec![valid_id.clone()],
+            });
+        }
+        let err = bundle_from_report(too_many.report, too_many.snapshot).unwrap_err();
+        assert!(err.contains("发现条目过多"), "{err}");
+
+        let mut too_long = make_bundle();
+        let valid_id = too_long.snapshot.items.first().expect("有证据").id.clone();
+        too_long.report.findings = vec![R::ReportFinding {
+            text: "x".repeat(501),
+            evidence_ids: vec![valid_id],
+        }];
+        let err = bundle_from_report(too_long.report, too_long.snapshot).unwrap_err();
+        assert!(err.contains("发现条目过长"), "{err}");
+    }
+
+    type BundleMutator = fn(&mut R::ResearchBundle);
+
+    #[test]
+    fn save_and_export_reject_invalid_bundles_without_writing() {
+        let mutators: [(&str, BundleMutator); 3] = [
+            ("snapshot", |b: &mut R::ResearchBundle| { b.report.snapshot_id = "../evil".into(); }),
+            ("banned", |b: &mut R::ResearchBundle| { b.report.overview = "目标价 10 元".into(); }),
+            ("overlong", |b: &mut R::ResearchBundle| {
+                let id = b.snapshot.items.first().expect("有证据").id.clone();
+                b.report.findings = vec![R::ReportFinding { text: "x".repeat(501), evidence_ids: vec![id] }];
+            }),
+        ];
+        for (tag, mutate) in mutators {
+            let save_dir = scratch(&format!("save-{tag}"));
+            let mut bundle = make_bundle();
+            mutate(&mut bundle);
+            assert!(save_research_bundle_in(&save_dir, &mut bundle).is_err(), "{tag} 应拒绝");
+            assert_no_files(&save_dir);
+
+            let export_dir = scratch(&format!("export-{tag}"));
+            let mut bundle = make_bundle();
+            mutate(&mut bundle);
+            assert!(export_research_bundle_in(&export_dir, &mut bundle).is_err(), "{tag} 应拒绝");
+            assert_no_files(&export_dir);
+        }
+    }
+
+    #[test]
+    fn markdown_contains_validation_errors_for_diagnostics() {
+        let mut bundle = make_bundle();
+        bundle.report.snapshot_id = "mismatch".into();
+        R::validate_report(&mut bundle.report, &bundle.snapshot);
+        assert!(!bundle.report.validation_errors.is_empty());
+        let md = R::report_markdown(&bundle.report, &bundle.snapshot);
+        assert!(md.contains("## 校验错误"));
+        assert!(md.contains("快照标识不匹配"));
+    }
 }
