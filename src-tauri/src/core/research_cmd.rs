@@ -1,9 +1,71 @@
 use crate::core::research as R;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const MAX_PATH_ID_LEN: usize = 128;
 
 fn reports_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("reports").join("research") }
 fn financials_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("financials") }
 fn exports_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("exports") }
+
+/// 本地派生文件 ID：前缀 + 时间戳 + 快照内容哈希；不直接使用导入的 snapshot.id 拼路径。
+fn local_derived_id(prefix: &str, snapshot: &R::EvidenceSnapshot) -> Result<String, String> {
+    let payload = serde_json::to_vec(snapshot).map_err(|e| format!("快照序列化失败：{e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    hasher.update(prefix.as_bytes());
+    hasher.update(nanos.to_string().as_bytes());
+    hasher.update(std::process::id().to_string().as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    Ok(format!("{prefix}-{stamp}-{hex}"))
+}
+
+/// 进入路径的 ID 只允许 ASCII 字母/数字/`-`/`_`；拒绝 `/`、`\`、`.`、盘符与越界。
+fn validate_path_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= MAX_PATH_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err("非法研报 id：只允许字母/数字/短横线/下划线，且长度不超过 128".into())
+    }
+}
+
+fn assert_candidate_path_inside(dir: &std::path::Path, path: &std::path::Path, label: &str) -> Result<(), String> {
+    let dir_canon = dir
+        .canonicalize()
+        .map_err(|e| format!("{label} 目录不可用：{e}"))?;
+    let parent = path.parent().ok_or_else(|| format!("{label} 路径无效"))?;
+    let parent_canon = parent
+        .canonicalize()
+        .map_err(|e| format!("{label} 路径不可用：{e}"))?;
+    if !parent_canon.starts_with(&dir_canon) {
+        return Err(format!("{label} 路径越界：{}", path.display()));
+    }
+    Ok(())
+}
+
+fn assert_written_path_inside(dir: &std::path::Path, path: &std::path::Path, label: &str) -> Result<(), String> {
+    let dir_canon = dir
+        .canonicalize()
+        .map_err(|e| format!("{label} 目录不可用：{e}"))?;
+    let written = path
+        .canonicalize()
+        .map_err(|e| format!("{label} 写入后不可访问：{e}"))?;
+    if !written.starts_with(&dir_canon) {
+        return Err(format!("{label} 路径越界：{}", written.display()));
+    }
+    Ok(())
+}
 
 /// 生成 / 保存 / 导出 / 导入共用的研报门槛：校验错误非空一律拒绝。
 fn ensure_bundle_valid(bundle: &mut R::ResearchBundle) -> Result<(), String> {
@@ -129,13 +191,18 @@ pub fn save_research_bundle(bundle: R::ResearchBundle) -> Result<String, String>
 fn save_research_bundle_in(dir: &std::path::Path, bundle: &mut R::ResearchBundle) -> Result<std::path::PathBuf, String> {
     ensure_bundle_valid(bundle)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建研报目录失败：{e}"))?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let id = format!("{}-{}", bundle.snapshot.id, stamp);
+    let id = local_derived_id("research", &bundle.snapshot)?;
+    validate_path_id(&id)?;
     let path = dir.join(format!("{id}.json"));
+    assert_candidate_path_inside(dir, &path, "研报")?;
     let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
     crate::core::store::write_atomic(&path, json.as_bytes()).map_err(|e| format!("保存研报失败：{e:#}"))?;
+    assert_written_path_inside(dir, &path, "研报")?;
+    let md_path = dir.join(format!("{id}.md"));
+    assert_candidate_path_inside(dir, &md_path, "研报")?;
     let md = R::report_markdown(&bundle.report, &bundle.snapshot);
-    let _ = crate::core::store::write_atomic(&dir.join(format!("{id}.md")), md.as_bytes());
+    let _ = crate::core::store::write_atomic(&md_path, md.as_bytes());
+    assert_written_path_inside(dir, &md_path, "研报")?;
     Ok(path)
 }
 
@@ -168,8 +235,13 @@ pub fn list_research_reports() -> Result<Vec<Value>, String> {
 
 #[tauri::command]
 pub fn load_research_bundle(id: String) -> Result<R::ResearchBundle, String> {
-    if id.contains('/') || id.contains('\\') || id.contains("..") { return Err("非法研报 id".into()); }
-    let path = reports_dir().join(format!("{id}.json"));
+    load_research_bundle_in(&reports_dir(), &id)
+}
+
+fn load_research_bundle_in(dir: &std::path::Path, id: &str) -> Result<R::ResearchBundle, String> {
+    validate_path_id(id)?;
+    let path = dir.join(format!("{id}.json"));
+    assert_candidate_path_inside(dir, &path, "研报")?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读取研报失败：{e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("研报解析失败：{e}"))
 }
@@ -186,25 +258,38 @@ pub fn export_research_bundle(bundle: R::ResearchBundle) -> Result<Vec<String>, 
 fn export_research_bundle_in(dir: &std::path::Path, bundle: &mut R::ResearchBundle) -> Result<Vec<std::path::PathBuf>, String> {
     ensure_bundle_valid(bundle)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let base = format!("shisui-report-{}-{}", bundle.snapshot.id, stamp);
-    let json_path = dir.join(format!("{base}.json"));
-    let md_path = dir.join(format!("{base}.md"));
+    let id = local_derived_id("report", &bundle.snapshot)?;
+    validate_path_id(&id)?;
+    let json_path = dir.join(format!("{id}.json"));
+    let md_path = dir.join(format!("{id}.md"));
+    assert_candidate_path_inside(dir, &json_path, "导出")?;
+    assert_candidate_path_inside(dir, &md_path, "导出")?;
     let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
     crate::core::store::write_atomic(&json_path, json.as_bytes()).map_err(|e| format!("导出 JSON 失败：{e:#}"))?;
+    assert_written_path_inside(dir, &json_path, "导出")?;
     let md = R::report_markdown(&bundle.report, &bundle.snapshot);
     crate::core::store::write_atomic(&md_path, md.as_bytes()).map_err(|e| format!("导出 Markdown 失败：{e:#}"))?;
+    assert_written_path_inside(dir, &md_path, "导出")?;
     Ok(vec![json_path, md_path])
 }
 
 #[tauri::command]
 pub fn export_evidence_pack(snapshot: R::EvidenceSnapshot) -> Result<String, String> {
     let dir = exports_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
-    let path = dir.join(format!("shisui-evidence-{}.json", snapshot.id));
-    let text = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
-    crate::core::store::write_atomic(&path, text.as_bytes()).map_err(|e| format!("导出证据包失败：{e:#}"))?;
+    let path = export_evidence_pack_in(&dir, &snapshot)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+fn export_evidence_pack_in(dir: &std::path::Path, snapshot: &R::EvidenceSnapshot) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    let id = local_derived_id("evidence", snapshot)?;
+    validate_path_id(&id)?;
+    let path = dir.join(format!("{id}.json"));
+    assert_candidate_path_inside(dir, &path, "证据包")?;
+    let text = serde_json::to_string_pretty(snapshot).map_err(|e| e.to_string())?;
+    crate::core::store::write_atomic(&path, text.as_bytes()).map_err(|e| format!("导出证据包失败：{e:#}"))?;
+    assert_written_path_inside(dir, &path, "证据包")?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -381,5 +466,77 @@ mod tests {
         let md = R::report_markdown(&bundle.report, &bundle.snapshot);
         assert!(md.contains("## 校验错误"));
         assert!(md.contains("快照标识不匹配"));
+    }
+
+    #[test]
+    fn path_ids_reject_traversal_absolute_and_overlong_values() {
+        for bad in [
+            "../evil",
+            "..\\evil",
+            "C:\\evil",
+            "nested/path",
+            "nested\\path",
+            "a/../b",
+            "..",
+            ".",
+            &"a".repeat(MAX_PATH_ID_LEN + 1),
+        ] {
+            assert!(validate_path_id(bad).is_err(), "应拒绝：{bad}");
+        }
+        assert!(validate_path_id("research-20261128-0123456789abcdef").is_ok());
+    }
+
+    #[test]
+    fn local_ids_are_derived_and_safe_even_for_hostile_snapshot_ids() {
+        let mut snapshot = market_snapshot();
+        snapshot.id = "../evil".into();
+        let id = local_derived_id("research", &snapshot).expect("本地派生 ID 应成功");
+        validate_path_id(&id).expect("派生 ID 必须可通过路径校验");
+        assert_ne!(id, snapshot.id);
+        assert!(!id.contains(snapshot.id.as_str()));
+        assert!(!id.contains('/') && !id.contains('\\') && !id.contains(".."));
+    }
+
+    #[test]
+    fn persistence_and_export_never_use_hostile_snapshot_ids_in_paths() {
+        let mut bundle = make_bundle();
+        bundle.snapshot.id = "../evil".into();
+        bundle.report.snapshot_id = "../evil".into();
+
+        let save_dir = scratch("safe-save");
+        let path = save_research_bundle_in(&save_dir, &mut bundle).expect("保存应成功");
+        let name = path.file_name().and_then(|n| n.to_str()).expect("文件名");
+        assert!(!name.contains("../evil"));
+        assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."));
+        assert!(path.canonicalize().unwrap().starts_with(save_dir.canonicalize().unwrap()));
+
+        let export_dir = scratch("safe-export");
+        let paths = export_research_bundle_in(&export_dir, &mut bundle).expect("导出应成功");
+        for path in paths {
+            let name = path.file_name().and_then(|n| n.to_str()).expect("文件名");
+            assert!(!name.contains("../evil"));
+            assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."));
+            assert!(path.canonicalize().unwrap().starts_with(export_dir.canonicalize().unwrap()));
+        }
+
+        let evidence_dir = scratch("safe-evidence");
+        let path = export_evidence_pack_in(&evidence_dir, &bundle.snapshot).expect("证据导出应成功");
+        let name = path.file_name().and_then(|n| n.to_str()).expect("文件名");
+        assert!(!name.contains("../evil"));
+        assert!(path.canonicalize().unwrap().starts_with(evidence_dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn load_accepts_normal_local_id_and_rejects_hostile_id() {
+        let dir = scratch("load");
+        let mut bundle = make_bundle();
+        let path = save_research_bundle_in(&dir, &mut bundle).expect("保存应成功");
+        let id = path.file_stem().and_then(|n| n.to_str()).expect("保存 id").to_string();
+        let loaded = load_research_bundle_in(&dir, &id).expect("正常本地报告应可加载");
+        assert_eq!(loaded.snapshot.id, bundle.snapshot.id);
+
+        for bad in ["../evil", "..\\evil", "C:\\evil", "nested/path"] {
+            assert!(load_research_bundle_in(&dir, bad).is_err(), "应拒绝：{bad}");
+        }
     }
 }
