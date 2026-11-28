@@ -678,10 +678,13 @@ FunctionEnd
 
 Section "每日自动研判（工作日 16:10）" SecDaily
   ; C2：已有任务的迁移已随主程序步骤完成；本组件只负责「新增」任务。
+  ; H8：/UPDATEVIEW 是更新路径，即使任务不存在也绝不新增；普通交互安装才创建。
   ${If} $TaskExists == 1
     DetailPrint "已有「Shisui Daily Report」计划任务：启用/禁用与时间设置保持不变（路径迁移已随主程序完成）。"
   ${ElseIf} $TaskExists == 2
     DetailPrint "计划任务查询失败：保留现有任务，不创建、不覆盖。"
+  ${ElseIf} $UpdateView == 1
+    DetailPrint "更新模式且未发现计划任务：保持无任务状态，不新增每日任务。"
   ${ElseIf} $UpgradeInstall == 1
   ${AndIf} ${Silent}
     DetailPrint "静默升级且未发现计划任务，按用户此前选择不创建。"

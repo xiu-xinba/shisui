@@ -753,6 +753,19 @@ mod tests {
         assert!(!script.contains("-notlike"));
         assert!(!script.contains("\\\\?\\"));
         assert!(!script.contains("taskkill"));
+        // H8：安装器非 0 / 版本不一致必须在写 success 前失败。
+        let exit_check = script
+            .find("if ($p.ExitCode -ne 0)")
+            .expect("缺少安装器退出码检查");
+        let version_fail = script
+            .find("安装后版本为 $installed，与目标 $targetVersion 不一致")
+            .expect("缺少版本一致校验");
+        let success = script
+            .find("Write-Result \"success\"")
+            .expect("缺少 success 写入");
+        assert!(exit_check < success, "安装器非 0 必须先于 success 判定");
+        assert!(version_fail < success, "版本不一致必须先于 success 判定");
+        assert!(script.contains("throw \"安装程序退出码"));
     }
 
     #[cfg(windows)]

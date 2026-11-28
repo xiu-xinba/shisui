@@ -109,6 +109,10 @@ try {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\task_migrate_selftest.ps1")
     Assert-LastExit "task_migrate_selftest.ps1"
 
+    Write-Step "安装器 /UPDATEVIEW 任务策略自检（合成 XML，不访问真实计划任务）"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\updateview_task_selftest.ps1")
+    Assert-LastExit "updateview_task_selftest.ps1"
+
     Write-Step "卸载清单/归属无副作用检查（合成目录）"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\uninstall_manifest_selftest.ps1")
     Assert-LastExit "uninstall_manifest_selftest.ps1"
