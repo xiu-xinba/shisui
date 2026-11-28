@@ -29,11 +29,30 @@ pub struct Cached<T> {
 }
 
 // ---------- 结构体 ----------
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IndexPoint {
     pub date: String,
     pub close: f64,
     pub volume: f64,
+    /// CSIndex OHLC（指数点）；其他源可缺失。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<f64>,
+    /// CSIndex changePct，百分数口径（0.79 = +0.79%）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_pct: Option<f64>,
+    /// 成交额（亿元）；CSIndex tradingValue 原单位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_yi: Option<f64>,
+    /// 实际提供者（csindex/sina/tencent）；仅序列最后一点记录，旧缓存为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// 主源失败后的回退原因；仅序列最后一点记录，无回退为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -264,6 +283,68 @@ fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
     }
 }
 
+/// CSIndex index-perf 覆盖的指数；399673/399006 与 ETF 明确不在覆盖内。
+fn csindex_index_code(symbol: &str) -> Option<&'static str> {
+    match symbol.trim() {
+        "sh000001" => Some("000001"),
+        "sh000016" => Some("000016"),
+        "sh000300" => Some("000300"),
+        "sh000905" => Some("000905"),
+        _ => None,
+    }
+}
+
+type KlineFetch<'a> = Box<dyn FnOnce() -> Result<Vec<IndexPoint>> + 'a>;
+type KlineAttempt<'a> = (&'static str, KlineFetch<'a>);
+
+/// 按顺序尝试 K 线源；成功时把真实 provider 与之前失败原因写到点上。
+fn run_kline_chain(attempts: Vec<KlineAttempt<'_>>) -> Result<Vec<IndexPoint>> {
+    let mut errors: Vec<String> = Vec::new();
+    for (provider, fetch) in attempts {
+        match fetch() {
+            Ok(mut points) if !points.is_empty() => {
+                let fallback = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("；"))
+                };
+                if let Some(last) = points.last_mut() {
+                    last.provider = Some(provider.to_string());
+                    last.fallback_reason = fallback;
+                }
+                return Ok(points);
+            }
+            Ok(_) => errors.push(format!("{provider}: 空数据")),
+            Err(e) => errors.push(format!("{provider}: {e:#}")),
+        }
+    }
+    Err(anyhow!("全部 K 线源失败：{}", errors.join("；")))
+}
+
+/// 指数日线路由：CSIndex 覆盖的四个指数按 CSIndex → 新浪 → 腾讯；
+/// 其他指数与 ETF 保持 新浪 → 腾讯。
+fn routed_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let Some(code) = csindex_index_code(symbol) else {
+        return sina_kline_uncached(symbol, datalen);
+    };
+    let symbol_sina = symbol.to_string();
+    let symbol_tencent = symbol.to_string();
+    run_kline_chain(vec![
+        (
+            "csindex",
+            Box::new(move || csindex_kline_uncached(code, datalen)),
+        ),
+        (
+            "sina",
+            Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
+        ),
+        (
+            "tencent",
+            Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
+        ),
+    ])
+}
+
 // ---------- 新浪：K线 ----------
 /// K 线请求 URL 的生产构造（测试断言 symbol→URL 的生产路径映射，如
 /// 指数 000300 必须走 sh000300 而不是 sz000300）。
@@ -296,20 +377,27 @@ fn parse_tencent_kline(text: &str, symbol: &str) -> Result<Vec<IndexPoint>> {
         let close = a.get(2).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
         let volume = a.get(5).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
         if !day.is_empty() && close > 0.0 {
-            out.push(IndexPoint { date: day, close, volume });
+            out.push(IndexPoint { date: day, close, volume, ..Default::default() });
         }
     }
     if out.is_empty() { return Err(anyhow!("tencent kline 返回空数据")); }
     Ok(out)
 }
 
-/// symbol 形如 sh000300 / sh510300；主源新浪失败时尝试腾讯同口径不复权日线。
+/// symbol 形如 sh000300 / sh510300；新浪失败时尝试腾讯同口径不复权日线。
 fn sina_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
-    match sina_kline_primary(symbol, datalen) {
-        Ok(v) => Ok(v),
-        Err(primary) => tencent_kline_uncached(symbol, datalen)
-            .with_context(|| format!("新浪主源失败（{primary:#}），腾讯备源也失败")),
-    }
+    let symbol_sina = symbol.to_string();
+    let symbol_tencent = symbol.to_string();
+    run_kline_chain(vec![
+        (
+            "sina",
+            Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
+        ),
+        (
+            "tencent",
+            Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
+        ),
+    ])
 }
 
 fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
@@ -323,7 +411,7 @@ fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
         let close = row["close"].as_str().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
         let volume = row["volume"].as_str().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
         if !day.is_empty() && close > 0.0 {
-            out.push(IndexPoint { date: day, close, volume });
+            out.push(IndexPoint { date: day, close, volume, ..Default::default() });
         }
     }
     if out.is_empty() {
@@ -854,6 +942,82 @@ pub(crate) fn parse_csindex_pe_payload(text: &str) -> Result<Vec<(String, f64)>>
     Ok(out)
 }
 
+/// 中证指数日线解析（生产入口与 fixture 共用）。
+/// tradeDate 规范化 YYYY-MM-DD；close 必填且 >0；tradingVol 必填（股，与新浪 volume 同口径）；
+/// OHLC/changePct/tradingValue 可缺失；tradingValue 原单位亿元。
+/// 重复日期以后出现的行覆盖先前行；输出升序并只保留最近 datalen 条。
+pub(crate) fn parse_csindex_kline_payload(
+    text: &str,
+    datalen: u32,
+) -> Result<Vec<IndexPoint>> {
+    let v: Value = serde_json::from_str(text)?;
+    let rows = v["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("csindex index-perf 无 data 数组"))?;
+    let number = |row: &Value, key: &str| -> Option<f64> {
+        row.get(key).and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+    };
+    let mut by_date: BTreeMap<String, IndexPoint> = BTreeMap::new();
+    for row in rows {
+        let Some(date) = row["tradeDate"]
+            .as_str()
+            .map(normalize_date)
+            .filter(|d| !d.is_empty())
+        else {
+            continue;
+        };
+        let Some(close) = number(row, "close").filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let Some(volume) = number(row, "tradingVol").filter(|v| v.is_finite() && *v >= 0.0) else {
+            continue;
+        };
+        let positive = |key: &str| number(row, key).filter(|v| v.is_finite() && *v > 0.0);
+        let change_pct = number(row, "changePct").filter(|v| v.is_finite());
+        let amount_yi = number(row, "tradingValue").filter(|v| v.is_finite());
+        let point = IndexPoint {
+            date: date.clone(),
+            close,
+            volume,
+            open: positive("open"),
+            high: positive("high"),
+            low: positive("low"),
+            change_pct,
+            amount_yi,
+            provider: None,
+            fallback_reason: None,
+        };
+        // 确定契约：同一 tradeDate 后出现的行覆盖先前行。
+        by_date.insert(date, point);
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("csindex index-perf 返回空数据"));
+    }
+    let mut out: Vec<IndexPoint> = by_date.into_values().collect();
+    if datalen > 0 && out.len() > datalen as usize {
+        out = out.split_off(out.len() - datalen as usize);
+    }
+    Ok(out)
+}
+
+/// 中证指数日线（index-perf）；归档 dataset=IndexDaily，provider=csindex。
+fn csindex_kline_uncached(code: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let end = today_yyyymmdd();
+    let url = format!(
+        "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate=20050101&endDate={end}"
+    );
+    let text = http_text(
+        &url,
+        Some("https://www.csindex.com.cn/"),
+        "csindex",
+        crate::core::source_registry::DatasetId::IndexDaily,
+    )?;
+    parse_csindex_kline_payload(&text, datalen)
+}
+
 /// 中证指数日线 PE 序列（2011 年起）：date(YYYYMMDD), PE
 fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
     let end = today_yyyymmdd();
@@ -1378,6 +1542,64 @@ fn source_status<T>(
     }
 }
 
+fn kline_provider_label(points: &[IndexPoint]) -> &'static str {
+    match points.last().and_then(|p| p.provider.as_deref()) {
+        Some("csindex") => "中证/CSIndex",
+        Some("sina") => "新浪K线",
+        Some("tencent") => "腾讯K线",
+        _ => "缓存（来源未记录）",
+    }
+}
+
+/// K 线来源状态：来源标签来自数据点记录的真实 provider；
+/// 回退原因写入 reason，stale 缓存仍标 CACHE_FALLBACK 并保留缓存日期。
+fn kline_source_status(
+    key: &str,
+    label: &str,
+    points: &[IndexPoint],
+    cached: &Cached<Vec<IndexPoint>>,
+) -> SourceStatus {
+    let data_date = points
+        .last()
+        .map(|p| normalize_date(&p.date))
+        .unwrap_or_default();
+    let provider = points.last().and_then(|p| p.provider.as_deref());
+    let fallback = points.last().and_then(|p| p.fallback_reason.clone());
+    let no_date = data_date.is_empty();
+    let source = kline_provider_label(points);
+    let reason = if cached.stale {
+        match &fallback {
+            Some(f) => format!("CACHE_FALLBACK：{f}"),
+            None => "CACHE_FALLBACK".to_string(),
+        }
+    } else if no_date {
+        "NO_VALID_DATE".to_string()
+    } else if provider.is_none() {
+        "PROVIDER_UNKNOWN".to_string()
+    } else if let Some(f) = fallback {
+        f
+    } else {
+        "OK".to_string()
+    };
+    SourceStatus {
+        key: key.to_string(),
+        label: label.to_string(),
+        data_date,
+        cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
+        stale: cached.stale,
+        source: source.to_string(),
+        reason,
+        status: if cached.stale {
+            "stale"
+        } else if no_date {
+            "missing"
+        } else {
+            "available"
+        }
+        .into(),
+    }
+}
+
 fn failed_source(key: &str, label: &str, source: &str, reason: &str) -> SourceStatus {
     SourceStatus {
         key: key.to_string(),
@@ -1458,19 +1680,18 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let hs300_c = hs300_result?;
     note_stale(&hs300_c, &mut stale_dates);
     let price_stale = hs300_c.stale;
-    sources.push(source_status(
+    sources.push(kline_source_status(
         "kline_sh000300_2500",
         "沪深300日线",
-        hs300_c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+        &hs300_c.value,
         &hs300_c,
-        "新浪K线",
     ));
     let hs300 = hs300_c.value;
     let core_date = hs300
         .last()
         .map(|p| normalize_date(&p.date))
         .unwrap_or_default();
-    notes.push("新浪K线".to_string());
+    notes.push(kline_provider_label(&hs300).to_string());
     let quotes_c = quotes_result?;
     note_stale(&quotes_c, &mut stale_dates);
     let core_quote_stale = quotes_c.stale;
@@ -1537,12 +1758,11 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     }
     let sh_index_c = sh_index_result?;
     note_stale(&sh_index_c, &mut stale_dates);
-    sources.push(source_status(
+    sources.push(kline_source_status(
         "kline_sh000001_130",
         "上证指数日线",
-        sh_index_c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+        &sh_index_c.value,
         &sh_index_c,
-        "新浪K线",
     ));
     let sh_index = sh_index_c.value;
 
@@ -1645,18 +1865,28 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     match &spread_a_result {
         Ok(a) => {
             note_stale(a, &mut stale_dates);
-            sources.push(source_status("kline_sh000016_30", "上证50日线", a.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(), a, "新浪K线"));
+            sources.push(kline_source_status(
+                "kline_sh000016_30",
+                "上证50日线",
+                &a.value,
+                a,
+            ));
             spread_a_points = Some(a.value.clone());
         }
-        Err(e) => sources.push(failed_source("kline_sh000016_30", "上证50日线", "新浪K线", &format!("SPREAD_A_FETCH_FAILED: {e:#}"))),
+        Err(e) => sources.push(failed_source("kline_sh000016_30", "上证50日线", "中证/新浪/腾讯 K线", &format!("SPREAD_A_FETCH_FAILED: {e:#}"))),
     }
     match &spread_b_result {
         Ok(b) => {
             note_stale(b, &mut stale_dates);
-            sources.push(source_status("kline_sz399673_30", "创业板50日线", b.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(), b, "新浪K线"));
+            sources.push(kline_source_status(
+                "kline_sz399673_30",
+                "创业板50日线",
+                &b.value,
+                b,
+            ));
             spread_b_points = Some(b.value.clone());
         }
-        Err(e) => sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}"))),
+        Err(e) => sources.push(failed_source("kline_sz399673_30", "创业板50日线", "新浪/腾讯 K线", &format!("SPREAD_B_FETCH_FAILED: {e:#}"))),
     }
     let spread20 = match (spread_a_points.as_deref(), spread_b_points.as_deref()) {
         (Some(a), Some(b)) => aligned_spread20(a, b),
@@ -1686,23 +1916,28 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         let points_ref = if index == 0 {
             Some(&hs300)
         } else {
+            let symbol = VALUATION_SYMBOLS[index].0;
+            let chain_label = if csindex_index_code(symbol).is_some() {
+                "中证/新浪/腾讯 K线"
+            } else {
+                "新浪/腾讯 K线"
+            };
             match valuation_fetches[index - 1].as_ref() {
                 Ok(c) => {
                     note_stale(c, &mut stale_dates);
-                    sources.push(source_status(
-                        &format!("kline_{}_2500", VALUATION_SYMBOLS[index].0),
+                    sources.push(kline_source_status(
+                        &format!("kline_{}_2500", symbol),
                         &format!("{name}日线"),
-                        c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+                        &c.value,
                         c,
-                        "新浪K线",
                     ));
                     Some(&c.value)
                 }
                 Err(e) => {
                     sources.push(failed_source(
-                        &format!("kline_{}_2500", VALUATION_SYMBOLS[index].0),
+                        &format!("kline_{}_2500", symbol),
                         &format!("{name}日线"),
-                        "新浪K线",
+                        chain_label,
                         &format!("LONG_HISTORY_FETCH_FAILED: {e:#}"),
                     ));
                     None
@@ -1824,17 +2059,16 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let etf_c = etf_result.ok();
     if let Some(c) = &etf_c {
         note_stale(c, &mut stale_dates);
-        sources.push(source_status(
+        sources.push(kline_source_status(
             "kline_sh510300_60",
             "510300 日线",
-            c.value.last().map(|p| normalize_date(&p.date)).unwrap_or_default(),
+            &c.value,
             c,
-            "新浪K线",
         ));
     }
     if etf_c.is_none() {
         if let Some(e) = &etf_err {
-            sources.push(failed_source("kline_sh510300_60", "510300 日线", "新浪K线", &format!("ETF_QUOTE_FETCH_FAILED: {e}")));
+            sources.push(failed_source("kline_sh510300_60", "510300 日线", "新浪/腾讯 K线", &format!("ETF_QUOTE_FETCH_FAILED: {e}")));
         }
     }
     let etf_vol_pct = etf_c.map(|c| {
@@ -2031,7 +2265,7 @@ pub fn sina_kline_with(
     force: bool,
 ) -> Result<Cached<Vec<IndexPoint>>> {
     cached_json_with(&format!("kline_{symbol}_{datalen}"), force, || {
-        sina_kline_uncached(symbol, datalen)
+        routed_kline_uncached(symbol, datalen)
     })
 }
 
@@ -2132,6 +2366,7 @@ mod tests {
             date: dates[20].clone(),
             close: 999.0,
             volume: 1.0,
+            ..Default::default()
         });
         let b = spread_points(&dates, 2.0);
         let expected = (999.0 / a[0].close - 1.0) - (b[20].close / b[0].close - 1.0);
@@ -2158,6 +2393,7 @@ mod tests {
                 date: date.clone(),
                 close: base + i as f64,
                 volume: 1.0,
+                ..Default::default()
             })
             .collect()
     }
@@ -2290,6 +2526,159 @@ mod tests {
         let b = parse_breadth_em(&ok).expect("合法 bucket 应解析");
         assert_eq!((b.adv, b.dec, b.flat), (5, 3, 2));
         assert_eq!(b.date, "2026-11-25");
+    }
+
+    /// CSIndex index-perf -> IndexPoint：OHLC/量额映射、日期排序、重复与缺字段契约。
+    #[test]
+    fn parse_csindex_kline_maps_fields_and_normalizes_rows() {
+        let payload = serde_json::json!({"data": [
+            {"tradeDate":"20261127","open":3909.077,"high":4067.014,"low":3883.797,
+             "close":4063.06,"changePct":4.17,"tradingVol":25676381500.0,"tradingValue":6143.37},
+            {"tradeDate":"2026-11-25","open":"3929.84","high":3937.329,"low":3886.918,
+             "close":"3898.236","changePct":"-1.65","tradingVol":"18177348700","tradingValue":"4109.85"},
+            {"tradeDate":"2026-11-26","close":3900.548,"tradingVol":15994723500.0}
+        ]}).to_string();
+        let rows = parse_csindex_kline_payload(&payload, 0).expect("合法 fixture 应解析");
+        assert_eq!(rows.iter().map(|p| p.date.as_str()).collect::<Vec<_>>(), vec!["2026-11-25", "2026-11-26", "2026-11-27"]);
+        let last = rows.last().unwrap();
+        assert!((last.close - 4063.06).abs() < 1e-9);
+        assert!((last.volume - 25_676_381_500.0).abs() < 1e-3);
+        assert_eq!(last.open, Some(3909.077));
+        assert_eq!(last.high, Some(4067.014));
+        assert_eq!(last.low, Some(3883.797));
+        assert_eq!(last.change_pct, Some(4.17));
+        assert_eq!(last.amount_yi, Some(6143.37), "tradingValue 按亿元保存");
+        let mid = &rows[1];
+        assert_eq!(mid.open, None, "缺失 OHLC 必须是 None");
+        assert_eq!(mid.change_pct, None);
+
+        // 与同日新浪 fixture 对比：close 容差 <0.01，volume 同口径不转换。
+        let sina_close = 4063.064_f64;
+        let sina_volume = 25_676_381_500.0_f64;
+        assert!((last.close - sina_close).abs() < 0.01);
+        assert!((last.volume - sina_volume).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_csindex_kline_skips_bad_rows_and_last_duplicate_wins() {
+        let payload = serde_json::json!({"data": [
+            {"tradeDate":"20260231","close":1.0,"tradingVol":1.0},
+            {"tradeDate":"2026-11-25","close":0.0,"tradingVol":1.0},
+            {"tradeDate":"2026-11-25","close":2.0},
+            {"tradeDate":"2026-11-26","close":3.0,"tradingVol":10.0},
+            {"tradeDate":"2026-11-26","close":4.0,"tradingVol":20.0}
+        ]}).to_string();
+        let rows = parse_csindex_kline_payload(&payload, 0).expect("保留有效日");
+        assert_eq!(rows.len(), 1, "bad date/close/volume 行跳过");
+        assert_eq!(rows[0].date, "2026-11-26");
+        assert_eq!(rows[0].close, 4.0, "重复日期后出现行覆盖前行");
+        assert_eq!(rows[0].volume, 20.0);
+
+        let trimmed = parse_csindex_kline_payload(
+            &serde_json::json!({"data":[
+                {"tradeDate":"20261124","close":1.0,"tradingVol":1.0},
+                {"tradeDate":"20261125","close":2.0,"tradingVol":2.0},
+                {"tradeDate":"20261126","close":3.0,"tradingVol":3.0}
+            ]}).to_string(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(trimmed.iter().map(|p| p.close).collect::<Vec<_>>(), vec![2.0, 3.0]);
+    }
+
+    #[test]
+    fn parse_csindex_kline_rejects_empty_or_invalid_payload() {
+        assert!(parse_csindex_kline_payload(r#"{"data":[]}"#, 0).is_err());
+        assert!(parse_csindex_kline_payload(r#"{"data":[{"tradeDate":"2026-11-25","close":0,"tradingVol":1}]}"#, 0).is_err());
+        assert!(parse_csindex_kline_payload(r#"{"msg":"bad"}"#, 0).is_err());
+    }
+
+    #[test]
+    fn old_index_point_cache_still_deserializes() {
+        let old = r#"{"date":"2026-11-25","close":3898.24,"volume":18177348700}"#;
+        let point: IndexPoint = serde_json::from_str(old).expect("旧缓存必须兼容");
+        assert_eq!(point.close, 3898.24);
+        assert_eq!(point.open, None);
+        assert_eq!(point.amount_yi, None);
+        assert_eq!(point.provider, None);
+    }
+
+    #[test]
+    fn csindex_coverage_is_exact_and_excludes_other_indices_and_etfs() {
+        for symbol in ["sh000001", "sh000016", "sh000300", "sh000905"] {
+            assert!(csindex_index_code(symbol).is_some(), "{symbol} 应覆盖");
+        }
+        for symbol in ["sz399673", "sz399006", "sh510300", "sh600000", "sz000001"] {
+            assert!(csindex_index_code(symbol).is_none(), "{symbol} 不在 CSIndex 日线覆盖内");
+        }
+    }
+
+    #[test]
+    fn kline_chain_records_real_provider_and_fallback_reason() {
+        fn one(close: f64) -> Vec<IndexPoint> {
+            vec![IndexPoint { date: "2026-11-25".into(), close, volume: 1.0, ..Default::default() }]
+        }
+        let primary = run_kline_chain(vec![(
+            "csindex",
+            Box::new(|| Ok(one(1.0))),
+        )])
+        .unwrap();
+        assert_eq!(primary[0].provider.as_deref(), Some("csindex"));
+        assert!(primary[0].fallback_reason.is_none());
+
+        let second = run_kline_chain(vec![
+            ("csindex", Box::new(|| Err(anyhow!("cs down")))),
+            ("sina", Box::new(|| Ok(one(2.0)))),
+        ])
+        .unwrap();
+        assert_eq!(second[0].provider.as_deref(), Some("sina"));
+        let reason = second[0].fallback_reason.as_deref().unwrap_or("");
+        assert!(reason.contains("csindex"), "{reason}");
+
+        let third = run_kline_chain(vec![
+            ("csindex", Box::new(|| Err(anyhow!("cs down")))),
+            ("sina", Box::new(|| Err(anyhow!("sina down")))),
+            ("tencent", Box::new(|| Ok(one(3.0)))),
+        ])
+        .unwrap();
+        assert_eq!(third[0].provider.as_deref(), Some("tencent"));
+        let reason = third[0].fallback_reason.as_deref().unwrap_or("");
+        assert!(reason.contains("csindex") && reason.contains("sina"), "{reason}");
+
+        let none = run_kline_chain(vec![
+            ("csindex", Box::new(|| Err(anyhow!("cs down")))),
+            ("sina", Box::new(|| Err(anyhow!("sina down")))),
+            ("tencent", Box::new(|| Err(anyhow!("tencent down")))),
+        ]);
+        assert!(none.is_err());
+    }
+
+    #[test]
+    fn kline_source_status_uses_provider_and_stale_reason() {
+        let mut points = vec![IndexPoint {
+            date: "2026-11-25".into(),
+            close: 1.0,
+            volume: 1.0,
+            provider: Some("csindex".into()),
+            ..Default::default()
+        }];
+        let fresh = Cached { value: vec![], stale: false, cache_date: None };
+        let status = kline_source_status("k", "指数日线", &points, &fresh);
+        assert_eq!(status.source, "中证/CSIndex");
+        assert_eq!(status.reason, "OK");
+        assert_eq!(status.data_date, "2026-11-25");
+
+        points[0].provider = Some("tencent".into());
+        points[0].fallback_reason = Some("csindex: down；sina: down".into());
+        let status = kline_source_status("k", "指数日线", &points, &fresh);
+        assert_eq!(status.source, "腾讯K线");
+        assert!(status.reason.contains("csindex"));
+
+        let stale = Cached { value: vec![], stale: true, cache_date: Some("20261124".into()) };
+        let status = kline_source_status("k", "指数日线", &points, &stale);
+        assert_eq!(status.status, "stale");
+        assert!(status.reason.starts_with("CACHE_FALLBACK"), "{}", status.reason);
+        assert_eq!(status.cache_date.as_deref(), Some("2026-11-24"));
     }
 
     /// 中证 PE 返回 20261111，两融 DIM_DATE 带时间，均在展示前统一为 YYYY-MM-DD。
@@ -2485,7 +2874,7 @@ mod tests {
                 c1.fetch_add(1, Ordering::SeqCst);
                 s1.wait();
                 r1.wait();
-                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 5.0, volume: 0.0 }])
+                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 5.0, volume: 0.0, ..Default::default() }])
             })
         });
         started.wait();
@@ -2494,7 +2883,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             quote_points_with(&k2, || {
                 c2.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 4.0, volume: 0.0 }])
+                Ok(vec![IndexPoint { date: "2026-11-20".into(), close: 4.0, volume: 0.0, ..Default::default() }])
             })
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2527,7 +2916,7 @@ mod tests {
                     let n = c.fetch_add(1, Ordering::SeqCst);
                     r.wait();
                     let close = if n == 0 { 5.0 } else { 4.0 };
-                    Ok(vec![IndexPoint { date: "2026-11-20".into(), close, volume: 0.0 }])
+                    Ok(vec![IndexPoint { date: "2026-11-20".into(), close, volume: 0.0, ..Default::default() }])
                 })
             }));
         }
@@ -2966,6 +3355,32 @@ mod cache_tests {
             dir.path.join(format!("margin_{today}.json")).is_file(),
             "旧文件保留不删"
         );
+    }
+
+    /// P1.4：CSIndex 日线归档 dataset=IndexDaily，原始响应可重放解析。
+    #[test]
+    fn archived_raw_can_replay_csindex_index_daily_parser() {
+        let dir = TempDir::new("raw-index-daily-replay");
+        let body = br#"{"data":[{"tradeDate":"20261127","open":3909.077,"high":4067.014,"low":3883.797,"close":4063.06,"changePct":4.17,"tradingVol":25676381500.0,"tradingValue":6143.37}]}"#;
+        let path = crate::core::raw_archive::archive_bytes_at(
+            &dir.path,
+            chrono::Local::now(),
+            "csindex",
+            "IndexDaily",
+            "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode=000300",
+            "application/json",
+            body,
+        )
+        .expect("归档应成功")
+        .expect("首次应写文件");
+        assert!(path.to_string_lossy().contains("IndexDaily"), "dataset 目录必须为 IndexDaily");
+        let raw = std::fs::read(&path).expect("读取归档文件");
+        let rows = parse_csindex_kline_payload(&String::from_utf8_lossy(&raw), 0)
+            .expect("归档内容应可解析");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].date, "2026-11-27");
+        assert!((rows[0].close - 4063.06).abs() < 1e-9);
+        assert_eq!(rows[0].amount_yi, Some(6143.37));
     }
 
     /// P1.2：归档的原始响应足以重放现有解析器（CSIndex PE）。
