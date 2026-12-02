@@ -7,6 +7,7 @@ pub mod etf_metrics;
 pub mod etf_registry;
 pub mod holdings_import;
 pub mod ocr;
+pub mod pack;
 pub mod portfolio;
 pub mod quota;
 pub mod raw_archive;
