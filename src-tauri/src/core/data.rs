@@ -18,6 +18,24 @@ type PeInputRef<'a> = (&'static str, &'static str, Option<&'a Vec<(String, f64)>
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_TEXT_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
 
+/// 数据实际来源：在线、缓存或本地 Pack。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataOrigin {
+    Online,
+    Cache,
+    Pack,
+}
+
+impl DataOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DataOrigin::Online => "online",
+            DataOrigin::Cache => "cache",
+            DataOrigin::Pack => "pack",
+        }
+    }
+}
+
 /// 一次带缓存的数据抓取结果：
 /// `stale=false` 表示当日新抓取；`stale=true` 表示抓取失败后回退到了旧日期缓存，
 /// `cache_date` 是该缓存的日期（YYYYMMDD），供上层如实展示，不冒充当日数据。
@@ -26,6 +44,7 @@ pub struct Cached<T> {
     pub value: T,
     pub stale: bool,
     pub cache_date: Option<String>,
+    pub origin: DataOrigin,
 }
 
 // ---------- 结构体 ----------
@@ -134,11 +153,22 @@ pub struct SourceStatus {
     /// available/stale/missing；供研报证据投影直接使用。
     #[serde(default)]
     pub status: String,
+    /// online/cache/pack：该字段实际来源；P1.6 UI 契约。
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MarketSnapshot {
     pub trade_date: String,
+    /// online/mixed/offline/unavailable；required 数据不可用时不会返回快照。
+    #[serde(default)]
+    pub data_mode: String,
+    /// 本次实际兜底使用的 Pack（未使用为空）。
+    #[serde(default)]
+    pub pack_id: Option<String>,
+    #[serde(default)]
+    pub pack_as_of: Option<String>,
     /// 核心行情日（沪深300 日线最后日期）；报告目标日必须与它一致。
     #[serde(default)]
     pub core_date: String,
@@ -474,11 +504,29 @@ pub fn sina_quotes_with(symbols: &[&str], force: bool) -> Result<Cached<Vec<Sina
 }
 
 // ---------- 东方财富：涨跌分布 ----------
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Breadth {
     pub adv: u32,
     pub dec: u32,
     pub flat: u32,
     pub date: String,
+}
+
+/// 涨跌家数在线/缓存结果；None 表示不可用，不允许自动变成 0/0/0。
+#[derive(Clone, Debug)]
+pub(crate) struct BreadthOutcome {
+    pub breadth: Option<Breadth>,
+    pub source: String,
+    pub stale: bool,
+    pub cache_date: Option<String>,
+    pub error: String,
+    pub origin: DataOrigin,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BreadthCacheFile {
+    breadth: Breadth,
+    source: String,
 }
 
 pub fn breadth_em() -> Result<Breadth> {
@@ -642,6 +690,93 @@ pub fn breadth_legu() -> Result<Breadth> {
     Ok(Breadth { adv, dec, flat, date })
 }
 
+fn breadth_online() -> Result<(Breadth, String)> {
+    match breadth_em() {
+        Ok(b) => Ok((b, "东财".to_string())),
+        Err(e1) => breadth_legu()
+            .map(|b| (b, "乐咕".to_string()))
+            .with_context(|| format!("涨跌家数双源均失败：东财 {e1:#}；乐咕失败")),
+    }
+}
+
+/// 在线失败时读取最后有效 breadth 缓存；坏缓存跳过，无缓存返回 None。
+/// 缓存命中必须标 stale + cache_date，后续再按核心日期做 H3 stale/missing 判定。
+fn breadth_with_cache_in(
+    dir: &std::path::Path,
+    fetch: impl FnOnce() -> Result<(Breadth, String)>,
+) -> BreadthOutcome {
+    match fetch() {
+        Ok((breadth, source)) => {
+            let file = dir.join(format!("breadth_{}.json", today_yyyymmdd()));
+            let payload = BreadthCacheFile {
+                breadth: breadth.clone(),
+                source: source.clone(),
+            };
+            if let Ok(text) = serde_json::to_string(&payload) {
+                let _ = write_cache_atomic(&file, &text);
+            }
+            BreadthOutcome {
+                breadth: Some(breadth),
+                source,
+                stale: false,
+                cache_date: None,
+                error: String::new(),
+                origin: DataOrigin::Online,
+            }
+        }
+        Err(e) => {
+            let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if !name.starts_with("breadth_") || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let date = name
+                        .trim_start_matches("breadth_")
+                        .trim_end_matches(".json")
+                        .to_string();
+                    if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) {
+                        candidates.push((date, ent.path()));
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            for (date, path) in candidates {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(cached) = serde_json::from_str::<BreadthCacheFile>(&text) else {
+                    continue;
+                };
+                if cached.breadth.date.is_empty() {
+                    continue;
+                }
+                return BreadthOutcome {
+                    breadth: Some(cached.breadth),
+                    source: cached.source,
+                    stale: true,
+                    cache_date: Some(date),
+                    error: String::new(),
+                    origin: DataOrigin::Cache,
+                };
+            }
+            BreadthOutcome {
+                breadth: None,
+                source: "东方财富/乐咕".to_string(),
+                stale: false,
+                cache_date: None,
+                error: format!("{e:#}"),
+                origin: DataOrigin::Online,
+            }
+        }
+    }
+}
+
+fn breadth_with_cache() -> BreadthOutcome {
+    breadth_with_cache_in(&cache_dir(), breadth_online)
+}
+
 // ---------- 指标计算 ----------
 fn today_yyyymmdd() -> String {
     // 本地日期；与旧 UTC 版本相比，当日缓存改在北京时间零点翻新。
@@ -730,7 +865,7 @@ fn cached_json_in<T: Serialize + serde::de::DeserializeOwned>(
     if !bypass_today {
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
-                return Ok(Cached { value: v, stale: false, cache_date: None });
+                return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
             }
         }
     }
@@ -740,7 +875,7 @@ fn cached_json_in<T: Serialize + serde::de::DeserializeOwned>(
     if let Ok(text) = serde_json::to_string(&value) {
         let _ = write_cache_atomic(&file, &text);
     }
-    Ok(Cached { value, stale: false, cache_date: None })
+    Ok(Cached { value, stale: false, cache_date: None, origin: DataOrigin::Online })
 }
 
 /// 抓取失败后的回退：同 key 的旧日期缓存，从新到旧逐个尝试解析。
@@ -772,6 +907,7 @@ fn fallback_cache_in<T: serde::de::DeserializeOwned>(
                     value: v,
                     stale: true,
                     cache_date: Some(date),
+                    origin: DataOrigin::Cache,
                 });
             }
         }
@@ -824,7 +960,7 @@ where
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
                 if validate(&v).is_ok() {
-                    return Ok(Cached { value: v, stale: false, cache_date: None });
+                    return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
                 }
             }
         }
@@ -834,7 +970,7 @@ where
     if let Ok(text) = serde_json::to_string(&value) {
         let _ = write_cache_atomic(&file, &text);
     }
-    Ok(Cached { value, stale: false, cache_date: None })
+    Ok(Cached { value, stale: false, cache_date: None, origin: DataOrigin::Online })
 }
 
 fn fallback_cache_checked_in<T, V>(
@@ -870,6 +1006,7 @@ where
                         value: v,
                         stale: true,
                         cache_date: Some(date),
+                        origin: DataOrigin::Cache,
                     });
                 }
             }
@@ -1530,15 +1667,32 @@ fn source_status<T>(
     source: &str,
 ) -> SourceStatus {
     let no_date = data_date.is_empty();
+    let is_pack = cached.origin == DataOrigin::Pack;
     SourceStatus {
         key: key.to_string(),
         label: label.to_string(),
         data_date,
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
-        stale: cached.stale,
-        source: source.to_string(),
-        reason: if cached.stale { "CACHE_FALLBACK".into() } else if no_date { "NO_VALID_DATE".into() } else { "OK".into() },
-        status: if cached.stale { "stale" } else if no_date { "missing" } else { "available" }.into(),
+        stale: cached.stale || is_pack,
+        source: if is_pack { "本地 Pack".to_string() } else { source.to_string() },
+        reason: if is_pack {
+            "PACK_FALLBACK".into()
+        } else if cached.stale {
+            "CACHE_FALLBACK".into()
+        } else if no_date {
+            "NO_VALID_DATE".into()
+        } else {
+            "OK".into()
+        },
+        status: if cached.stale || is_pack {
+            "stale"
+        } else if no_date {
+            "missing"
+        } else {
+            "available"
+        }
+        .into(),
+        origin: cached.origin.as_str().into(),
     }
 }
 
@@ -1566,8 +1720,15 @@ fn kline_source_status(
     let provider = points.last().and_then(|p| p.provider.as_deref());
     let fallback = points.last().and_then(|p| p.fallback_reason.clone());
     let no_date = data_date.is_empty();
-    let source = kline_provider_label(points);
-    let reason = if cached.stale {
+    let is_pack = cached.origin == DataOrigin::Pack;
+    let source = if is_pack {
+        "本地 Pack"
+    } else {
+        kline_provider_label(points)
+    };
+    let reason = if is_pack {
+        "PACK_FALLBACK".to_string()
+    } else if cached.stale {
         match &fallback {
             Some(f) => format!("CACHE_FALLBACK：{f}"),
             None => "CACHE_FALLBACK".to_string(),
@@ -1586,10 +1747,10 @@ fn kline_source_status(
         label: label.to_string(),
         data_date,
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
-        stale: cached.stale,
+        stale: cached.stale || is_pack,
         source: source.to_string(),
         reason,
-        status: if cached.stale {
+        status: if cached.stale || is_pack {
             "stale"
         } else if no_date {
             "missing"
@@ -1597,6 +1758,7 @@ fn kline_source_status(
             "available"
         }
         .into(),
+        origin: cached.origin.as_str().into(),
     }
 }
 
@@ -1610,6 +1772,7 @@ fn failed_source(key: &str, label: &str, source: &str, reason: &str) -> SourceSt
         source: source.to_string(),
         reason: reason.to_string(),
         status: "missing".into(),
+        origin: DataOrigin::Online.as_str().into(),
     }
 }
 
@@ -1643,13 +1806,189 @@ fn breadth_evidence_status(breadth_date: &str, core_date: &str) -> (bool, bool, 
 /// B2：不再预删当日缓存——今日旧快照保留到新内容原子覆盖成功为止；
 /// 抓取失败时当日好数据仍是回退候选（标记 stale 如实呈现），显式
 /// 「清空行情缓存」才是删除入口。历史日期缓存始终保留。
-pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
-    // B2：force 只作为本次请求的缓存策略向下传递，不设置进程级全局状态。
-    let mut notes: Vec<String> = Vec::new();
-    let mut stale_dates: Vec<String> = Vec::new();
-    let mut sources: Vec<SourceStatus> = Vec::new();
+fn pack_number(row: &crate::core::pack::PackRow, key: &str) -> Option<f64> {
+    row.data.get(key).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })
+}
 
-    // 硬失败项并行执行：任一失败仍然按原来的 context 返回 Err。
+fn pack_file_rows<'a>(
+    pack: &'a crate::core::pack::LoadedPack,
+    dataset: &str,
+    symbol: Option<&str>,
+) -> Option<&'a Vec<crate::core::pack::PackRow>> {
+    let meta = pack
+        .manifest
+        .files
+        .iter()
+        .find(|f| f.dataset == dataset && symbol.map(|s| f.symbol == s).unwrap_or(true))?;
+    pack.files.get(&meta.path)
+}
+
+fn pack_kline_cached(
+    pack: &crate::core::pack::LoadedPack,
+    symbol: &str,
+) -> Option<Cached<Vec<IndexPoint>>> {
+    let rows = pack_file_rows(pack, "IndexDaily", Some(symbol))?;
+    let mut points = Vec::new();
+    for row in rows {
+        let close = pack_number(row, "close").filter(|v| v.is_finite() && *v > 0.0)?;
+        let volume = pack_number(row, "volume").filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        points.push(IndexPoint {
+            date: row.date.clone(),
+            close,
+            volume,
+            ..Default::default()
+        });
+    }
+    if points.is_empty() {
+        return None;
+    }
+    Some(Cached {
+        value: points,
+        stale: true,
+        cache_date: None,
+        origin: DataOrigin::Pack,
+    })
+}
+
+fn pack_etf_cached(
+    pack: &crate::core::pack::LoadedPack,
+    symbol: &str,
+) -> Option<Cached<Vec<IndexPoint>>> {
+    let rows = pack_file_rows(pack, "EtfDaily", Some(symbol))?;
+    let mut points = Vec::new();
+    for row in rows {
+        let close = pack_number(row, "close").filter(|v| v.is_finite() && *v > 0.0)?;
+        let volume = pack_number(row, "volume").filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        points.push(IndexPoint {
+            date: row.date.clone(),
+            close,
+            volume,
+            ..Default::default()
+        });
+    }
+    if points.is_empty() {
+        None
+    } else {
+        Some(Cached {
+            value: points,
+            stale: true,
+            cache_date: None,
+            origin: DataOrigin::Pack,
+        })
+    }
+}
+
+fn pack_breadth(pack: &crate::core::pack::LoadedPack) -> Option<Breadth> {
+    let rows = pack_file_rows(pack, "Breadth", None)?;
+    let row = rows.last()?;
+    let adv = pack_number(row, "adv").filter(|v| *v >= 0.0)? as u32;
+    let dec = pack_number(row, "dec").filter(|v| *v >= 0.0)? as u32;
+    let flat = pack_number(row, "flat").filter(|v| *v >= 0.0)? as u32;
+    Some(Breadth {
+        adv,
+        dec,
+        flat,
+        date: row.date.clone(),
+    })
+}
+
+fn pack_bond(pack: &crate::core::pack::LoadedPack) -> Option<Cached<Vec<(String, f64)>>> {
+    let rows = pack_file_rows(pack, "Bond10", None)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let value = pack_number(row, "yield").or_else(|| pack_number(row, "value"))?;
+        if value.is_finite() {
+            out.push((row.date.clone(), value));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Cached {
+            value: out,
+            stale: true,
+            cache_date: None,
+            origin: DataOrigin::Pack,
+        })
+    }
+}
+
+fn pack_margin(pack: &crate::core::pack::LoadedPack) -> Option<Cached<MarginInfo>> {
+    let rows = pack_file_rows(pack, "Margin", None)?;
+    let row = rows.last()?;
+    let mut info: MarginInfo =
+        serde_json::from_value(Value::Object(row.data.clone())).ok()?;
+    if info.as_of.is_empty() {
+        info.as_of = row.date.clone();
+    }
+    Some(Cached {
+        value: info,
+        stale: true,
+        cache_date: None,
+        origin: DataOrigin::Pack,
+    })
+}
+
+fn required_data_error(
+    online: &anyhow::Error,
+    pack_attempt: &std::result::Result<crate::core::pack::LoadedPack, String>,
+) -> anyhow::Error {
+    let online_text = format!("{online:#}");
+    match pack_attempt {
+        Ok(_) => anyhow!(
+            "REQUIRED_DATA_UNAVAILABLE：沪深300核心日线在线失败（{online_text}）；本地 Pack 不含沪深300核心日线"
+        ),
+        Err(e) if e.starts_with("PACK_CURRENT_MISSING") => anyhow!(
+            "REQUIRED_DATA_UNAVAILABLE：沪深300核心日线在线失败（{online_text}）；PACK_NOT_INITIALIZED：本地 Pack 未初始化（{e}）"
+        ),
+        Err(e) => anyhow!(
+            "REQUIRED_DATA_UNAVAILABLE：沪深300核心日线在线失败（{online_text}）；PACK_INVALID：本地 Pack 校验失败（{e}）"
+        ),
+    }
+}
+
+fn data_mode_from(sources: &[SourceStatus]) -> String {
+    let mut online = false;
+    let mut local = false;
+    for source in sources.iter().filter(|s| s.status != "missing") {
+        match source.origin.as_str() {
+            "online" => online = true,
+            "cache" | "pack" => local = true,
+            _ => {}
+        }
+    }
+    match (online, local) {
+        (true, false) => "online",
+        (true, true) => "mixed",
+        (false, true) => "offline",
+        (false, false) => "unavailable",
+    }
+    .to_string()
+}
+
+/// P1.6 降级输入分类：
+/// - 必需：沪深300日线（close + core date）；缺失时先尝试 Pack，否则快照失败。
+/// - 可选：报价、上证量能、breadth、bond10、margin、ETF、PE/股息、估值、spread20；
+///   失败只标 missing/stale/reason，不升级为整个快照硬失败。
+struct OnlineMarketData {
+    hs300_result: Result<Cached<Vec<IndexPoint>>>,
+    quotes_result: Result<Cached<Vec<SinaQuote>>>,
+    breadth_result: BreadthOutcome,
+    sh_index_result: Result<Cached<Vec<IndexPoint>>>,
+    valuation_fetches: Vec<Result<Cached<Vec<IndexPoint>>>>,
+    pe_results: Vec<PeFetchResult>,
+    bond_result: Result<Cached<Vec<(String, f64)>>>,
+    margin_result: Result<Cached<MarginInfo>>,
+    dividend_result: Result<Cached<Vec<(String, f64, f64)>>>,
+    etf_result: Result<Cached<Vec<IndexPoint>>>,
+    spread_a_result: Result<Cached<Vec<IndexPoint>>>,
+    spread_b_result: Result<Cached<Vec<IndexPoint>>>,
+}
+
+fn fetch_online_market(force: bool) -> OnlineMarketData {
     let (hs300_result, quotes_result, breadth_result, sh_index_result) =
         std::thread::scope(|s| {
             let hs300 =
@@ -1661,12 +2000,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
                 ], force)
                 .context("新浪快照拉取失败")
             });
-            let breadth = s.spawn(|| -> Result<(Breadth, &'static str)> {
-                match breadth_em() {
-                    Ok(b) => Ok((b, "东财")),
-                    Err(_) => Ok((breadth_legu().context("涨跌家数双源均失败")?, "乐咕")),
-                }
-            });
+            let breadth = s.spawn(breadth_with_cache);
             let sh_index =
                 s.spawn(move || sina_kline_with("sh000001", 130, force).context("上证指数历史拉取失败"));
             (
@@ -1677,7 +2011,127 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             )
         });
 
-    let hs300_c = hs300_result?;
+    let (
+        valuation_fetches,
+        pe_results,
+        bond_result,
+        margin_result,
+        dividend_result,
+        etf_result,
+        spread_a_result,
+        spread_b_result,
+    ) = std::thread::scope(|s| {
+        let mut valuation_handles = Vec::with_capacity(VALUATION_SYMBOLS.len() - 1);
+        for (symbol, _) in &VALUATION_SYMBOLS[1..] {
+            valuation_handles.push(s.spawn(move || sina_kline_with(symbol, 2500, force)));
+        }
+        let pe_handles: Vec<_> = [
+            ("000300", "沪深300"),
+            ("000905", "中证500"),
+            ("000016", "上证50"),
+        ]
+        .iter()
+        .map(|(code, _)| {
+            let code = *code;
+            s.spawn(move || (code, csindex_pe_series_with(code, force)))
+        })
+        .collect();
+        let bond_handle = s.spawn(move || bond10_series_with(force));
+        let margin_handle = s.spawn(move || margin_info_with(force));
+        let dividend_handle = s.spawn(move || csindex_indicator_with("000300", force));
+        let etf_handle = s.spawn(move || sina_kline_with("sh510300", 60, force));
+        let spread_a = s.spawn(move || sina_kline_with("sh000016", 30, force));
+        let spread_b = s.spawn(move || sina_kline_with("sz399673", 30, force));
+        (
+            valuation_handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>(),
+            pe_handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>(),
+            bond_handle.join().unwrap(),
+            margin_handle.join().unwrap(),
+            dividend_handle.join().unwrap(),
+            etf_handle.join().unwrap(),
+            spread_a.join().unwrap(),
+            spread_b.join().unwrap(),
+        )
+    });
+
+    OnlineMarketData {
+        hs300_result,
+        quotes_result,
+        breadth_result,
+        sh_index_result,
+        valuation_fetches,
+        pe_results,
+        bond_result,
+        margin_result,
+        dividend_result,
+        etf_result,
+        spread_a_result,
+        spread_b_result,
+    }
+}
+
+/// 在线抓取 + 本地 Pack/缓存降级后的快照入口。
+pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
+    assemble_market(fetch_online_market(force), &crate::core::store::data_dir())
+}
+
+fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Result<MarketSnapshot> {
+    // B2：force 只作为本次请求的缓存策略向下传递，不设置进程级全局状态。
+    let mut notes: Vec<String> = Vec::new();
+    let mut stale_dates: Vec<String> = Vec::new();
+    let mut sources: Vec<SourceStatus> = Vec::new();
+
+    let OnlineMarketData {
+        hs300_result,
+        quotes_result,
+        breadth_result,
+        sh_index_result,
+        valuation_fetches,
+        pe_results,
+        bond_result,
+        margin_result,
+        dividend_result,
+        etf_result,
+        spread_a_result,
+        spread_b_result,
+    } = online;
+
+    // P1.6 必需/可选矩阵：必需=沪深300日线 close/core date；下列其余均为可选。
+    // 只有在线缺失且存在可兜底字段时才读取并校验本地 Pack，避免在线正常时全量扫包。
+    let needs_pack = hs300_result.is_err()
+        || sh_index_result.is_err()
+        || breadth_result.breadth.is_none()
+        || valuation_fetches.iter().any(|r| r.is_err())
+        || bond_result.is_err()
+        || margin_result.is_err()
+        || etf_result.is_err()
+        || spread_a_result.is_err()
+        || spread_b_result.is_err();
+    let pack_attempt = if needs_pack {
+        crate::core::pack::load_current(data_dir)
+    } else {
+        Err("PACK_NOT_NEEDED：在线数据完整，未读取本地 Pack".to_string())
+    };
+    let pack = pack_attempt.as_ref().ok();
+    let mut pack_used = false;
+
+    let hs300_c = match hs300_result {
+        Ok(cached) => cached,
+        Err(error) => match pack.and_then(|p| pack_kline_cached(p, "sh000300")) {
+            Some(cached) => {
+                pack_used = true;
+                notes.push("沪深300 使用本地 Pack".to_string());
+                cached
+            }
+            None => return Err(required_data_error(&error, &pack_attempt)),
+        },
+    };
     note_stale(&hs300_c, &mut stale_dates);
     let price_stale = hs300_c.stale;
     sources.push(kline_source_status(
@@ -1692,15 +2146,40 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
         .map(|p| normalize_date(&p.date))
         .unwrap_or_default();
     notes.push(kline_provider_label(&hs300).to_string());
-    let quotes_c = quotes_result?;
-    note_stale(&quotes_c, &mut stale_dates);
-    let core_quote_stale = quotes_c.stale;
-    sources.push(source_status("quotes", "宽基快照", String::new(), &quotes_c, "新浪快照"));
-    let quotes = quotes_c.value;
-    let (breadth, breadth_source, breadth_failure) = match breadth_result {
-        Ok((b, source)) => (Some(b), source.to_string(), String::new()),
-        Err(e) => (None, "东方财富/乐咕".to_string(), format!("{e:#}")),
+    let (quotes_c, quotes_error) = match quotes_result {
+        Ok(cached) => (Some(cached), None),
+        Err(error) => (None, Some(error)),
     };
+    let core_quote_stale = quotes_c.as_ref().map(|c| c.stale).unwrap_or(true);
+    if let Some(cached) = &quotes_c {
+        note_stale(cached, &mut stale_dates);
+        sources.push(source_status("quotes", "宽基快照", String::new(), cached, "新浪快照"));
+    } else if let Some(error) = &quotes_error {
+        sources.push(failed_source(
+            "quotes",
+            "宽基快照",
+            "新浪快照",
+            &format!("QUOTES_UNAVAILABLE: {error:#}"),
+        ));
+    }
+    let quotes = quotes_c.map(|c| c.value).unwrap_or_default();
+    let mut breadth_outcome = breadth_result;
+    if breadth_outcome.breadth.is_none() {
+        if let Some(breadth) = pack.and_then(pack_breadth) {
+            pack_used = true;
+            breadth_outcome = BreadthOutcome {
+                breadth: Some(breadth),
+                source: "本地 Pack".to_string(),
+                stale: true,
+                cache_date: None,
+                error: String::new(),
+                origin: DataOrigin::Pack,
+            };
+        }
+    }
+    let breadth = breadth_outcome.breadth.clone();
+    let breadth_source = breadth_outcome.source.clone();
+    let breadth_failure = breadth_outcome.error.clone();
     let (breadth_adv, breadth_dec, breadth_flat, breadth_date) = match &breadth {
         Some(b) => (b.adv, b.dec, b.flat, normalize_date(&b.date)),
         None => (0, 0, 0, String::new()),
@@ -1708,15 +2187,17 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     let (breadth_date_missing, breadth_date_stale, breadth_date_reason) =
         breadth_evidence_status(&breadth_date, &core_date);
     let mut breadth_missing = breadth.is_none() || breadth_date_missing;
-    let breadth_stale = !breadth_missing && breadth_date_stale;
+    let breadth_stale = !breadth_missing && (breadth_date_stale || breadth_outcome.stale);
     let mut breadth_reason = if breadth.is_none() {
         "BREADTH_UNAVAILABLE".to_string()
     } else {
         String::new()
     };
-    if !breadth.is_none() && !breadth_date_reason.is_empty() {
+    if !breadth.is_none() && breadth_date_missing {
         breadth_missing = true;
         breadth_reason = breadth_date_reason.to_string();
+    } else if breadth_stale {
+        breadth_reason = "BREADTH_STALE".to_string();
     }
     if breadth_missing {
         let detail = if breadth_failure.is_empty() {
@@ -1731,40 +2212,140 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             "东方财富/乐咕",
             &format!("{}: {detail}", breadth_reason),
         ));
-    } else if breadth_stale {
-        notes.push(format!("涨跌家数为旧日期（{breadth_date}）"));
-        sources.push(SourceStatus {
-            key: "breadth".into(),
-            label: "涨跌家数".into(),
-            data_date: breadth_date.clone(),
-            cache_date: None,
-            stale: true,
-            source: breadth_source,
-            reason: "BREADTH_STALE".into(),
-            status: "stale".into(),
-        });
     } else {
-        notes.push(breadth_source.clone());
+        let (status_source, status_reason) = if breadth_stale {
+            let reason = match breadth_outcome.origin {
+                DataOrigin::Pack => "PACK_FALLBACK",
+                DataOrigin::Cache => "BREADTH_CACHE_FALLBACK",
+                DataOrigin::Online => "BREADTH_STALE",
+            };
+            let source = if breadth_outcome.origin == DataOrigin::Pack {
+                "本地 Pack"
+            } else {
+                breadth_source.as_str()
+            };
+            notes.push(if breadth_outcome.origin == DataOrigin::Pack {
+                "涨跌家数使用本地 Pack".to_string()
+            } else {
+                format!("涨跌家数为旧数据（{breadth_date}）")
+            });
+            (source.to_string(), reason.to_string())
+        } else {
+            notes.push(breadth_source.clone());
+            (breadth_source.clone(), "OK".to_string())
+        };
         sources.push(SourceStatus {
             key: "breadth".into(),
             label: "涨跌家数".into(),
             data_date: breadth_date.clone(),
-            cache_date: None,
-            stale: false,
-            source: breadth_source,
-            reason: "OK".into(),
-            status: "available".into(),
+            cache_date: breadth_outcome.cache_date.as_ref().map(|d| format_cache_date(d)),
+            stale: breadth_stale,
+            source: status_source,
+            reason: status_reason,
+            status: if breadth_stale { "stale" } else { "available" }.into(),
+            origin: breadth_outcome.origin.as_str().into(),
         });
     }
-    let sh_index_c = sh_index_result?;
-    note_stale(&sh_index_c, &mut stale_dates);
-    sources.push(kline_source_status(
-        "kline_sh000001_130",
-        "上证指数日线",
-        &sh_index_c.value,
-        &sh_index_c,
-    ));
-    let sh_index = sh_index_c.value;
+    let sh_index_c = match sh_index_result {
+        Ok(cached) => Some(cached),
+        Err(error) => {
+            let cached = pack
+                .and_then(|p| pack_kline_cached(p, "sh000001"))
+                .filter(|c| c.value.iter().any(|p| p.volume > 0.0));
+            if cached.is_some() {
+                pack_used = true;
+                notes.push("上证量能使用本地 Pack".to_string());
+            } else {
+                sources.push(failed_source(
+                    "kline_sh000001_130",
+                    "上证指数日线",
+                    "中证/新浪/腾讯 K线",
+                    &format!("INDEX_VOLUME_FETCH_FAILED: {error:#}"),
+                ));
+            }
+            cached
+        }
+    };
+    let sh_index_stale = sh_index_c.as_ref().map(|c| c.stale).unwrap_or(false);
+    if let Some(cached) = &sh_index_c {
+        note_stale(cached, &mut stale_dates);
+        sources.push(kline_source_status(
+            "kline_sh000001_130",
+            "上证指数日线",
+            &cached.value,
+            cached,
+        ));
+    }
+    let sh_index = sh_index_c.map(|c| c.value).unwrap_or_default();
+
+    let mut resolved_valuations = Vec::with_capacity(valuation_fetches.len());
+    for (index, result) in valuation_fetches.into_iter().enumerate() {
+        match result {
+            Ok(cached) => resolved_valuations.push(Ok(cached)),
+            Err(error) => match pack.and_then(|p| pack_kline_cached(p, VALUATION_SYMBOLS[index + 1].0)) {
+                Some(cached) => {
+                    pack_used = true;
+                    notes.push(format!("{}日线使用本地 Pack", VALUATION_SYMBOLS[index + 1].1));
+                    resolved_valuations.push(Ok(cached));
+                }
+                None => resolved_valuations.push(Err(error)),
+            },
+        }
+    }
+    let valuation_fetches = resolved_valuations;
+    let bond_result = match bond_result {
+        Ok(cached) => Ok(cached),
+        Err(error) => match pack.and_then(pack_bond) {
+            Some(cached) => {
+                pack_used = true;
+                notes.push("10年期国债使用本地 Pack".to_string());
+                Ok(cached)
+            }
+            None => Err(error),
+        },
+    };
+    let margin_result = match margin_result {
+        Ok(cached) => Ok(cached),
+        Err(error) => match pack.and_then(pack_margin) {
+            Some(cached) => {
+                pack_used = true;
+                notes.push("两融余额使用本地 Pack".to_string());
+                Ok(cached)
+            }
+            None => Err(error),
+        },
+    };
+    let etf_result = match etf_result {
+        Ok(cached) => Ok(cached),
+        Err(error) => match pack.and_then(|p| pack_etf_cached(p, "510300")) {
+            Some(cached) => {
+                pack_used = true;
+                notes.push("510300 日线使用本地 Pack".to_string());
+                Ok(cached)
+            }
+            None => Err(error),
+        },
+    };
+    let spread_a_result = match spread_a_result {
+        Ok(cached) => Ok(cached),
+        Err(error) => match pack.and_then(|p| pack_kline_cached(p, "sh000016")) {
+            Some(cached) => {
+                pack_used = true;
+                Ok(cached)
+            }
+            None => Err(error),
+        },
+    };
+    let spread_b_result = match spread_b_result {
+        Ok(cached) => Ok(cached),
+        Err(error) => match pack.and_then(|p| pack_kline_cached(p, "sz399673")) {
+            Some(cached) => {
+                pack_used = true;
+                Ok(cached)
+            }
+            None => Err(error),
+        },
+    };
 
     let amount_yi = turnover_yi(&quotes);
     // A7：缺报价时 sum() 会落到 0；用标记把「真 0」与「缺失」分开。
@@ -1796,67 +2377,6 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
             });
         }
     }
-
-    // 软失败项并行执行：单项失败维持现状（跳过 / None / 空表）。
-    // 沪深300 长历史已在硬失败组获取，估值第一项复用它，避免重复拉同一缓存 key。
-    let (
-        valuation_fetches,
-        pe_results,
-        bond_result,
-        margin_result,
-        dividend_result,
-        etf_result,
-        spread_a_result,
-        spread_b_result,
-    ) = std::thread::scope(|s| {
-        let mut valuation_handles = Vec::with_capacity(VALUATION_SYMBOLS.len() - 1);
-        for (symbol, _) in &VALUATION_SYMBOLS[1..] {
-            valuation_handles.push(s.spawn(move || sina_kline_with(symbol, 2500, force)));
-        }
-
-        let pe_handles: Vec<_> = [
-            ("000300", "沪深300"),
-            ("000905", "中证500"),
-            ("000016", "上证50"),
-        ]
-        .iter()
-        .map(|(code, _)| {
-            let code = *code;
-            s.spawn(move || (code, csindex_pe_series_with(code, force)))
-        })
-        .collect();
-
-        let bond_handle = s.spawn(move || bond10_series_with(force));
-        let margin_handle = s.spawn(move || margin_info_with(force));
-        let dividend_handle = s.spawn(move || csindex_indicator_with("000300", force));
-        let etf_handle = s.spawn(move || sina_kline_with("sh510300", 60, force));
-
-        let spread_a = s.spawn(move || sina_kline_with("sh000016", 30, force));
-        let spread_b = s.spawn(move || sina_kline_with("sz399673", 30, force));
-
-        let valuations: Vec<Result<Cached<Vec<IndexPoint>>>> = valuation_handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .collect();
-        let pe_results: Vec<PeFetchResult> =
-            pe_handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let bond = bond_handle.join().unwrap();
-        let margin = margin_handle.join().unwrap();
-        let dividend = dividend_handle.join().unwrap();
-        let etf = etf_handle.join().unwrap();
-        let spread_a = spread_a.join().unwrap();
-        let spread_b = spread_b.join().unwrap();
-        (
-            valuations,
-            pe_results,
-            bond,
-            margin,
-            dividend,
-            etf,
-            spread_a,
-            spread_b,
-        )
-    });
 
     // 20 日结构分化：上证50 相对 创业板50 的收益差（同一共同交易日窗口）
     // B2：结构分化的两条日线分别登记；一侧失败/回退不影响另一侧来源记录。
@@ -1896,7 +2416,7 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     // 量能分位：上证指数成交量 120 日分位
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
     let vol_missing = vols.is_empty();
-    let vol_stale = sh_index_c.stale;
+    let vol_stale = sh_index_stale;
     let vol_pct = if vol_missing {
         0.0
     } else {
@@ -2195,15 +2715,35 @@ pub fn fetch_market(force: bool) -> Result<MarketSnapshot> {
     } else {
         breadth_date.clone()
     };
-    // 本次抓取是否用到了旧日期缓存；回退日期在 source_note 里如实标注。
-    let stale = !stale_dates.is_empty();
+    // 本次抓取是否用到了旧日期缓存/Pack；回退日期在 source_note 里如实标注。
+    let stale = !stale_dates.is_empty() || breadth_outcome.stale || pack_used;
     if stale {
         let shown: Vec<String> = stale_dates.iter().map(|d| format_cache_date(d)).collect();
-        notes.push(format!("部分数据为旧缓存（{}）", shown.join(", ")));
+        if !shown.is_empty() {
+            notes.push(format!("部分数据为旧缓存（{}）", shown.join(", ")));
+        }
     }
+    let (pack_id, pack_as_of) = if pack_used {
+        match &pack_attempt {
+            Ok(loaded) => {
+                notes.push(format!(
+                    "本地 Pack {}（as_of {}）",
+                    loaded.manifest.pack_id, loaded.manifest.as_of
+                ));
+                (Some(loaded.manifest.pack_id.clone()), Some(loaded.manifest.as_of.clone()))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let data_mode = data_mode_from(&sources);
 
     Ok(MarketSnapshot {
         trade_date,
+        data_mode,
+        pack_id,
+        pack_as_of,
         core_date,
         breadth_date,
         idx_points: hs300,
@@ -2662,7 +3202,7 @@ mod tests {
             provider: Some("csindex".into()),
             ..Default::default()
         }];
-        let fresh = Cached { value: vec![], stale: false, cache_date: None };
+        let fresh = Cached { value: vec![], stale: false, cache_date: None, origin: DataOrigin::Online };
         let status = kline_source_status("k", "指数日线", &points, &fresh);
         assert_eq!(status.source, "中证/CSIndex");
         assert_eq!(status.reason, "OK");
@@ -2674,7 +3214,7 @@ mod tests {
         assert_eq!(status.source, "腾讯K线");
         assert!(status.reason.contains("csindex"));
 
-        let stale = Cached { value: vec![], stale: true, cache_date: Some("20261124".into()) };
+        let stale = Cached { value: vec![], stale: true, cache_date: Some("20261124".into()), origin: DataOrigin::Cache };
         let status = kline_source_status("k", "指数日线", &points, &stale);
         assert_eq!(status.status, "stale");
         assert!(status.reason.starts_with("CACHE_FALLBACK"), "{}", status.reason);
@@ -3007,6 +3547,366 @@ mod tests {
         let chg = m_ok.chg20.expect("21 行有效应计算 chg20");
         assert!((chg - 0.1).abs() < 1e-9);
         assert!(!m_ok.missing_fields.contains(&"chg20".to_string()));
+    }
+
+    fn p16_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("p16-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn p16_cached<T>(value: T) -> Cached<T> {
+        Cached {
+            value,
+            stale: false,
+            cache_date: None,
+            origin: DataOrigin::Online,
+        }
+    }
+
+    fn p16_points(dates: &[&str], close: f64, volume: f64) -> Vec<IndexPoint> {
+        dates
+            .iter()
+            .map(|date| IndexPoint {
+                date: (*date).into(),
+                close,
+                volume,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn p16_breadth(date: &str) -> Breadth {
+        Breadth {
+            adv: 3000,
+            dec: 1000,
+            flat: 100,
+            date: date.into(),
+        }
+    }
+
+    fn p16_online_all() -> OnlineMarketData {
+        let dates = ["2026-11-26", "2026-11-27"];
+        let hs300 = p16_cached(p16_points(&dates, 4063.0, 100.0));
+        let sh_index = p16_cached(p16_points(&dates, 3606.0, 120.0));
+        let quotes = p16_cached(vec![
+            SinaQuote { name: "沪深300".into(), price: 4063.0, pct: 1.0, amount_wan: 100.0 },
+            SinaQuote { name: "上证指数".into(), price: 3606.0, pct: 0.5, amount_wan: 100.0 },
+            SinaQuote { name: "深证成指".into(), price: 12000.0, pct: 0.8, amount_wan: 100.0 },
+        ]);
+        let valuations = VALUATION_SYMBOLS[1..]
+            .iter()
+            .map(|_| Ok(p16_cached(p16_points(&dates, 100.0, 10.0))))
+            .collect();
+        let pe_results = [("000300", "沪深300"), ("000905", "中证500"), ("000016", "上证50")]
+            .iter()
+            .map(|(code, _)| {
+                (
+                    *code,
+                    Ok(p16_cached(vec![
+                        ("20261126".to_string(), 12.0),
+                        ("20261127".to_string(), 12.1),
+                    ])),
+                )
+            })
+            .collect();
+        let bond = Ok(p16_cached(vec![
+            ("20261126".to_string(), 1.59),
+            ("20261127".to_string(), 1.60),
+        ]));
+        let margin = Ok(p16_cached(MarginInfo {
+            rzye_yi: Some(20_000.0),
+            pct_float: Some(2.5),
+            chg20: Some(0.01),
+            net_buy_10d_yi: Some(1.0),
+            as_of: "2026-11-27".into(),
+            missing_fields: vec![],
+        }));
+        let dividend = Ok(p16_cached(vec![
+            ("20261126".to_string(), 3.0, 3.0),
+            ("20261127".to_string(), 3.1, 3.1),
+        ]));
+        let etf = Ok(p16_cached(p16_points(&dates, 4.0, 1000.0)));
+        let spread_a = Ok(p16_cached(p16_points(&dates, 2800.0, 10.0)));
+        let spread_b = Ok(p16_cached(p16_points(&dates, 1800.0, 10.0)));
+        OnlineMarketData {
+            hs300_result: Ok(hs300),
+            quotes_result: Ok(quotes),
+            breadth_result: BreadthOutcome {
+                breadth: Some(p16_breadth("2026-11-27")),
+                source: "东财".into(),
+                stale: false,
+                cache_date: None,
+                error: String::new(),
+                origin: DataOrigin::Online,
+            },
+            sh_index_result: Ok(sh_index),
+            valuation_fetches: valuations,
+            pe_results,
+            bond_result: bond,
+            margin_result: margin,
+            dividend_result: dividend,
+            etf_result: etf,
+            spread_a_result: spread_a,
+            spread_b_result: spread_b,
+        }
+    }
+
+    fn p16_pack_row(dataset: &str, symbol: &str, date: &str, source: &str, data: Value) -> crate::core::pack::PackRow {
+        crate::core::pack::PackRow {
+            dataset: dataset.into(),
+            symbol: symbol.into(),
+            date: date.into(),
+            source: source.into(),
+            as_of: "2026-11-27".into(),
+            stale: false,
+            reason: None,
+            data: data.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn p16_build_pack(data_dir: &std::path::Path) -> crate::core::pack::PackManifest {
+        let file = |dataset: &str, symbol: &str, source: &str, rows| crate::core::pack::PackFileInput {
+            dataset: dataset.into(),
+            symbol: symbol.into(),
+            source: source.into(),
+            provider: Some(source.into()),
+            fallback_reason: None,
+            rows,
+        };
+        let mut files = Vec::new();
+        for (symbol, close) in [("sh000001", 3606.0), ("sh000016", 2800.0), ("sh000300", 4063.0), ("sh000905", 6300.0)] {
+            files.push(file(
+                "IndexDaily",
+                symbol,
+                if symbol == "sh000300" { "sina" } else { "csindex" },
+                vec![
+                    p16_pack_row("IndexDaily", symbol, "2026-11-26", "csindex", serde_json::json!({"close": close - 1.0, "volume": 100.0})),
+                    p16_pack_row("IndexDaily", symbol, "2026-11-27", "csindex", serde_json::json!({"close": close, "volume": 120.0})),
+                ],
+            ));
+        }
+        files.push(file("EtfDaily", "510300", "sina", vec![
+            p16_pack_row("EtfDaily", "510300", "2026-11-27", "sina", serde_json::json!({"close": 4.0, "volume": 1000.0})),
+        ]));
+        files.push(file("Bond10", "10y", "eastmoney", vec![
+            p16_pack_row("Bond10", "10y", "2026-11-27", "eastmoney", serde_json::json!({"yield": 1.60})),
+        ]));
+        files.push(file("Breadth", "cn", "eastmoney", vec![
+            p16_pack_row("Breadth", "cn", "2026-11-27", "eastmoney", serde_json::json!({"adv": 3000, "dec": 1000, "flat": 100})),
+        ]));
+        files.push(file("Margin", "cn", "eastmoney", vec![
+            p16_pack_row("Margin", "cn", "2026-11-27", "eastmoney", serde_json::json!({"rzye_yi": 20000.0, "as_of": "2026-11-27"})),
+        ]));
+        crate::core::pack::build_pack(
+            data_dir,
+            &crate::core::pack::PackBuildSpec {
+                as_of: "2026-11-27".into(),
+                scope: "market".into(),
+                parent: None,
+                files,
+                gaps: vec![],
+            },
+        )
+        .expect("fixture pack 应构建")
+    }
+
+    #[test]
+    fn p16_online_all_success_is_online() {
+        let data = p16_dir("online");
+        let snap = assemble_market(p16_online_all(), &data).unwrap();
+        assert_eq!(snap.data_mode, "online");
+        assert!(snap.pack_id.is_none());
+        assert!(snap.sources.iter().filter(|s| s.status != "missing").all(|s| s.origin == "online"));
+        assert_eq!(snap.core_date, "2026-11-27");
+        assert!(!snap.temperature_missing);
+    }
+
+    #[test]
+    fn p16_required_failure_uses_pack_and_marks_mixed() {
+        let data = p16_dir("required-pack");
+        p16_build_pack(&data);
+        let mut online = p16_online_all();
+        online.hs300_result = Err(anyhow!("hs300 down"));
+        let snap = assemble_market(online, &data).unwrap();
+        assert_eq!(snap.data_mode, "mixed");
+        assert!(snap.pack_id.is_some());
+        assert_eq!(snap.pack_as_of.as_deref(), Some("2026-11-27"));
+        assert_eq!(snap.core_date, "2026-11-27");
+        assert!(snap.price_stale);
+        let hs300 = snap.sources.iter().find(|s| s.key == "kline_sh000300_2500").unwrap();
+        assert_eq!(hs300.origin, "pack");
+        assert_eq!(hs300.source, "本地 Pack");
+        assert_eq!(hs300.status, "stale");
+    }
+
+    #[test]
+    fn p16_required_failure_without_pack_is_explicit() {
+        let data = p16_dir("required-no-pack");
+        let mut online = p16_online_all();
+        online.hs300_result = Err(anyhow!("hs300 down"));
+        let err = assemble_market(online, &data).unwrap_err().to_string();
+        assert!(err.contains("REQUIRED_DATA_UNAVAILABLE"), "{err}");
+        assert!(err.contains("PACK_NOT_INITIALIZED"), "{err}");
+    }
+
+    #[test]
+    fn p16_required_failure_with_corrupt_pack_is_explicit() {
+        let data = p16_dir("required-corrupt-pack");
+        let manifest = p16_build_pack(&data);
+        let path = data.join("pack/packs").join(&manifest.pack_id).join("manifest.json");
+        std::fs::write(path, b"{broken").unwrap();
+        let mut online = p16_online_all();
+        online.hs300_result = Err(anyhow!("hs300 down"));
+        let err = assemble_market(online, &data).unwrap_err().to_string();
+        assert!(err.contains("REQUIRED_DATA_UNAVAILABLE"), "{err}");
+        assert!(err.contains("PACK_INVALID"), "{err}");
+    }
+
+    #[test]
+    fn p16_optional_failure_keeps_snapshot_without_fake_zero() {
+        let data = p16_dir("optional-online");
+        let mut online = p16_online_all();
+        online.breadth_result = BreadthOutcome {
+            breadth: None,
+            source: "东方财富/乐咕".into(),
+            stale: false,
+            cache_date: None,
+            error: "breadth down".into(),
+            origin: DataOrigin::Online,
+        };
+        online.sh_index_result = Err(anyhow!("volume down"));
+        let snap = assemble_market(online, &data).unwrap();
+        assert_eq!(snap.data_mode, "online");
+        assert!(snap.breadth_missing);
+        assert!(snap.vol_missing);
+        assert!(snap.temperature_missing);
+        assert_eq!(snap.temperature, 0.0);
+        assert_eq!(snap.adv, 0);
+        assert_eq!(snap.dec, 0);
+        assert!(snap.sources.iter().find(|s| s.key == "breadth").unwrap().origin == "online");
+        assert!(snap.sources.iter().find(|s| s.key == "breadth").unwrap().status == "missing");
+    }
+
+    #[test]
+    fn p16_optional_failure_uses_pack_and_marks_mixed() {
+        let data = p16_dir("optional-pack");
+        p16_build_pack(&data);
+        let mut online = p16_online_all();
+        online.breadth_result = BreadthOutcome {
+            breadth: None,
+            source: "东方财富/乐咕".into(),
+            stale: false,
+            cache_date: None,
+            error: "breadth down".into(),
+            origin: DataOrigin::Online,
+        };
+        online.sh_index_result = Err(anyhow!("volume down"));
+        let snap = assemble_market(online, &data).unwrap();
+        assert_eq!(snap.data_mode, "mixed");
+        assert!(snap.pack_id.is_some());
+        assert!(snap.breadth_stale);
+        assert!(!snap.breadth_missing);
+        let breadth = snap.sources.iter().find(|s| s.key == "breadth").unwrap();
+        assert_eq!(breadth.origin, "pack");
+        assert_eq!(breadth.source, "本地 Pack");
+        assert_eq!(breadth.status, "stale");
+        assert!(snap.vol_stale);
+        assert_eq!(snap.vol_reason, "VOLUME_STALE");
+        assert!(snap.temperature_stale);
+    }
+
+    #[test]
+    fn p16_all_online_fail_uses_pack_offline() {
+        let data = p16_dir("offline");
+        p16_build_pack(&data);
+        let mut online = p16_online_all();
+        online.hs300_result = Err(anyhow!("hs300 down"));
+        online.quotes_result = Err(anyhow!("quotes down"));
+        online.breadth_result = BreadthOutcome {
+            breadth: None,
+            source: "东方财富/乐咕".into(),
+            stale: false,
+            cache_date: None,
+            error: "breadth down".into(),
+            origin: DataOrigin::Online,
+        };
+        online.sh_index_result = Err(anyhow!("volume down"));
+        online.valuation_fetches = online
+            .valuation_fetches
+            .into_iter()
+            .map(|_| Err(anyhow!("valuation down")))
+            .collect();
+        online.pe_results = online
+            .pe_results
+            .into_iter()
+            .map(|(code, _)| (code, Err(anyhow!("pe down"))))
+            .collect();
+        online.bond_result = Err(anyhow!("bond down"));
+        online.margin_result = Err(anyhow!("margin down"));
+        online.dividend_result = Err(anyhow!("dividend down"));
+        online.etf_result = Err(anyhow!("etf down"));
+        online.spread_a_result = Err(anyhow!("spread a down"));
+        online.spread_b_result = Err(anyhow!("spread b down"));
+        let snap = assemble_market(online, &data).unwrap();
+        assert_eq!(snap.data_mode, "offline");
+        assert_eq!(snap.core_date, "2026-11-27");
+        assert!(snap.pack_id.is_some());
+        assert!(snap.price_stale && snap.vol_stale && snap.breadth_stale);
+        assert!(snap.temperature_stale);
+        assert!(snap.sources.iter().filter(|s| s.status != "missing").all(|s| s.origin == "pack"));
+    }
+
+    #[test]
+    fn p16_old_breadth_cache_is_stale_against_core_date() {
+        let data = p16_dir("breadth-cache-old");
+        let mut online = p16_online_all();
+        online.breadth_result = BreadthOutcome {
+            breadth: Some(p16_breadth("2026-11-24")),
+            source: "东财".into(),
+            stale: true,
+            cache_date: Some("20261125".into()),
+            error: String::new(),
+            origin: DataOrigin::Cache,
+        };
+        let snap = assemble_market(online, &data).unwrap();
+        assert_eq!(snap.data_mode, "mixed", "{:?}", snap.sources);
+        assert!(snap.breadth_stale);
+        assert!(!snap.breadth_missing);
+        let breadth = snap.sources.iter().find(|s| s.key == "breadth").unwrap();
+        assert_eq!(breadth.origin, "cache");
+        assert_eq!(breadth.status, "stale");
+        assert_eq!(breadth.cache_date.as_deref(), Some("2026-11-25"));
+        assert!(snap.temperature_stale);
+    }
+
+    #[test]
+    fn p16_breadth_cache_hit_and_bad_cache_are_explicit() {
+        let data = p16_dir("breadth-cache");
+        let cache = data.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let first = breadth_with_cache_in(&cache, || Ok((p16_breadth("2026-11-27"), "东财".into())));
+        assert_eq!(first.origin, DataOrigin::Online);
+        let second = breadth_with_cache_in(&cache, || Err(anyhow!("breadth down")));
+        assert_eq!(second.origin, DataOrigin::Cache);
+        assert!(second.stale);
+        assert!(second.breadth.is_some());
+        assert!(second.cache_date.is_some());
+
+        let empty = p16_dir("breadth-cache-empty");
+        let none = breadth_with_cache_in(&empty, || Err(anyhow!("breadth down")));
+        assert!(none.breadth.is_none());
+        assert!(!none.stale);
+        assert!(none.error.contains("breadth down"));
+
+        let bad = p16_dir("breadth-cache-bad");
+        std::fs::write(bad.join("breadth_20261127.json"), b"{bad").unwrap();
+        let bad_out = breadth_with_cache_in(&bad, || Err(anyhow!("bad response")));
+        assert!(bad_out.breadth.is_none(), "坏缓存不得冒充数据");
+        assert!(bad_out.error.contains("bad response"));
     }
 }
 

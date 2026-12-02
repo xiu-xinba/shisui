@@ -674,6 +674,7 @@ fn verify_pack_dir(
             if row.as_of.trim().is_empty() || row.source.trim().is_empty() {
                 return Err(format!("pack 行缺 source/as_of：{}", f.path));
             }
+            validate_row_data(&row)?;
             if let Some(prev) = &previous {
                 if prev >= &row.date {
                     return Err(format!("pack 行日期未严格升序或重复：{}", f.path));
@@ -1102,6 +1103,34 @@ mod tests {
         let err = build_pack(&data, &spec).unwrap_err();
         assert!(err.contains("禁止字段"), "{err}");
         assert!(!data.join("pack/current.json").is_file());
+    }
+
+    #[test]
+    fn load_rejects_forbidden_credentials_in_existing_pack() {
+        let data = scratch("load-secret");
+        build_pack(&data, &full_spec("2026-11-27")).unwrap();
+        let mut manifest = load_current(&data).unwrap().manifest;
+        let file_path = data
+            .join("pack/packs")
+            .join(&manifest.pack_id)
+            .join(&manifest.files[0].path);
+        let text = std::fs::read_to_string(&file_path).unwrap();
+        let mut lines = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if index == 0 {
+                row["data"]["Authorization"] = json!("Bearer not-allowed");
+            }
+            lines.push(serde_json::to_string(&row).unwrap());
+        }
+        let bytes = format!("{}\n", lines.join("\n")).into_bytes();
+        std::fs::write(&file_path, &bytes).unwrap();
+        manifest.files[0].bytes = bytes.len() as u64;
+        manifest.files[0].sha256 = sha256_hex(&bytes);
+        manifest.signature.value = signature_value(&manifest.files);
+        rewrite_manifest_and_current(&data, &manifest);
+        let err = load_current(&data).unwrap_err();
+        assert!(err.contains("禁止字段"), "{err}");
     }
 
     #[test]
