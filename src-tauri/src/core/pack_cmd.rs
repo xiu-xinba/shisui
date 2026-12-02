@@ -1,0 +1,803 @@
+//! P1.7a Pack 实际装配与命令契约。
+//!
+//! 只从当前行情快照/缓存校验后的数据装配 Pack；不把 Pack 自身当作刷新来源。
+//! 必需数据缺失时 update_pack 失败且不切换 current；可选缺失写入 gaps。
+//! 所有输出只含状态/来源/日期/原因，不含凭据、请求头或原始响应。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::core::data::{
+    self, Cached, DataOrigin, IndexPoint, MarketSnapshot, SourceStatus,
+};
+use crate::core::pack::{self, PackManifest};
+use crate::core::store;
+
+const CORE_INDICES: [(&str, &str); 4] = [
+    ("sh000001", "000001"),
+    ("sh000016", "000016"),
+    ("sh000300", "000300"),
+    ("sh000905", "000905"),
+];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PackStatus {
+    pub initialized: bool,
+    pub current_valid: bool,
+    pub pack_id: Option<String>,
+    pub as_of: Option<String>,
+    pub created_at: Option<String>,
+    pub rows: u64,
+    pub datasets: Vec<String>,
+    pub files: usize,
+    pub gaps: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PackHealthSource {
+    pub key: String,
+    pub label: String,
+    pub status: String,
+    pub origin: String,
+    pub data_date: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DataHealth {
+    pub data_mode: String,
+    pub pack_id: Option<String>,
+    pub pack_as_of: Option<String>,
+    pub sources: Vec<PackHealthSource>,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UpdatePackResult {
+    pub ok: bool,
+    pub pack_id: String,
+    pub as_of: String,
+    pub rows: u64,
+    pub build_mode: String,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RollbackPackResult {
+    pub ok: bool,
+    pub pack_id: String,
+    pub as_of: String,
+}
+
+/// 可注入的装配输入：生产入口填充真实行情，测试用 fixture。
+pub struct PackAssemblyInput {
+    pub snapshot: MarketSnapshot,
+    pub index_series: Vec<(String, Cached<Vec<IndexPoint>>)>,
+    pub etf_series: Vec<(String, Cached<Vec<IndexPoint>>)>,
+    pub bond_series: Option<Cached<Vec<(String, f64)>>>,
+    pub extra_gaps: Vec<String>,
+}
+
+fn source_status<'a>(snapshot: &'a MarketSnapshot, key: &str) -> Option<&'a SourceStatus> {
+    snapshot.sources.iter().find(|s| s.key == key)
+}
+
+fn source_origin(snapshot: &MarketSnapshot, key: &str) -> Option<DataOrigin> {
+    source_status(snapshot, key).and_then(|s| match s.origin.as_str() {
+        "online" => Some(DataOrigin::Online),
+        "cache" => Some(DataOrigin::Cache),
+        "pack" => Some(DataOrigin::Pack),
+        _ => None,
+    })
+}
+
+fn provider_id(points: &[IndexPoint]) -> String {
+    points
+        .last()
+        .and_then(|p| p.provider.clone())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn fallback_reason(points: &[IndexPoint]) -> Option<String> {
+    points.last().and_then(|p| p.fallback_reason.clone())
+}
+
+fn point_data(point: &IndexPoint) -> Map<String, Value> {
+    let mut data = Map::new();
+    data.insert("close".into(), Value::from(point.close));
+    data.insert("volume".into(), Value::from(point.volume));
+    if let Some(v) = point.open {
+        data.insert("open".into(), Value::from(v));
+    }
+    if let Some(v) = point.high {
+        data.insert("high".into(), Value::from(v));
+    }
+    if let Some(v) = point.low {
+        data.insert("low".into(), Value::from(v));
+    }
+    if let Some(v) = point.change_pct {
+        data.insert("change_pct".into(), Value::from(v));
+    }
+    if let Some(v) = point.amount_yi {
+        data.insert("amount_yi".into(), Value::from(v));
+    }
+    data
+}
+
+fn index_rows(
+    dataset: &str,
+    symbol: &str,
+    cached: &Cached<Vec<IndexPoint>>,
+    as_of: &str,
+) -> Vec<pack::PackRow> {
+    let source = provider_id(&cached.value);
+    cached
+        .value
+        .iter()
+        .map(|point| pack::PackRow {
+            dataset: dataset.to_string(),
+            symbol: symbol.to_string(),
+            date: point.date.clone(),
+            source: source.clone(),
+            as_of: as_of.to_string(),
+            stale: cached.stale,
+            reason: if cached.stale {
+                Some("CACHE_FALLBACK".to_string())
+            } else {
+                None
+            },
+            data: point_data(point),
+        })
+        .collect()
+}
+
+fn index_file(
+    dataset: &str,
+    symbol: &str,
+    cached: &Cached<Vec<IndexPoint>>,
+    as_of: &str,
+) -> pack::PackFileInput {
+    let source = provider_id(&cached.value);
+    pack::PackFileInput {
+        dataset: dataset.to_string(),
+        symbol: symbol.to_string(),
+        source,
+        provider: cached.value.last().and_then(|p| p.provider.clone()),
+        fallback_reason: fallback_reason(&cached.value),
+        rows: index_rows(dataset, symbol, cached, as_of),
+    }
+}
+
+fn breadth_source_id(source: &str) -> &'static str {
+    if source.contains("乐咕") {
+        "legu"
+    } else {
+        "eastmoney"
+    }
+}
+
+fn index_missing(code: &str, detail: &str) -> String {
+    format!("PACK_REQUIRED_INDEX_MISSING：{code}（{detail}）")
+}
+
+fn normalize_row_date(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(value, "%Y%m%d"))
+        .map_err(|_| format!("PACK_INVALID_DATE：{value:?}"))?;
+    Ok(date.format("%Y-%m-%d").to_string())
+}
+
+/// 纯装配：必需四项核心指数 + 现有 ETF/Bond/Breadth/Margin；缺失只写 gaps。
+pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpec, String> {
+    let as_of = input.snapshot.core_date.clone();
+    if as_of.is_empty() {
+        return Err("REQUIRED_DATA_UNAVAILABLE：核心行情日为空，拒绝生成 Pack".to_string());
+    }
+    let mut series: BTreeMap<&str, &Cached<Vec<IndexPoint>>> = BTreeMap::new();
+    for (symbol, cached) in &input.index_series {
+        series.insert(symbol.as_str(), cached);
+    }
+    let mut files = Vec::new();
+    let mut gaps = input.extra_gaps;
+    for (symbol, code) in CORE_INDICES {
+        let Some(cached) = series.get(symbol) else {
+            return Err(index_missing(code, "缺少日线"));
+        };
+        if cached.origin == DataOrigin::Pack {
+            return Err(index_missing(code, "本地 Pack 不能作为刷新来源"));
+        }
+        if cached.value.is_empty() {
+            return Err(index_missing(code, "日线为空"));
+        }
+        files.push(index_file("IndexDaily", symbol, cached, &as_of));
+    }
+
+    let mut etf_codes = BTreeSet::new();
+    for (code, cached) in &input.etf_series {
+        if !etf_codes.insert(code.clone()) {
+            continue;
+        }
+        if cached.origin == DataOrigin::Pack {
+            gaps.push(format!("EtfDaily：{code} 本地 Pack 不可作为刷新来源"));
+            continue;
+        }
+        if cached.value.is_empty() {
+            gaps.push(format!("EtfDaily：{code} 日线为空"));
+            continue;
+        }
+        files.push(index_file("EtfDaily", code, cached, &as_of));
+    }
+    if etf_codes.is_empty() {
+        gaps.push("EtfDaily：当前无持仓 ETF".to_string());
+    }
+
+    match input.bond_series {
+        Some(cached) if cached.origin != DataOrigin::Pack && !cached.value.is_empty() => {
+            let rows = cached
+                .value
+                .iter()
+                .map(|(date, value)| {
+                    let mut data = Map::new();
+                    data.insert("yield".into(), Value::from(*value));
+                    Ok(pack::PackRow {
+                        dataset: "Bond10".into(),
+                        symbol: "10y".into(),
+                        date: normalize_row_date(date)?,
+                        source: "eastmoney".into(),
+                        as_of: as_of.clone(),
+                        stale: cached.stale,
+                        reason: if cached.stale {
+                            Some("CACHE_FALLBACK".into())
+                        } else {
+                            None
+                        },
+                        data,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            files.push(pack::PackFileInput {
+                dataset: "Bond10".into(),
+                symbol: "10y".into(),
+                source: "eastmoney".into(),
+                provider: Some("eastmoney".into()),
+                fallback_reason: None,
+                rows,
+            });
+        }
+        _ => gaps.push("Bond10：数据缺失".to_string()),
+    }
+
+    let breadth_status = source_status(&input.snapshot, "breadth");
+    if input.snapshot.breadth_missing {
+        gaps.push(format!(
+            "Breadth：{}",
+            input
+                .snapshot
+                .breadth_reason
+                .as_str()
+                .if_empty("BREADTH_UNAVAILABLE")
+        ));
+    } else if breadth_status.map(|s| s.origin.as_str()) == Some("pack") {
+        gaps.push("Breadth：本地 Pack 不可作为刷新来源".to_string());
+    } else {
+        let source = breadth_status.map(|s| s.source.as_str()).unwrap_or("");
+        let stale = input.snapshot.breadth_stale
+            || breadth_status.map(|s| s.origin.as_str()) == Some("cache");
+        let mut data = Map::new();
+        data.insert("adv".into(), Value::from(input.snapshot.adv));
+        data.insert("dec".into(), Value::from(input.snapshot.dec));
+        data.insert("flat".into(), Value::from(input.snapshot.flat));
+        files.push(pack::PackFileInput {
+            dataset: "Breadth".into(),
+            symbol: "cn".into(),
+            source: breadth_source_id(source).into(),
+            provider: Some(breadth_source_id(source).into()),
+            fallback_reason: None,
+            rows: vec![pack::PackRow {
+                dataset: "Breadth".into(),
+                symbol: "cn".into(),
+                date: input.snapshot.breadth_date.clone(),
+                source: breadth_source_id(source).into(),
+                as_of: as_of.clone(),
+                stale,
+                reason: if stale {
+                    Some(if input.snapshot.breadth_stale {
+                        "BREADTH_STALE".into()
+                    } else {
+                        "CACHE_FALLBACK".into()
+                    })
+                } else {
+                    None
+                },
+                data,
+            }],
+        });
+    }
+
+    let margin_status = source_status(&input.snapshot, "margin");
+    match &input.snapshot.margin {
+        Some(margin) if margin_status.map(|s| s.origin.as_str()) != Some("pack") => {
+            let mut data = serde_json::to_value(margin)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            data.insert("as_of".into(), Value::from(margin.as_of.clone()));
+            let stale = margin_status.map(|s| s.stale).unwrap_or(false);
+            files.push(pack::PackFileInput {
+                dataset: "Margin".into(),
+                symbol: "cn".into(),
+                source: "eastmoney".into(),
+                provider: Some("eastmoney".into()),
+                fallback_reason: None,
+                rows: vec![pack::PackRow {
+                    dataset: "Margin".into(),
+                    symbol: "cn".into(),
+                    date: if margin.as_of.is_empty() {
+                        as_of.clone()
+                    } else {
+                        normalize_row_date(&margin.as_of)?
+                    },
+                    source: "eastmoney".into(),
+                    as_of: as_of.clone(),
+                    stale,
+                    reason: if stale {
+                        Some("CACHE_FALLBACK".into())
+                    } else {
+                        None
+                    },
+                    data,
+                }],
+            });
+        }
+        Some(_) => gaps.push("Margin：本地 Pack 不可作为刷新来源".to_string()),
+        None => gaps.push("Margin：数据缺失".to_string()),
+    }
+
+    Ok(pack::PackBuildSpec {
+        as_of,
+        scope: "market".into(),
+        parent: None,
+        files,
+        gaps,
+    })
+}
+
+trait IfEmpty {
+    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str;
+}
+
+impl IfEmpty for str {
+    fn if_empty<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.is_empty() {
+            fallback
+        } else {
+            self
+        }
+    }
+}
+
+/// 注入式更新：纯装配 + P1.5 build/校验/切换/保留。
+pub fn update_pack_with_input(
+    data_dir: &std::path::Path,
+    input: PackAssemblyInput,
+) -> Result<UpdatePackResult, String> {
+    let spec = assemble_pack_spec(input)?;
+    let manifest = pack::build_pack(data_dir, &spec)
+        .map_err(|e| format!("PACK_BUILD_FAILED：{e}"))?;
+    Ok(UpdatePackResult {
+        ok: true,
+        pack_id: manifest.pack_id.clone(),
+        as_of: manifest.as_of.clone(),
+        rows: manifest.quality.rows,
+        build_mode: manifest.quality.build_mode.clone(),
+        gaps: manifest.quality.gaps.clone(),
+    })
+}
+
+pub fn get_pack_status_at(data_dir: &std::path::Path) -> PackStatus {
+    let initialized = data_dir.join("pack").join("current.json").is_file();
+    match pack::load_current(data_dir) {
+        Ok(loaded) => PackStatus {
+            initialized: true,
+            current_valid: true,
+            pack_id: Some(loaded.manifest.pack_id),
+            as_of: Some(loaded.manifest.as_of),
+            created_at: Some(loaded.manifest.created_at),
+            rows: loaded.manifest.quality.rows,
+            datasets: loaded.manifest.quality.datasets,
+            files: loaded.manifest.files.len(),
+            gaps: loaded.manifest.quality.gaps,
+            error: None,
+        },
+        Err(e) => PackStatus {
+            initialized,
+            current_valid: false,
+            pack_id: None,
+            as_of: None,
+            created_at: None,
+            rows: 0,
+            datasets: Vec::new(),
+            files: 0,
+            gaps: Vec::new(),
+            error: Some(if initialized {
+                format!("PACK_INVALID：{e}")
+            } else {
+                "PACK_NOT_INITIALIZED".to_string()
+            }),
+        },
+    }
+}
+
+pub fn get_pack_status() -> Result<PackStatus, String> {
+    Ok(get_pack_status_at(&store::data_dir()))
+}
+
+pub fn health_from_snapshot(
+    snapshot: &MarketSnapshot,
+    manifest: Option<&PackManifest>,
+) -> DataHealth {
+    let mut gaps: BTreeSet<String> = snapshot
+        .sources
+        .iter()
+        .filter(|s| s.status == "missing" && !s.reason.is_empty())
+        .map(|s| format!("{}：{}", s.label, s.reason))
+        .collect();
+    if let Some(m) = manifest {
+        gaps.extend(m.quality.gaps.iter().cloned());
+    }
+    DataHealth {
+        data_mode: snapshot.data_mode.clone(),
+        pack_id: snapshot.pack_id.clone(),
+        pack_as_of: snapshot.pack_as_of.clone(),
+        sources: snapshot
+            .sources
+            .iter()
+            .map(|s| PackHealthSource {
+                key: s.key.clone(),
+                label: s.label.clone(),
+                status: s.status.clone(),
+                origin: s.origin.clone(),
+                data_date: s.data_date.clone(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+        gaps: gaps.into_iter().collect(),
+    }
+}
+
+fn get_data_health_blocking() -> Result<DataHealth, String> {
+    let data_dir = store::data_dir();
+    let snapshot = data::fetch_market(false)
+        .map_err(|e| format!("REQUIRED_DATA_UNAVAILABLE：{e:#}"))?;
+    let manifest = pack::load_current(&data_dir).ok();
+    Ok(health_from_snapshot(&snapshot, manifest.as_ref().map(|p| &p.manifest)))
+}
+
+pub async fn get_data_health() -> Result<DataHealth, String> {
+    tokio::task::spawn_blocking(get_data_health_blocking)
+        .await
+        .map_err(|e| format!("DATA_HEALTH_THREAD_FAILED：{e}"))?
+}
+
+pub fn rollback_pack_at(data_dir: &std::path::Path) -> Result<RollbackPackResult, String> {
+    let manifest = pack::rollback(data_dir).map_err(|e| {
+        if e.contains("没有可回滚") {
+            format!("NO_ROLLBACK_PACK：{e}")
+        } else {
+            format!("ROLLBACK_FAILED：{e}")
+        }
+    })?;
+    Ok(RollbackPackResult {
+        ok: true,
+        pack_id: manifest.pack_id,
+        as_of: manifest.as_of,
+    })
+}
+
+pub fn rollback_pack() -> Result<RollbackPackResult, String> {
+    rollback_pack_at(&store::data_dir())
+}
+
+fn is_etf_code(code: &str) -> bool {
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.starts_with("51")
+        || digits.starts_with("15")
+        || digits.starts_with("56")
+        || digits.starts_with("58")
+}
+
+fn update_pack_blocking() -> Result<UpdatePackResult, String> {
+    let snapshot = data::fetch_market(true)
+        .map_err(|e| format!("REQUIRED_DATA_UNAVAILABLE：{e:#}"))?;
+    if snapshot.core_date.is_empty() {
+        return Err("REQUIRED_DATA_UNAVAILABLE：核心行情日为空".to_string());
+    }
+    if source_origin(&snapshot, "kline_sh000300_2500") == Some(DataOrigin::Pack) {
+        return Err("REQUIRED_DATA_UNAVAILABLE：沪深300 来自本地 Pack，不能作为刷新来源".to_string());
+    }
+    let mut index_series = Vec::new();
+    for (symbol, code) in CORE_INDICES {
+        let cached = data::sina_kline_with(symbol, 2500, false)
+            .map_err(|e| index_missing(code, &format!("{e:#}")))?;
+        if cached.origin == DataOrigin::Pack {
+            return Err(index_missing(code, "本地 Pack 不能作为刷新来源"));
+        }
+        if cached.value.is_empty() {
+            return Err(index_missing(code, "日线为空"));
+        }
+        index_series.push((symbol.to_string(), cached));
+    }
+
+    let bond_series = data::bond10_series_with(false)
+        .ok()
+        .filter(|c| c.origin != DataOrigin::Pack && !c.value.is_empty());
+
+    let mut etf_series = Vec::new();
+    let mut extra_gaps = Vec::new();
+    let holdings = store::load_holdings()
+        .map_err(|e| format!("PACK_HOLDINGS_UNAVAILABLE：{e:#}"))?;
+    let mut seen = BTreeSet::new();
+    for holding in holdings {
+        let code = holding.code.trim();
+        if !is_etf_code(code) || !seen.insert(code.to_string()) {
+            continue;
+        }
+        let Some(symbol) = store::sina_symbol(code) else {
+            extra_gaps.push(format!("EtfDaily：{code} 代码无效"));
+            continue;
+        };
+        match data::sina_kline_with(&symbol, 250, false) {
+            Ok(cached) if cached.origin != DataOrigin::Pack && !cached.value.is_empty() => {
+                etf_series.push((code.to_string(), cached));
+            }
+            Ok(_) => extra_gaps.push(format!("EtfDaily：{code} 无可用日线")),
+            Err(e) => extra_gaps.push(format!("EtfDaily：{code} 拉取失败：{e:#}")),
+        }
+    }
+
+    update_pack_with_input(
+        &store::data_dir(),
+        PackAssemblyInput {
+            snapshot,
+            index_series,
+            etf_series,
+            bond_series,
+            extra_gaps,
+        },
+    )
+}
+
+pub async fn update_pack() -> Result<UpdatePackResult, String> {
+    tokio::task::spawn_blocking(update_pack_blocking)
+        .await
+        .map_err(|e| format!("PACK_BUILD_THREAD_FAILED：{e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::data::{IndexPoint, MarginInfo};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("pack-cmd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn source(key: &str, label: &str, source: &str) -> SourceStatus {
+        SourceStatus {
+            key: key.into(),
+            label: label.into(),
+            data_date: "2026-11-27".into(),
+            cache_date: None,
+            stale: false,
+            source: source.into(),
+            reason: "OK".into(),
+            status: "available".into(),
+            origin: "online".into(),
+        }
+    }
+
+    fn snapshot() -> MarketSnapshot {
+        MarketSnapshot {
+            core_date: "2026-11-27".into(),
+            trade_date: "2026-11-27".into(),
+            data_mode: "online".into(),
+            breadth_date: "2026-11-27".into(),
+            adv: 3000,
+            dec: 1000,
+            flat: 100,
+            breadth_missing: false,
+            breadth_stale: false,
+            margin: Some(MarginInfo {
+                rzye_yi: Some(20_000.0),
+                pct_float: Some(2.5),
+                chg20: Some(0.01),
+                net_buy_10d_yi: Some(1.0),
+                as_of: "2026-11-27".into(),
+                missing_fields: vec![],
+            }),
+            sources: vec![
+                source("kline_sh000300_2500", "沪深300日线", "中证/CSIndex"),
+                source("breadth", "涨跌家数", "东财"),
+                source("margin", "两融余额", "东方财富"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn cached_points(dates: &[&str], close: f64, provider: &str) -> Cached<Vec<IndexPoint>> {
+        let mut points: Vec<IndexPoint> = dates
+            .iter()
+            .map(|date| IndexPoint {
+                date: (*date).into(),
+                close,
+                volume: 100.0,
+                ..Default::default()
+            })
+            .collect();
+        if let Some(last) = points.last_mut() {
+            last.provider = Some(provider.into());
+        }
+        Cached {
+            value: points,
+            stale: false,
+            cache_date: None,
+            origin: DataOrigin::Online,
+        }
+    }
+
+    fn input() -> PackAssemblyInput {
+        let index_series = CORE_INDICES
+            .iter()
+            .map(|(symbol, _)| {
+                (
+                    symbol.to_string(),
+                    cached_points(&["2026-11-26", "2026-11-27"], 4000.0, "csindex"),
+                )
+            })
+            .collect();
+        let etf_series = vec![(
+            "510300".to_string(),
+            cached_points(&["2026-11-26", "2026-11-27"], 4.0, "sina"),
+        )];
+        let bond_series = Some(Cached {
+            value: vec![
+                ("20261126".into(), 1.59),
+                ("20261127".into(), 1.60),
+            ],
+            stale: false,
+            cache_date: None,
+            origin: DataOrigin::Online,
+        });
+        PackAssemblyInput {
+            snapshot: snapshot(),
+            index_series,
+            etf_series,
+            bond_series,
+            extra_gaps: vec![],
+        }
+    }
+
+    #[test]
+    fn update_builds_core_etf_bond_breadth_margin_pack_and_status() {
+        let data = scratch("build");
+        let result = update_pack_with_input(&data, input()).expect("update");
+        assert!(result.ok);
+        assert!(result.pack_id.starts_with("pack-"));
+        assert_eq!(result.as_of, "2026-11-27");
+        assert_eq!(result.build_mode, "full_rebuild");
+        assert!(result.rows >= 13);
+
+        let status = get_pack_status_at(&data);
+        assert!(status.initialized && status.current_valid);
+        assert_eq!(status.pack_id.as_deref(), Some(result.pack_id.as_str()));
+        assert_eq!(status.as_of.as_deref(), Some("2026-11-27"));
+        assert!(status.files >= 7);
+        assert!(status.datasets.iter().any(|d| d == "IndexDaily"));
+        assert!(status.datasets.iter().any(|d| d == "EtfDaily"));
+        assert!(status.error.is_none());
+
+        let loaded = pack::load_current(&data).unwrap();
+        for code in ["sh000001", "sh000016", "sh000300", "sh000905"] {
+            assert!(loaded
+                .manifest
+                .files
+                .iter()
+                .any(|f| f.dataset == "IndexDaily" && f.symbol == code));
+        }
+        assert!(loaded.manifest.sources.iter().any(|s| s.id == "csindex"));
+        assert!(loaded.manifest.sources.iter().any(|s| s.id == "eastmoney"));
+        let health = health_from_snapshot(&loaded_health_snapshot(&data), Some(&loaded.manifest));
+        assert_eq!(health.data_mode, "online");
+        assert!(health.sources.iter().any(|s| s.origin == "online"));
+    }
+
+    fn loaded_health_snapshot(_data: &std::path::Path) -> MarketSnapshot {
+        snapshot()
+    }
+
+    #[test]
+    fn no_holdings_etf_pack_keeps_gap_without_fake_file() {
+        let data = scratch("no-etf");
+        let mut input = input();
+        input.etf_series.clear();
+        let result = update_pack_with_input(&data, input).expect("无 ETF 也应生成 Pack");
+        assert!(result.gaps.iter().any(|g| g.contains("当前无持仓 ETF")));
+        let loaded = pack::load_current(&data).unwrap();
+        assert!(!loaded.manifest.files.iter().any(|f| f.dataset == "EtfDaily"));
+    }
+
+    #[test]
+    fn optional_missing_writes_gaps_and_does_not_fake_rows() {
+        let data = scratch("optional-missing");
+        let mut input = input();
+        input.snapshot.breadth_missing = true;
+        input.snapshot.breadth_reason = "BREADTH_UNAVAILABLE".into();
+        input.snapshot.margin = None;
+        input.bond_series = None;
+        let result = update_pack_with_input(&data, input).expect("可选缺失不阻断");
+        assert!(result.gaps.iter().any(|g| g.contains("Breadth")));
+        assert!(result.gaps.iter().any(|g| g.contains("Bond10")));
+        assert!(result.gaps.iter().any(|g| g.contains("Margin")));
+        let loaded = pack::load_current(&data).unwrap();
+        assert!(!loaded.manifest.files.iter().any(|f| f.dataset == "Breadth"));
+        assert!(!loaded.manifest.files.iter().any(|f| f.dataset == "Margin"));
+        assert!(!loaded.manifest.files.iter().any(|f| f.dataset == "Bond10"));
+    }
+
+    #[test]
+    fn required_missing_fails_without_switching_current() {
+        let data = scratch("required-missing");
+        update_pack_with_input(&data, input()).expect("先建立有效 current");
+        let before = std::fs::read(data.join("pack/current.json")).unwrap();
+        let mut bad = input();
+        bad.index_series.retain(|(symbol, _)| symbol != "sh000300");
+        let before_status = get_pack_status_at(&data);
+        let err = update_pack_with_input(&data, bad).unwrap_err();
+        assert!(err.contains("PACK_REQUIRED_INDEX_MISSING"), "{err}");
+        assert_eq!(std::fs::read(data.join("pack/current.json")).unwrap(), before);
+        assert_eq!(get_pack_status_at(&data).pack_id, before_status.pack_id);
+    }
+
+    #[test]
+    fn pack_origin_core_data_is_not_used_as_refresh_source() {
+        let data = scratch("pack-origin");
+        let mut bad = input();
+        if let Some((_, cached)) = bad.index_series.iter_mut().find(|(s, _)| s == "sh000300") {
+            cached.origin = DataOrigin::Pack;
+        }
+        let err = update_pack_with_input(&data, bad).unwrap_err();
+        assert!(err.contains("PACK_REQUIRED_INDEX_MISSING"), "{err}");
+        assert!(!data.join("pack/current.json").is_file());
+    }
+
+    #[test]
+    fn rollback_and_status_contract_work() {
+        let data = scratch("rollback");
+        let first = update_pack_with_input(&data, input()).unwrap();
+        let second = update_pack_with_input(&data, input()).unwrap();
+        assert_ne!(first.pack_id, second.pack_id);
+        assert_eq!(get_pack_status_at(&data).pack_id.as_deref(), Some(second.pack_id.as_str()));
+        let rolled = rollback_pack_at(&data).expect("应回滚到上一个有效 Pack");
+        assert!(rolled.ok);
+        assert_eq!(rolled.pack_id, first.pack_id);
+        assert_eq!(get_pack_status_at(&data).pack_id.as_deref(), Some(first.pack_id.as_str()));
+    }
+
+    #[test]
+    fn missing_pack_status_is_explicit_and_initialized_false() {
+        let data = scratch("empty");
+        let status = get_pack_status_at(&data);
+        assert!(!status.initialized);
+        assert!(!status.current_valid);
+        assert_eq!(status.error.as_deref(), Some("PACK_NOT_INITIALIZED"));
+    }
+}

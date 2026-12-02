@@ -608,6 +608,17 @@ mod tests {
     }
 
     #[test]
+    fn pack_status_is_available_through_serve() {
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(addr, &cfg, "get_pack_status", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true, "{body}");
+        assert!(value["data"]["initialized"].is_boolean(), "{body}");
+        assert!(value["data"]["current_valid"].is_boolean(), "{body}");
+    }
+
+    #[test]
     fn set_daily_task_is_rejected_by_serve() {
         let (cfg, addr) = start_server();
         let (status, body) = invoke(addr, &cfg, "set_daily_task", serde_json::json!({ "enabled": true }));

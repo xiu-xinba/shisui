@@ -154,6 +154,10 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         }
         "fetch_quotas" => out(crate::fetch_quotas().await),
         "get_app_status" => out(crate::get_app_status().await?),
+        "get_pack_status" => out(crate::core::pack_cmd::get_pack_status()?),
+        "get_data_health" => out(crate::core::pack_cmd::get_data_health().await?),
+        "update_pack" => out(crate::core::pack_cmd::update_pack().await?),
+        "rollback_pack" => out(crate::core::pack_cmd::rollback_pack()?),
         "check_update" => out(crate::check_update().await?),
         "run_report_now" => out(crate::run_report_now().await?),
         "set_daily_task" => {
@@ -233,6 +237,10 @@ wrapper!(delete_ai_provider, id: String);
 wrapper!(set_active_ai_provider, id: String);
 wrapper!(fetch_quotas);
 wrapper!(get_app_status);
+wrapper!(get_pack_status);
+wrapper!(get_data_health);
+wrapper!(update_pack);
+wrapper!(rollback_pack);
 wrapper!(check_update);
 wrapper!(run_report_now);
 wrapper!(set_daily_task, enabled: bool);
