@@ -1084,7 +1084,7 @@ fn technical_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     .sample("≥35 个已完成周线")
     .tradable(TradableBasis::IndexAttribution)
     .detail(
-        "ISO 周（周一至周日）；bar.end < 评估日才算完成；MACD 12/26/9，柱=2×(DIF−DEA)；只用已完成 bar。",
+        "ISO 周（周一至周日）；周期结束日（周日）< 评估日才算完成；MACD 12/26/9，柱=2×(DIF−DEA)；只用已完成 bar。",
     )
     .available(Pipeline::SourceReady)
     .runtime_as_of()
@@ -1101,7 +1101,9 @@ fn technical_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     .fallback(spec.daily_fallback)
     .sample("≥35 个已完成月线")
     .tradable(TradableBasis::IndexAttribution)
-    .detail("自然月；bar.end < 评估日才算完成；只用已完成 bar，禁止把当月未完成 bar 当收盘。")
+    .detail(
+        "自然月；周期结束日（月末）< 评估日才算完成；只用已完成 bar，禁止把当月未完成 bar 当收盘。",
+    )
     .available(Pipeline::SourceReady)
     .runtime_as_of()
     .build();
@@ -1417,7 +1419,8 @@ pub struct Bar {
     pub volume: f64,
     /// 组内任一点缺成交额 → None（不填 0）。
     pub amount_yi: Option<f64>,
-    /// `end < 评估日` 才为 true；等于评估日的一律视为未完成。
+    /// 周期结束日（周线=ISO 周周日，月线=自然月最后一天）严格早于评估日才为 true。
+    /// 组内最后一条数据日不决定完成；当前周/月即使已有周一到周三数据，也不得标完成。
     pub complete: bool,
     pub samples: usize,
 }
@@ -1429,6 +1432,26 @@ fn bar_key(date: NaiveDate, period: BarPeriod) -> String {
             format!("{:04}-W{:02}", iso.year(), iso.week())
         }
         BarPeriod::Monthly => format!("{:04}-{:02}", date.year(), date.month()),
+    }
+}
+
+/// 周期结束日（含）：周线为 ISO 周周日，月线为自然月最后一天。
+/// 完成判定只看它，不看组内最后一条数据日。
+fn period_end_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
+    match period {
+        BarPeriod::Weekly => {
+            let days_to_sunday = 6 - date.weekday().num_days_from_monday() as i64;
+            date + chrono::Duration::days(days_to_sunday)
+        }
+        BarPeriod::Monthly => {
+            let (year, month) = if date.month() == 12 {
+                (date.year() + 1, 1)
+            } else {
+                (date.year(), date.month() + 1)
+            };
+            NaiveDate::from_ymd_opt(year, month, 1).expect("下月 1 日必须有效")
+                - chrono::Duration::days(1)
+        }
     }
 }
 
@@ -1460,7 +1483,10 @@ fn validate_point(p: &IndexPoint) -> Result<(), String> {
 /// - 周线按 ISO 周聚合，月线按自然月；open=首点 open（缺则 close），
 ///   high/low=组内极值（缺则 close），close=末点 close，volume=求和，
 ///   amount=组内全部有值才求和，否则 None。
-/// - `end < as_of` 才算完成；等于评估日的一律未完成，MACD 默认只用完成 bar。
+/// - `end < as_of` 的旧口径不采用；改为**周期结束日严格早于 as_of**：
+///   周线取 ISO 周周日、月线取自然月最后一天。当前周期即使已有周一到周三
+///   数据，也保持未完成；收盘后当前周期可完成的语义需另加显式参数，默认关闭。
+///   MACD 默认只用完成 bar。
 pub fn build_bars(
     points: &[IndexPoint],
     period: BarPeriod,
@@ -1510,7 +1536,8 @@ pub fn build_bars(
         }
     }
     for bar in &mut bars {
-        bar.complete = parse_ymd(&bar.end)? < as_of_date;
+        let end_date = parse_ymd(&bar.end)?;
+        bar.complete = period_end_date(end_date, period) < as_of_date;
     }
     Ok(bars)
 }
@@ -1701,6 +1728,15 @@ mod tests {
         serde_json::from_str(BAR_FIXTURE).expect("bar fixture 必须可解析")
     }
 
+    fn point(date: &str, close: f64) -> IndexPoint {
+        IndexPoint {
+            date: date.into(),
+            close,
+            volume: 1.0,
+            ..Default::default()
+        }
+    }
+
     fn candidate(
         code: &str,
         scale: Option<f64>,
@@ -1763,6 +1799,119 @@ mod tests {
         assert_eq!(monthly[1].label, "2026-12");
         assert!(!monthly[1].complete);
         assert!(monthly[1].samples > 0);
+    }
+
+    #[test]
+    fn complete_is_decided_by_period_end_not_last_data_day() {
+        let week = [
+            point("2026-11-30", 101.0),
+            point("2026-12-01", 102.0),
+            point("2026-12-02", 103.0),
+        ];
+        let midweek = build_bars(&week, BarPeriod::Weekly, "2026-12-03").unwrap();
+        assert_eq!(midweek.len(), 1);
+        assert_eq!(midweek[0].label, "2026-W49");
+        assert_eq!(midweek[0].end, "2026-12-02");
+        assert!(
+            !midweek[0].complete,
+            "as_of 周四、数据只到周三：当前周必须 incomplete"
+        );
+
+        let at_sunday = build_bars(&week, BarPeriod::Weekly, "2026-12-06").unwrap();
+        assert!(
+            !at_sunday[0].complete,
+            "ISO 周结束日等于 as_of 时仍不完成（必须严格早于）"
+        );
+
+        let after_week = build_bars(&week, BarPeriod::Weekly, "2026-12-07").unwrap();
+        assert!(
+            after_week[0].complete,
+            "ISO 周结束日 12-06 严格早于 12-07，前一周应完成"
+        );
+
+        let month = [
+            point("2026-12-01", 101.0),
+            point("2026-12-14", 102.0),
+            point("2026-12-31", 103.0),
+        ];
+        let before_month_end = build_bars(&month, BarPeriod::Monthly, "2026-12-15").unwrap();
+        assert_eq!(before_month_end[0].label, "2026-12");
+        assert_eq!(before_month_end[0].end, "2026-12-14");
+        assert!(
+            !before_month_end[0].complete,
+            "as_of 月中、数据只到前一天：当前月必须 incomplete"
+        );
+
+        let at_month_end = build_bars(&month, BarPeriod::Monthly, "2026-12-31").unwrap();
+        assert!(
+            !at_month_end[0].complete,
+            "自然月末等于 as_of 时仍不完成（必须严格早于）"
+        );
+
+        let after_month = build_bars(&month, BarPeriod::Monthly, "2027-01-04").unwrap();
+        assert!(
+            after_month[0].complete,
+            "自然月末 12-31 严格早于 2027-01-04，前月应完成"
+        );
+
+        assert_eq!(
+            period_end_date(
+                NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+                BarPeriod::Weekly
+            ),
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap()
+        );
+        assert_eq!(
+            period_end_date(
+                NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(),
+                BarPeriod::Monthly
+            ),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()
+        );
+        assert_eq!(
+            period_end_date(
+                NaiveDate::from_ymd_opt(2028, 2, 10).unwrap(),
+                BarPeriod::Monthly
+            ),
+            NaiveDate::from_ymd_opt(2028, 2, 29).unwrap(),
+            "闰年 2 月末必须是 29 日"
+        );
+    }
+
+    #[test]
+    fn macd_ignores_current_incomplete_week_data() {
+        let mut completed = Vec::new();
+        let first = NaiveDate::from_ymd_opt(2025, 12, 5).unwrap();
+        for i in 0..40 {
+            let date = first + chrono::Duration::weeks(i);
+            completed.push(point(
+                &date.format("%Y-%m-%d").to_string(),
+                100.0 + i as f64,
+            ));
+        }
+        let baseline = macd(&completed, BarPeriod::Weekly, "2026-09-10").unwrap();
+        assert_eq!(baseline.status, Status::Available);
+        assert_eq!(baseline.bars_used, 40);
+
+        // 当前周（2026-W37）已有周一到周三数据，但周期结束日 09-13 尚未到。
+        let mut with_current = completed.clone();
+        for (date, close) in [
+            ("2026-09-07", 9_000.0),
+            ("2026-09-08", 9_100.0),
+            ("2026-09-09", 9_200.0),
+        ] {
+            with_current.push(point(date, close));
+        }
+        let bars = build_bars(&with_current, BarPeriod::Weekly, "2026-09-10").unwrap();
+        let current = bars.last().expect("当前周 bar");
+        assert_eq!(current.label, "2026-W37");
+        assert!(!current.complete, "当前周尚未结束，不得完成");
+
+        let guarded = macd(&with_current, BarPeriod::Weekly, "2026-09-10").unwrap();
+        assert_eq!(guarded.bars_used, baseline.bars_used);
+        assert_eq!(guarded.dif, baseline.dif);
+        assert_eq!(guarded.dea, baseline.dea);
+        assert_eq!(guarded.hist, baseline.hist);
     }
 
     #[test]
