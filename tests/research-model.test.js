@@ -297,6 +297,82 @@ test("evidenceNote maps backend reason codes and passes unknown codes through", 
   assert.equal(RM.evidenceNote("UNKNOWN_CODE"), "UNKNOWN_CODE");
 });
 
+/* ---------- P1.7b：Pack 状态 / 数据健康展示映射 ---------- */
+
+test("dataModeLabel and originLabel map backend codes without inventing semantics", () => {
+  assert.equal(RM.dataModeLabel("online"), "在线");
+  assert.equal(RM.dataModeLabel("mixed"), "在线 + 本地");
+  assert.equal(RM.dataModeLabel("offline"), "离线（本地数据）");
+  assert.equal(RM.dataModeLabel("unavailable"), "不可用");
+  assert.equal(RM.dataModeLabel("unknown_mode"), "unknown_mode");
+  assert.equal(RM.dataModeLabel(""), "未知");
+  assert.equal(RM.originLabel("online"), "在线");
+  assert.equal(RM.originLabel("cache"), "缓存");
+  assert.equal(RM.originLabel("pack"), "本地 Pack");
+  assert.equal(RM.originLabel("unknown"), "unknown");
+});
+
+test("packStatusView distinguishes missing/valid/invalid without fake rows", () => {
+  const valid = RM.packStatusView({
+    initialized: true,
+    current_valid: true,
+    pack_id: "pack-1",
+    as_of: "2026-12-01",
+    created_at: "2026-12-01T16:00:00",
+    rows: 4,
+    datasets: ["IndexDaily", "Breadth"],
+    files: 2,
+    gaps: ["EtfDaily：510300 日线为空"],
+    error: null,
+  });
+  assert.equal(valid.valid, true);
+  assert.equal(valid.invalid, false);
+  assert.equal(valid.headline, "本地 Pack 可用");
+  assert.equal(valid.fields.length, 7);
+  assert.deepEqual(valid.gaps, ["EtfDaily：510300 日线为空"]);
+
+  const missing = RM.packStatusView({
+    initialized: false,
+    current_valid: false,
+    error: "PACK_NOT_INITIALIZED",
+    rows: 0,
+    files: 0,
+  });
+  assert.equal(missing.valid, false);
+  assert.equal(missing.missing, true);
+  assert.equal(missing.headline, "本地 Pack 未初始化");
+  assert.deepEqual(missing.fields, [], "未初始化时不得编造 rows/files");
+  assert.equal(missing.error, "PACK_NOT_INITIALIZED");
+
+  const invalid = RM.packStatusView({
+    initialized: true,
+    current_valid: false,
+    error: "PACK_INVALID：校验失败",
+  });
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.invalid, true);
+  assert.equal(invalid.headline, "本地 Pack 校验失败");
+  assert.equal(invalid.error, "PACK_INVALID：校验失败");
+});
+
+test("packHealthView passes data_mode and per-source origin through", () => {
+  const view = RM.packHealthView({
+    data_mode: "mixed",
+    pack_id: "pack-1",
+    pack_as_of: "2026-12-01",
+    sources: [
+      { key: "hs300", label: "沪深300行情", status: "available", origin: "online", data_date: "2026-12-02", reason: "OK" },
+      { key: "breadth", label: "涨跌家数", status: "stale", origin: "cache", data_date: "2026-11-30", reason: "CACHE_FALLBACK" },
+    ],
+    gaps: ["宽基快照：NO_VALID_DATE"],
+  });
+  assert.equal(view.modeLabel, "在线 + 本地");
+  assert.equal(view.packId, "pack-1");
+  assert.equal(view.packAsOf, "2026-12-01");
+  assert.deepEqual(view.sources.map((s) => s.originLabel), ["在线", "缓存"]);
+  assert.deepEqual(view.gaps, ["宽基快照：NO_VALID_DATE"]);
+});
+
 /* ---------- A3：AI 请求体由生产函数构造 ---------- */
 
 /** 合成技术观察信号（与后端 tech 输出同形的最小子集）。 */

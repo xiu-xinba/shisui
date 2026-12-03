@@ -301,6 +301,106 @@
     return { signals: stale ? [] : (Array.isArray(signals) ? signals : []), stale };
   }
 
+  /* ---------- P1.7b：Pack 状态 / 数据健康（纯展示映射，无 DOM） ---------- */
+
+  const DATA_MODE_LABELS = {
+    online: "在线",
+    mixed: "在线 + 本地",
+    // offline 可能是本地 Pack，也可能只是当日/历史缓存（后端 data_mode_from
+    // 把 cache 与 pack 都算作本地）；标签不替后端断言来源，Pack 细节由
+    // 「本地 Pack <id>（as_of …）」附加部分展示。
+    offline: "离线（本地数据）",
+    unavailable: "不可用",
+  };
+
+  const ORIGIN_LABELS = {
+    online: "在线",
+    cache: "缓存",
+    pack: "本地 Pack",
+  };
+
+  /** data_mode 原样透出；未知码不改写，也不把本地 Pack 冒充在线。 */
+  function dataModeLabel(mode) {
+    const raw = String(mode ?? "").trim();
+    return DATA_MODE_LABELS[raw] || raw || "未知";
+  }
+
+  /** origin 原样透出；未知码不改写，也不自造语义。 */
+  function originLabel(origin) {
+    const raw = String(origin ?? "").trim();
+    return ORIGIN_LABELS[raw] || raw || "未知";
+  }
+
+  function isPackValid(status) {
+    return status?.initialized === true && status?.current_valid === true;
+  }
+
+  function isPackInvalid(status) {
+    return status?.initialized === true && status?.current_valid !== true;
+  }
+
+  function isPackMissing(status) {
+    return status?.initialized !== true;
+  }
+
+  /**
+   * Pack 状态区展示模型：只按后端字段归并；不初始化时不编造 rows/files。
+   * 返回 { initialized, valid, invalid, headline, tone, error, fields, gaps }。
+   */
+  function packStatusView(status) {
+    const valid = isPackValid(status);
+    const invalid = isPackInvalid(status);
+    const missing = isPackMissing(status);
+    const error = status && typeof status.error === "string" ? status.error : "";
+    const fields = valid
+      ? [
+          { key: "pack_id", label: "Pack ID", value: status.pack_id || "—" },
+          { key: "as_of", label: "数据截至", value: status.as_of || "—" },
+          { key: "created_at", label: "生成时间", value: status.created_at || "—" },
+          { key: "rows", label: "数据行", value: String(status.rows ?? 0) },
+          { key: "datasets", label: "数据集", value: Array.isArray(status.datasets) && status.datasets.length ? status.datasets.join("、") : "—" },
+          { key: "files", label: "文件", value: String(status.files ?? 0) },
+          { key: "gaps", label: "缺口", value: Array.isArray(status.gaps) && status.gaps.length ? `${status.gaps.length} 项` : "无" },
+        ]
+      : [];
+    return {
+      initialized: status?.initialized === true,
+      valid,
+      invalid,
+      missing,
+      headline: valid ? "本地 Pack 可用" : invalid ? "本地 Pack 校验失败" : "本地 Pack 未初始化",
+      tone: valid ? "ok" : invalid ? "err" : "dim",
+      error,
+      fields,
+      gaps: valid && Array.isArray(status?.gaps) ? status.gaps : [],
+    };
+  }
+
+  /**
+   * 数据健康展示模型：直接透传 data_mode / pack_id / pack_as_of / sources / gaps。
+   * 不把 offline 冒充 online；mixed 由逐来源 origin 呈现。
+   */
+  function packHealthView(health) {
+    const mode = String(health?.data_mode ?? "").trim();
+    const sources = Array.isArray(health?.sources) ? health.sources : [];
+    return {
+      mode,
+      modeLabel: dataModeLabel(mode),
+      packId: health?.pack_id ?? null,
+      packAsOf: health?.pack_as_of ?? null,
+      sources: sources.map((s) => ({
+        key: String(s?.key ?? ""),
+        label: String(s?.label ?? s?.key ?? ""),
+        status: String(s?.status ?? ""),
+        origin: String(s?.origin ?? ""),
+        originLabel: originLabel(s?.origin),
+        dataDate: String(s?.data_date ?? ""),
+        reason: String(s?.reason ?? ""),
+      })),
+      gaps: Array.isArray(health?.gaps) ? health.gaps : [],
+    };
+  }
+
   /**
    * A3：AI 解读请求体由生产函数构造（Node 可测）。
    * 只包含结构化证据与缺口；holdings 只含当前 rows 中存在的技术观察——
@@ -360,5 +460,9 @@
     evidenceReasonLabel,
     evidenceNote,
     marketEvidence,
+    dataModeLabel,
+    originLabel,
+    packStatusView,
+    packHealthView,
   };
 });

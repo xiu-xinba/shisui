@@ -519,6 +519,10 @@
     read_ocr_preview: "截图预览仅桌面版可用",
     exit_app: "网页预览不能退出程序",
     hide_to_tray: "网页预览没有系统托盘",
+    get_pack_status: "网页预览不读写本机 Pack",
+    get_data_health: "网页预览不读取本机数据健康",
+    update_pack: "网页预览不能更新本机 Pack",
+    rollback_pack: "网页预览不能回滚本机 Pack",
   };
 
   const HANDLERS = {

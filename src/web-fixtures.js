@@ -174,6 +174,9 @@
     const pe = peRows();
     return {
       trade_date: TRADE_DATE,
+      data_mode: "online",
+      pack_id: null,
+      pack_as_of: null,
       idx_points: indexPoints(),
       last_price: LAST_PRICE,
       last_pct: LAST_PCT,
@@ -209,10 +212,10 @@
       source_note: "网页演示快照（非实时）",
       stale: false,
       sources: [
-        { key: "hs300", label: "沪深300行情", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available" },
-        { key: "pe", label: "指数 PE", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available" },
-        { key: "dividend", label: "股息率与国债", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available" },
-        { key: "margin", label: "两融余额", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available" },
+        { key: "hs300", label: "沪深300行情", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available", origin: "online" },
+        { key: "pe", label: "指数 PE", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available", origin: "online" },
+        { key: "dividend", label: "股息率与国债", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available", origin: "online" },
+        { key: "margin", label: "两融余额", data_date: TRADE_DATE, cache_date: null, stale: false, source: "网页演示", reason: "OK", status: "available", origin: "online" },
       ],
       review: {
         rule_version: "web-demo/1",

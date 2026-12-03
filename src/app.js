@@ -84,6 +84,12 @@ const state = {
   quotas: null,
   quotasAt: 0,
   appStatus: null,
+  packStatus: null,
+  packStatusLoading: false,
+  packStatusError: null,
+  packHealth: null,
+  packHealthLoading: false,
+  packHealthError: null,
   settingsSection: "appearance",
   aiDirty: false,
   aiProviders: null,
@@ -425,7 +431,7 @@ function marketErrorBanner() {
 
 function marketFailurePage(title) {
   return `<div class="page-head"><h1>${esc(title)}</h1><div class="sub" style="color:var(--red)">行情加载失败</div></div>
-    <div class="rs-card">${marketErrorBanner()}</div>`;
+    <div class="rs-card">${marketErrorBanner()}${packFailureNoteHtml()}</div>`;
 }
 
 /* ---------- 行情加载 ---------- */
@@ -451,6 +457,14 @@ async function loadMarket(force = false) {
   } catch (e) {
     state.marketError = String(e);
     // 不覆盖 state.market：旧数据保留，横幅标明“当前显示上次数据”。
+    if (!IS_DEMO) {
+      // 无旧数据时仍能读取 Pack 状态，用于“未初始化/必需数据不可用”提示。
+      try {
+        await refreshPackStatus();
+      } catch (packError) {
+        state.packStatusError = String(packError);
+      }
+    }
   } finally {
     state.marketLoading = false;
     if (btn) btn.disabled = false;
@@ -484,21 +498,64 @@ async function refreshMarket() {
    持仓市值≠总资产、浮动盈亏仅可计算部分、信号评分不是胜率。 */
 const OVERVIEW_FOCUS_LIMIT = 6;
 
-/** B2：逐数据源日期/缓存回退/来源；缓存抓取日与数据日分开显示。 */
+/** P1.7b：data_mode 与本地 Pack 来源逐项展示；offline 不冒充在线。 */
+function dataModeHtml(m) {
+  const mode = String(m?.data_mode || "").trim();
+  if (!mode) return "";
+  const packId = m?.pack_id || null;
+  const packAsOf = m?.pack_as_of || null;
+  const packPart = (mode === "offline" || mode === "mixed") && (packId || packAsOf)
+    ? ` · 本地 Pack ${esc(packId || "—")}${packAsOf ? `（as_of ${esc(packAsOf)}）` : ""}`
+    : "";
+  return `<div class="rs-kv data-mode"><span class="k">数据模式</span><span class="v">${esc(RM.dataModeLabel(mode))}${packPart}</span></div>`;
+}
+
+/** B2 + P1.7b：逐数据源日期/origin/缓存回退/来源；缓存抓取日与数据日分开。 */
 function dataSourcesHtml(m) {
   const list = Array.isArray(m?.sources) ? m.sources : [];
-  if (!list.length) return "";
+  const modeLine = dataModeHtml(m);
+  if (!list.length) return modeLine;
   const rows = list.map((s) => {
     const dataDate = s.data_date ? `数据日期 ${esc(s.data_date)}` : "数据日期未知";
     const noDate = s.reason === "NO_VALID_DATE";
     const failed = s.reason && s.reason !== "OK" && s.reason !== "CACHE_FALLBACK" && !noDate;
-    const cache = s.stale
-      ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
-      : noDate ? " · 源可用，日期未知"
-      : failed ? ` · 失败/无数据：${esc(s.reason)}` : " · 本次/当日缓存";
-    return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${cache} · ${esc(s.source || "—")}</span></div>`;
+    const origin = RM.originLabel(s.origin);
+    const originPart = origin ? ` · ${esc(origin)}` : "";
+    const cacheDate = s.cache_date ? ` · 缓存日期 ${esc(s.cache_date)}` : "";
+    // 本地 Pack 来源不标“回退缓存”，避免把 Pack 当成在线缓存。
+    const cache = s.origin === "pack"
+      ? ""
+      : s.stale
+        ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
+        : noDate ? " · 源可用，日期未知"
+        : failed ? ` · 失败/无数据：${esc(s.reason)}` : " · 本次/当日缓存";
+    return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${originPart}${cacheDate}${cache} · ${esc(s.source || "—")}</span></div>`;
   }).join("");
-  return `<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
+  return `${modeLine}<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
+}
+
+/** P1.7b：无 Pack 且必需数据失败时，明示未初始化/校验失败，不编造数据。 */
+function packFailureNoteHtml() {
+  if (IS_DEMO) {
+    return `<div class="rs-note">网页预览不读写本机 Pack；请在桌面版使用。</div>`;
+  }
+  if (state.packStatusLoading) {
+    return `<div class="rs-note">正在读取本地 Pack 状态…</div>`;
+  }
+  const view = RM.packStatusView(state.packStatus);
+  if (view.valid) {
+    return `<div class="rs-note">本地 Pack ${esc(view.fields[0]?.value || "—")}（as_of ${esc(view.fields[1]?.value || "—")}）可用；当前显示 Pack 历史总览。</div>`;
+  }
+  if (view.invalid) {
+    return `<div class="rs-note err">本地 Pack 校验失败${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用时不会用旧值冒充当日。</div>`;
+  }
+  if (view.missing) {
+    return `<div class="rs-note err">本地 Pack 未初始化${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用。</div>`;
+  }
+  if (state.packStatusError) {
+    return `<div class="rs-note err">本地 Pack 状态读取失败：${esc(state.packStatusError)}</div>`;
+  }
+  return "";
 }
 
 function renderOverview() {
@@ -693,6 +750,7 @@ function renderOverview() {
         <div class="section-head">
           <h2 id="ov-market-title">市场快照</h2>
         </div>
+        ${dataModeHtml(m)}
         <div class="ov-kv"><span>市场温度</span><b class="num">${tempUnavailable ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${temperatureSub}</span></div>
         ${!tempUnavailable ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
         <div class="ov-kv"><span>沪深300</span><b class="num">${hs300PriceUnavailable ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${hs300PctUnavailable ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${hs300Notes.join(" · ")}</span></div>
@@ -2908,6 +2966,7 @@ function renderResearch() {
         <span class="spacer"></span>
         <button class="btn btn-ghost btn-sm" id="rs-ai">${icon("sparkle")}AI 解读</button>
       </div>
+      ${dataModeHtml(model.m)}
       <p class="conclusion-text">${esc(model.summary)}</p>
       ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
       ${risks.length
@@ -4611,6 +4670,99 @@ function renderReportPage() {
   wireReportPanel();
 }
 
+/** P1.7b：本地 Pack 状态区（设置 → 数据与缓存）。demo 不调用桌面命令。 */
+function packStatusHtml(status, error = "") {
+  if (IS_DEMO) {
+    return `<div class="report-status">
+      <div class="rs-kv"><span class="k">状态</span><span class="v">网页预览不读写本机 Pack</span></div>
+      <div class="rs-kv"><span class="k">说明</span><span class="v">请在桌面版使用</span></div>
+    </div>`;
+  }
+  const view = RM.packStatusView(status);
+  const rows = [
+    `<div class="rs-kv"><span class="k">状态</span><span class="v">${esc(view.headline)}</span></div>`,
+  ];
+  if (view.valid) {
+    rows.push(...view.fields.map((field) => `<div class="rs-kv"><span class="k">${esc(field.label)}</span><span class="v">${esc(field.value)}</span></div>`));
+  }
+  if (view.error) {
+    rows.push(`<div class="settings-status${view.tone === "err" ? " err" : ""}">${esc(view.error)}</div>`);
+  } else if (error) {
+    rows.push(`<div class="settings-status err">${esc(error)}</div>`);
+  }
+  if (view.gaps.length) {
+    rows.push(`<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>`);
+  }
+  return `<div class="report-status">${rows.join("")}</div>`;
+}
+
+/** P1.7b：数据健康（data_mode + 逐来源 origin/status/reason + gaps）。 */
+function packHealthHtml(health, error = "") {
+  if (IS_DEMO) {
+    return `<div class="report-status">
+      <div class="rs-kv"><span class="k">数据模式</span><span class="v">—（网页预览）</span></div>
+      <div class="rs-kv"><span class="k">说明</span><span class="v">网页预览不读取本机数据健康</span></div>
+    </div>`;
+  }
+  if (!health) {
+    return `<div class="report-status">
+      <div class="rs-kv"><span class="k">数据模式</span><span class="v">—</span></div>
+      ${error ? `<div class="settings-status err">${esc(error)}</div>` : ""}
+    </div>`;
+  }
+  const view = RM.packHealthView(health);
+  const packRow = view.packId || view.packAsOf
+    ? `<div class="rs-kv"><span class="k">本地 Pack</span><span class="v">${esc(view.packId || "—")}${view.packAsOf ? `（as_of ${esc(view.packAsOf)}）` : ""}</span></div>`
+    : "";
+  const rows = [
+    `<div class="rs-kv"><span class="k">数据模式</span><span class="v">${esc(view.modeLabel)}</span></div>`,
+    packRow,
+    ...view.sources.map((s) => `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${esc(RM.statusLabel(s.status) || "未知")} · ${esc(s.originLabel)} · 数据日期 ${esc(s.dataDate || "—")} · ${esc(s.reason || "—")}</span></div>`),
+  ];
+  if (view.gaps.length) {
+    rows.push(`<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>`);
+  }
+  if (error) {
+    rows.push(`<div class="settings-status err">${esc(error)}</div>`);
+  }
+  return `<div class="report-status">${rows.join("")}</div>`;
+}
+
+async function refreshPackStatus() {
+  if (IS_DEMO) return null;
+  state.packStatusLoading = true;
+  try {
+    state.packStatus = await inv("get_pack_status");
+    state.packStatusError = null;
+  } catch (e) {
+    state.packStatusError = String(e);
+    state.packStatus = null;
+  } finally {
+    state.packStatusLoading = false;
+  }
+  return state.packStatus;
+}
+
+async function refreshPackHealth() {
+  if (IS_DEMO) return null;
+  state.packHealthLoading = true;
+  try {
+    state.packHealth = await inv("get_data_health");
+    state.packHealthError = null;
+  } catch (e) {
+    state.packHealthError = String(e);
+    state.packHealth = null;
+  } finally {
+    state.packHealthLoading = false;
+  }
+  return state.packHealth;
+}
+
+async function refreshPackState() {
+  if (IS_DEMO) return;
+  await Promise.all([refreshPackStatus(), refreshPackHealth()]);
+}
+
 function renderDataPanel(panel) {
   panel.innerHTML = `
     <h2>数据与缓存</h2>
@@ -4622,15 +4774,41 @@ function renderDataPanel(panel) {
       <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
       ${IS_DEMO ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
     </div>
-    <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
+    <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="settings-section" aria-labelledby="pack-status-title">
+      <div class="setting-row">
+        <div class="label"><b id="pack-status-title">本地 Pack</b><span>当前 Pack 与刷新来源；更新/回滚只会改本地 Pack，不会写入持仓。</span></div>
+      </div>
+      <div id="pack-status-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+      <div class="setting-actions" style="margin-top:10px">
+        ${IS_DEMO ? "" : `
+          <button class="btn btn-primary btn-sm" id="btn-update-pack">更新 Pack</button>
+          <button class="btn btn-ghost btn-sm" id="btn-rollback-pack">回滚 Pack</button>`}
+      </div>
+      <div class="settings-status" id="pack-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="setting-row" style="margin-top:16px">
+        <div class="label"><b>数据健康</b><span>当前 data_mode、逐来源 origin 与缺口；仅展示，不把本地 Pack 当刷新来源。</span></div>
+      </div>
+      <div id="pack-health-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+    </div>`;
   const statusBox = $("#data-status");
   const msg = $("#data-msg");
+  const packStatusBox = $("#pack-status-body");
+  const packHealthBox = $("#pack-health-body");
+  const packMsg = $("#pack-msg");
   const setMsg = (text, cls = "settings-status") => {
     if (msg && msg.isConnected) {
       msg.textContent = text;
       msg.className = cls;
     }
   };
+  const setPackMsg = (text, cls = "settings-status") => {
+    if (packMsg && packMsg.isConnected) {
+      packMsg.textContent = text;
+      packMsg.className = cls;
+    }
+  };
+  let packBusy = false;
   const refresh = async () => {
     try {
       const st = await loadAppStatus(true);
@@ -4646,7 +4824,30 @@ function renderDataPanel(panel) {
       }
     }
   };
+  const refreshPack = async () => {
+    if (IS_DEMO) {
+      // 网页预览不调用桌面 pack 命令；只展示“未接入”的说明。
+      if (packStatusBox && packStatusBox.isConnected) {
+        packStatusBox.innerHTML = packStatusHtml(null, "");
+      }
+      if (packHealthBox && packHealthBox.isConnected) {
+        packHealthBox.innerHTML = packHealthHtml(null, "");
+      }
+      return;
+    }
+    try {
+      await refreshPackState();
+    } finally {
+      if (packStatusBox && packStatusBox.isConnected) {
+        packStatusBox.innerHTML = packStatusHtml(state.packStatus, state.packStatusError || "");
+      }
+      if (packHealthBox && packHealthBox.isConnected) {
+        packHealthBox.innerHTML = packHealthHtml(state.packHealth, state.packHealthError || "");
+      }
+    }
+  };
   refresh();
+  refreshPack();
   $("#btn-clear-cache")?.addEventListener("click", async () => {
     if (!(await confirm("清空全部行情缓存（含历史缓存）？下次打开会重新拉取行情，持仓与报告不受影响。"))) return;
     try {
@@ -4671,6 +4872,44 @@ function renderDataPanel(panel) {
         location.reload();
       } catch (e) {
         setMsg("重置失败：" + e, "settings-status err");
+      }
+    });
+  } else {
+    const setPackBusy = (on) => {
+      packBusy = on;
+      ["#btn-update-pack", "#btn-rollback-pack"].forEach((sel) => {
+        const btn = $(sel);
+        if (btn && btn.isConnected) btn.disabled = on;
+      });
+    };
+    $("#btn-update-pack")?.addEventListener("click", async () => {
+      if (packBusy) return;
+      setPackBusy(true);
+      setPackMsg("正在更新 Pack…");
+      try {
+        const res = await inv("update_pack");
+        setPackMsg(`Pack 已更新：${res.pack_id}（as_of ${res.as_of}，build_mode ${res.build_mode}，rows ${res.rows}）${res.gaps?.length ? `，缺口 ${res.gaps.length} 项` : ""}`, "settings-status ok");
+        await refreshPack();
+      } catch (e) {
+        setPackMsg("更新失败：" + e, "settings-status err");
+        await refreshPack();
+      } finally {
+        setPackBusy(false);
+      }
+    });
+    $("#btn-rollback-pack")?.addEventListener("click", async () => {
+      if (packBusy) return;
+      setPackBusy(true);
+      setPackMsg("正在回滚 Pack…");
+      try {
+        const res = await inv("rollback_pack");
+        setPackMsg(`Pack 已回滚：${res.pack_id}（as_of ${res.as_of}）`, "settings-status ok");
+        await refreshPack();
+      } catch (e) {
+        setPackMsg("回滚失败：" + e, "settings-status err");
+        await refreshPack();
+      } finally {
+        setPackBusy(false);
       }
     });
   }
