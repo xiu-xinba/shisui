@@ -542,18 +542,22 @@ function packFailureNoteHtml() {
   if (state.packStatusLoading) {
     return `<div class="rs-note">正在读取本地 Pack 状态…</div>`;
   }
+  // 状态读取失败时不能归成“未初始化”（状态未知 ≠ 没有 Pack）。
+  if (!state.packStatus && state.packStatusError) {
+    return `<div class="rs-note err">本地 Pack 状态读取失败：${esc(state.packStatusError)}；无法判断 Pack 是否可用。</div>`;
+  }
   const view = RM.packStatusView(state.packStatus);
   if (view.valid) {
-    return `<div class="rs-note">本地 Pack ${esc(view.fields[0]?.value || "—")}（as_of ${esc(view.fields[1]?.value || "—")}）可用；当前显示 Pack 历史总览。</div>`;
+    // 失败页没有 market 快照，页面未展示任何 Pack 数据；只说明 Pack 与本次失败的关系。
+    const id = state.packStatus?.pack_id || "—";
+    const asOf = state.packStatus?.as_of || "—";
+    return `<div class="rs-note">本地 Pack ${esc(id)}（as_of ${esc(asOf)}）可用，但当前必需行情未能加载/装配；不会用 Pack 旧数据冒充当日。可稍后刷新或检查数据源。</div>`;
   }
   if (view.invalid) {
     return `<div class="rs-note err">本地 Pack 校验失败${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用时不会用旧值冒充当日。</div>`;
   }
   if (view.missing) {
     return `<div class="rs-note err">本地 Pack 未初始化${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用。</div>`;
-  }
-  if (state.packStatusError) {
-    return `<div class="rs-note err">本地 Pack 状态读取失败：${esc(state.packStatusError)}</div>`;
   }
   return "";
 }
