@@ -1,0 +1,200 @@
+{
+  "schema": "shisui-compass-evidence/1",
+  "checked_at": "2026-12-03",
+  "scale_as_of": "2026-09-30",
+  "source": "东方财富基金档案「基本概况」页（转载基金合同/招募说明书公开信息）",
+  "license": "公开网页转载；再分发许可未核对，仅作本地研究证据",
+  "index_code_verification": "指数代码由 CSIndex index-perf 返回的 indexCode/indexNameCnAll 核对，并与基金档案页「跟踪标的」名称逐项比对：000300=沪深300指数、000016=上证50指数、000905=中证500指数、399006=创业板指数（价格）、000688=上证科创板50成份指数、H30269=中证红利低波动指数。H30269 为字母数字代码，新浪/腾讯无对应行情。",
+  "indices": [
+    {
+      "index_code": "000300",
+      "index_name": "沪深300指数",
+      "candidates": [
+        {
+          "fund_code": "510300",
+          "fund_name": "沪深300ETF华泰柏瑞",
+          "scale_yi": 1068.79,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.88元（14次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_510300.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "159919",
+          "fund_name": "沪深300ETF嘉实",
+          "scale_yi": 317.63,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.41元（5次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_159919.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    },
+    {
+      "index_code": "000016",
+      "index_name": "上证50指数",
+      "candidates": [
+        {
+          "fund_code": "510050",
+          "fund_name": "上证50ETF华夏",
+          "scale_yi": 203.80,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.85元（19次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_510050.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "510100",
+          "fund_name": "上证50ETF易方达",
+          "scale_yi": 27.86,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.19元（3次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_510100.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    },
+    {
+      "index_code": "000905",
+      "index_name": "中证500指数",
+      "candidates": [
+        {
+          "fund_code": "510500",
+          "fund_name": "中证500ETF南方",
+          "scale_yi": 419.08,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.39元（4次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_510500.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "159922",
+          "fund_name": "中证500ETF嘉实",
+          "scale_yi": 84.87,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.17元（2次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_159922.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    },
+    {
+      "index_code": "399006",
+      "index_name": "创业板指数（价格）",
+      "candidates": [
+        {
+          "fund_code": "159915",
+          "fund_name": "创业板ETF易方达",
+          "scale_yi": 650.43,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "成立以来未分红",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_159915.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "159952",
+          "fund_name": "创业板ETF广发",
+          "scale_yi": 116.03,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "成立以来未分红",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_159952.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    },
+    {
+      "index_code": "000688",
+      "index_name": "上证科创板50成份指数",
+      "candidates": [
+        {
+          "fund_code": "588000",
+          "fund_name": "科创50ETF华夏",
+          "scale_yi": 941.29,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "成立以来未分红",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_588000.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "588080",
+          "fund_name": "科创50ETF易方达",
+          "scale_yi": 425.03,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.01元（1次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_588080.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    },
+    {
+      "index_code": "H30269",
+      "index_name": "中证红利低波动指数",
+      "candidates": [
+        {
+          "fund_code": "512890",
+          "fund_name": "红利低波ETF华泰柏瑞",
+          "scale_yi": 312.87,
+          "management_fee_pct": 0.50,
+          "custody_fee_pct": 0.10,
+          "dividend_note": "成立以来未分红",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_512890.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "563020",
+          "fund_name": "红利低波ETF易方达",
+          "scale_yi": 124.48,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.12元（10次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_563020.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "159547",
+          "fund_name": "红利低波ETF华夏",
+          "scale_yi": 16.36,
+          "management_fee_pct": 0.15,
+          "custody_fee_pct": 0.05,
+          "dividend_note": "每份累计0.04元（3次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_159547.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        },
+        {
+          "fund_code": "560150",
+          "fund_name": "红利低波ETF泰康",
+          "scale_yi": 7.55,
+          "management_fee_pct": 0.40,
+          "custody_fee_pct": 0.10,
+          "dividend_note": "每份累计0.07元（7次）",
+          "source_url": "https://fundf10.eastmoney.com/jbgk_560150.html",
+          "verified_at": "2026-12-03",
+          "verified": true
+        }
+      ]
+    }
+  ]
+}

@@ -2,6 +2,9 @@ pub mod ai_endpoint;
 pub mod ai_models;
 pub mod ai_providers;
 pub mod app_prefs;
+// 1.4.0a：只读就绪矩阵/口径模块，尚未接 UI 或命令；1.4.0b 接线后移除 allow。
+#[allow(dead_code)]
+pub mod compass;
 pub mod data;
 pub mod etf_metrics;
 pub mod etf_registry;
