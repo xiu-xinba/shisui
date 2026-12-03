@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+## [1.3.15] - 2026-12-03
+
+### Added
+
+- CSIndex `index-perf` 指数日线主源：000001/000016/000300/000905 按 CSIndex → 新浪 → 腾讯回退；399673/399006 与 ETF 保持新浪 → 腾讯。
+- 数据源注册表支持 per-dataset priority，实际来源、回退原因和缓存日期进入 `SourceStatus`。
+- 本地 Pack v1：JSONL + manifest、staging 原子切换、sha256/行数/日期校验、保留最近 3 个包、回滚与来源/许可元数据。
+- 真实 Pack 装配与四条命令：`get_pack_status`、`get_data_health`、`update_pack`、`rollback_pack`，Tauri 与 `--serve` 均可用。
+- 必需/可选数据降级与 offline/cache/pack 回退；top-level `data_mode` 与逐来源 `origin` 进入 JSON/UI 契约。
+- 设置 → 数据与缓存新增本地 Pack 状态、更新/回滚、数据健康；总览/研判显示数据模式与来源。
+- breadth 增加本地缓存；离线读取与 Pack 校验失败会明确提示，不用零值或旧包冒充当日。
+
+### Changed
+
+- 指数日线来源切换后，报告/估值/结构分化继续按核心日期和共同交易日对齐。
+- 包构建显式全量重建；缺失可选数据写入 gaps，不伪造行。
+
+### Fixed
+
+- 1.3.14.2 审计 P1 修复全部包含：持仓 revision 冲突、OCR/文件批次原子化、缺失/stale 证据、spread20 同日对齐、日报目标日/历史保护、研报校验与 ID 路径、`/UPDATEVIEW` 任务状态。
+
 ## [1.3.14.2] - 2026-11-28
 
 ### Fixed
