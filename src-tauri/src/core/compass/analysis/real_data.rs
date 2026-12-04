@@ -885,6 +885,7 @@ pub fn run_real_walkforward() -> Result<RealRunReport, String> {
 /// 单个指数的当前四问响应。`assessment` 仍是纯核心结论；外层字段是只读 API 契约。
 #[derive(Clone, Debug, Serialize)]
 pub struct CompassAssessmentResponse {
+    pub rule_version: &'static str,
     pub index_code: String,
     pub index_name: &'static str,
     pub as_of: String,
@@ -930,6 +931,7 @@ pub struct CompassWalkforwardReportSummary {
     /// not_run / valid / invalid
     pub status: String,
     pub error_code: Option<&'static str>,
+    pub rule_version: Option<String>,
     pub generated_at: Option<String>,
     pub price_basis: Option<String>,
     pub conclusion_allowed: bool,
@@ -972,6 +974,7 @@ fn not_run_summary() -> CompassWalkforwardReportSummary {
     CompassWalkforwardReportSummary {
         status: "not_run".into(),
         error_code: Some("NO_WALKFORWARD"),
+        rule_version: None,
         generated_at: None,
         price_basis: None,
         conclusion_allowed: false,
@@ -988,6 +991,7 @@ fn invalid_summary(code: &'static str, detail: &'static str) -> CompassWalkforwa
     CompassWalkforwardReportSummary {
         status: "invalid".into(),
         error_code: Some(code),
+        rule_version: None,
         generated_at: None,
         price_basis: None,
         conclusion_allowed: false,
@@ -1026,6 +1030,18 @@ pub fn walkforward_report_summary_from_dir(dir: &Path) -> CompassWalkforwardRepo
     if string_field(&value, "price_basis").as_deref() != Some(PRICE_BASIS) {
         return invalid_summary("NO_WALKFORWARD", "报告价格口径不是未复权 price-only。");
     }
+    let rule_version = match string_field(&value, "rule_version") {
+        Some(version) if version == ANALYSIS_RULE_VERSION => version,
+        Some(_) => {
+            return invalid_summary(
+                "RULE_VERSION_MISMATCH",
+                "报告 rule_version 与当前契约不一致。",
+            );
+        }
+        None => {
+            return invalid_summary("NO_WALKFORWARD", "报告缺少 rule_version。");
+        }
+    };
     let Some(rows) = value.get("indices").and_then(|v| v.as_array()) else {
         return invalid_summary("NO_WALKFORWARD", "报告缺少 indices 摘要。");
     };
@@ -1094,6 +1110,7 @@ pub fn walkforward_report_summary_from_dir(dir: &Path) -> CompassWalkforwardRepo
     CompassWalkforwardReportSummary {
         status: "valid".into(),
         error_code: None,
+        rule_version: Some(rule_version),
         generated_at: string_field(&value, "generated_at"),
         price_basis: string_field(&value, "price_basis"),
         // 报告只作证据；1.4.0b.1 契约固定不认证策略结论。
@@ -1119,6 +1136,7 @@ pub fn assess_from_parts(parts: &IndexParts) -> Result<CompassAssessmentResponse
         super::assess(&input).map_err(|e| format!("FEATURE_ASSESSMENT_FAILED：{e}"))?;
     let gaps = index_gaps(parts, Some(&input));
     Ok(CompassAssessmentResponse {
+        rule_version: ANALYSIS_RULE_VERSION,
         index_code: parts.index_code.to_string(),
         index_name: parts.index_name,
         as_of: input.as_of.clone(),
@@ -1355,6 +1373,9 @@ mod tests {
     fn assess_from_parts_exposes_contract_without_conclusion() {
         let parts = synthetic_parts("000300", 2600);
         let response = assess_from_parts(&parts).unwrap();
+        assert_eq!(response.rule_version, ANALYSIS_RULE_VERSION);
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["rule_version"], ANALYSIS_RULE_VERSION);
         assert_eq!(response.index_code, "000300");
         assert_eq!(response.price_basis, PRICE_BASIS);
         assert!(!response.conclusion_allowed);
@@ -1402,6 +1423,7 @@ mod tests {
         let summary = walkforward_report_summary_from_dir(&dir);
         assert_eq!(summary.status, "not_run");
         assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+        assert_eq!(summary.rule_version, None);
         assert_eq!(summary.index_count, 0);
         assert!(!summary.conclusion_allowed);
         assert!(summary.stage_conclusion.is_none());
@@ -1447,6 +1469,7 @@ mod tests {
         let summary = walkforward_report_summary_from_dir(&dir);
         assert_eq!(summary.status, "valid");
         assert_eq!(summary.error_code, None);
+        assert_eq!(summary.rule_version.as_deref(), Some(ANALYSIS_RULE_VERSION));
         assert_eq!(summary.index_count, 1);
         assert!(!summary.conclusion_allowed);
         assert!(summary.stage_conclusion.is_none());
@@ -1469,6 +1492,33 @@ mod tests {
         let summary = walkforward_report_summary_from_dir(&dir);
         assert_eq!(summary.status, "invalid");
         assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+        assert!(summary.indices.is_empty());
+
+        let mut missing_rule = report.clone();
+        missing_rule.as_object_mut().unwrap().remove("rule_version");
+        std::fs::write(
+            dir.join("compass_walkforward_report.json"),
+            serde_json::to_vec(&missing_rule).unwrap(),
+        )
+        .unwrap();
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "invalid");
+        assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+        assert_eq!(summary.rule_version, None);
+        assert!(summary.indices.is_empty());
+
+        let mut wrong_rule = report.clone();
+        wrong_rule["rule_version"] = serde_json::json!("shisui-compass-analysis/0");
+        std::fs::write(
+            dir.join("compass_walkforward_report.json"),
+            serde_json::to_vec(&wrong_rule).unwrap(),
+        )
+        .unwrap();
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "invalid");
+        assert_eq!(summary.error_code, Some("RULE_VERSION_MISMATCH"));
+        assert_eq!(summary.rule_version, None);
+        assert!(summary.indices.is_empty());
 
         let mut wrong_basis = report;
         wrong_basis["price_basis"] = serde_json::json!("adjusted_total_return");

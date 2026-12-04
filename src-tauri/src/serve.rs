@@ -647,6 +647,39 @@ mod tests {
         assert_eq!(value["data"]["error_code"], "NO_WALKFORWARD", "{body}");
         assert_eq!(value["data"]["conclusion_allowed"], false, "{body}");
 
+        let report_path = TEST_DIR
+            .get()
+            .expect("测试数据目录")
+            .join("compass_walkforward_report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::json!({
+                "rule_version": crate::core::compass::analysis::ANALYSIS_RULE_VERSION,
+                "price_basis": crate::core::compass::analysis::PRICE_BASIS,
+                "indices": [],
+                "global_gaps": [],
+                "notes": []
+            })
+            .to_string(),
+        )
+        .expect("写测试报告");
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "get_compass_walkforward_report",
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true, "{body}");
+        assert_eq!(value["data"]["status"], "valid", "{body}");
+        assert_eq!(
+            value["data"]["rule_version"],
+            crate::core::compass::analysis::ANALYSIS_RULE_VERSION,
+            "{body}"
+        );
+        let _ = std::fs::remove_file(&report_path);
+
         let (status, body) = invoke(
             addr,
             &cfg,
