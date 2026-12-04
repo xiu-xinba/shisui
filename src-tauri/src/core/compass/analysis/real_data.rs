@@ -11,6 +11,7 @@
 //! 真实网络只允许由隔离 `--data-dir` 的诊断 CLI 触发；CI 不跑网络。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
@@ -881,6 +882,280 @@ pub fn run_real_walkforward() -> Result<RealRunReport, String> {
     })
 }
 
+/// 单个指数的当前四问响应。`assessment` 仍是纯核心结论；外层字段是只读 API 契约。
+#[derive(Clone, Debug, Serialize)]
+pub struct CompassAssessmentResponse {
+    pub index_code: String,
+    pub index_name: &'static str,
+    pub as_of: String,
+    pub representative_etf: Option<String>,
+    pub price_basis: &'static str,
+    pub blockers: Vec<&'static str>,
+    pub conclusion_allowed: bool,
+    pub stage_conclusion: Option<&'static str>,
+    pub gaps: Vec<String>,
+    pub assessment: CompassAssessment,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WalkforwardStateSummary {
+    pub state: String,
+    pub samples: Option<usize>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WalkforwardIndexSummary {
+    pub index_code: String,
+    pub index_name: String,
+    pub history_source: String,
+    pub representative_etf: Option<String>,
+    pub points: Option<usize>,
+    pub pe_points: Option<usize>,
+    pub input_count: Option<usize>,
+    pub input_first: Option<String>,
+    pub input_last: Option<String>,
+    pub latest_pe_as_of: Option<String>,
+    pub latest_dividend_as_of: Option<String>,
+    pub walkforward_status: Option<String>,
+    pub oos_count: Option<usize>,
+    pub priced_oos: Option<usize>,
+    pub states: Vec<WalkforwardStateSummary>,
+    pub blockers: Vec<String>,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CompassWalkforwardReportSummary {
+    /// not_run / valid / invalid
+    pub status: String,
+    pub error_code: Option<&'static str>,
+    pub generated_at: Option<String>,
+    pub price_basis: Option<String>,
+    pub conclusion_allowed: bool,
+    pub stage_conclusion: Option<&'static str>,
+    pub index_count: usize,
+    pub indices: Vec<WalkforwardIndexSummary>,
+    pub global_gaps: Vec<String>,
+    pub notes: Vec<String>,
+    pub detail: String,
+}
+
+const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn num_field(value: &serde_json::Value, key: &str) -> Option<usize> {
+    value.get(key).and_then(|v| v.as_u64()).map(|v| v as usize)
+}
+
+fn string_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .map(|v| sanitize_gap(&v))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// API 摘要只保留短缺口文本，去掉控制字符并截断，避免把原始响应/长错误体带出。
+fn sanitize_gap(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(160).collect()
+}
+
+fn not_run_summary() -> CompassWalkforwardReportSummary {
+    CompassWalkforwardReportSummary {
+        status: "not_run".into(),
+        error_code: Some("NO_WALKFORWARD"),
+        generated_at: None,
+        price_basis: None,
+        conclusion_allowed: false,
+        stage_conclusion: None,
+        index_count: 0,
+        indices: Vec::new(),
+        global_gaps: Vec::new(),
+        notes: Vec::new(),
+        detail: "尚未运行 walk-forward；请用 --compass-walkforward --data-dir 生成报告。".into(),
+    }
+}
+
+fn invalid_summary(code: &'static str, detail: &'static str) -> CompassWalkforwardReportSummary {
+    CompassWalkforwardReportSummary {
+        status: "invalid".into(),
+        error_code: Some(code),
+        generated_at: None,
+        price_basis: None,
+        conclusion_allowed: false,
+        stage_conclusion: None,
+        index_count: 0,
+        indices: Vec::new(),
+        global_gaps: Vec::new(),
+        notes: Vec::new(),
+        detail: detail.into(),
+    }
+}
+
+/// 读取隔离 data-dir 下的报告摘要；不触发任何网络回测。
+pub fn walkforward_report_summary_from_dir(dir: &Path) -> CompassWalkforwardReportSummary {
+    let path = dir.join("compass_walkforward_report.json");
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return not_run_summary(),
+        Err(_) => {
+            return invalid_summary("DATA_WALKFORWARD_READ_FAILED", "报告文件不可读。");
+        }
+    };
+    if meta.len() > MAX_REPORT_BYTES {
+        return invalid_summary("NO_WALKFORWARD", "报告文件过大，拒绝读取。");
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => {
+            return invalid_summary("DATA_WALKFORWARD_READ_FAILED", "报告文件不可读。");
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return invalid_summary("NO_WALKFORWARD", "报告 JSON 无法解析。"),
+    };
+    if string_field(&value, "price_basis").as_deref() != Some(PRICE_BASIS) {
+        return invalid_summary("NO_WALKFORWARD", "报告价格口径不是未复权 price-only。");
+    }
+    let Some(rows) = value.get("indices").and_then(|v| v.as_array()) else {
+        return invalid_summary("NO_WALKFORWARD", "报告缺少 indices 摘要。");
+    };
+    let mut indices = Vec::new();
+    for row in rows {
+        let wf = row.get("walk_forward").filter(|v| v.is_object());
+        let mut gaps = string_array(row.get("gaps"));
+        if let Some(wf) = wf {
+            for gap in wf
+                .get("gaps")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if let Some(reason) = gap.get("reason").and_then(|v| v.as_str()) {
+                    gaps.push(reason.to_string());
+                }
+            }
+        }
+        gaps.sort();
+        gaps.dedup();
+        let states = wf
+            .and_then(|w| w.get("by_state"))
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .map(|state| WalkforwardStateSummary {
+                        state: state
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        samples: num_field(state, "samples"),
+                        status: state
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let blockers = wf
+            .map(|w| string_array(w.get("conclusion_blockers")))
+            .unwrap_or_default();
+        indices.push(WalkforwardIndexSummary {
+            index_code: string_field(row, "index_code").unwrap_or_default(),
+            index_name: string_field(row, "index_name").unwrap_or_default(),
+            history_source: string_field(row, "history_source").unwrap_or_default(),
+            representative_etf: string_field(row, "representative_etf"),
+            points: num_field(row, "points"),
+            pe_points: num_field(row, "pe_points"),
+            input_count: num_field(row, "input_count"),
+            input_first: string_field(row, "input_first"),
+            input_last: string_field(row, "input_last"),
+            latest_pe_as_of: string_field(row, "latest_pe_as_of"),
+            latest_dividend_as_of: string_field(row, "latest_dividend_as_of"),
+            walkforward_status: wf.and_then(|w| string_field(w, "status")),
+            oos_count: wf.and_then(|w| num_field(w, "oos_count")),
+            priced_oos: wf.and_then(|w| num_field(w, "priced_oos")),
+            states,
+            blockers,
+            gaps,
+        });
+    }
+    CompassWalkforwardReportSummary {
+        status: "valid".into(),
+        error_code: None,
+        generated_at: string_field(&value, "generated_at"),
+        price_basis: string_field(&value, "price_basis"),
+        // 报告只作证据；1.4.0b.1 契约固定不认证策略结论。
+        conclusion_allowed: false,
+        stage_conclusion: None,
+        index_count: indices.len(),
+        indices,
+        global_gaps: string_array(value.get("global_gaps")),
+        notes: string_array(value.get("notes")),
+        detail: "已读取隔离 data-dir 的报告摘要；未触发网络回测。".into(),
+    }
+}
+
+/// 当前 data-dir 的报告摘要；沿用 store::data_dir()（含 --serve --data-dir 覆盖）。
+pub fn walkforward_report_summary() -> CompassWalkforwardReportSummary {
+    walkforward_report_summary_from_dir(&crate::core::store::data_dir())
+}
+
+/// 用 parts 生成当前四问响应；纯函数，测试不联网。
+pub fn assess_from_parts(parts: &IndexParts) -> Result<CompassAssessmentResponse, String> {
+    let input = latest_input(parts)?;
+    let assessment =
+        super::assess(&input).map_err(|e| format!("FEATURE_ASSESSMENT_FAILED：{e}"))?;
+    let gaps = index_gaps(parts, Some(&input));
+    Ok(CompassAssessmentResponse {
+        index_code: parts.index_code.to_string(),
+        index_name: parts.index_name,
+        as_of: input.as_of.clone(),
+        representative_etf: parts.etf.as_ref().map(|e| e.fund_code.clone()),
+        price_basis: PRICE_BASIS,
+        blockers: BacktestAssumptions::default().blockers(),
+        conclusion_allowed: false,
+        stage_conclusion: None,
+        gaps,
+        assessment,
+    })
+}
+
+fn latest_input(parts: &IndexParts) -> Result<CompassInput, String> {
+    let point = parts
+        .points
+        .last()
+        .ok_or_else(|| "FEATURE_NO_INDEX_DATA：没有指数日线".to_string())?;
+    build_input(parts, &point.date).map_err(|e| format!("FEATURE_INPUT_ASSEMBLY_FAILED：{e}"))
+}
+
+/// 当前可用日期的真实评估；网络抓取，仅由显式 API/诊断调用触发。
+pub fn assess_current(index_code: &str) -> Result<CompassAssessmentResponse, String> {
+    let spec = REAL_INDEXES
+        .iter()
+        .find(|spec| spec.code == index_code)
+        .ok_or_else(|| format!("FEATURE_UNKNOWN_INDEX：{index_code}"))?;
+    let (bond, margin, breadth, context_gaps) = fetch_context();
+    let parts = fetch_parts(spec, &bond, &margin, &breadth)
+        .map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
+    let mut response = assess_from_parts(&parts)?;
+    response.gaps.extend(context_gaps);
+    response.gaps.sort();
+    response.gaps.dedup();
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,5 +1340,151 @@ mod tests {
             .contains(&"PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"));
         // 合成 parts 的 PE 分位在 5 年窗口内；状态应至少有可用样本。
         assert!(!wf.by_state.is_empty());
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("compass-api-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn assess_from_parts_exposes_contract_without_conclusion() {
+        let parts = synthetic_parts("000300", 2600);
+        let response = assess_from_parts(&parts).unwrap();
+        assert_eq!(response.index_code, "000300");
+        assert_eq!(response.price_basis, PRICE_BASIS);
+        assert!(!response.conclusion_allowed);
+        assert!(response.stage_conclusion.is_none());
+        assert!(response
+            .blockers
+            .contains(&"PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"));
+        assert!(response
+            .gaps
+            .iter()
+            .any(|g| g.contains("index_pb:NO_PB_SERIES")));
+        assert_eq!(response.representative_etf.as_deref(), Some("510300"));
+        assert!(response.assessment.valuation.pe.is_some());
+        assert!(!response.assessment.notes.is_empty());
+    }
+
+    #[test]
+    fn assess_from_parts_preserves_399006_and_000688_gaps() {
+        let mut chinext = synthetic_parts("399006", 800);
+        chinext.pe.clear();
+        chinext.dividend.clear();
+        let response = assess_from_parts(&chinext).unwrap();
+        assert_eq!(
+            response.assessment.valuation.state,
+            ValuationState::InsufficientEvidence
+        );
+        assert!(response
+            .gaps
+            .iter()
+            .any(|g| g == "NO_PE_SOURCE" || g.starts_with("index_pe:")));
+        assert!(response.assessment.valuation.pe.is_none());
+
+        let star = synthetic_parts("000688", 1500);
+        let response = assess_from_parts(&star).unwrap();
+        assert!(response.assessment.valuation.price_percentile.is_none());
+        assert!(response
+            .gaps
+            .iter()
+            .any(|g| g.contains("price_percentile:HISTORY_UNDER_10Y")));
+    }
+
+    #[test]
+    fn walkforward_summary_not_run_is_explicit() {
+        let dir = temp_dir("not-run");
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "not_run");
+        assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+        assert_eq!(summary.index_count, 0);
+        assert!(!summary.conclusion_allowed);
+        assert!(summary.stage_conclusion.is_none());
+    }
+
+    #[test]
+    fn walkforward_summary_valid_and_damaged() {
+        let dir = temp_dir("summary");
+        let report = serde_json::json!({
+            "generated_at": "2026-12-04 18:29:43",
+            "rule_version": ANALYSIS_RULE_VERSION,
+            "price_basis": PRICE_BASIS,
+            "indices": [{
+                "index_code": "000300",
+                "index_name": "沪深300",
+                "history_source": "csindex→sina→tencent",
+                "representative_etf": "510300",
+                "points": 2500,
+                "pe_points": 5324,
+                "input_count": 2300,
+                "input_first": "2017-06-19",
+                "input_last": "2026-12-04",
+                "latest_pe_as_of": "2026-12-03",
+                "latest_dividend_as_of": "2026-12-03",
+                "gaps": ["index_pb:NO_PB_SERIES"],
+                "walk_forward": {
+                    "status": "available",
+                    "oos_count": 575,
+                    "priced_oos": 555,
+                    "by_state": [{"state": "fair_hold", "samples": 251, "status": "available"}],
+                    "conclusion_blockers": ["PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"],
+                    "gaps": [{"as_of": "2026-11-09", "reason": "FORWARD_WINDOW_INCOMPLETE"}]
+                }
+            }],
+            "global_gaps": [],
+            "notes": ["fixture"]
+        });
+        std::fs::write(
+            dir.join("compass_walkforward_report.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "valid");
+        assert_eq!(summary.error_code, None);
+        assert_eq!(summary.index_count, 1);
+        assert!(!summary.conclusion_allowed);
+        assert!(summary.stage_conclusion.is_none());
+        assert_eq!(
+            summary.indices[0].walkforward_status.as_deref(),
+            Some("available")
+        );
+        assert_eq!(summary.indices[0].oos_count, Some(575));
+        assert_eq!(summary.indices[0].states[0].samples, Some(251));
+        assert!(summary.indices[0]
+            .gaps
+            .iter()
+            .any(|g| g == "FORWARD_WINDOW_INCOMPLETE"));
+        assert!(!serde_json::to_value(&summary)
+            .unwrap()
+            .to_string()
+            .contains("observations"));
+
+        std::fs::write(dir.join("compass_walkforward_report.json"), "{bad").unwrap();
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "invalid");
+        assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+
+        let mut wrong_basis = report;
+        wrong_basis["price_basis"] = serde_json::json!("adjusted_total_return");
+        std::fs::write(
+            dir.join("compass_walkforward_report.json"),
+            serde_json::to_vec(&wrong_basis).unwrap(),
+        )
+        .unwrap();
+        let summary = walkforward_report_summary_from_dir(&dir);
+        assert_eq!(summary.status, "invalid");
+        assert_eq!(summary.error_code, Some("NO_WALKFORWARD"));
+    }
+
+    #[test]
+    fn assess_current_unknown_index_is_stable_without_network() {
+        let err = assess_current("999999").unwrap_err();
+        assert!(err.starts_with("FEATURE_UNKNOWN_INDEX"), "{err}");
     }
 }

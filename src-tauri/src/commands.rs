@@ -156,6 +156,19 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         "get_app_status" => out(crate::get_app_status().await?),
         "get_pack_status" => out(crate::core::pack_cmd::get_pack_status()?),
         "get_data_health" => out(crate::core::pack_cmd::get_data_health().await?),
+        "get_compass_readiness" => out(crate::core::compass::readiness()),
+        "get_compass_assessment" => {
+            let index_code: String = req(&args, &["index_code", "indexCode"], "index_code")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::compass::analysis::real_data::assess_current(&index_code)
+            })
+            .await
+            .map_err(|e| format!("FEATURE_ASSESSMENT_FAILED：{e}"))?;
+            out(result?)
+        }
+        "get_compass_walkforward_report" => out(
+            crate::core::compass::analysis::real_data::walkforward_report_summary(),
+        ),
         "update_pack" => out(crate::core::pack_cmd::update_pack().await?),
         "rollback_pack" => out(crate::core::pack_cmd::rollback_pack()?),
         "check_update" => out(crate::check_update().await?),
@@ -239,6 +252,9 @@ wrapper!(fetch_quotas);
 wrapper!(get_app_status);
 wrapper!(get_pack_status);
 wrapper!(get_data_health);
+wrapper!(get_compass_readiness);
+wrapper!(get_compass_assessment, index_code: String);
+wrapper!(get_compass_walkforward_report);
 wrapper!(update_pack);
 wrapper!(rollback_pack);
 wrapper!(check_update);
@@ -317,5 +333,43 @@ mod tests {
             expected_revision_arg(&json!({ "expectedRevision": "sha256:absent" })).unwrap(),
             "sha256:absent"
         );
+    }
+
+    #[test]
+    fn compass_readiness_and_unknown_assessment_dispatch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let value = dispatch("get_compass_readiness", json!({}))
+                .await
+                .expect("readiness dispatch");
+            assert_eq!(
+                value["indices"].as_array().map(Vec::len),
+                Some(6),
+                "{value}"
+            );
+            assert!(
+                value["gaps"].as_array().is_some_and(|g| !g.is_empty()),
+                "{value}"
+            );
+            assert_eq!(
+                value["indices"][0]["selection"]["representative"]["fund_code"].as_str(),
+                Some("510300")
+            );
+            assert_eq!(
+                value["indices"][0]["rows"][0]["license_status"].as_str(),
+                Some("unverified")
+            );
+
+            let err = dispatch(
+                "get_compass_assessment",
+                json!({ "index_code": "999999" }),
+            )
+            .await
+            .expect_err("unknown index must fail");
+            assert!(err.starts_with("FEATURE_UNKNOWN_INDEX"), "{err}");
+        });
     }
 }

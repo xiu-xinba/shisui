@@ -753,6 +753,8 @@ pub struct CompassReadiness {
     pub scale_as_of: String,
     pub indices: Vec<IndexReadiness>,
     pub unavailable_metrics: Vec<UnavailableMetric>,
+    /// 矩阵级缺口摘要：`index_code:metric:missing_reason`；不替代逐行 detail。
+    pub gaps: Vec<String>,
     pub notes: Vec<&'static str>,
 }
 
@@ -770,7 +772,7 @@ const NOTES: &[&str] = &[
 /// 生成只读就绪矩阵。无网络、无文件写入；证据来自内置 JSON。
 pub fn readiness() -> CompassReadiness {
     let evidence = load_evidence();
-    let indices = INDEX_SPECS
+    let indices: Vec<IndexReadiness> = INDEX_SPECS
         .iter()
         .map(|spec| {
             let evidence_index = evidence.indices.iter().find(|i| i.index_code == spec.code);
@@ -797,6 +799,19 @@ pub fn readiness() -> CompassReadiness {
             }
         })
         .collect();
+    let mut gaps = Vec::new();
+    for index in &indices {
+        for row in &index.rows {
+            if row.availability != Status::Available {
+                gaps.push(format!(
+                    "{}:{}:{}",
+                    index.index_code,
+                    row.metric,
+                    row.missing_reason.unwrap_or("MISSING")
+                ));
+            }
+        }
+    }
     CompassReadiness {
         rule_version: COMPASS_RULE_VERSION,
         evidence_schema: evidence.schema.clone(),
@@ -807,6 +822,7 @@ pub fn readiness() -> CompassReadiness {
         scale_as_of: evidence.scale_as_of.clone(),
         indices,
         unavailable_metrics: UNAVAILABLE_METRICS.to_vec(),
+        gaps,
         notes: NOTES.to_vec(),
     }
 }
@@ -2114,6 +2130,11 @@ mod tests {
         assert!(!matrix.index_code_verification.is_empty());
         assert!(matrix.index_code_verification.contains("H30269"));
         assert_eq!(matrix.indices.len(), 6);
+        assert!(!matrix.gaps.is_empty());
+        assert!(matrix
+            .gaps
+            .iter()
+            .any(|g| g.contains("index_pb:NO_PB_SERIES")));
         let expected = [
             ("000300", "510300"),
             ("000016", "510050"),

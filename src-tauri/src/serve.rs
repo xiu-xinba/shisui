@@ -619,6 +619,49 @@ mod tests {
     }
 
     #[test]
+    fn compass_readiness_and_not_run_report_are_available_through_serve() {
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(addr, &cfg, "get_compass_readiness", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true, "{body}");
+        assert_eq!(value["data"]["indices"].as_array().map(Vec::len), Some(6));
+        assert!(value["data"]["gaps"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty()));
+        assert_eq!(
+            value["data"]["indices"][0]["rows"][0]["license_status"].as_str(),
+            Some("unverified")
+        );
+
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "get_compass_walkforward_report",
+            serde_json::json!({}),
+        );
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], true, "{body}");
+        assert_eq!(value["data"]["status"], "not_run", "{body}");
+        assert_eq!(value["data"]["error_code"], "NO_WALKFORWARD", "{body}");
+        assert_eq!(value["data"]["conclusion_allowed"], false, "{body}");
+
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "get_compass_assessment",
+            serde_json::json!({ "index_code": "999999" }),
+        );
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], false, "{body}");
+        assert!(value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("FEATURE_UNKNOWN_INDEX")));
+    }
+
+    #[test]
     fn set_daily_task_is_rejected_by_serve() {
         let (cfg, addr) = start_server();
         let (status, body) = invoke(addr, &cfg, "set_daily_task", serde_json::json!({ "enabled": true }));
