@@ -526,6 +526,203 @@
     });
   }
 
+  /* ---------- 1.4.0c ETF 罗盘演示数据 ----------
+     结构与桌面端真实响应同形，但数值为演示用途；页面必须标注「演示数据」，
+     不代表实时证据。真实证据请在桌面版/--serve 读取。 */
+  const COMPASS_INDEX_DEMO = [
+    ["000300", "沪深300", "sh000300", "510300", "沪深300ETF华泰柏瑞", 1068.79, 0.15, 0.05, 1],
+    ["000016", "上证50", "sh000016", "510050", "上证50ETF华夏", 203.8, 0.15, 0.05, 1],
+    ["000905", "中证500", "sh000905", "510500", "中证500ETF南方", 419.08, 0.15, 0.05, 1],
+    ["399006", "创业板", "sz399006", "159915", "创业板ETF易方达", 650.43, 0.15, 0.05, 1],
+    ["000688", "科创50", "sh000688", "588000", "科创50ETF华夏", 941.29, 0.15, 0.05, 1],
+    ["H30269", "红利低波", "H30269（CSIndex 专用）", "512890", "红利低波ETF华泰柏瑞", 312.87, 0.5, 0.1, 3],
+  ];
+
+  function compassRow(metric, group, availability, missingReason, licenseStatus) {
+    return {
+      metric, group, source: "csindex", dataset: "IndexPerf", field: "value", cadence: "daily",
+      as_of: null, as_of_basis: "runtime", license: "CSIndex/新浪公开页（演示）",
+      license_status: licenseStatus || "unverified", availability,
+      pipeline: availability === "available" ? "wired" : "missing",
+      missing_reason: missingReason || null, fallback: "none", sample_window: "—",
+      tradable_basis: availability === "available" ? "index_attribution" : "unavailable",
+      detail: "演示口径说明；真实证据请用桌面版读取。",
+    };
+  }
+
+  function demoEtf(indexCode, fundCode, fundName, scaleYi, mgmt, custody) {
+    return {
+      fund_code: fundCode, fund_name: fundName, index_code: indexCode,
+      scale_yi: scaleYi, scale_as_of: "2026-09-30", turnover_20d_yi: null,
+      management_fee_pct: mgmt, custody_fee_pct: custody, tracking_error_annualized: null,
+      dividend_note: "演示数据：分红备注略", source_url: "https://example.com/demo",
+      verified_at: "2026-12-03", verified: true,
+    };
+  }
+
+  function buildCompassReadiness() {
+    return {
+      rule_version: "shisui-compass-readiness/1",
+      evidence_schema: "shisui-compass-evidence/1",
+      evidence_checked_at: "2026-12-03",
+      evidence_source: "网页演示快照（非实时）",
+      evidence_license: "演示数据：真实许可状态未核对",
+      index_code_verification: "演示数据：真实指数代码核对请用桌面版",
+      scale_as_of: "2026-09-30",
+      indices: COMPASS_INDEX_DEMO.map(([code, name, quote, fund, fundName, scale, mgmt, custody, altCount], indexNo) => ({
+        index_id: code,
+        index_name: name,
+        index_code: code,
+        index_quote_symbol: quote,
+        evidence_index_name: name,
+        selection: {
+          status: "available",
+          reason: null,
+          representative: demoEtf(code, fund, fundName, scale, mgmt, custody),
+          alternatives: Array.from({ length: altCount }, (_, i) => demoEtf(code, String(510000 + indexNo * 10 + i + 1), `演示备选 ETF ${indexNo + 1}-${i + 1}`, 100 - i * 10, 0.15, 0.05)),
+          ranking_rule: "规模/流动性优先：净资产降序 → 20 日成交额降序 → 综合费率升序 → 跟踪误差升序 → 代码升序；缺失不得以 0 代替。",
+          detail: `演示：按净资产规模选中 ${fund}（${fundName}）；备选 ${altCount} 只。`,
+        },
+        rows: [
+          compassRow("index_pe", "valuation", "available", null),
+          compassRow("index_pb", "valuation", "missing", "NO_PB_SERIES", "not_applicable"),
+          compassRow("index_total_return", "index_quote", "missing", "NO_TOTAL_RETURN_SERIES"),
+          compassRow("index_adjusted_price", "index_quote", "not_applicable", "INDEX_PRICE_NO_ADJUSTMENT", "not_applicable"),
+          compassRow("etf_liquidity_20d", "etf_product", "missing", "NO_ETF_AMOUNT_HISTORY"),
+          compassRow("etf_premium_discount", "etf_product", "missing", "ETF_PREMIUM_NOT_ASSEMBLED"),
+        ],
+      })),
+      unavailable_metrics: [
+        { metric: "index_weighted_roe", missing_reason: "NO_FUNDAMENTAL_WEIGHTS", detail: "演示：指数加权 ROE 无成份股权重/财务序列。" },
+        { metric: "index_earnings_growth", missing_reason: "NO_FUNDAMENTAL_SERIES", detail: "演示：盈利增速无数据。" },
+        { metric: "index_payout_ratio", missing_reason: "NO_DIVIDEND_PAYOUT_SERIES", detail: "演示：分红率无数据。" },
+        { metric: "etf_shares_outstanding", missing_reason: "NO_ETF_SHARE_SERIES", detail: "演示：ETF 份额无数据。" },
+        { metric: "etf_net_subscription", missing_reason: "NO_ETF_FLOW_SERIES", detail: "演示：净申购无数据。" },
+        { metric: "market_pct_above_ma200", missing_reason: "NO_CONSTITUENT_BREADTH", detail: "演示：全市场宽度无数据。" },
+      ],
+      gaps: ["000300:index_pb:NO_PB_SERIES", "000300:etf_liquidity_20d:NO_ETF_AMOUNT_HISTORY"],
+      notes: [
+        "演示数据（非实时）：真实就绪矩阵请在桌面版读取。",
+        "矩阵不产出阶段结论、评分、仓位或交易指令。",
+        "缺失/不适用一律保持 missing，数值不补 0。",
+      ],
+    };
+  }
+
+  function buildCompassAssessment(indexCode) {
+    const meta = COMPASS_INDEX_DEMO.find(([code]) => code === indexCode) || COMPASS_INDEX_DEMO[0];
+    const [code, name, , fund, fundName] = meta;
+    const asOf = TRADE_DATE;
+    return {
+      rule_version: "shisui-compass-analysis/1",
+      index_code: code,
+      index_name: name,
+      as_of: asOf,
+      representative_etf: fund,
+      price_basis: "unadjusted_price_only_no_dividends",
+      blockers: [
+        "PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS",
+        "TOTAL_RETURN_SERIES_MISSING",
+        "ETF_FEES_MISSING",
+        "TRACKING_AND_PREMIUM_MISSING",
+        "TAXES_AND_SLIPPAGE_MISSING",
+        "DIVIDENDS_MISSING",
+        "BULL_BEAR_REGIMES_NOT_TESTED",
+      ],
+      conclusion_allowed: false,
+      stage_conclusion: null,
+      gaps: ["index_pb:NO_PB_SERIES", "etf_liquidity_20d:NO_ETF_AMOUNT_HISTORY", "index_weighted_roe:NO_FUNDAMENTAL_WEIGHTS"],
+      assessment: {
+        rule_version: "shisui-compass-analysis/1",
+        index_code: code,
+        as_of: asOf,
+        state: "fair_hold",
+        representative_etf: {
+          fund_code: fund, fund_name: fundName, index_code: code, scale_yi: meta[5],
+          scale_as_of: "2026-09-30", management_fee_pct: meta[6], custody_fee_pct: meta[7],
+          verified_at: "2026-12-03", source_url: "https://example.com/demo",
+        },
+        valuation: {
+          state: "fair_hold", label: "合理持有", status: "available", as_of: asOf,
+          pe: 13.13, pb: null, dividend_yield: 3, erp: 6.06,
+          pe_percentile: { pct: 0.6914, sample: 1212 }, price_percentile: { pct: 0.567, sample: 2500 },
+          confirmation: null, confirmation_detail: "趋势确认不适用于当前估值状态（演示）。",
+          evidence_ids: [`${code}:index_pe`, `${code}:index_dividend_yield`],
+          missing: [{ evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" }],
+          detail: "演示：30% < PE 分位 < 70%，估值处于中间区间。",
+        },
+        quality: {
+          state: "evidence_insufficient", status: "missing", as_of: asOf, available: [],
+          evidence_ids: [],
+          missing: [
+            { evidence_id: `${code}:index_weighted_roe`, metric: "index_weighted_roe", reason: "NO_FUNDAMENTAL_WEIGHTS" },
+            { evidence_id: `${code}:index_earnings_growth`, metric: "index_earnings_growth", reason: "NO_FUNDAMENTAL_SERIES" },
+            { evidence_id: `${code}:index_payout_ratio`, metric: "index_payout_ratio", reason: "NO_DIVIDEND_PAYOUT_SERIES" },
+          ],
+          detail: "演示：质量证据不足，不编分数。",
+        },
+        trend: {
+          state: "downtrend", label: "下行", status: "available", as_of: asOf,
+          ma200: { close: 4005.79, ma200: 4566.42, samples: 2500 }, ma200_position: "below",
+          macd_weekly: { dif: -178.12, dea: -133.3, hist: -89.62, bars_used: 526 },
+          macd_monthly: { dif: 94.01, dea: 174.71, hist: -161.39, bars_used: 124 },
+          volume_percentile: { pct: 0.402, sample: 250 }, volume_bucket: "中",
+          evidence_ids: [],
+          missing: [],
+          detail: "演示：MA200=below；周线 MACD 柱=-89.6250；月线 MACD 柱=-161.3898；量能分位=0.40（中）。",
+        },
+        discipline: {
+          status: "missing", as_of: asOf, horizon: null, risk_budget: null, planned_batches: null,
+          triggers: [], counterfactual: null, review_date: null,
+          missing_fields: ["horizon", "risk_budget", "planned_batches", "triggers", "counterfactual", "review_date"],
+          invalid_fields: [], evidence_ids: [],
+          missing: [],
+          detail: "纪律字段由用户填写；系统不代填、不生成系统仓位比例。缺失字段保持 missing。",
+        },
+        product: {
+          status: "available", as_of: asOf, etf_fee: Number(meta[6]) + Number(meta[7]), etf_scale: meta[5],
+          etf_liquidity: null, etf_premium: null, etf_tracking_error: null,
+          evidence_ids: [`${code}:etf_fee`, `${code}:etf_scale`],
+          missing: [
+            { evidence_id: `${code}:etf_liquidity_20d`, metric: "etf_liquidity_20d", reason: "NO_ETF_AMOUNT_HISTORY" },
+            { evidence_id: `${code}:etf_premium_discount`, metric: "etf_premium_discount", reason: "ETF_PREMIUM_NOT_ASSEMBLED" },
+            { evidence_id: `${code}:etf_tracking_error`, metric: "etf_tracking_error", reason: "ETF_TRACKING_NOT_ASSEMBLED" },
+          ],
+          detail: "演示：ETF 产品证据只展示，不参与估值/趋势状态。",
+        },
+        context: {
+          status: "available", as_of: asOf, margin_balance: 15000.0, advance_decline: 0.55,
+          evidence_ids: [], missing: [], detail: "演示：市场背景仅作观察。",
+        },
+        scenario: { id: "fair_hold", label: "演示情景观测", detail: "演示数据，不产出结论。" },
+        transition: null,
+        missing: [
+          { evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" },
+          { evidence_id: `${code}:index_weighted_roe`, metric: "index_weighted_roe", reason: "NO_FUNDAMENTAL_WEIGHTS" },
+        ],
+        evidence_ids: [`${code}:index_pe`],
+        notes: ["演示数据（非实时）：真实四问证据请在桌面版读取。", "不产出策略结论、收益判断、目标价或买卖指令。"],
+      },
+    };
+  }
+
+  function buildCompassWalkforward() {
+    return {
+      status: "not_run",
+      error_code: "NO_WALKFORWARD",
+      rule_version: null,
+      generated_at: null,
+      price_basis: null,
+      conclusion_allowed: false,
+      stage_conclusion: null,
+      index_count: 0,
+      indices: [],
+      global_gaps: [],
+      notes: [],
+      detail: "网页演示：尚未生成 walk-forward 报告；真实报告请在桌面版命令行生成。",
+    };
+  }
+
   root.ShisuiWebFixtures = {
     TRADE_DATE,
     demoHoldings,
@@ -537,5 +734,8 @@
     buildEtfMetrics,
     buildQuotaCards,
     buildAppStatus,
+    buildCompassReadiness,
+    buildCompassAssessment,
+    buildCompassWalkforward,
   };
 })(typeof window !== "undefined" ? window : null);

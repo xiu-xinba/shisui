@@ -189,3 +189,69 @@
   white-space: pre-wrap;
   user-select: text;
 }
+
+/* ---------- 1.4.0c：ETF 决策罗盘 ---------- */
+.cp-health-card { margin-bottom: var(--space-4); }
+.cp-health-actions { margin-top: 10px; display: flex; justify-content: flex-end; }
+.cp-loading { padding: 24px 0; text-align: center; color: var(--label-2); }
+.cp-empty b { display: block; margin-bottom: 6px; }
+.cp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
+.cp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.cp-card.selected { border-color: color-mix(in srgb, var(--accent-ink) 55%, transparent); }
+.cp-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cp-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.cp-title b { font: 600 15px/1.3 var(--serif); }
+.cp-code { font-size: 11px; color: var(--label-3); font-variant-numeric: tabular-nums; }
+.cp-rep { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; min-width: 0; }
+.cp-rep-label { color: var(--label-3); flex-shrink: 0; }
+.cp-rep-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-meta { font-size: 11.5px; color: var(--label-2); line-height: 1.6; }
+.cp-alts, .cp-details { margin-top: 4px; }
+.cp-alts summary, .cp-details summary { cursor: pointer; font-size: 11.5px; color: var(--label-2); }
+.cp-detail-body { padding-top: 6px; }
+.cp-detail-body .rs-kv { font-size: 11.5px; }
+.cp-q-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); margin-top: var(--space-4); }
+.cp-q {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+}
+.cp-q-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.cp-q-head b { font: 600 14px/1.3 var(--serif); }
+.cp-q .rs-kv { font-size: 12px; }
+.cp-q-detail { margin-top: 8px; }
+.cp-missing { color: var(--red); font-size: 11px; font-weight: 400; }
+.cp-verdict { border-color: color-mix(in srgb, var(--orange) 45%, var(--hairline)); }
+.cp-verdict > b { color: var(--orange); font-size: 13.5px; }
+.cp-blockers { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0 2px; }
+.cp-cli {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--label-2);
+  font-size: 11.5px;
+  user-select: text;
+  word-break: break-all;
+}
+.cp-log-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.cp-log-form label { display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; color: var(--label-2); }
+.cp-log-form input, .cp-log-form textarea { width: 100%; }
+.cp-log-wide { grid-column: 1 / -1; }
+@media (max-width: 1280px) {
+  .cp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  .cp-grid, .cp-q-grid, .cp-log-form { grid-template-columns: minmax(0, 1fr); }
+}

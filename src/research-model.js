@@ -401,6 +401,379 @@
     };
   }
 
+  /* ---------- 1.4.0c：ETF 决策罗盘（只读证据展示，不产出策略结论） ---------- */
+
+  const COMPASS_METRIC_LABELS = {
+    index_close_price: "指数收盘价",
+    index_total_return: "指数总收益",
+    index_adjusted_price: "指数复权价",
+    index_pe: "指数 PE",
+    index_pb: "指数 PB",
+    index_dividend_yield: "股息率",
+    index_erp: "ERP",
+    index_pe_percentile: "PE 分位",
+    price_percentile: "价格分位",
+    ma200: "MA200",
+    macd_weekly: "周线 MACD 柱",
+    macd_monthly: "月线 MACD 柱",
+    volume_percentile: "量能分位",
+    etf_fee: "ETF 综合费率",
+    etf_scale: "ETF 规模",
+    etf_liquidity_20d: "ETF 20 日成交额",
+    etf_premium_discount: "ETF 折溢价",
+    etf_tracking_error: "ETF 跟踪误差",
+    index_weighted_roe: "指数加权 ROE",
+    index_earnings_growth: "指数盈利增速",
+    index_payout_ratio: "指数分红率",
+    etf_shares_outstanding: "ETF 份额",
+    etf_net_subscription: "ETF 净申购",
+    market_pct_above_ma200: "全市场站上 MA200 比例",
+    discipline_horizon: "期限",
+    discipline_risk_budget: "风险预算",
+    discipline_planned_batches: "计划批次",
+    discipline_triggers: "触发条件",
+    discipline_counterfactual: "反事实",
+    discipline_review_date: "复盘日期",
+    margin_balance: "两融余额",
+    advance_decline: "涨跌家数",
+  };
+
+  const COMPASS_REASON_LABELS = {
+    NO_VERIFIED_ETF: "没有已核验候选 ETF",
+    ETF_SCALE_AND_TURNOVER_MISSING: "规模与 20 日成交额均缺失",
+    NO_TOTAL_RETURN_SERIES: "无总收益序列",
+    NO_ADJUSTED_PRICE_SERIES: "无复权价格序列",
+    NO_ETF_ADJUSTED_SERIES: "无 ETF 复权序列",
+    NO_ETF_TOTAL_RETURN_SERIES: "无 ETF 总收益序列",
+    NO_FEE_TAX_EXECUTION_MODEL: "无费用/税费/执行模型",
+    NO_PE_SOURCE: "无 PE 数据源",
+    NO_PB_SERIES: "无 PB 序列",
+    NO_DIVIDEND_SOURCE: "无股息数据源",
+    NO_ETF_AMOUNT_HISTORY: "无 ETF 成交额历史",
+    NO_ETF_SHARE_SERIES: "无 ETF 份额序列",
+    NO_ETF_FLOW_SERIES: "无 ETF 净申购序列",
+    NO_ETF_MARGIN_SERIES: "无 ETF 两融序列",
+    NO_CONSTITUENT_BREADTH: "无成份股宽度数据",
+    NO_FUNDAMENTAL_WEIGHTS: "无成份股权重/财务数据",
+    NO_FUNDAMENTAL_SERIES: "无成份股财务序列",
+    NO_DIVIDEND_PAYOUT_SERIES: "无分红率序列",
+    HISTORY_UNDER_10Y: "历史不足 10 年",
+    INSUFFICIENT_COMPLETED_BARS: "已完成 bar 不足",
+    INSUFFICIENT_PRICE_POINTS: "价格样本不足",
+    INDEX_PRICE_NO_ADJUSTMENT: "指数点位无复权（不适用）",
+    NOT_PROVIDED: "未提供",
+    INVALID_VALUE: "数值无效",
+    SAMPLE_INSUFFICIENT: "样本不足",
+    FEATURE_NOT_IN_MATRIX: "不在矩阵内",
+    FEATURE_NOT_READY: "数据未就绪",
+    FEATURE_AS_OF_FUTURE: "数据日期晚于评估日",
+    DISCIPLINE_INCOMPLETE: "纪律字段未填写",
+    OOS_SAMPLE_INSUFFICIENT: "样本外观测不足",
+    FORWARD_WINDOW_INCOMPLETE: "前向窗口未完成",
+    PRICE_DATE_MISSING: "价格日期缺失",
+    INPUT_NOT_SORTED: "输入未排序",
+    INDEX_MISMATCH: "指数不匹配",
+    ETF_PREMIUM_NOT_ASSEMBLED: "折溢价未装配",
+    ETF_TRACKING_NOT_ASSEMBLED: "跟踪误差未装配",
+    PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS: "仅未复权价格、不含分红",
+    TOTAL_RETURN_SERIES_MISSING: "总收益序列缺失",
+    ETF_FEES_MISSING: "ETF 费用缺失",
+    TRACKING_AND_PREMIUM_MISSING: "跟踪误差与折溢价缺失",
+    TAXES_AND_SLIPPAGE_MISSING: "税费与滑点缺失",
+    DIVIDENDS_MISSING: "分红序列缺失",
+    BULL_BEAR_REGIMES_NOT_TESTED: "牛熊分段未检验",
+    NO_WALKFORWARD: "未生成 walk-forward 报告",
+    DATA_WALKFORWARD_READ_FAILED: "报告读取失败",
+    RULE_VERSION_MISMATCH: "规则版本不一致",
+  };
+
+  const COMPASS_STATE_LABELS = {
+    undervalued_unconfirmed: "低估未确认",
+    undervalued_confirmed: "低估确认",
+    fair_hold: "合理持有",
+    overvalued_tighten: "高估收紧",
+    evidence_insufficient: "证据不足",
+    uptrend: "上行",
+    mixed: "混合",
+    downtrend: "下行",
+  };
+
+  /** 指标名/原因码/状态：原样透出未知码，不自造含义。 */
+  function compassMetricLabel(metric) {
+    const raw = String(metric ?? "").trim();
+    return COMPASS_METRIC_LABELS[raw] || raw || "—";
+  }
+  function compassReasonLabel(code) {
+    const raw = String(code ?? "").trim();
+    return COMPASS_REASON_LABELS[raw] || raw;
+  }
+  function compassStateLabel(state) {
+    const raw = String(state ?? "").trim();
+    return COMPASS_STATE_LABELS[raw] || raw || "未知";
+  }
+
+  function compassPct01(v, digits = 1) {
+    return Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : "—";
+  }
+  function compassFixed(v, digits = 2) {
+    return Number.isFinite(v) ? v.toFixed(digits) : "—";
+  }
+
+  function etfCandidateView(c) {
+    return {
+      code: String(c?.fund_code ?? ""),
+      name: String(c?.fund_name ?? ""),
+      scaleYi: Number.isFinite(c?.scale_yi) ? c.scale_yi : null,
+      scaleAsOf: String(c?.scale_as_of ?? ""),
+      feePct: Number.isFinite(c?.management_fee_pct) && Number.isFinite(c?.custody_fee_pct)
+        ? c.management_fee_pct + c.custody_fee_pct
+        : null,
+      trackingError: Number.isFinite(c?.tracking_error_annualized) ? c.tracking_error_annualized : null,
+      verifiedAt: String(c?.verified_at ?? ""),
+      verified: c?.verified === true,
+      sourceUrl: String(c?.source_url ?? ""),
+      dividendNote: String(c?.dividend_note ?? ""),
+    };
+  }
+
+  /** 就绪矩阵视图：六指数卡片 + 代表/备选 + 缺失/许可行；不补 0、不重排。 */
+  function compassReadinessView(readiness) {
+    const data = readiness || {};
+    const rowsView = (row) => ({
+      metric: String(row?.metric ?? ""),
+      label: compassMetricLabel(row?.metric),
+      group: String(row?.group ?? ""),
+      availability: String(row?.availability ?? ""),
+      pipeline: String(row?.pipeline ?? ""),
+      missingReason: String(row?.missing_reason ?? ""),
+      reasonLabel: compassReasonLabel(row?.missing_reason),
+      license: String(row?.license ?? ""),
+      licenseStatus: String(row?.license_status ?? ""),
+      asOf: String(row?.as_of ?? ""),
+      asOfBasis: String(row?.as_of_basis ?? ""),
+      detail: String(row?.detail ?? ""),
+    });
+    const indices = (Array.isArray(data.indices) ? data.indices : []).map((index) => {
+      const rows = (Array.isArray(index?.rows) ? index.rows : []).map(rowsView);
+      const selection = index?.selection || {};
+      return {
+        code: String(index?.index_code ?? ""),
+        name: String(index?.index_name ?? ""),
+        quoteSymbol: String(index?.index_quote_symbol ?? ""),
+        evidenceName: String(index?.evidence_index_name ?? ""),
+        selection: {
+          status: String(selection.status ?? ""),
+          reason: String(selection.reason ?? ""),
+          reasonLabel: compassReasonLabel(selection.reason),
+          representative: selection.representative ? etfCandidateView(selection.representative) : null,
+          alternatives: (Array.isArray(selection.alternatives) ? selection.alternatives : []).map(etfCandidateView),
+          rankingRule: String(selection.ranking_rule ?? ""),
+          detail: String(selection.detail ?? ""),
+        },
+        rows,
+        missingRows: rows.filter((row) => row.availability !== "available"),
+        unverifiedRows: rows.filter((row) => row.licenseStatus === "unverified"),
+        gaps: rows.filter((row) => row.availability !== "available")
+          .map((row) => `${row.metric}:${row.missingReason || "MISSING"}`),
+      };
+    });
+    return {
+      ruleVersion: String(data.rule_version ?? ""),
+      evidenceSchema: String(data.evidence_schema ?? ""),
+      evidenceCheckedAt: String(data.evidence_checked_at ?? ""),
+      evidenceSource: String(data.evidence_source ?? ""),
+      evidenceLicense: String(data.evidence_license ?? ""),
+      indexCodeVerification: String(data.index_code_verification ?? ""),
+      scaleAsOf: String(data.scale_as_of ?? ""),
+      indices,
+      unavailableMetrics: (Array.isArray(data.unavailable_metrics) ? data.unavailable_metrics : []).map((m) => ({
+        metric: String(m?.metric ?? ""),
+        label: compassMetricLabel(m?.metric),
+        missingReason: String(m?.missing_reason ?? ""),
+        reasonLabel: compassReasonLabel(m?.missing_reason),
+        detail: String(m?.detail ?? ""),
+      })),
+      gaps: Array.isArray(data.gaps) ? data.gaps.map(String) : [],
+      notes: Array.isArray(data.notes) ? data.notes.map(String) : [],
+    };
+  }
+
+  function evidenceMissingView(list) {
+    return (Array.isArray(list) ? list : []).map((m) => ({
+      metric: String(m?.metric ?? ""),
+      label: compassMetricLabel(m?.metric),
+      reason: String(m?.reason ?? ""),
+      reasonLabel: compassReasonLabel(m?.reason),
+    }));
+  }
+
+  /** 四问视图：只透传证据/状态/缺口；conclusion_allowed 固定按后端值（当前恒 false）。 */
+  function compassAssessmentView(resp) {
+    const data = resp || {};
+    const a = data.assessment || {};
+    const pctView = (p) => (p && Number.isFinite(p.pct) ? { pct: p.pct, sample: Number(p.sample) || 0 } : null);
+    const macdView = (m) => (m && Number.isFinite(m.hist) ? {
+      dif: Number(m.dif), dea: Number(m.dea), hist: Number(m.hist), barsUsed: Number(m.bars_used) || 0,
+    } : null);
+    const valuation = a.valuation || {};
+    const quality = a.quality || {};
+    const trend = a.trend || {};
+    const discipline = a.discipline || {};
+    const product = a.product || {};
+    return {
+      ruleVersion: String(data.rule_version ?? ""),
+      indexCode: String(data.index_code ?? ""),
+      indexName: String(data.index_name ?? ""),
+      asOf: String(data.as_of ?? ""),
+      priceBasis: String(data.price_basis ?? ""),
+      representativeEtf: String(data.representative_etf ?? ""),
+      conclusionAllowed: data.conclusion_allowed === true,
+      stageConclusion: data.stage_conclusion ? String(data.stage_conclusion) : null,
+      blockers: (Array.isArray(data.blockers) ? data.blockers : []).map((code) => ({
+        code: String(code), label: compassReasonLabel(code),
+      })),
+      gaps: Array.isArray(data.gaps) ? data.gaps.map(String) : [],
+      valuation: {
+        state: String(valuation.state ?? ""),
+        label: compassStateLabel(valuation.state),
+        status: String(valuation.status ?? ""),
+        asOf: String(valuation.as_of ?? ""),
+        pe: Number.isFinite(valuation.pe) ? valuation.pe : null,
+        pb: Number.isFinite(valuation.pb) ? valuation.pb : null,
+        dividendYield: Number.isFinite(valuation.dividend_yield) ? valuation.dividend_yield : null,
+        erp: Number.isFinite(valuation.erp) ? valuation.erp : null,
+        pePercentile: pctView(valuation.pe_percentile),
+        pricePercentile: pctView(valuation.price_percentile),
+        confirmation: typeof valuation.confirmation === "boolean" ? valuation.confirmation : null,
+        confirmationDetail: String(valuation.confirmation_detail ?? ""),
+        detail: String(valuation.detail ?? ""),
+        missing: evidenceMissingView(valuation.missing),
+      },
+      quality: {
+        state: String(quality.state ?? ""),
+        status: String(quality.status ?? ""),
+        asOf: String(quality.as_of ?? ""),
+        items: (Array.isArray(quality.available) ? quality.available : []).map((q) => ({
+          metric: String(q?.metric ?? ""),
+          label: compassMetricLabel(q?.metric),
+          value: Number(q?.value),
+          asOf: String(q?.as_of ?? ""),
+          source: String(q?.source ?? ""),
+        })),
+        detail: String(quality.detail ?? ""),
+        missing: evidenceMissingView(quality.missing),
+      },
+      trend: {
+        state: String(trend.state ?? ""),
+        label: compassStateLabel(trend.state),
+        status: String(trend.status ?? ""),
+        asOf: String(trend.as_of ?? ""),
+        ma200: trend.ma200 && Number.isFinite(trend.ma200.ma200) ? {
+          close: Number(trend.ma200.close),
+          ma200: Number(trend.ma200.ma200),
+          samples: Number(trend.ma200.samples) || 0,
+        } : null,
+        ma200Position: String(trend.ma200_position ?? ""),
+        macdWeekly: macdView(trend.macd_weekly),
+        macdMonthly: macdView(trend.macd_monthly),
+        volume: pctView(trend.volume_percentile),
+        volumeBucket: String(trend.volume_bucket ?? ""),
+        detail: String(trend.detail ?? ""),
+        missing: evidenceMissingView(trend.missing),
+      },
+      discipline: {
+        status: String(discipline.status ?? ""),
+        asOf: String(discipline.as_of ?? ""),
+        horizon: discipline.horizon ?? null,
+        riskBudget: discipline.risk_budget ?? null,
+        plannedBatches: Number.isInteger(discipline.planned_batches) ? discipline.planned_batches : null,
+        triggers: Array.isArray(discipline.triggers) ? discipline.triggers.map(String) : [],
+        counterfactual: discipline.counterfactual ?? null,
+        reviewDate: discipline.review_date ?? null,
+        missingFields: (Array.isArray(discipline.missing_fields) ? discipline.missing_fields : []).map(String),
+        invalidFields: (Array.isArray(discipline.invalid_fields) ? discipline.invalid_fields : []).map(String),
+        detail: String(discipline.detail ?? ""),
+        missing: evidenceMissingView(discipline.missing),
+      },
+      product: {
+        status: String(product.status ?? ""),
+        asOf: String(product.as_of ?? ""),
+        etfFee: Number.isFinite(product.etf_fee) ? product.etf_fee : null,
+        etfScale: Number.isFinite(product.etf_scale) ? product.etf_scale : null,
+        etfLiquidity: Number.isFinite(product.etf_liquidity) ? product.etf_liquidity : null,
+        etfPremium: Number.isFinite(product.etf_premium) ? product.etf_premium : null,
+        etfTrackingError: Number.isFinite(product.etf_tracking_error) ? product.etf_tracking_error : null,
+        detail: String(product.detail ?? ""),
+        missing: evidenceMissingView(product.missing),
+      },
+      missing: evidenceMissingView(a.missing),
+    };
+  }
+
+  /** Walk-forward 报告摘要视图：not_run / valid / invalid；invalid 只带 error_code。 */
+  function compassWalkforwardView(summary) {
+    const s = summary || {};
+    return {
+      status: String(s.status ?? ""),
+      errorCode: s.error_code ? String(s.error_code) : null,
+      errorLabel: s.error_code ? compassReasonLabel(s.error_code) : "",
+      ruleVersion: s.rule_version ? String(s.rule_version) : null,
+      generatedAt: s.generated_at ? String(s.generated_at) : null,
+      priceBasis: s.price_basis ? String(s.price_basis) : null,
+      conclusionAllowed: s.conclusion_allowed === true,
+      stageConclusion: s.stage_conclusion ? String(s.stage_conclusion) : null,
+      indexCount: Number.isInteger(s.index_count) ? s.index_count : 0,
+      indices: (Array.isArray(s.indices) ? s.indices : []).map((w) => ({
+        indexCode: String(w?.index_code ?? ""),
+        indexName: String(w?.index_name ?? ""),
+        historySource: String(w?.history_source ?? ""),
+        representativeEtf: w?.representative_etf ? String(w.representative_etf) : null,
+        points: Number.isInteger(w?.points) ? w.points : null,
+        pePoints: Number.isInteger(w?.pe_points) ? w.pe_points : null,
+        inputCount: Number.isInteger(w?.input_count) ? w.input_count : null,
+        inputFirst: w?.input_first ? String(w.input_first) : null,
+        inputLast: w?.input_last ? String(w.input_last) : null,
+        latestPeAsOf: w?.latest_pe_as_of ? String(w.latest_pe_as_of) : null,
+        latestDividendAsOf: w?.latest_dividend_as_of ? String(w.latest_dividend_as_of) : null,
+        walkforwardStatus: w?.walkforward_status ? String(w.walkforward_status) : null,
+        oosCount: Number.isInteger(w?.oos_count) ? w.oos_count : null,
+        pricedOos: Number.isInteger(w?.priced_oos) ? w.priced_oos : null,
+        states: (Array.isArray(w?.states) ? w.states : []).map((st) => ({
+          state: String(st?.state ?? ""),
+          label: compassStateLabel(st?.state),
+          samples: Number.isInteger(st?.samples) ? st.samples : null,
+          status: String(st?.status ?? ""),
+        })),
+        blockers: (Array.isArray(w?.blockers) ? w.blockers : []).map(String),
+        gaps: (Array.isArray(w?.gaps) ? w.gaps : []).map(String),
+      })),
+      globalGaps: (Array.isArray(s.global_gaps) ? s.global_gaps : []).map(String),
+      notes: (Array.isArray(s.notes) ? s.notes : []).map(String),
+      detail: String(s.detail ?? ""),
+    };
+  }
+
+  /** 决策日志：纯规范化（去空白、批次数整数化）；不生成任何默认值。 */
+  function compassDecisionLogView(raw) {
+    const r = raw || {};
+    const text = (v) => String(v ?? "").trim();
+    const batchesRaw = r.plannedBatches ?? r.planned_batches;
+    const batchesNum = Number(batchesRaw);
+    const plannedBatches = Number.isInteger(batchesNum) && batchesNum > 0 ? batchesNum : null;
+    const view = {
+      horizon: text(r.horizon),
+      riskBudget: text(r.riskBudget ?? r.risk_budget),
+      plannedBatches,
+      triggers: text(r.triggers),
+      counterfactual: text(r.counterfactual),
+      reviewDate: text(r.reviewDate ?? r.review_date),
+      savedAt: text(r.savedAt ?? r.saved_at),
+    };
+    view.empty = !view.horizon && !view.riskBudget && !view.plannedBatches
+      && !view.triggers && !view.counterfactual && !view.reviewDate;
+    return view;
+  }
+
   /**
    * A3：AI 解读请求体由生产函数构造（Node 可测）。
    * 只包含结构化证据与缺口；holdings 只含当前 rows 中存在的技术观察——
@@ -464,5 +837,14 @@
     originLabel,
     packStatusView,
     packHealthView,
+    compassMetricLabel,
+    compassReasonLabel,
+    compassStateLabel,
+    compassPct01,
+    compassFixed,
+    compassReadinessView,
+    compassAssessmentView,
+    compassWalkforwardView,
+    compassDecisionLogView,
   };
 });

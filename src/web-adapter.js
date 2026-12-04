@@ -565,6 +565,10 @@
     get_etf_metrics: (args) => fixtures().buildEtfMetrics(String(args && args.fundCode ? args.fundCode : "")),
     fetch_quotas: () => fixtures().buildQuotaCards(),
     get_app_status: () => fixtures().buildAppStatus(),
+    /* 1.4.0c：罗盘三命令在 demo 用明确标注的演示 fixtures，不读真实本机数据。 */
+    get_compass_readiness: () => fixtures().buildCompassReadiness(),
+    get_compass_assessment: (args) => fixtures().buildCompassAssessment(String(args && args.index_code ? args.index_code : "")),
+    get_compass_walkforward_report: () => fixtures().buildCompassWalkforward(),
     dev_ocr_test: () => null,
   };
 

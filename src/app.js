@@ -90,6 +90,22 @@ const state = {
   packHealth: null,
   packHealthLoading: false,
   packHealthError: null,
+  // 1.4.0c 罗盘：就绪矩阵/单指数四问/报告摘要/决策日志（仅 localStorage）。
+  compass: {
+    readiness: null,
+    readinessLoading: false,
+    readinessError: null,
+    selected: "",
+    assessment: null,
+    assessmentLoading: false,
+    assessmentError: null,
+    walkforward: null,
+    walkforwardLoading: false,
+    walkforwardError: null,
+    log: null,
+    logMsg: "",
+    logMsgTone: "",
+  },
   settingsSection: "appearance",
   aiDirty: false,
   aiProviders: null,
@@ -194,6 +210,7 @@ function applyTheme(name, rerender = true) {
   if (currentPage === "overview") renderOverview();
   else if (currentPage === "holdings") renderHoldings();
   else if (currentPage === "research") renderResearch();
+  else if (currentPage === "compass") renderCompass();
   else if (currentPage === "report") renderReportPage();
   else if (currentPage === "settings") renderSettings(state.settingsSection);
 }
@@ -255,6 +272,7 @@ const PAGE_META = {
   overview: { root: "工作台", title: "总览" },
   holdings: { root: "工作台", title: "持仓" },
   research: { root: "工作台", title: "研判" },
+  compass: { root: "工作台", title: "罗盘" },
   report: { root: "工作台", title: "每日研判" },
   settings: { root: "系统", title: "设置" },
 };
@@ -335,6 +353,7 @@ async function navigate(page, opts = {}) {
   if (page === "overview") renderOverview();
   else if (page === "holdings") renderHoldings();
   else if (page === "research") renderResearch();
+  else if (page === "compass") renderCompass();
   else if (page === "report") renderReportPage();
   else if (page === "settings") renderSettings(section);
 
@@ -4673,6 +4692,592 @@ function renderReportPage() {
     </section>`;
   wireReportPanel();
 }
+
+/* ---------- 1.4.0c：ETF 决策罗盘 ----------
+   只展示就绪矩阵、四问证据、缺口与报告状态；不展示策略结论、收益判断、
+   目标价、买卖指令或系统仓位比例。四问只在选中指数时按需请求。 */
+
+const COMPASS_LOG_KEY = "cm-compass-decision-log";
+const compassAssessmentCache = new Map();
+const COMPASS_PRICE_BASIS_LABELS = {
+  unadjusted_price_only_no_dividends: "未复权价格、不含分红",
+};
+
+function compassPriceBasisLabel(value) {
+  return COMPASS_PRICE_BASIS_LABELS[value] || value || "—";
+}
+
+function compassStateTone(state) {
+  switch (state) {
+    case "undervalued_confirmed":
+    case "uptrend":
+      return "chip-teal";
+    case "undervalued_unconfirmed":
+      return "chip-blue";
+    case "fair_hold":
+    case "mixed":
+      return "chip-hold";
+    case "overvalued_tighten":
+    case "downtrend":
+      return "chip-red";
+    default:
+      return "chip-dim";
+  }
+}
+
+function compassLogRead() {
+  try {
+    const raw = localStorage.getItem(COMPASS_LOG_KEY);
+    return raw ? RM.compassDecisionLogView(JSON.parse(raw)) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function compassLogWrite(entry) {
+  try {
+    localStorage.setItem(COMPASS_LOG_KEY, JSON.stringify(entry));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function compassLogClear() {
+  try { localStorage.removeItem(COMPASS_LOG_KEY); } catch (e) {}
+}
+
+function compassMissReason(missing, metric) {
+  const item = (missing || []).find((m) => m.metric === metric);
+  return item ? item.reasonLabel || "缺失" : "";
+}
+
+function compassKv(label, value, reason = "") {
+  return `<div class="rs-kv"><span class="k">${esc(label)}</span><span class="v">${value}${reason ? ` <span class="cp-missing">${esc(reason)}</span>` : ""}</span></div>`;
+}
+
+function compassHealthHtml() {
+  const m = state.market;
+  const h = state.packHealth;
+  const mode = m?.data_mode || h?.data_mode || "";
+  const packId = m?.pack_id ?? h?.pack_id ?? null;
+  const packAsOf = m?.pack_as_of ?? h?.pack_as_of ?? null;
+  const view = RM.packStatusView(state.packStatus);
+  const packText = IS_DEMO
+    ? "网页演示（不读写本机 Pack）"
+    : view.valid ? "Pack 可用" : view.invalid ? "Pack 校验失败" : state.packStatusError ? "Pack 状态读取失败" : "Pack 未初始化";
+  const packTone = IS_DEMO ? "chip-dim" : view.valid ? "chip-teal" : view.invalid ? "chip-red" : "chip-dim";
+  const modeLine = mode
+    ? dataModeHtml({ data_mode: mode, pack_id: packId, pack_as_of: packAsOf })
+    : `<div class="rs-kv"><span class="k">数据模式</span><span class="v">—（未读取）</span></div>`;
+  const packValue = `<span class="chip ${packTone}">${esc(packText)}</span>${!IS_DEMO && packId ? ` ${esc(packId)}` : ""}${!IS_DEMO && packAsOf ? `（as_of ${esc(packAsOf)}）` : ""}`;
+  return `${modeLine}
+    <div class="rs-kv"><span class="k">本地 Pack</span><span class="v">${packValue}</span></div>
+    <div class="cp-health-actions"><button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存设置</button></div>`;
+}
+
+function compassCardHtml(card) {
+  const s = card.selection;
+  const rep = s.representative;
+  const selected = state.compass.selected === card.code;
+  const metaParts = [];
+  if (rep && rep.scaleYi != null) metaParts.push(`规模 ${RM.compassFixed(rep.scaleYi, 2)} 亿`);
+  if (rep && rep.feePct != null) metaParts.push(`费率 ${RM.compassFixed(rep.feePct, 2)}%`);
+  const meta = metaParts.join(" · ") || "代表 ETF 证据缺失";
+  const altRows = s.alternatives
+    .map((a) => `<div class="rs-kv"><span class="k">${esc(a.code)} ${esc(a.name)}</span><span class="v">${a.scaleYi != null ? `${esc(RM.compassFixed(a.scaleYi, 2))} 亿` : "—"} · ${a.feePct != null ? `${esc(RM.compassFixed(a.feePct, 2))}%` : "—"}</span></div>`)
+    .join("");
+  const missingRows = card.missingRows
+    .map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">${esc(RM.statusLabel(r.availability))}${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`)
+    .join("");
+  return `<article class="cp-card${selected ? " selected" : ""}" id="cp-card-${esc(card.code)}" aria-labelledby="cp-name-${esc(card.code)}">
+    <header class="cp-card-head">
+      <div class="cp-title"><b id="cp-name-${esc(card.code)}">${esc(card.name)}</b><span class="cp-code">${esc(card.code)}</span></div>
+      <button type="button" class="btn ${selected ? "btn-primary" : "btn-ghost"} btn-sm" data-compass-pick="${esc(card.code)}" id="cp-pick-${esc(card.code)}" aria-pressed="${selected ? "true" : "false"}">${selected ? "已选" : "查看四问"}</button>
+    </header>
+    <div class="cp-rep"><span class="cp-rep-label">代表 ETF</span><b class="cp-rep-name">${rep ? `${esc(rep.code)} ${esc(rep.name)}` : "—"}</b></div>
+    <div class="cp-meta">${esc(meta)}${rep?.scaleAsOf && rep?.scaleYi != null ? `（规模 ${esc(rep.scaleAsOf)}）` : ""}</div>
+    <div class="cp-meta">证据核验 ${esc(rep?.verifiedAt || "—")} · ${esc(card.quoteSymbol || "—")}</div>
+    ${s.alternatives.length ? `<details class="cp-alts"><summary>备选 ${s.alternatives.length} 只</summary>${altRows}</details>` : `<div class="cp-meta">备选：无</div>`}
+    <details class="cp-details">
+      <summary>缺失 ${card.missingRows.length} 项 · 许可未核对 ${card.unverifiedRows.length} 项</summary>
+      <div class="cp-detail-body">
+        ${missingRows || `<div class="rs-note">无缺失项。</div>`}
+        <div class="rs-note">许可：${card.unverifiedRows.length} 项来源标注「未核对」，再分发前需逐源确认。</div>
+        <div class="rs-note">代表选择规则：${esc(s.rankingRule || "—")}</div>
+      </div>
+    </details>
+  </article>`;
+}
+
+function compassCardsHtml() {
+  const c = state.compass;
+  if (c.readinessLoading && !c.readiness) {
+    return `<div class="cp-loading" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取就绪矩阵…</div>`;
+  }
+  if (c.readinessError && !c.readiness) {
+    return `<div class="settings-status err">就绪矩阵读取失败：${esc(c.readinessError)}</div>
+      <div class="setting-actions" style="margin-top:8px"><button type="button" class="btn btn-ghost btn-sm" data-compass-reload>重试</button></div>`;
+  }
+  if (!c.readiness) return "";
+  const view = RM.compassReadinessView(c.readiness);
+  return `<div class="cp-grid">${view.indices.map(compassCardHtml).join("")}</div>
+    <div class="rs-note">证据核验 ${esc(view.evidenceCheckedAt || "—")} · 规模口径 ${esc(view.scaleAsOf || "—")} · ${esc(view.evidenceSource || "—")}；缺失/不适用不补 0。</div>
+    <details class="cp-details">
+      <summary>全局不可用指标（${view.unavailableMetrics.length} 项）· 矩阵缺口 ${view.gaps.length} 条 · 说明</summary>
+      <div class="cp-detail-body">
+        ${view.unavailableMetrics.map((m) => `<div class="rs-kv"><span class="k">${esc(m.label)}</span><span class="v">${esc(m.reasonLabel || "缺失")}</span></div>`).join("")}
+        <div class="rs-note">${view.notes.map((n) => esc(n)).join(" ")}</div>
+        <div class="rs-note">证据许可：${esc(view.evidenceLicense || "—")}</div>
+        <div class="rs-note">指数代码核对：${esc(view.indexCodeVerification || "—")}</div>
+      </div>
+    </details>`;
+}
+
+function compassQuestionHtml(title, chipHtml, rowsHtml, detail) {
+  return `<div class="cp-q">
+    <div class="cp-q-head"><b>${esc(title)}</b>${chipHtml}</div>
+    ${rowsHtml}
+    <div class="rs-note cp-q-detail">${esc(detail || "")}</div>
+  </div>`;
+}
+
+function compassAssessmentHtml() {
+  const c = state.compass;
+  if (!c.selected) {
+    return `<div class="rs-card cp-empty"><b>选择指数查看四问</b><div class="rs-note">只在你选中的指数上请求真实证据，不会同时拉取六个指数。</div></div>`;
+  }
+  if (c.assessmentLoading) {
+    return `<div class="rs-card cp-loading" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取 ${esc(c.selected)} 四问证据…（联网抓取该指数、利率、两融与涨跌家数）</div>`;
+  }
+  if (c.assessmentError) {
+    return `<div class="rs-card">
+      <div class="rs-card-head"><span class="rs-card-title">${esc(c.selected)} · 四问证据</span><span class="rs-card-sub">读取失败</span></div>
+      <div class="settings-status err">${esc(c.assessmentError)}</div>
+      <div class="setting-actions" style="margin-top:8px"><button type="button" class="btn btn-ghost btn-sm" data-compass-retry="${esc(c.selected)}">重试</button></div>
+    </div>`;
+  }
+  if (!c.assessment) return "";
+  const v = RM.compassAssessmentView(c.assessment);
+  const val = v.valuation;
+  const quality = v.quality;
+  const trend = v.trend;
+  const disc = v.discipline;
+  const prod = v.product;
+
+  const valuationRows = [
+    compassKv("PE", val.pe != null ? esc(RM.compassFixed(val.pe, 2)) : "—", val.pe == null ? compassMissReason(val.missing, "index_pe") : ""),
+    compassKv("PB", val.pb != null ? esc(RM.compassFixed(val.pb, 2)) : "—", val.pb == null ? compassMissReason(val.missing, "index_pb") : ""),
+    compassKv("股息率", val.dividendYield != null ? `${esc(RM.compassFixed(val.dividendYield, 2))}%` : "—", val.dividendYield == null ? compassMissReason(val.missing, "index_dividend_yield") : ""),
+    compassKv("ERP", val.erp != null ? esc(RM.compassFixed(val.erp, 2)) : "—", val.erp == null ? compassMissReason(val.missing, "index_erp") : ""),
+    compassKv("PE 分位", val.pePercentile ? `${esc(RM.compassPct01(val.pePercentile.pct))}（样本 ${val.pePercentile.sample}）` : "—", val.pePercentile ? "" : compassMissReason(val.missing, "index_pe_percentile")),
+    compassKv("价格分位", val.pricePercentile ? `${esc(RM.compassPct01(val.pricePercentile.pct))}（样本 ${val.pricePercentile.sample}；仅价格背景）` : "—", val.pricePercentile ? "" : compassMissReason(val.missing, "price_percentile")),
+    compassKv("趋势确认", esc(val.confirmationDetail || "—")),
+  ].join("");
+
+  const qualityChip = quality.state === "evidence_insufficient"
+    ? `<span class="chip chip-dim">质量证据不足</span>`
+    : `<span class="chip chip-teal">仅可用证据</span>`;
+  const qualityRows = quality.items.length
+    ? quality.items.map((item) => compassKv(item.label, esc(RM.compassFixed(item.value, 2)), item.asOf ? `截至 ${item.asOf}` : "")).join("")
+    : ["index_weighted_roe", "index_earnings_growth", "index_payout_ratio"]
+      .map((metric) => compassKv(RM.compassMetricLabel(metric), "—", compassMissReason(quality.missing, metric)))
+      .join("");
+
+  const trendRows = [
+    compassKv(
+      "收盘 / MA200",
+      trend.ma200 ? `${esc(RM.compassFixed(trend.ma200.close, 2))} / ${esc(RM.compassFixed(trend.ma200.ma200, 2))}（收盘${trend.ma200Position === "below" ? "低于" : trend.ma200Position === "above" ? "高于" : "—"} MA200，样本 ${trend.ma200.samples}）` : "—",
+      trend.ma200 ? "" : compassMissReason(trend.missing, "ma200")
+    ),
+    compassKv("周线 MACD 柱", trend.macdWeekly ? `${esc(RM.compassFixed(trend.macdWeekly.hist, 4))}（${trend.macdWeekly.barsUsed} bar）` : "—", trend.macdWeekly ? "" : compassMissReason(trend.missing, "macd_weekly")),
+    compassKv("月线 MACD 柱", trend.macdMonthly ? `${esc(RM.compassFixed(trend.macdMonthly.hist, 4))}（${trend.macdMonthly.barsUsed} bar）` : "—", trend.macdMonthly ? "" : compassMissReason(trend.missing, "macd_monthly")),
+    compassKv("量能分位", trend.volume ? `${esc(RM.compassPct01(trend.volume.pct))}（${trend.volume.sample} 日，${esc(trend.volumeBucket || "—")}）` : "—", trend.volume ? "" : compassMissReason(trend.missing, "volume_percentile")),
+  ].join("");
+
+  const disciplineFields = [
+    ["期限", disc.horizon],
+    ["风险预算", disc.riskBudget],
+    ["计划批次", disc.plannedBatches != null ? String(disc.plannedBatches) : null],
+    ["触发条件", disc.triggers.length ? disc.triggers.join("；") : null],
+    ["反事实", disc.counterfactual],
+    ["复盘日期", disc.reviewDate],
+  ];
+  const disciplineRows = disciplineFields
+    .map(([label, value]) => {
+      const invalid = disc.invalidFields.includes(label === "期限" ? "horizon" : label === "风险预算" ? "risk_budget" : label === "计划批次" ? "planned_batches" : label === "触发条件" ? "triggers" : label === "反事实" ? "counterfactual" : "review_date");
+      if (value) return compassKv(label, esc(value));
+      return compassKv(label, "—", invalid ? "格式无效" : "未填写");
+    })
+    .join("");
+
+  const productRows = [
+    compassKv("ETF 费率", prod.etfFee != null ? `${esc(RM.compassFixed(prod.etfFee, 2))}%` : "—", prod.etfFee == null ? compassMissReason(prod.missing, "etf_fee") : ""),
+    compassKv("ETF 规模", prod.etfScale != null ? `${esc(RM.compassFixed(prod.etfScale, 2))} 亿` : "—", prod.etfScale == null ? compassMissReason(prod.missing, "etf_scale") : ""),
+    compassKv("20 日成交额", prod.etfLiquidity != null ? esc(RM.compassFixed(prod.etfLiquidity, 2)) : "—", prod.etfLiquidity == null ? compassMissReason(prod.missing, "etf_liquidity_20d") : ""),
+    compassKv("折溢价", prod.etfPremium != null ? esc(RM.compassFixed(prod.etfPremium, 4)) : "—", prod.etfPremium == null ? compassMissReason(prod.missing, "etf_premium_discount") : ""),
+    compassKv("跟踪误差", prod.etfTrackingError != null ? esc(RM.compassFixed(prod.etfTrackingError, 4)) : "—", prod.etfTrackingError == null ? compassMissReason(prod.missing, "etf_tracking_error") : ""),
+  ].join("");
+
+  const blockerChips = v.blockers.length
+    ? v.blockers.map((b) => `<span class="chip chip-red" title="${esc(b.code)}">${esc(b.label)}</span>`).join(" ")
+    : `<span class="chip chip-dim">无 blockers</span>`;
+  const gapRows = v.gaps.length
+    ? v.gaps.map((gap) => {
+      const idx = gap.indexOf(":");
+      const metric = idx > 0 ? gap.slice(0, idx) : gap;
+      const reason = idx > 0 ? gap.slice(idx + 1) : "";
+      return compassKv(RM.compassMetricLabel(metric), "—", RM.compassReasonLabel(reason));
+    }).join("")
+    : `<div class="rs-note">无缺口记录。</div>`;
+
+  return `<div class="rs-card cp-verdict" role="note">
+      <b>当前策略结论未认证（conclusion_allowed=false）</b>
+      <div class="rs-note">只展示四问证据、状态与缺口；不提供收益判断、目标价、买卖指令或系统仓位比例。</div>
+    </div>
+    <div class="rs-card" aria-label="四问证据">
+      <div class="rs-card-head">
+        <span class="rs-card-title">${esc(v.indexName || v.indexCode)} · 四问证据</span>
+        <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
+      </div>
+      <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项</div>
+      <div class="cp-q-grid">
+        ${compassQuestionHtml("估值", `<span class="chip ${compassStateTone(val.state)}">${esc(val.label)}</span>`, valuationRows, val.detail)}
+        ${compassQuestionHtml("质量", qualityChip, qualityRows, quality.detail)}
+        ${compassQuestionHtml("趋势量能", `<span class="chip ${compassStateTone(trend.state)}">${esc(trend.label)}</span>`, trendRows, trend.detail)}
+        <div class="cp-q">
+          <div class="cp-q-head"><b>纪律</b><span class="chip ${disc.status === "available" ? "chip-teal" : "chip-dim"}">${disc.status === "available" ? "已填写" : "缺失"}</span></div>
+          ${disciplineRows}
+          <div class="rs-note cp-q-detail">${esc(disc.detail)} <button type="button" class="btn btn-ghost btn-sm" data-compass-log-jump>前往决策日志</button></div>
+        </div>
+        ${compassQuestionHtml("ETF 产品证据", `<span class="chip ${prod.status === "available" ? "chip-teal" : "chip-dim"}">${esc(RM.statusLabel(prod.status))}</span>`, productRows, prod.detail)}
+        <div class="cp-q">
+          <div class="cp-q-head"><b>Blockers 与缺口</b><span class="chip chip-dim">${v.blockers.length + v.gaps.length} 项</span></div>
+          <div class="cp-blockers">${blockerChips}</div>
+          ${gapRows}
+          <div class="rs-note cp-q-detail">结论未认证原因只在 blockers/gaps 中说明，不转化为买卖建议。</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function compassWalkforwardHtml() {
+  const c = state.compass;
+  if (c.walkforwardLoading && !c.walkforward) {
+    return `<div class="rs-card cp-loading" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取 walk-forward 报告摘要…</div>`;
+  }
+  if (c.walkforwardError && !c.walkforward) {
+    return `<div class="rs-card"><div class="settings-status err">walk-forward 报告读取失败：${esc(c.walkforwardError)}</div>
+      <div class="setting-actions" style="margin-top:8px"><button type="button" class="btn btn-ghost btn-sm" id="compass-wf-retry">重试</button></div></div>`;
+  }
+  if (!c.walkforward) return "";
+  const w = RM.compassWalkforwardView(c.walkforward);
+  const chipTone = w.status === "valid" ? "chip-teal" : w.status === "invalid" ? "chip-red" : "chip-dim";
+  const statusText = w.status === "valid" ? "valid" : w.status === "invalid" ? "invalid" : "not_run";
+  let body = "";
+  if (w.status === "not_run") {
+    body = `<div class="rs-note">尚未运行 walk-forward 报告；界面不会在这里启动网络回测。</div>
+      <div class="cp-cli">shisui.exe --compass-walkforward --data-dir &lt;隔离数据目录&gt;</div>
+      <div class="rs-note">${esc(w.detail)}${w.errorCode ? ` · ${esc(w.errorCode)}` : ""}</div>`;
+  } else if (w.status === "invalid") {
+    body = `<div class="settings-status err">报告无效：${esc(w.errorLabel || "未知原因")}（${esc(w.errorCode || "—")}）</div>
+      <div class="rs-note">${esc(w.detail)} 原始报告内容不回显。</div>`;
+  } else {
+    const indexRows = w.indices.map((idx) => {
+      const states = idx.states.length
+        ? idx.states.map((st) => `<span class="chip chip-dim" title="${esc(st.state)}">${esc(st.label)} · ${st.samples != null ? `${st.samples} 例` : "—"}${st.status ? ` · ${esc(st.status)}` : ""}</span>`).join(" ")
+        : `<span class="rs-note">无状态计数</span>`;
+      const blockers = idx.blockers.length ? idx.blockers.map((b) => `<span class="chip chip-red" title="${esc(b)}">${esc(RM.compassReasonLabel(b))}</span>`).join(" ") : "";
+      return `<details class="cp-details">
+        <summary>${esc(idx.indexName || idx.indexCode)} ${esc(idx.indexCode)} · OOS ${idx.oosCount != null ? idx.oosCount : "—"} / 已定价 ${idx.pricedOos != null ? idx.pricedOos : "—"} · 状态 ${idx.states.length} 类</summary>
+        <div class="cp-detail-body">
+          ${compassKv("代表 ETF", esc(idx.representativeEtf || "—"))}
+          ${compassKv("输入区间", idx.inputFirst || idx.inputLast ? `${esc(idx.inputFirst || "—")} → ${esc(idx.inputLast || "—")}` : "—")}
+          ${compassKv("指数点位 / PE 样本", `${idx.points != null ? idx.points : "—"} / ${idx.pePoints != null ? idx.pePoints : "—"}`)}
+          ${compassKv("样本外观测", `${idx.oosCount != null ? idx.oosCount : "—"}（已定价 ${idx.pricedOos != null ? idx.pricedOos : "—"}）`)}
+          <div class="cp-blockers">${states} ${blockers}</div>
+          ${idx.gaps.length ? `<div class="rs-note">缺口：${esc(idx.gaps.join("；"))}</div>` : ""}
+        </div>
+      </details>`;
+    }).join("");
+    body = `<div class="cp-meta">规则版本 ${esc(w.ruleVersion || "—")} · 生成 ${esc(w.generatedAt || "—")} · 价格口径 ${esc(compassPriceBasisLabel(w.priceBasis))} · 指数 ${w.indexCount} 个</div>
+      ${indexRows || `<div class="rs-note">报告未包含指数摘要。</div>`}
+      <div class="rs-note">只展示样本与状态计数；不展示收益均值/中位数/正收益比例作为建议，也不据此给出买卖指令。</div>`;
+  }
+  return `<div class="rs-card" aria-label="Walk-forward 报告">
+    <div class="rs-card-head">
+      <span class="rs-card-title">Walk-forward 报告</span>
+      <span class="rs-card-sub"><span class="chip ${chipTone}">${esc(statusText)}</span>${w.errorCode ? ` ${esc(w.errorCode)}` : ""}</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="compass-wf-reload">重新读取</button>
+    </div>
+    ${body}
+  </div>`;
+}
+
+function compassLogHtml() {
+  const entry = state.compass.log || RM.compassDecisionLogView({});
+  const savedText = entry.empty
+    ? "未保存"
+    : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
+  return `<div class="rs-card" aria-label="决策日志">
+    <div class="rs-card-head"><span class="rs-card-title">决策日志（本地）</span><span class="rs-card-sub" id="cp-log-status">${esc(savedText)}</span></div>
+    <div class="rs-note">由你逐项填写，保存在本机 localStorage；不自动填充、不上传、不写 APPDATA、不做同步。</div>
+    <form id="cp-log-form" class="cp-log-form" autocomplete="off">
+      <label>期限<input name="horizon" value="${esc(entry.horizon)}" placeholder="如：3 年"></label>
+      <label>风险预算<input name="riskBudget" value="${esc(entry.riskBudget)}" placeholder="如：单指数不超过总资产 10%"></label>
+      <label>计划批次<input name="plannedBatches" type="number" min="1" step="1" value="${entry.plannedBatches != null ? entry.plannedBatches : ""}" placeholder="如：4"></label>
+      <label>复盘日期<input name="reviewDate" type="date" value="${esc(entry.reviewDate)}"></label>
+      <label class="cp-log-wide">触发条件<textarea name="triggers" rows="3" placeholder="逐条写下触发条件（天气/估值/趋势），不写系统仓位比例">${esc(entry.triggers)}</textarea></label>
+      <label class="cp-log-wide">反事实<textarea name="counterfactual" rows="3" placeholder="如果判断错误，如何退出或修正">${esc(entry.counterfactual)}</textarea></label>
+    </form>
+    <div class="setting-actions" style="margin-top:10px">
+      <button type="button" class="btn btn-primary btn-sm" id="cp-log-save">保存到本机</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="cp-log-clear">清空</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="cp-log-export">导出 JSON</button>
+    </div>
+    <div class="settings-status" id="cp-log-msg" role="status" aria-live="polite">${esc(state.compass.logMsg)}</div>
+  </div>`;
+}
+
+function compassFormValues() {
+  const form = $("#cp-log-form");
+  const val = (name) => (form && form.elements[name] ? String(form.elements[name].value ?? "") : "");
+  return {
+    horizon: val("horizon"),
+    riskBudget: val("riskBudget"),
+    plannedBatches: val("plannedBatches"),
+    triggers: val("triggers"),
+    counterfactual: val("counterfactual"),
+    reviewDate: val("reviewDate"),
+  };
+}
+
+function setCompassLogMsg(text, cls = "settings-status") {
+  state.compass.logMsg = text;
+  const node = $("#cp-log-msg");
+  if (node && node.isConnected) {
+    node.textContent = text;
+    node.className = cls;
+  }
+}
+
+function renderCompassAssessment() {
+  const box = $("#compass-assessment");
+  if (box && box.isConnected) box.innerHTML = compassAssessmentHtml();
+}
+
+function syncCompassCardSelection() {
+  document.querySelectorAll("[data-compass-pick]").forEach((btn) => {
+    const active = btn.dataset.compassPick === state.compass.selected;
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.classList.toggle("btn-primary", active);
+    btn.classList.toggle("btn-ghost", !active);
+    btn.textContent = active ? "已选" : "查看四问";
+    const card = btn.closest(".cp-card");
+    if (card) card.classList.toggle("selected", active);
+  });
+}
+
+async function selectCompassIndex(code, force = false) {
+  const c = state.compass;
+  if (c.assessmentLoading) return;
+  c.selected = code;
+  syncCompassCardSelection();
+  if (c.assessment && c.assessment.index_code === code && !force) {
+    renderCompassAssessment();
+    return;
+  }
+  const cached = compassAssessmentCache.get(code);
+  if (cached && !force) {
+    c.assessment = cached;
+    c.assessmentError = null;
+    renderCompassAssessment();
+    return;
+  }
+  c.assessment = null;
+  c.assessmentError = null;
+  c.assessmentLoading = true;
+  renderCompassAssessment();
+  try {
+    const resp = await inv("get_compass_assessment", { index_code: code });
+    compassAssessmentCache.set(code, resp);
+    if (c.selected === code) c.assessment = resp;
+  } catch (e) {
+    if (c.selected === code) c.assessmentError = String(e);
+  } finally {
+    if (c.selected === code) {
+      c.assessmentLoading = false;
+      renderCompassAssessment();
+    }
+  }
+}
+
+async function loadCompassReadiness(force = false) {
+  const c = state.compass;
+  if (c.readinessLoading) return;
+  if (c.readiness && !force) return;
+  c.readinessLoading = true;
+  c.readinessError = null;
+  const box = $("#compass-cards");
+  if (box && box.isConnected) box.innerHTML = compassCardsHtml();
+  try {
+    c.readiness = await inv("get_compass_readiness");
+  } catch (e) {
+    c.readiness = null;
+    c.readinessError = String(e);
+  } finally {
+    c.readinessLoading = false;
+    const box2 = $("#compass-cards");
+    if (box2 && box2.isConnected) box2.innerHTML = compassCardsHtml();
+  }
+}
+
+async function loadCompassWalkforward(force = false) {
+  const c = state.compass;
+  if (c.walkforwardLoading) return;
+  if (c.walkforward && !force) return;
+  c.walkforwardLoading = true;
+  c.walkforwardError = null;
+  try {
+    c.walkforward = await inv("get_compass_walkforward_report");
+  } catch (e) {
+    c.walkforward = null;
+    c.walkforwardError = String(e);
+  } finally {
+    c.walkforwardLoading = false;
+    const box = $("#compass-walkforward");
+    if (box && box.isConnected) box.innerHTML = compassWalkforwardHtml();
+  }
+}
+
+function renderCompass() {
+  const pane = $("#tab-compass");
+  if (!pane) return;
+  const c = state.compass;
+  if (!c.log) c.log = compassLogRead();
+  if (c.selected && !c.assessment && !c.assessmentLoading && !c.assessmentError) {
+    const cached = compassAssessmentCache.get(c.selected);
+    if (cached) c.assessment = cached;
+  }
+  pane.innerHTML = `
+    ${pageHead("罗盘", {
+      badge: IS_DEMO ? "演示数据" : "",
+      description: "ETF 决策罗盘：只读证据与四问状态。当前策略结论未认证，不展示策略结论、收益判断、目标价或买卖指令。",
+    })}
+    <div class="rs-card cp-health-card" id="compass-health">${compassHealthHtml()}</div>
+    <section class="rs-card" aria-label="指数就绪矩阵">
+      <div class="rs-card-head">
+        <span class="rs-card-title">指数就绪矩阵</span>
+        <span class="rs-card-sub">六指数 · 代表 ETF 与证据缺口</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost btn-sm" id="compass-reload">重新读取</button>
+      </div>
+      <div id="compass-cards">${compassCardsHtml()}</div>
+    </section>
+    <section id="compass-assessment" aria-live="polite">${compassAssessmentHtml()}</section>
+    <section id="compass-walkforward" aria-live="polite">${compassWalkforwardHtml()}</section>
+    <section id="compass-log">${compassLogHtml()}</section>`;
+  if (!c.readiness && !c.readinessLoading) loadCompassReadiness();
+  if (!c.walkforward && !c.walkforwardLoading) loadCompassWalkforward();
+  if (!IS_DEMO && !state.packStatus && !state.packStatusLoading) {
+    refreshPackState().then(() => {
+      const box = $("#compass-health");
+      if (box && box.isConnected) box.innerHTML = compassHealthHtml();
+    });
+  }
+}
+
+// 罗盘按钮统一走文档级委托：卡片/评估区/报告区局部重渲染后无需重新绑定。
+document.addEventListener("click", (e) => {
+  const pick = e.target.closest("[data-compass-pick]");
+  if (pick) {
+    e.preventDefault();
+    selectCompassIndex(pick.dataset.compassPick);
+    return;
+  }
+  const retry = e.target.closest("[data-compass-retry]");
+  if (retry) {
+    e.preventDefault();
+    selectCompassIndex(retry.dataset.compassRetry, true);
+    return;
+  }
+  if (e.target.closest("[data-compass-reload]")) {
+    e.preventDefault();
+    loadCompassReadiness(true);
+    return;
+  }
+  if (e.target.closest("#compass-reload")) {
+    e.preventDefault();
+    loadCompassReadiness(true);
+    return;
+  }
+  if (e.target.closest("#compass-wf-retry") || e.target.closest("#compass-wf-reload")) {
+    e.preventDefault();
+    loadCompassWalkforward(true);
+    return;
+  }
+  if (e.target.closest("[data-compass-log-jump]")) {
+    e.preventDefault();
+    const form = $("#cp-log-form");
+    if (form) {
+      form.scrollIntoView({ block: "center" });
+      const first = form.querySelector("input, textarea");
+      if (first) first.focus({ preventScroll: true });
+    }
+    return;
+  }
+  if (e.target.closest("#cp-log-save")) {
+    e.preventDefault();
+    const view = RM.compassDecisionLogView(compassFormValues());
+    if (view.empty) {
+      setCompassLogMsg("日志为空：请至少填写一项后再保存。", "settings-status err");
+      return;
+    }
+    view.savedAt = new Date().toLocaleString("zh-CN", { hour12: false });
+    if (!compassLogWrite(view)) {
+      setCompassLogMsg("保存失败：浏览器本地存储不可用。", "settings-status err");
+      return;
+    }
+    state.compass.log = view;
+    const status = $("#cp-log-status");
+    if (status && status.isConnected) status.textContent = `已保存 · ${view.savedAt}`;
+    setCompassLogMsg("已保存到本机（localStorage）；不上传、不写 APPDATA。", "settings-status ok");
+    return;
+  }
+  if (e.target.closest("#cp-log-clear")) {
+    e.preventDefault();
+    if (!confirm("清空本机决策日志？只删除 localStorage 中的决策日志，不影响持仓与其他设置。")) return;
+    compassLogClear();
+    state.compass.log = RM.compassDecisionLogView({});
+    const form = $("#cp-log-form");
+    if (form) {
+      form.querySelectorAll("input, textarea").forEach((input) => { input.value = ""; });
+    }
+    const status = $("#cp-log-status");
+    if (status && status.isConnected) status.textContent = "未保存";
+    setCompassLogMsg("已清空本机决策日志。", "settings-status ok");
+    return;
+  }
+  if (e.target.closest("#cp-log-export")) {
+    e.preventDefault();
+    const entry = state.compass.log;
+    if (!entry || entry.empty) {
+      setCompassLogMsg("没有已保存的日志可导出。", "settings-status err");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(entry, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "shisui-compass-decision-log.json";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setCompassLogMsg("已导出本地 JSON 文件。", "settings-status ok");
+  }
+});
 
 /** P1.7b：本地 Pack 状态区（设置 → 数据与缓存）。demo 不调用桌面命令。 */
 function packStatusHtml(status, error = "") {

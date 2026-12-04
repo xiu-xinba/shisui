@@ -490,3 +490,178 @@ test("A3 replays rev1 success/failure and rev2 edit: no old name or old observat
   assert.ok(!json.includes("旧观察"), "不得含旧观察");
   assert.ok(json.includes("新观察-500"));
 });
+
+/* ---------- 1.4.0c：ETF 罗盘视图 ---------- */
+
+function compassReadinessFixture() {
+  const row = (metric, availability, missingReason, licenseStatus = "unverified") => ({
+    metric, group: "valuation", source: "csindex", dataset: "IndexPerf", field: "value",
+    cadence: "daily", as_of: null, as_of_basis: "runtime", license: "CSIndex 公开页",
+    license_status: licenseStatus, availability, pipeline: availability === "available" ? "wired" : "missing",
+    missing_reason: missingReason, fallback: "none", sample_window: "—",
+    tradable_basis: "index_attribution", detail: "口径说明",
+  });
+  const etf = (code, name, scale) => ({
+    fund_code: code, fund_name: name, index_code: "000300",
+    scale_yi: scale, scale_as_of: "2026-09-30", turnover_20d_yi: null,
+    management_fee_pct: 0.15, custody_fee_pct: 0.05, tracking_error_annualized: null,
+    dividend_note: "分红备注", source_url: "https://example.com", verified_at: "2026-12-03", verified: true,
+  });
+  return {
+    rule_version: "shisui-compass-readiness/1",
+    evidence_schema: "shisui-compass-evidence/1",
+    evidence_checked_at: "2026-12-03",
+    evidence_source: "基金档案",
+    evidence_license: "再分发未核对",
+    index_code_verification: "CSIndex 核对",
+    scale_as_of: "2026-09-30",
+    indices: [{
+      index_id: "hs300", index_name: "沪深300", index_code: "000300",
+      index_quote_symbol: "sh000300", evidence_index_name: "沪深300",
+      selection: {
+        status: "available", reason: null, representative: etf("510300", "沪深300ETF", 1068.79),
+        alternatives: [etf("510310", "沪深300ETF备选", 200.0)],
+        ranking_rule: "规模/流动性优先", detail: "按净资产规模选中 510300",
+      },
+      rows: [
+        row("index_pe", "available", null),
+        row("index_pb", "missing", "NO_PB_SERIES", "not_applicable"),
+        row("index_total_return", "missing", "NO_TOTAL_RETURN_SERIES"),
+        row("index_adjusted_price", "not_applicable", "INDEX_PRICE_NO_ADJUSTMENT", "not_applicable"),
+      ],
+    }],
+    unavailable_metrics: [{ metric: "index_weighted_roe", missing_reason: "NO_FUNDAMENTAL_WEIGHTS", detail: "无成份股权重" }],
+    gaps: ["000300:index_pb:NO_PB_SERIES"],
+    notes: ["不产出结论"],
+  };
+}
+
+test("compassReadinessView keeps representative rule, missing rows and license flags without filling zeros", () => {
+  const view = RM.compassReadinessView(compassReadinessFixture());
+  assert.equal(view.indices.length, 1);
+  const card = view.indices[0];
+  assert.equal(card.selection.representative.code, "510300");
+  assert.equal(card.selection.representative.scaleYi, 1068.79);
+  assert.ok(Math.abs(card.selection.representative.feePct - 0.2) < 1e-9);
+  assert.equal(card.selection.alternatives.length, 1);
+  assert.ok(card.selection.rankingRule.includes("规模"));
+  assert.equal(card.missingRows.length, 3, "missing + not_applicable 都算非可用行");
+  assert.equal(card.missingRows[0].label, "指数 PB");
+  assert.equal(card.missingRows[0].reasonLabel, "无 PB 序列");
+  assert.equal(card.unverifiedRows.length, 2);
+  assert.ok(card.gaps.includes("index_pb:NO_PB_SERIES"));
+  assert.equal(view.unavailableMetrics[0].label, "指数加权 ROE");
+  assert.ok(!JSON.stringify(view).includes("\"scale_yi\":0"), "不得补 0");
+});
+
+test("compassAssessmentView passes through four questions and never claims a conclusion", () => {
+  const resp = {
+    rule_version: "shisui-compass-analysis/1", index_code: "000300", index_name: "沪深300",
+    as_of: "2026-12-04", representative_etf: "510300",
+    price_basis: "unadjusted_price_only_no_dividends",
+    blockers: ["PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS", "ETF_FEES_MISSING"],
+    conclusion_allowed: false, stage_conclusion: null,
+    gaps: ["index_pb:NO_PB_SERIES"],
+    assessment: {
+      valuation: {
+        state: "fair_hold", status: "available", as_of: "2026-12-04",
+        pe: 13.13, pb: null, dividend_yield: 3, erp: 6.058,
+        pe_percentile: { pct: 0.6914, sample: 1212 }, price_percentile: { pct: 0.567, sample: 2500 },
+        confirmation: null, confirmation_detail: "趋势确认不适用于当前估值状态。",
+        detail: "中间区间", missing: [{ metric: "index_pb", reason: "NO_PB_SERIES" }],
+      },
+      quality: {
+        state: "evidence_insufficient", status: "missing", as_of: "2026-12-04", available: [],
+        detail: "质量证据不足", missing: [{ metric: "index_weighted_roe", reason: "NO_FUNDAMENTAL_WEIGHTS" }],
+      },
+      trend: {
+        state: "downtrend", status: "available", as_of: "2026-12-04",
+        ma200: { close: 4005.79, ma200: 4566.42, samples: 2500 }, ma200_position: "below",
+        macd_weekly: { dif: -178.1, dea: -133.3, hist: -89.6, bars_used: 526 },
+        macd_monthly: { dif: 94.0, dea: 174.7, hist: -161.4, bars_used: 124 },
+        volume_percentile: { pct: 0.402, sample: 250 }, volume_bucket: "中",
+        detail: "只用可用信号", missing: [],
+      },
+      discipline: {
+        status: "missing", as_of: "2026-12-04", horizon: null, risk_budget: null, planned_batches: null,
+        triggers: [], counterfactual: null, review_date: null,
+        missing_fields: ["horizon", "risk_budget", "planned_batches", "triggers", "counterfactual", "review_date"],
+        invalid_fields: [], detail: "纪律字段由用户填写", missing: [],
+      },
+      product: {
+        status: "available", as_of: "2026-12-04", etf_fee: 0.2, etf_scale: 1068.79,
+        etf_liquidity: null, etf_premium: null, etf_tracking_error: null,
+        detail: "产品证据只展示", missing: [{ metric: "etf_liquidity_20d", reason: "NO_ETF_AMOUNT_HISTORY" }],
+      },
+      missing: [{ metric: "index_pb", reason: "NO_PB_SERIES" }],
+    },
+  };
+  const view = RM.compassAssessmentView(resp);
+  assert.equal(view.conclusionAllowed, false);
+  assert.equal(view.stageConclusion, null);
+  assert.equal(view.valuation.label, "合理持有");
+  assert.equal(view.valuation.pePercentile.sample, 1212);
+  assert.equal(RM.compassPct01(view.valuation.pePercentile.pct), "69.1%");
+  assert.equal(view.valuation.pb, null, "PB 缺失保持 null");
+  assert.equal(view.quality.state, "evidence_insufficient");
+  assert.equal(view.quality.items.length, 0, "质量证据不足时不编条目");
+  assert.equal(view.trend.label, "下行");
+  assert.equal(view.trend.macdWeekly.hist, -89.6);
+  assert.equal(view.discipline.missingFields.length, 6);
+  assert.equal(view.product.etfLiquidity, null);
+  assert.equal(view.product.missing[0].reasonLabel, "无 ETF 成交额历史");
+  assert.equal(view.blockers[0].label, "仅未复权价格、不含分红");
+  assert.equal(view.priceBasis, "unadjusted_price_only_no_dividends");
+});
+
+test("compassAssessmentView treats a non-boolean conclusion_allowed as not allowed", () => {
+  const view = RM.compassAssessmentView({ conclusion_allowed: "true", assessment: {} });
+  assert.equal(view.conclusionAllowed, false);
+});
+
+test("compassWalkforwardView distinguishes not_run / invalid / valid and hides raw reports", () => {
+  const notRun = RM.compassWalkforwardView({ status: "not_run", error_code: "NO_WALKFORWARD", conclusion_allowed: false, stage_conclusion: null, detail: "尚未运行" });
+  assert.equal(notRun.status, "not_run");
+  assert.equal(notRun.errorCode, "NO_WALKFORWARD");
+  assert.equal(notRun.errorLabel, "未生成 walk-forward 报告");
+  const invalid = RM.compassWalkforwardView({ status: "invalid", error_code: "RULE_VERSION_MISMATCH", conclusion_allowed: false, detail: "规则版本不一致" });
+  assert.equal(invalid.status, "invalid");
+  assert.equal(invalid.errorCode, "RULE_VERSION_MISMATCH");
+  assert.equal(invalid.indices.length, 0, "invalid 不带任何指数摘要");
+  const valid = RM.compassWalkforwardView({
+    status: "valid", rule_version: "shisui-compass-analysis/1", generated_at: "2026-12-04T21:00:00+08:00",
+    price_basis: "unadjusted_price_only_no_dividends", conclusion_allowed: false, stage_conclusion: null,
+    index_count: 1, indices: [{
+      index_code: "000300", index_name: "沪深300", history_source: "csindex", representative_etf: "510300",
+      points: 2500, pe_points: 500, input_count: 400, oos_count: 42, priced_oos: 40,
+      walkforward_status: "insufficient",
+      states: [{ state: "fair_hold", samples: 12, status: "insufficient" }],
+      blockers: ["OOS_SAMPLE_INSUFFICIENT"], gaps: ["OOS_SAMPLE_INSUFFICIENT"],
+    }],
+    global_gaps: ["OOS_SAMPLE_INSUFFICIENT"], notes: [],
+  });
+  assert.equal(valid.status, "valid");
+  assert.equal(valid.indexCount, 1);
+  assert.equal(valid.indices[0].states[0].label, "合理持有");
+  assert.equal(valid.indices[0].oosCount, 42);
+  assert.ok(!JSON.stringify(valid).includes("mean"), "不出现收益均值字段");
+});
+
+test("compassDecisionLogView trims user input and never invents defaults", () => {
+  const empty = RM.compassDecisionLogView({});
+  assert.equal(empty.empty, true);
+  assert.equal(empty.plannedBatches, null);
+  assert.equal(empty.savedAt, "");
+  const filled = RM.compassDecisionLogView({
+    horizon: " 3 年 ", risk_budget: " 总仓 20% ", plannedBatches: "4",
+    triggers: " 回撤 10% ", counterfactual: " ", reviewDate: "2027-03-31",
+  });
+  assert.equal(filled.horizon, "3 年");
+  assert.equal(filled.riskBudget, "总仓 20%");
+  assert.equal(filled.plannedBatches, 4);
+  assert.equal(filled.counterfactual, "");
+  assert.equal(filled.reviewDate, "2027-03-31");
+  assert.equal(filled.empty, false);
+  assert.equal(RM.compassDecisionLogView({ plannedBatches: "3.5" }).plannedBatches, null);
+  assert.equal(RM.compassDecisionLogView({ plannedBatches: 0 }).plannedBatches, null);
+});
