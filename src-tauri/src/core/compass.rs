@@ -25,6 +25,8 @@
 //!
 //! 本模块不读写网络、不读写 APPDATA；测试只用内联 fixture 与证据 JSON。
 
+pub mod analysis;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
