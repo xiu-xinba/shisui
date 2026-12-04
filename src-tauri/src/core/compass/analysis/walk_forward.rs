@@ -159,7 +159,7 @@ fn median(values: &[f64]) -> f64 {
 
 fn state_stats(state: ValuationState, returns: Vec<f64>, min_samples: usize) -> StateForwardStats {
     let samples = returns.len();
-    if samples < min_samples {
+    if samples < min_samples || state == ValuationState::InsufficientEvidence {
         return StateForwardStats {
             state,
             samples,
@@ -305,21 +305,26 @@ pub fn walk_forward(
     if !sufficient {
         conclusion_blockers.push(R_OOS_SAMPLE_INSUFFICIENT);
     }
+    let has_usable_state = by_state.iter().any(|s| s.status == Status::Available);
+    if sufficient && !has_usable_state {
+        conclusion_blockers.push("NO_USABLE_VALUATION_STATE");
+    }
     if by_state.iter().any(|s| s.status != Status::Available) {
         conclusion_blockers.push("STATE_SAMPLE_INSUFFICIENT");
     }
     conclusion_blockers.sort_unstable();
     conclusion_blockers.dedup();
+    let final_status = if sufficient && has_usable_state {
+        Status::Available
+    } else {
+        Status::InsufficientSample
+    };
 
     Ok(WalkForwardResult {
         rule_version: ANALYSIS_RULE_VERSION,
         index_code,
         price_basis: PRICE_BASIS,
-        status: if sufficient {
-            Status::Available
-        } else {
-            Status::InsufficientSample
-        },
+        status: final_status,
         split_index: config.split_index,
         in_sample_count: config.split_index,
         oos_count,
@@ -469,6 +474,28 @@ mod tests {
             .gaps
             .iter()
             .any(|g| g.reason == R_OOS_SAMPLE_INSUFFICIENT));
+    }
+
+    #[test]
+    fn no_usable_valuation_state_is_insufficient() {
+        let (mut inputs, mut prices) = series(100);
+        extend_prices(&mut prices, 5);
+        for input in &mut inputs {
+            input.pe_percentile = Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—");
+        }
+        let result = walk_forward(&inputs, &prices, &WalkForwardConfig::new(20, 5)).unwrap();
+        assert_eq!(result.status, Status::InsufficientSample);
+        assert_eq!(result.by_state.len(), 1);
+        assert_eq!(
+            result.by_state[0].state,
+            ValuationState::InsufficientEvidence
+        );
+        assert_eq!(result.by_state[0].status, Status::InsufficientSample);
+        assert!(result.by_state[0].mean_price_return.is_none());
+        assert!(result
+            .conclusion_blockers
+            .contains(&"NO_USABLE_VALUATION_STATE"));
+        assert!(result.stage_conclusion.is_none());
     }
 
     #[test]

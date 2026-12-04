@@ -1345,9 +1345,65 @@ fn reveal_report(path: String) -> Result<(), String> {
     }
 }
 
+fn run_compass_walkforward(argv: &[String]) -> Result<(), String> {
+    let data_dir = argv
+        .iter()
+        .position(|a| a == "--data-dir")
+        .and_then(|i| argv.get(i + 1))
+        .ok_or("必须指定 --data-dir（不得写真实 APPDATA）")?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+    let data_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    if !core::store::set_data_dir_override(data_dir) {
+        return Err("数据目录覆盖已被设置，不能重复指定".to_string());
+    }
+    let report = core::compass::analysis::real_data::run_real_walkforward()?;
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("序列化 compass 报告失败：{e}"))?;
+    let path = core::store::data_dir().join("compass_walkforward_report.json");
+    core::store::write_atomic(&path, json.as_bytes())
+        .map_err(|e| format!("写入 {} 失败：{e:#}", path.display()))?;
+    println!("COMPASS_WALKFORWARD_OK");
+    println!("report: {}", path.display());
+    for index in &report.indices {
+        let wf = index
+            .walk_forward
+            .as_ref()
+            .map(|w| {
+                format!(
+                    "{:?} oos={} priced={} states={} conclusion_allowed={}",
+                    w.status, w.oos_count, w.priced_oos, w.by_state.len(), w.conclusion_allowed
+                )
+            })
+            .unwrap_or_else(|| "none".to_string());
+        println!(
+            "{} {} points={} pe={} inputs={} wf={} gaps={}",
+            index.index_code,
+            index.index_name,
+            index.points,
+            index.pe_points,
+            index.input_count,
+            wf,
+            index.gaps.len()
+        );
+    }
+    for gap in &report.global_gaps {
+        println!("GLOBAL_GAP {gap}");
+    }
+    Ok(())
+}
+
 fn main() {
-    // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
+    // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
     let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().skip(1).any(|a| a == "--compass-walkforward") {
+        if let Err(e) = run_compass_walkforward(&argv) {
+            eprintln!("--compass-walkforward 失败：{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
     if argv.iter().skip(1).any(|a| a == "--serve") {
         if let Err(e) = serve::run_from_args(&argv) {
             eprintln!("--serve 启动失败：{e}");

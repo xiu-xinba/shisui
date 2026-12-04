@@ -28,6 +28,7 @@ use crate::core::valuation::{Status, BAND_HIGH, BAND_LOW, PE_MIN_SAMPLES};
 
 use super::{readiness, CompassReadiness, IndexReadiness, Pipeline, MIN_MACD_BARS};
 
+pub mod real_data;
 pub mod walk_forward;
 
 pub const ANALYSIS_RULE_VERSION: &str = "shisui-compass-analysis/1";

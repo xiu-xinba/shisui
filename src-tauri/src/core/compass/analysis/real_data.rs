@@ -1,0 +1,1069 @@
+//! 1.4.0b.1：把真实公开源装配成 `CompassInput`，并跑真实历史样本外 walk-forward。
+//!
+//! 边界：
+//! - 只装配 1.4.0a 矩阵 available 的特征；缺失/未接入的特征保留 missing reason；
+//! - H30269 走 CSIndex 字母数字代码专用路径，不套 6 位 `sina_symbol`；
+//! - 399006 的 PE/股息明确 missing，不借其他指数；
+//! - 历史输入只用评估日前数据；ETF 费用/规模、margin/breadth 等当前快照
+//!   只在其 as_of 当天进入，历史日期标注 missing，防止把今天的数据带回过去；
+//! - 价格只算未复权、不含分红；walk-forward 的 `conclusion_allowed` 仍为 false。
+//!
+//! 真实网络只允许由隔离 `--data-dir` 的诊断 CLI 触发；CI 不跑网络。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use chrono::{Datelike, NaiveDate};
+use serde::Serialize;
+
+use crate::core::compass::R_NO_VERIFIED_ETF;
+use crate::core::data::{self, IndexPoint};
+use crate::core::valuation::{Status, PE_MIN_SAMPLES};
+
+use super::super::{BarPeriod, PRICE_PERCENTILE_BARS};
+use super::walk_forward::{
+    walk_forward, BacktestAssumptions, WalkForwardConfig, WalkForwardResult,
+};
+use super::*;
+
+pub const REAL_INDEX_CODES: [&str; 6] =
+    ["000300", "000016", "000905", "399006", "000688", "H30269"];
+pub const REAL_HISTORY_LEN: u32 = 2500;
+pub const REAL_WF_HORIZON: usize = 20;
+pub const REAL_WF_MIN_OOS: usize = 60;
+pub const REAL_WF_SPLIT_NUM: usize = 3;
+pub const REAL_WF_SPLIT_DEN: usize = 4;
+
+const R_PRICE_HISTORY_INSUFFICIENT: &str = "HISTORY_UNDER_10Y";
+const R_PE_HISTORY_MISSING: &str = "PE_HISTORY_MISSING";
+const R_PE_HISTORY_STALE: &str = "PE_HISTORY_STALE";
+const R_DIVIDEND_HISTORY_MISSING: &str = "DIVIDEND_HISTORY_UNAVAILABLE";
+const R_BOND10_UNAVAILABLE: &str = "BOND10_UNAVAILABLE";
+const R_NO_ALIGNED_PE_BOND: &str = "NO_ALIGNED_PE_BOND";
+const R_HISTORICAL_PRODUCT: &str = "HISTORICAL_PRODUCT_EVIDENCE_MISSING";
+const R_NO_ETF_SCALE: &str = "NO_ETF_SCALE_EVIDENCE";
+const R_HISTORICAL_SNAPSHOT: &str = "HISTORICAL_SNAPSHOT_ONLY";
+const R_SNAPSHOT_UNAVAILABLE: &str = "SNAPSHOT_UNAVAILABLE";
+const R_ETF_PREMIUM_NOT_ASSEMBLED: &str = "ETF_PREMIUM_NOT_ASSEMBLED";
+const R_ETF_TRACKING_NOT_ASSEMBLED: &str = "ETF_TRACKING_NOT_ASSEMBLED";
+
+type SnapshotSeries = Option<(String, f64)>;
+type ContextFetch = (
+    Vec<(String, f64)>,
+    SnapshotSeries,
+    SnapshotSeries,
+    Vec<String>,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistorySource {
+    Csindex(&'static str),
+    Sina(&'static str),
+}
+
+pub fn history_source_label(code: &str) -> &'static str {
+    match code {
+        "000300" | "000016" | "000905" => "csindex→sina→tencent",
+        "399006" | "000688" => "sina→tencent",
+        "H30269" => "csindex",
+        _ => "unknown",
+    }
+}
+
+pub fn history_source(code: &str) -> Option<HistorySource> {
+    match code {
+        "000300" => Some(HistorySource::Sina("sh000300")),
+        "000016" => Some(HistorySource::Sina("sh000016")),
+        "000905" => Some(HistorySource::Sina("sh000905")),
+        "399006" => Some(HistorySource::Sina("sz399006")),
+        "000688" => Some(HistorySource::Sina("sh000688")),
+        "H30269" => Some(HistorySource::Csindex("H30269")),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RealIndexSpec {
+    code: &'static str,
+    name: &'static str,
+}
+
+const REAL_INDEXES: &[RealIndexSpec] = &[
+    RealIndexSpec {
+        code: "000300",
+        name: "沪深300",
+    },
+    RealIndexSpec {
+        code: "000016",
+        name: "上证50",
+    },
+    RealIndexSpec {
+        code: "000905",
+        name: "中证500",
+    },
+    RealIndexSpec {
+        code: "399006",
+        name: "创业板",
+    },
+    RealIndexSpec {
+        code: "000688",
+        name: "科创50",
+    },
+    RealIndexSpec {
+        code: "H30269",
+        name: "红利低波",
+    },
+];
+
+#[derive(Clone, Debug)]
+pub struct EtfEvidence {
+    pub fund_code: String,
+    pub fund_name: String,
+    pub management_fee_pct: f64,
+    pub custody_fee_pct: f64,
+    pub scale_yi: Option<f64>,
+    pub scale_as_of: Option<String>,
+    pub verified_at: String,
+}
+
+impl EtfEvidence {
+    fn total_fee_pct(&self) -> f64 {
+        self.management_fee_pct + self.custody_fee_pct
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexParts {
+    pub index_code: &'static str,
+    pub index_name: &'static str,
+    pub points: Vec<IndexPoint>,
+    pub pe: Vec<(String, f64)>,
+    pub dividend: Vec<(String, f64)>,
+    pub bond: Vec<(String, f64)>,
+    pub etf: Option<EtfEvidence>,
+    pub margin: Option<(String, f64)>,
+    pub breadth: Option<(String, f64)>,
+    pub gaps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FeatureCoverage {
+    pub metric: &'static str,
+    pub status: Status,
+    pub as_of: Option<String>,
+    pub source: &'static str,
+    pub license_status: &'static str,
+    pub missing_reason: Option<&'static str>,
+    pub has_value: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RealIndexResult {
+    pub index_code: &'static str,
+    pub index_name: &'static str,
+    pub history_source: &'static str,
+    pub representative_etf: Option<String>,
+    pub points: usize,
+    pub pe_points: usize,
+    pub input_count: usize,
+    pub input_first: Option<String>,
+    pub input_last: Option<String>,
+    pub latest_pe_as_of: Option<String>,
+    pub latest_dividend_as_of: Option<String>,
+    pub coverage: Vec<FeatureCoverage>,
+    pub gaps: Vec<String>,
+    pub walk_forward: Option<WalkForwardResult>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RealRunReport {
+    pub generated_at: String,
+    pub rule_version: &'static str,
+    pub price_basis: &'static str,
+    pub indices: Vec<RealIndexResult>,
+    pub global_gaps: Vec<String>,
+    pub notes: Vec<&'static str>,
+}
+
+const NOTE_REAL: &[&str] = &[
+    "真实输入只使用评估日前可得的指数/PE/股息数据；当前快照字段仅在 as_of 当天进入。",
+    "价格收益未复权、不含分红；费用/税费/滑点/折溢价/跟踪未建模，conclusion_allowed=false。",
+    "399006 无 CSIndex PE/股息，保持 missing；不借用其他指数。",
+    "H30269 仅 CSIndex 提供，走字母数字代码专用路径；新浪/腾讯无对应行情。",
+    "所有来源 license_url 仍未核对；真实装配不改变许可状态。",
+];
+
+// ---------- 纯计算辅助 ----------
+
+fn parse_date(raw: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+        .map_err(|e| format!("日期不是 YYYY-MM-DD：{raw}（{e}）"))
+}
+
+fn normalize_date(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(raw, "%Y%m%d"))
+        .ok()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// 公开源日期格式不一致（CSIndex PE/股息多为 YYYYMMDD，指数/快照为 ISO）；
+/// 统一成 ISO 并以后出现者为准，避免字符串比较把 2025 年当成“最新”。
+fn normalize_series(series: Vec<(String, f64)>) -> Vec<(String, f64)> {
+    let mut map = BTreeMap::new();
+    for (date, value) in series {
+        if let Some(date) = normalize_date(&date) {
+            map.insert(date, value);
+        }
+    }
+    map.into_iter().collect()
+}
+
+fn years_before(date: NaiveDate, years: i32) -> NaiveDate {
+    let year = date.year() - years;
+    NaiveDate::from_ymd_opt(year, date.month(), date.day())
+        .or_else(|| NaiveDate::from_ymd_opt(year, date.month(), date.day().saturating_sub(1)))
+        .or_else(|| NaiveDate::from_ymd_opt(year, date.month(), 28))
+        .expect("合法年月日")
+}
+
+fn latest_positive(series: &[(String, f64)], date: &str) -> Option<(String, f64)> {
+    series
+        .iter()
+        .rev()
+        .find(|(d, v)| d.as_str() <= date && v.is_finite() && *v > 0.0)
+        .map(|(d, v)| (d.clone(), *v))
+}
+
+fn latest_non_negative(series: &[(String, f64)], date: &str) -> Option<(String, f64)> {
+    series
+        .iter()
+        .rev()
+        .find(|(d, v)| d.as_str() <= date && v.is_finite() && *v >= 0.0)
+        .map(|(d, v)| (d.clone(), *v))
+}
+
+#[derive(Clone, Debug)]
+struct PctOutcome {
+    value: Option<Percentile>,
+    as_of: Option<String>,
+    status: Status,
+    reason: Option<&'static str>,
+}
+
+fn percentile_of(values: &[f64], current: f64) -> f64 {
+    let below = values.iter().filter(|v| **v < current).count() as f64;
+    let equal = values.iter().filter(|v| **v == current).count() as f64;
+    (below + 0.5 * equal) / values.len() as f64
+}
+
+fn pe_percentile(series: &[(String, f64)], date: &str) -> PctOutcome {
+    let Some((current_date, current)) = latest_positive(series, date) else {
+        return PctOutcome {
+            value: None,
+            as_of: None,
+            status: Status::Missing,
+            reason: Some(R_PE_HISTORY_MISSING),
+        };
+    };
+    let start = years_before(parse_date(date).unwrap_or(NaiveDate::MIN), 5)
+        .format("%Y-%m-%d")
+        .to_string();
+    if current_date.as_str() < start.as_str() {
+        return PctOutcome {
+            value: None,
+            as_of: Some(current_date),
+            status: Status::Stale,
+            reason: Some(R_PE_HISTORY_STALE),
+        };
+    }
+    let values: Vec<f64> = series
+        .iter()
+        .filter(|(d, v)| {
+            d.as_str() >= start.as_str() && d.as_str() <= date && v.is_finite() && *v > 0.0
+        })
+        .map(|(_, v)| *v)
+        .collect();
+    if values.len() < PE_MIN_SAMPLES {
+        return PctOutcome {
+            value: None,
+            as_of: Some(current_date),
+            status: Status::InsufficientSample,
+            reason: Some(R_SAMPLE_INSUFFICIENT),
+        };
+    }
+    PctOutcome {
+        value: Some(Percentile {
+            pct: percentile_of(&values, current),
+            sample: values.len(),
+        }),
+        as_of: Some(current_date),
+        status: Status::Available,
+        reason: None,
+    }
+}
+
+fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
+    let mut window: Vec<(String, f64)> = points
+        .iter()
+        .filter(|p| p.date.as_str() <= date && p.close.is_finite() && p.close > 0.0)
+        .map(|p| (p.date.clone(), p.close))
+        .collect();
+    if window.len() > PRICE_PERCENTILE_BARS {
+        window = window.split_off(window.len() - PRICE_PERCENTILE_BARS);
+    }
+    let Some((last_date, current)) = window.last().cloned() else {
+        return PctOutcome {
+            value: None,
+            as_of: None,
+            status: Status::Missing,
+            reason: Some(R_PRICE_HISTORY_INSUFFICIENT),
+        };
+    };
+    if window.len() < PRICE_PERCENTILE_BARS {
+        return PctOutcome {
+            value: None,
+            as_of: Some(last_date),
+            status: Status::InsufficientSample,
+            reason: Some(R_PRICE_HISTORY_INSUFFICIENT),
+        };
+    }
+    let values: Vec<f64> = window.iter().map(|(_, v)| *v).collect();
+    PctOutcome {
+        value: Some(Percentile {
+            pct: percentile_of(&values, current),
+            sample: values.len(),
+        }),
+        as_of: Some(last_date),
+        status: Status::Available,
+        reason: None,
+    }
+}
+
+fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
+    let mut window: Vec<(String, f64)> = points
+        .iter()
+        .filter(|p| p.date.as_str() <= date && p.volume.is_finite() && p.volume >= 0.0)
+        .map(|p| (p.date.clone(), p.volume))
+        .collect();
+    if window.len() > MIN_VOLUME_SAMPLES {
+        window = window.split_off(window.len() - MIN_VOLUME_SAMPLES);
+    }
+    let Some((last_date, current)) = window.last().cloned() else {
+        return PctOutcome {
+            value: None,
+            as_of: None,
+            status: Status::Missing,
+            reason: Some(R_SAMPLE_INSUFFICIENT),
+        };
+    };
+    if window.len() < MIN_VOLUME_SAMPLES {
+        return PctOutcome {
+            value: None,
+            as_of: Some(last_date),
+            status: Status::InsufficientSample,
+            reason: Some(R_SAMPLE_INSUFFICIENT),
+        };
+    }
+    let values: Vec<f64> = window.iter().map(|(_, v)| *v).collect();
+    PctOutcome {
+        value: Some(Percentile {
+            pct: percentile_of(&values, current),
+            sample: values.len(),
+        }),
+        as_of: Some(last_date),
+        status: Status::Available,
+        reason: None,
+    }
+}
+
+fn pct_feature(
+    metric: &'static str,
+    outcome: PctOutcome,
+    source: &'static str,
+) -> Feature<Percentile> {
+    match outcome.value {
+        Some(value) => Feature::available(metric, value, outcome.as_of.unwrap_or_default(), source),
+        None => Feature {
+            metric,
+            value: None,
+            status: outcome.status,
+            as_of: outcome.as_of,
+            missing_reason: outcome.reason,
+            source,
+        },
+    }
+}
+
+fn erp_feature(code: &str, pe: Option<(String, f64)>, bond: Option<(String, f64)>) -> Feature<f64> {
+    if code == "399006" {
+        return Feature::missing("index_erp", "NO_PE_SOURCE", "—");
+    }
+    let (Some((pe_date, pe_value)), Some((bond_date, bond_value))) = (pe, bond) else {
+        return Feature::missing("index_erp", R_BOND10_UNAVAILABLE, "—");
+    };
+    let Ok(pe_day) = parse_date(&pe_date) else {
+        return Feature::missing("index_erp", "INVALID_DATE", "—");
+    };
+    let Ok(bond_day) = parse_date(&bond_date) else {
+        return Feature::missing("index_erp", "INVALID_DATE", "—");
+    };
+    if (pe_day - bond_day).num_days().abs() > 7 {
+        return Feature::missing("index_erp", R_NO_ALIGNED_PE_BOND, "—");
+    }
+    let value = 100.0 / pe_value - bond_value;
+    if !value.is_finite() {
+        return Feature::missing("index_erp", R_INVALID_VALUE, "—");
+    }
+    let as_of = if pe_date < bond_date {
+        pe_date
+    } else {
+        bond_date
+    };
+    Feature::available("index_erp", value, as_of, "csindex + 国债")
+}
+
+fn snapshot_feature(
+    metric: &'static str,
+    snapshot: &Option<(String, f64)>,
+    date: &str,
+    source: &'static str,
+) -> Feature<f64> {
+    match snapshot {
+        Some((as_of, value)) if as_of.as_str() <= date => {
+            let aligned = match (parse_date(as_of), parse_date(date)) {
+                (Ok(snapshot_day), Ok(eval_day)) => (eval_day - snapshot_day).num_days().abs() <= 7,
+                _ => false,
+            };
+            if aligned {
+                Feature::available(metric, *value, as_of.clone(), source)
+            } else {
+                Feature::missing(metric, R_HISTORICAL_SNAPSHOT, source)
+            }
+        }
+        Some(_) => Feature::missing(metric, R_HISTORICAL_SNAPSHOT, source),
+        None => Feature::missing(metric, R_SNAPSHOT_UNAVAILABLE, source),
+    }
+}
+
+fn etf_fee_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
+    match etf {
+        Some(e) if date >= e.verified_at.as_str() => Feature::available(
+            "etf_fee",
+            e.total_fee_pct(),
+            e.verified_at.clone(),
+            "fund profile/readiness",
+        ),
+        Some(_) => Feature::missing("etf_fee", R_HISTORICAL_PRODUCT, "—"),
+        None => Feature::missing("etf_fee", R_NO_VERIFIED_ETF, "—"),
+    }
+}
+
+fn etf_scale_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
+    match etf {
+        Some(e) => match (&e.scale_yi, &e.scale_as_of) {
+            (Some(scale), Some(scale_as_of)) if date >= e.verified_at.as_str() => {
+                Feature::available(
+                    "etf_scale",
+                    *scale,
+                    scale_as_of.clone(),
+                    "fund profile/readiness",
+                )
+            }
+            _ => Feature::missing("etf_scale", R_NO_ETF_SCALE, "—"),
+        },
+        None => Feature::missing("etf_scale", R_NO_VERIFIED_ETF, "—"),
+    }
+}
+
+/// 用真实/合成 parts 装配同一指数的逐日输入。测试只用合成 parts，不联网。
+pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
+    let mut inputs = Vec::new();
+    for (idx, point) in parts.points.iter().enumerate() {
+        if idx < MIN_MA200_SAMPLES {
+            continue;
+        }
+        if !parts.pe.is_empty() && pe_percentile(&parts.pe, &point.date).value.is_none() {
+            continue;
+        }
+        inputs.push(build_input(parts, &point.date)?);
+    }
+    Ok(inputs)
+}
+
+fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
+    let mut input = CompassInput::empty(parts.index_code, date);
+    let pe = latest_positive(&parts.pe, date);
+    let dividend = latest_non_negative(&parts.dividend, date);
+    let bond = latest_positive(&parts.bond, date);
+    let pe_pct = pe_percentile(&parts.pe, date);
+    let price_pct = price_percentile(&parts.points, date);
+    let volume_pct = volume_percentile(&parts.points, date);
+
+    input.pe = match (&pe, parts.index_code) {
+        (_, "399006") => Feature::missing("index_pe", "NO_PE_SOURCE", "—"),
+        (Some((as_of, value)), _) => {
+            Feature::available("index_pe", *value, as_of.clone(), "csindex")
+        }
+        (None, _) => Feature::missing("index_pe", R_PE_HISTORY_MISSING, "—"),
+    };
+    input.pb = Feature::missing("index_pb", "NO_PB_SERIES", "—");
+    input.dividend_yield = if parts.index_code == "399006" {
+        Feature::missing("index_dividend_yield", "NO_DIVIDEND_SOURCE", "—")
+    } else {
+        match dividend {
+            Some((as_of, value)) => {
+                Feature::available("index_dividend_yield", value, as_of, "csindex")
+            }
+            None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
+        }
+    };
+    input.erp = erp_feature(parts.index_code, pe, bond);
+    input.pe_percentile = if parts.index_code == "399006" {
+        Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—")
+    } else {
+        pct_feature("index_pe_percentile", pe_pct, "csindex")
+    };
+    input.price_percentile = pct_feature("price_percentile", price_pct, parts.history_source());
+    input.ma200 = ma200_feature(&parts.points, date)?;
+    input.macd_weekly = macd_feature(&parts.points, BarPeriod::Weekly, date)?;
+    input.macd_monthly = macd_feature(&parts.points, BarPeriod::Monthly, date)?;
+    input.volume_percentile = pct_feature("volume_percentile", volume_pct, "IndexDaily");
+
+    input.etf_fee = etf_fee_feature(&parts.etf, date);
+    input.etf_scale = etf_scale_feature(&parts.etf, date);
+    input.etf_liquidity = Feature::missing("etf_liquidity_20d", "NO_ETF_AMOUNT_HISTORY", "—");
+    input.etf_premium = Feature::missing("etf_premium_discount", R_ETF_PREMIUM_NOT_ASSEMBLED, "—");
+    input.etf_tracking_error =
+        Feature::missing("etf_tracking_error", R_ETF_TRACKING_NOT_ASSEMBLED, "—");
+
+    input.margin = snapshot_feature("margin_market_balance", &parts.margin, date, "eastmoney");
+    input.breadth = snapshot_feature(
+        "market_advance_decline",
+        &parts.breadth,
+        date,
+        "eastmoney/legu",
+    );
+    input.quality.roe = Feature::missing("index_weighted_roe", "NO_FUNDAMENTAL_WEIGHTS", "—");
+    input.quality.earnings_growth =
+        Feature::missing("index_earnings_growth", "NO_FUNDAMENTAL_SERIES", "—");
+    input.quality.payout_ratio =
+        Feature::missing("index_payout_ratio", "NO_DIVIDEND_PAYOUT_SERIES", "—");
+    input.discipline = DisciplinePlan::empty();
+    Ok(input)
+}
+
+impl IndexParts {
+    fn history_source(&self) -> &'static str {
+        history_source_label(self.index_code)
+    }
+}
+
+fn coverage_of<T>(feature: &Feature<T>) -> FeatureCoverage {
+    FeatureCoverage {
+        metric: feature.metric,
+        status: feature.status,
+        as_of: feature.as_of.clone(),
+        source: feature.source,
+        license_status: if feature.status == Status::Available {
+            "unverified"
+        } else {
+            "not_applicable"
+        },
+        missing_reason: feature.missing_reason,
+        has_value: feature.value.is_some(),
+    }
+}
+
+fn coverage(input: &CompassInput) -> Vec<FeatureCoverage> {
+    let mut out = vec![
+        coverage_of(&input.pe),
+        coverage_of(&input.pb),
+        coverage_of(&input.dividend_yield),
+        coverage_of(&input.erp),
+        coverage_of(&input.pe_percentile),
+        coverage_of(&input.price_percentile),
+        coverage_of(&input.ma200),
+        coverage_of(&input.macd_weekly),
+        coverage_of(&input.macd_monthly),
+        coverage_of(&input.volume_percentile),
+        coverage_of(&input.etf_fee),
+        coverage_of(&input.etf_scale),
+        coverage_of(&input.etf_liquidity),
+        coverage_of(&input.etf_premium),
+        coverage_of(&input.etf_tracking_error),
+        coverage_of(&input.margin),
+        coverage_of(&input.breadth),
+        coverage_of(&input.quality.roe),
+        coverage_of(&input.quality.earnings_growth),
+        coverage_of(&input.quality.payout_ratio),
+    ];
+    out.sort_by(|a, b| a.metric.cmp(b.metric));
+    out
+}
+
+fn index_gaps(parts: &IndexParts, latest: Option<&CompassInput>) -> Vec<String> {
+    let mut gaps: BTreeSet<String> = parts.gaps.iter().cloned().collect();
+    if let Some(input) = latest {
+        for cov in coverage(input) {
+            if cov.status != Status::Available {
+                if let Some(reason) = cov.missing_reason {
+                    gaps.insert(format!("{}:{reason}", cov.metric));
+                }
+            }
+        }
+    }
+    gaps.into_iter().collect()
+}
+
+fn representative_for(code: &str) -> Option<EtfEvidence> {
+    let matrix = crate::core::compass::readiness();
+    let index = matrix.indices.iter().find(|i| i.index_code == code)?;
+    let c = index.selection.representative.as_ref()?;
+    Some(EtfEvidence {
+        fund_code: c.fund_code.clone(),
+        fund_name: c.fund_name.clone(),
+        management_fee_pct: c.management_fee_pct,
+        custody_fee_pct: c.custody_fee_pct,
+        scale_yi: c.scale_yi,
+        scale_as_of: c.scale_as_of.clone(),
+        verified_at: c.verified_at.clone(),
+    })
+}
+
+// ---------- 真实抓取 ----------
+
+fn fetch_points(source: HistorySource, gaps: &mut Vec<String>) -> Vec<IndexPoint> {
+    let result = match source {
+        HistorySource::Csindex(code) => data::csindex_kline(code, REAL_HISTORY_LEN),
+        HistorySource::Sina(symbol) => data::sina_kline(symbol, REAL_HISTORY_LEN),
+    };
+    match result {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("INDEX_CACHE_STALE".into());
+            }
+            cached.value
+        }
+        Err(e) => {
+            gaps.push(format!("INDEX_FETCH_FAILED:{e:#}"));
+            Vec::new()
+        }
+    }
+}
+
+fn fetch_parts(
+    spec: &RealIndexSpec,
+    bond: &[(String, f64)],
+    margin: &Option<(String, f64)>,
+    breadth: &Option<(String, f64)>,
+) -> Result<IndexParts, String> {
+    let source =
+        history_source(spec.code).ok_or_else(|| format!("UNKNOWN_INDEX_SOURCE：{}", spec.code))?;
+    let mut gaps = Vec::new();
+    let points = fetch_points(source, &mut gaps);
+    if points.is_empty() {
+        return Err(format!("INDEX_EMPTY：{} 无日线", spec.code));
+    }
+    let pe = if spec.code == "399006" {
+        gaps.push("NO_PE_SOURCE".into());
+        Vec::new()
+    } else {
+        let fetched = data::csindex_pe_series(spec.code).or_else(|first| {
+            std::thread::sleep(Duration::from_secs(2));
+            data::csindex_pe_series(spec.code)
+                .map_err(|second| anyhow::anyhow!("首次：{first:#}；重试：{second:#}"))
+        });
+        match fetched {
+            Ok(cached) => {
+                if cached.stale {
+                    gaps.push("PE_CACHE_STALE".into());
+                }
+                normalize_series(cached.value)
+            }
+            Err(e) => {
+                gaps.push(format!("PE_FETCH_FAILED:{e:#}"));
+                Vec::new()
+            }
+        }
+    };
+    let dividend = if spec.code == "399006" {
+        gaps.push("NO_DIVIDEND_SOURCE".into());
+        Vec::new()
+    } else {
+        match data::csindex_indicator(spec.code) {
+            Ok(cached) => {
+                if cached.stale {
+                    gaps.push("DIVIDEND_CACHE_STALE".into());
+                }
+                normalize_series(
+                    cached
+                        .value
+                        .into_iter()
+                        .filter(|(_, _, dy)| dy.is_finite() && *dy >= 0.0)
+                        .map(|(date, _, dy)| (date, dy))
+                        .collect(),
+                )
+            }
+            Err(e) => {
+                gaps.push(format!("DIVIDEND_FETCH_FAILED:{e:#}"));
+                Vec::new()
+            }
+        }
+    };
+    Ok(IndexParts {
+        index_code: spec.code,
+        index_name: spec.name,
+        points,
+        pe,
+        dividend,
+        bond: bond.to_vec(),
+        etf: representative_for(spec.code),
+        margin: margin.clone(),
+        breadth: breadth.clone(),
+        gaps,
+    })
+}
+
+fn fetch_context() -> ContextFetch {
+    let mut gaps = Vec::new();
+    let bond = match data::bond10_series() {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("BOND10_CACHE_STALE".into());
+            }
+            normalize_series(
+                cached
+                    .value
+                    .into_iter()
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .collect(),
+            )
+        }
+        Err(e) => {
+            gaps.push(format!("BOND10_FETCH_FAILED:{e:#}"));
+            Vec::new()
+        }
+    };
+    let margin = match data::margin_info() {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("MARGIN_CACHE_STALE".into());
+            }
+            let as_of = cached.value.as_of.clone();
+            cached
+                .value
+                .rzye_yi
+                .filter(|v| v.is_finite())
+                .map(|v| (normalize_date(&as_of).unwrap_or(as_of), v))
+        }
+        Err(e) => {
+            gaps.push(format!("MARGIN_FETCH_FAILED:{e:#}"));
+            None
+        }
+    };
+    let breadth = match data::breadth_em() {
+        Ok(b) => {
+            let total = b.adv.saturating_add(b.dec) as f64;
+            let date = normalize_date(&b.date).unwrap_or(b.date);
+            if total > 0.0 && !date.is_empty() {
+                Some((date, b.adv as f64 / total))
+            } else {
+                gaps.push("BREADTH_EMPTY".into());
+                None
+            }
+        }
+        Err(e) => {
+            gaps.push(format!("BREADTH_FETCH_FAILED:{e:#}"));
+            None
+        }
+    };
+    (bond, margin, breadth, gaps)
+}
+
+/// 真实数据装配 + 真实历史 walk-forward。只应由隔离 `--data-dir` 的诊断 CLI 调用。
+pub fn run_real_walkforward() -> Result<RealRunReport, String> {
+    let (bond, margin, breadth, global_gaps) = fetch_context();
+    let mut indices = Vec::new();
+    for spec in REAL_INDEXES {
+        let mut gaps = global_gaps.clone();
+        let parts = match fetch_parts(spec, &bond, &margin, &breadth) {
+            Ok(parts) => parts,
+            Err(e) => {
+                gaps.push(e);
+                indices.push(RealIndexResult {
+                    index_code: spec.code,
+                    index_name: spec.name,
+                    history_source: history_source_label(spec.code),
+                    representative_etf: representative_for(spec.code).map(|e| e.fund_code),
+                    points: 0,
+                    pe_points: 0,
+                    input_count: 0,
+                    input_first: None,
+                    input_last: None,
+                    latest_pe_as_of: None,
+                    latest_dividend_as_of: None,
+                    coverage: Vec::new(),
+                    gaps: gaps.into_iter().collect(),
+                    walk_forward: None,
+                });
+                continue;
+            }
+        };
+        gaps.extend(parts.gaps.iter().cloned());
+        let inputs = match build_inputs(&parts) {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                gaps.push(format!("BUILD_INPUTS_FAILED:{e}"));
+                Vec::new()
+            }
+        };
+        let latest = inputs.last();
+        let coverage = latest.map(coverage).unwrap_or_default();
+        let mut result_gaps = index_gaps(&parts, latest);
+        result_gaps.extend(gaps);
+        result_gaps.sort();
+        result_gaps.dedup();
+        let walk_forward = if inputs.len() >= 2 {
+            let split = inputs.len() * REAL_WF_SPLIT_NUM / REAL_WF_SPLIT_DEN;
+            if split == 0 || split >= inputs.len() {
+                result_gaps.push("WF_SPLIT_INVALID".into());
+                None
+            } else {
+                let config = WalkForwardConfig {
+                    split_index: split,
+                    horizon: REAL_WF_HORIZON,
+                    min_oos: REAL_WF_MIN_OOS,
+                    min_state_samples: WF_MIN_STATE_SAMPLES,
+                    assumptions: BacktestAssumptions::default(),
+                };
+                match walk_forward(&inputs, &parts.points, &config) {
+                    Ok(wf) => Some(wf),
+                    Err(e) => {
+                        result_gaps.push(format!("WALK_FORWARD_FAILED:{e}"));
+                        None
+                    }
+                }
+            }
+        } else {
+            result_gaps.push(R_OOS_SAMPLE_INSUFFICIENT.into());
+            None
+        };
+        indices.push(RealIndexResult {
+            index_code: spec.code,
+            index_name: spec.name,
+            history_source: parts.history_source(),
+            representative_etf: parts.etf.as_ref().map(|e| e.fund_code.clone()),
+            points: parts.points.len(),
+            pe_points: parts.pe.len(),
+            input_count: inputs.len(),
+            input_first: inputs.first().map(|i| i.as_of.clone()),
+            input_last: inputs.last().map(|i| i.as_of.clone()),
+            latest_pe_as_of: latest
+                .and_then(|i| i.pe.as_of.clone())
+                .filter(|_| latest.is_some_and(|i| i.pe.value.is_some())),
+            latest_dividend_as_of: latest
+                .and_then(|i| i.dividend_yield.as_of.clone())
+                .filter(|_| latest.is_some_and(|i| i.dividend_yield.value.is_some())),
+            coverage,
+            gaps: result_gaps,
+            walk_forward,
+        });
+    }
+    Ok(RealRunReport {
+        generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        rule_version: ANALYSIS_RULE_VERSION,
+        price_basis: PRICE_BASIS,
+        indices,
+        global_gaps,
+        notes: NOTE_REAL.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(date: &str, close: f64) -> IndexPoint {
+        IndexPoint {
+            date: date.into(),
+            close,
+            volume: 1000.0,
+            ..Default::default()
+        }
+    }
+
+    fn synthetic_parts(code: &'static str, days: usize) -> IndexParts {
+        let base = NaiveDate::from_ymd_opt(2019, 11, 1).unwrap();
+        let mut points = Vec::new();
+        let mut pe = Vec::new();
+        let mut dividend = Vec::new();
+        let mut bond = Vec::new();
+        for i in 0..days {
+            let date = (base + chrono::Duration::days(i as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            points.push(point(&date, 100.0 + (i as f64 * 0.01)));
+            pe.push((date.clone(), 10.0 + (i % 100) as f64 * 0.01));
+            dividend.push((date.clone(), 3.0));
+            bond.push((date, 2.0));
+        }
+        let snapshot_date = points.last().map(|p| p.date.clone()).unwrap_or_default();
+        IndexParts {
+            index_code: code,
+            index_name: "fixture",
+            points,
+            pe,
+            dividend,
+            bond,
+            etf: Some(EtfEvidence {
+                fund_code: "510300".into(),
+                fund_name: "fixture ETF".into(),
+                management_fee_pct: 0.15,
+                custody_fee_pct: 0.05,
+                scale_yi: Some(1000.0),
+                scale_as_of: Some("2026-09-30".into()),
+                verified_at: "2026-12-03".into(),
+            }),
+            margin: Some((snapshot_date.clone(), 15000.0)),
+            breadth: Some((snapshot_date, 0.55)),
+            gaps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn source_dates_normalize_to_iso() {
+        let series = normalize_series(vec![
+            ("20231229".into(), 1.0),
+            ("2024-01-02".into(), 2.0),
+            ("bad".into(), 3.0),
+        ]);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].0, "2023-12-29");
+        assert_eq!(series[1].0, "2024-01-02");
+    }
+
+    #[test]
+    fn history_sources_cover_six_indices_without_numeric_mapping_for_h30269() {
+        for code in REAL_INDEX_CODES {
+            assert!(history_source(code).is_some(), "{code}");
+        }
+        assert_eq!(
+            history_source("H30269"),
+            Some(HistorySource::Csindex("H30269"))
+        );
+        assert_eq!(
+            history_source("000688"),
+            Some(HistorySource::Sina("sh000688"))
+        );
+        assert_eq!(
+            history_source("399006"),
+            Some(HistorySource::Sina("sz399006"))
+        );
+        assert_eq!(history_source_label("000300"), "csindex→sina→tencent");
+        assert_eq!(history_source_label("H30269"), "csindex");
+        assert_eq!(history_source_label("399006"), "sina→tencent");
+    }
+
+    #[test]
+    fn real_parts_build_inputs_with_missing_semantics() {
+        let parts = synthetic_parts("000300", 2600);
+        let inputs = build_inputs(&parts).unwrap();
+        assert!(!inputs.is_empty());
+        let last = inputs.last().unwrap();
+        assert!(last.pe.value.is_some());
+        assert!(last.pe_percentile.value.is_some());
+        assert!(last.ma200.value.is_some());
+        assert!(last.macd_weekly.value.is_some());
+        assert!(last.macd_monthly.value.is_some());
+        assert!(last.price_percentile.value.is_some());
+        assert!(last.pb.value.is_none());
+        assert_eq!(last.pb.missing_reason, Some("NO_PB_SERIES"));
+        assert!(last.etf_liquidity.value.is_none());
+        assert_eq!(
+            last.etf_liquidity.missing_reason,
+            Some("NO_ETF_AMOUNT_HISTORY")
+        );
+        assert!(last.quality.roe.value.is_none());
+        // 最新日才允许当前快照；历史输入不是最后一天时保持 missing。
+        assert!(last.margin.value.is_some());
+        assert_eq!(last.margin.as_of.as_deref(), Some(last.as_of.as_str()));
+        for cov in coverage(last) {
+            if cov.status == Status::Available {
+                assert_eq!(cov.license_status, "unverified", "{}", cov.metric);
+            }
+        }
+        let first = &inputs[0];
+        assert!(first.margin.value.is_none());
+        assert_eq!(first.margin.missing_reason, Some(R_HISTORICAL_SNAPSHOT));
+    }
+
+    #[test]
+    fn chinext_keeps_pe_and_dividend_missing() {
+        let mut parts = synthetic_parts("399006", 600);
+        parts.pe.clear();
+        parts.dividend.clear();
+        parts.gaps.push("NO_PE_SOURCE".into());
+        parts.gaps.push("NO_DIVIDEND_SOURCE".into());
+        let inputs = build_inputs(&parts).unwrap();
+        let last = inputs.last().unwrap();
+        assert!(last.pe.value.is_none());
+        assert_eq!(last.pe.missing_reason, Some("NO_PE_SOURCE"));
+        assert!(last.dividend_yield.value.is_none());
+        assert_eq!(
+            last.dividend_yield.missing_reason,
+            Some("NO_DIVIDEND_SOURCE")
+        );
+        assert_eq!(last.pe_percentile.missing_reason, Some("NO_PE_SOURCE"));
+    }
+
+    #[test]
+    fn star50_short_history_keeps_price_percentile_insufficient() {
+        let parts = synthetic_parts("000688", 1500);
+        let inputs = build_inputs(&parts).unwrap();
+        let last = inputs.last().unwrap();
+        assert!(last.price_percentile.value.is_none());
+        assert_eq!(
+            last.price_percentile.missing_reason,
+            Some(R_PRICE_HISTORY_INSUFFICIENT)
+        );
+        // 5 年 PE 分位在 1500 天样本下仍可计算。
+        assert!(last.pe_percentile.value.is_some());
+    }
+
+    #[test]
+    fn historical_product_evidence_is_not_leaked_backwards() {
+        let parts = synthetic_parts("000300", 800);
+        let inputs = build_inputs(&parts).unwrap();
+        let last = inputs.last().unwrap();
+        // 合成数据最后日期 2021 左右，早于 2026 证据：费用/规模必须 missing。
+        assert!(last.etf_fee.value.is_none());
+        assert_eq!(last.etf_fee.missing_reason, Some(R_HISTORICAL_PRODUCT));
+        assert!(last.etf_scale.value.is_none());
+        assert_eq!(last.etf_scale.missing_reason, Some(R_NO_ETF_SCALE));
+    }
+
+    #[test]
+    fn real_walk_forward_fixture_has_price_only_blockers_and_oos_gaps() {
+        let parts = synthetic_parts("000300", 2600);
+        let inputs = build_inputs(&parts).unwrap();
+        let split = inputs.len() * REAL_WF_SPLIT_NUM / REAL_WF_SPLIT_DEN;
+        let config = WalkForwardConfig {
+            split_index: split,
+            horizon: REAL_WF_HORIZON,
+            min_oos: REAL_WF_MIN_OOS,
+            min_state_samples: WF_MIN_STATE_SAMPLES,
+            assumptions: BacktestAssumptions::default(),
+        };
+        let wf = walk_forward(&inputs, &parts.points, &config).unwrap();
+        assert_eq!(wf.price_basis, PRICE_BASIS);
+        assert!(!wf.conclusion_allowed);
+        assert!(wf.stage_conclusion.is_none());
+        assert!(wf
+            .conclusion_blockers
+            .contains(&"PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"));
+        // 合成 parts 的 PE 分位在 5 年窗口内；状态应至少有可用样本。
+        assert!(!wf.by_state.is_empty());
+    }
+}

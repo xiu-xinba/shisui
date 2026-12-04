@@ -313,6 +313,13 @@ fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
     }
 }
 
+/// CSIndex 代码白名单：只允许字母数字，挡住路径/查询注入；H30269 合法。
+fn valid_csindex_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// CSIndex index-perf 覆盖的指数；399673/399006 与 ETF 明确不在覆盖内。
 fn csindex_index_code(symbol: &str) -> Option<&'static str> {
     match symbol.trim() {
@@ -2809,6 +2816,25 @@ pub fn sina_kline_with(
     })
 }
 
+/// CSIndex 日线（直接代码；支持 H30269 等字母数字代码）。
+/// H30269 不能套 `sina_symbol` 的 6 位数字规则；这里用独立缓存键与直连路径。
+pub fn csindex_kline(code: &str, datalen: u32) -> Result<Cached<Vec<IndexPoint>>> {
+    csindex_kline_with(code, datalen, false)
+}
+
+pub fn csindex_kline_with(
+    code: &str,
+    datalen: u32,
+    force: bool,
+) -> Result<Cached<Vec<IndexPoint>>> {
+    if !valid_csindex_code(code) {
+        return Err(anyhow!("CSIndex 代码不合法：{code}"));
+    }
+    cached_json_with(&format!("kline_csindex_{code}_{datalen}"), force, || {
+        csindex_kline_uncached(code, datalen)
+    })
+}
+
 pub fn csindex_pe_series(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
     csindex_pe_series_with(code, false)
 }
@@ -3141,6 +3167,16 @@ mod tests {
         assert_eq!(point.open, None);
         assert_eq!(point.amount_yi, None);
         assert_eq!(point.provider, None);
+    }
+
+    #[test]
+    fn csindex_code_validation_accepts_h30269_and_rejects_injection() {
+        for code in ["000300", "000905", "000688", "H30269"] {
+            assert!(valid_csindex_code(code), "{code} 应合法");
+        }
+        for code in ["", "../000300", "H30269?x=1", "H30269/", "000300 000905"] {
+            assert!(!valid_csindex_code(code), "{code} 应拒绝");
+        }
     }
 
     #[test]
