@@ -792,6 +792,15 @@ pub fn macd_feature(
 
 // ---------- 四问 ----------
 
+/// 预注册的低估确认：收盘>MA200 且周线 MACD 柱>0；月线与综合趋势不参与。
+fn undervalued_confirmed(trend: &TrendAnswer) -> bool {
+    trend.ma200_position == Some("above")
+        && trend
+            .macd_weekly
+            .as_ref()
+            .is_some_and(|macd| macd.hist > 0.0)
+}
+
 fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) -> ValuationAnswer {
     let pe = f64_state(&input.pe);
     let pb = f64_state(&input.pb);
@@ -848,8 +857,9 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
             )
         }
         Ok(p) => {
+            let confirmed = undervalued_confirmed(trend);
             let state = if p.pct <= BAND_LOW {
-                if trend.state == TrendState::Uptrend {
+                if confirmed {
                     ValuationState::UndervaluedConfirmed
                 } else {
                     ValuationState::UndervaluedUnconfirmed
@@ -863,19 +873,28 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
                 state,
                 ValuationState::UndervaluedUnconfirmed | ValuationState::UndervaluedConfirmed
             ) {
-                Some(trend.state == TrendState::Uptrend)
+                Some(confirmed)
             } else {
                 None
             };
-            let confirmation_detail = match (state, trend.state) {
-                (ValuationState::UndervaluedConfirmed, _) => {
-                    "趋势确认成立：收盘>MA200 且周线 MACD 柱>0。".to_string()
+            let confirmation_detail = match (state, confirmed) {
+                (ValuationState::UndervaluedConfirmed, true) => {
+                    "低估确认成立：收盘>MA200 且周线 MACD 柱>0。".to_string()
                 }
-                (ValuationState::UndervaluedUnconfirmed, TrendState::InsufficientEvidence) => {
-                    "趋势证据不足，低估值未确认。".to_string()
-                }
-                (ValuationState::UndervaluedUnconfirmed, _) => {
-                    "趋势未上行，低估值未确认。".to_string()
+                (ValuationState::UndervaluedUnconfirmed, false) => {
+                    match (
+                        trend.ma200_position,
+                        trend.macd_weekly.as_ref().map(|m| m.hist),
+                    ) {
+                        (Some("above"), Some(hist)) if hist <= 0.0 => {
+                            "周线 MACD 柱未转正，低估值未确认。".to_string()
+                        }
+                        (Some("above"), None) => {
+                            "周线 MACD 柱缺失，低估值未确认。".to_string()
+                        }
+                        (None, _) => "收盘未站上 MA200，低估值未确认。".to_string(),
+                        _ => "趋势确认条件未同时成立，低估值未确认。".to_string(),
+                    }
                 }
                 _ => "趋势确认不适用于当前估值状态。".to_string(),
             };
@@ -1653,6 +1672,49 @@ mod tests {
             .missing
             .iter()
             .any(|m| m.metric == "index_pe_percentile" && m.reason == R_SAMPLE_INSUFFICIENT));
+    }
+
+    #[test]
+    fn undervalued_confirmation_uses_only_ma200_and_weekly_macd() {
+        let mut weekly_positive_monthly_negative = full_input("000300", AS_OF, 0.25, true);
+        set_trend(&mut weekly_positive_monthly_negative, true, 1.0, -1.0);
+        let a = assess(&weekly_positive_monthly_negative).unwrap();
+        assert_eq!(
+            a.valuation.state,
+            ValuationState::UndervaluedConfirmed,
+            "周线转正且收盘>MA200 即确认，月线不参与"
+        );
+        assert_eq!(a.valuation.confirmation, Some(true));
+
+        let mut weekly_missing = full_input("000300", AS_OF, 0.25, true);
+        weekly_missing.macd_weekly =
+            Feature::missing("macd_weekly", R_NOT_PROVIDED, "—");
+        let a = assess(&weekly_missing).unwrap();
+        assert_eq!(
+            a.valuation.state,
+            ValuationState::UndervaluedUnconfirmed,
+            "周线缺失不得由月线正柱补确认"
+        );
+        assert_eq!(a.valuation.confirmation, Some(false));
+
+        let mut weekly_zero = full_input("000300", AS_OF, 0.25, true);
+        weekly_zero.macd_weekly = available(
+            "macd_weekly",
+            MacdPoint {
+                dif: 0.0,
+                dea: 0.0,
+                hist: 0.0,
+                bars_used: 60,
+            },
+            AS_OF,
+        );
+        let a = assess(&weekly_zero).unwrap();
+        assert_eq!(
+            a.valuation.state,
+            ValuationState::UndervaluedUnconfirmed,
+            "周柱为 0 不算确认"
+        );
+        assert_eq!(a.valuation.confirmation, Some(false));
     }
 
     #[test]
