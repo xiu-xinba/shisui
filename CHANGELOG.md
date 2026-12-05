@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.4.0.3] - 2026-12-05
+
+### Fixed
+
+- 罗盘 PE：同日不同值→`PE_VALUE_CONFLICT`，最新无效/为空→`PE_LATEST_INVALID`，最新有效日不等于评估日→`PE_STALE`；不再后行覆盖或回退旧值分档。
+- 罗盘 ERP：PE 与国债改为最后一个共同交易日；无共同日→`NO_COMMON_DATE`，取消 ±7 天容忍。
+- 罗盘「低估确认」严格按预注册规则：收盘 > MA200 且周线 MACD 柱 > 0；周柱缺失/为 0 或月线为正都不能补确认；月线只保留在趋势卡。
+- 评估显式输出 `eval_date`；MACD 特征 `as_of >= eval` → `FEATURE_BAR_INCOMPLETE`；未来特征继续拒绝。
+- assessment / walk-forward 报告新增 `HISTORICAL_AVAILABILITY_UNVERIFIED` blocker；历史发布时间未验证时不伪称完整回放。
+
 ## [1.4.0.2] - 2026-12-05
 
 ### Fixed
