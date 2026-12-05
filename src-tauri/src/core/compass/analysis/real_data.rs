@@ -37,10 +37,12 @@ pub const REAL_WF_SPLIT_DEN: usize = 4;
 
 const R_PRICE_HISTORY_INSUFFICIENT: &str = "HISTORY_UNDER_10Y";
 const R_PE_HISTORY_MISSING: &str = "PE_HISTORY_MISSING";
-const R_PE_HISTORY_STALE: &str = "PE_HISTORY_STALE";
+const R_PE_DATE_CONFLICT: &str = "PE_VALUE_CONFLICT";
+const R_PE_LATEST_INVALID: &str = "PE_LATEST_INVALID";
+const R_PE_STALE: &str = "PE_STALE";
 const R_DIVIDEND_HISTORY_MISSING: &str = "DIVIDEND_HISTORY_UNAVAILABLE";
 const R_BOND10_UNAVAILABLE: &str = "BOND10_UNAVAILABLE";
-const R_NO_ALIGNED_PE_BOND: &str = "NO_ALIGNED_PE_BOND";
+const R_NO_COMMON_DATE: &str = "NO_COMMON_DATE";
 const R_HISTORICAL_PRODUCT: &str = "HISTORICAL_PRODUCT_EVIDENCE_MISSING";
 const R_NO_ETF_SCALE: &str = "NO_ETF_SCALE_EVIDENCE";
 const R_HISTORICAL_SNAPSHOT: &str = "HISTORICAL_SNAPSHOT_ONLY";
@@ -212,13 +214,14 @@ fn normalize_date(raw: &str) -> Option<String> {
 /// 公开源日期格式不一致（CSIndex PE/股息多为 YYYYMMDD，指数/快照为 ISO）；
 /// 统一成 ISO 并以后出现者为准，避免字符串比较把 2025 年当成“最新”。
 fn normalize_series(series: Vec<(String, f64)>) -> Vec<(String, f64)> {
-    let mut map = BTreeMap::new();
-    for (date, value) in series {
-        if let Some(date) = normalize_date(&date) {
-            map.insert(date, value);
-        }
-    }
-    map.into_iter().collect()
+    let mut out: Vec<(String, f64)> = series
+        .into_iter()
+        .filter_map(|(date, value)| normalize_date(&date).map(|date| (date, value)))
+        .collect();
+    // 保留同日多行，交由消费方判定“同值去重/不同值冲突”；
+    // 不能在这里静默后行覆盖前行。
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn years_before(date: NaiveDate, years: i32) -> NaiveDate {
@@ -227,14 +230,6 @@ fn years_before(date: NaiveDate, years: i32) -> NaiveDate {
         .or_else(|| NaiveDate::from_ymd_opt(year, date.month(), date.day().saturating_sub(1)))
         .or_else(|| NaiveDate::from_ymd_opt(year, date.month(), 28))
         .expect("合法年月日")
-}
-
-fn latest_positive(series: &[(String, f64)], date: &str) -> Option<(String, f64)> {
-    series
-        .iter()
-        .rev()
-        .find(|(d, v)| d.as_str() <= date && v.is_finite() && *v > 0.0)
-        .map(|(d, v)| (d.clone(), *v))
 }
 
 fn latest_non_negative(series: &[(String, f64)], date: &str) -> Option<(String, f64)> {
@@ -259,50 +254,167 @@ fn percentile_of(values: &[f64], current: f64) -> f64 {
     (below + 0.5 * equal) / values.len() as f64
 }
 
-fn pe_percentile(series: &[(String, f64)], date: &str) -> PctOutcome {
-    let Some((current_date, current)) = latest_positive(series, date) else {
-        return PctOutcome {
-            value: None,
+#[derive(Clone, Debug)]
+struct PeSeriesOutcome {
+    latest: Option<f64>,
+    as_of: Option<String>,
+    percentile: Option<Percentile>,
+    status: Status,
+    reason: Option<&'static str>,
+}
+
+fn distinct_positive(values: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for value in values {
+        if value.is_finite() && *value > 0.0 && !out.iter().any(|v| (*v - *value).abs() < 1e-9) {
+            out.push(*value);
+        }
+    }
+    out
+}
+
+/// PE 序列：同日不同值 → 冲突；最新行无效/为空不得回退旧值；
+/// 最新有效日必须等于评估日；分位窗口只用无冲突的有效 PE。
+fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
+    let Ok(eval) = parse_date(date) else {
+        return PeSeriesOutcome {
+            latest: None,
             as_of: None,
+            percentile: None,
             status: Status::Missing,
             reason: Some(R_PE_HISTORY_MISSING),
         };
     };
-    let start = years_before(parse_date(date).unwrap_or(NaiveDate::MIN), 5)
-        .format("%Y-%m-%d")
-        .to_string();
-    if current_date.as_str() < start.as_str() {
-        return PctOutcome {
-            value: None,
-            as_of: Some(current_date),
-            status: Status::Stale,
-            reason: Some(R_PE_HISTORY_STALE),
+    let start = years_before(eval, 5).format("%Y-%m-%d").to_string();
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_date, value) in series {
+        let Some(day) = normalize_date(raw_date) else {
+            continue;
+        };
+        if day.as_str() > date {
+            continue;
+        }
+        by_date.entry(day).or_default().push(*value);
+    }
+    let Some((latest_date, latest_values)) = by_date
+        .iter()
+        .next_back()
+        .map(|(date, values)| (date.clone(), values.clone()))
+    else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: None,
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_HISTORY_MISSING),
+        };
+    };
+    let conflicts: Vec<String> = by_date
+        .iter()
+        .filter(|(_, values)| distinct_positive(values).len() > 1)
+        .map(|(date, _)| date.clone())
+        .collect();
+    let latest_unique = distinct_positive(&latest_values);
+    if conflicts.iter().any(|date| date == &latest_date) {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(latest_date),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_DATE_CONFLICT),
         };
     }
-    let values: Vec<f64> = series
+    if latest_values
         .iter()
-        .filter(|(d, v)| {
-            d.as_str() >= start.as_str() && d.as_str() <= date && v.is_finite() && *v > 0.0
-        })
-        .map(|(_, v)| *v)
-        .collect();
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(latest_date),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_LATEST_INVALID),
+        };
+    }
+    let Some(latest) = latest_unique.first().copied() else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(latest_date),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_LATEST_INVALID),
+        };
+    };
+    if latest_date != date {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(latest_date),
+            percentile: None,
+            status: Status::Stale,
+            reason: Some(R_PE_STALE),
+        };
+    }
+    let mut values = Vec::new();
+    for (day, rows) in &by_date {
+        if day.as_str() < start.as_str() || conflicts.iter().any(|conflict| conflict == day) {
+            continue;
+        }
+        let unique = distinct_positive(rows);
+        if unique.len() == 1 {
+            values.push(unique[0]);
+        }
+    }
     if values.len() < PE_MIN_SAMPLES {
-        return PctOutcome {
-            value: None,
-            as_of: Some(current_date),
+        return PeSeriesOutcome {
+            latest: Some(latest),
+            as_of: Some(latest_date),
+            percentile: None,
             status: Status::InsufficientSample,
             reason: Some(R_SAMPLE_INSUFFICIENT),
         };
     }
-    PctOutcome {
-        value: Some(Percentile {
-            pct: percentile_of(&values, current),
+    PeSeriesOutcome {
+        latest: Some(latest),
+        as_of: Some(latest_date),
+        percentile: Some(Percentile {
+            pct: percentile_of(&values, latest),
             sample: values.len(),
         }),
-        as_of: Some(current_date),
         status: Status::Available,
         reason: None,
     }
+}
+
+fn pe_feature_from_outcome(outcome: &PeSeriesOutcome) -> Feature<f64> {
+    match outcome.latest {
+        Some(value) => Feature::available(
+            "index_pe",
+            value,
+            outcome.as_of.clone().unwrap_or_default(),
+            "csindex",
+        ),
+        None => Feature {
+            metric: "index_pe",
+            value: None,
+            status: outcome.status,
+            as_of: outcome.as_of.clone(),
+            missing_reason: outcome.reason,
+            source: "csindex",
+        },
+    }
+}
+
+fn pct_from_pe_outcome(outcome: &PeSeriesOutcome) -> PctOutcome {
+    PctOutcome {
+        value: outcome.percentile.clone(),
+        as_of: outcome.as_of.clone(),
+        status: outcome.status,
+        reason: outcome.reason,
+    }
+}
+
+fn pe_feature(series: &[(String, f64)], date: &str) -> Feature<f64> {
+    pe_feature_from_outcome(&pe_series_outcome(series, date))
 }
 
 fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
@@ -384,45 +496,90 @@ fn pct_feature(
     outcome: PctOutcome,
     source: &'static str,
 ) -> Feature<Percentile> {
-    match outcome.value {
-        Some(value) => Feature::available(metric, value, outcome.as_of.unwrap_or_default(), source),
-        None => Feature {
-            metric,
-            value: None,
-            status: outcome.status,
-            as_of: outcome.as_of,
-            missing_reason: outcome.reason,
-            source,
-        },
+    if outcome.status == Status::Available {
+        if let Some(value) = outcome.value {
+            return Feature::available(
+                metric,
+                value,
+                outcome.as_of.unwrap_or_default(),
+                source,
+            );
+        }
+    }
+    Feature {
+        metric,
+        value: None,
+        status: outcome.status,
+        as_of: outcome.as_of,
+        missing_reason: outcome.reason,
+        source,
     }
 }
 
-fn erp_feature(code: &str, pe: Option<(String, f64)>, bond: Option<(String, f64)>) -> Feature<f64> {
-    if code == "399006" {
+fn value_map(series: &[(String, f64)], eval: &str) -> BTreeMap<String, f64> {
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_date, value) in series {
+        let Some(day) = normalize_date(raw_date) else {
+            continue;
+        };
+        if day.as_str() > eval {
+            continue;
+        }
+        by_date.entry(day).or_default().push(*value);
+    }
+    by_date
+        .into_iter()
+        .filter_map(|(date, values)| {
+            let unique = distinct_positive(&values);
+            if unique.len() == 1 {
+                Some((date, unique[0]))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn erp_feature(
+    parts: &IndexParts,
+    date: &str,
+    pe_outcome: Option<&PeSeriesOutcome>,
+) -> Feature<f64> {
+    if parts.index_code == "399006" {
         return Feature::missing("index_erp", "NO_PE_SOURCE", "—");
     }
-    let (Some((pe_date, pe_value)), Some((bond_date, bond_value))) = (pe, bond) else {
-        return Feature::missing("index_erp", R_BOND10_UNAVAILABLE, "—");
+    let Some(pe_outcome) = pe_outcome else {
+        return Feature::missing("index_erp", R_PE_HISTORY_MISSING, "—");
     };
-    let Ok(pe_day) = parse_date(&pe_date) else {
-        return Feature::missing("index_erp", "INVALID_DATE", "—");
-    };
-    let Ok(bond_day) = parse_date(&bond_date) else {
-        return Feature::missing("index_erp", "INVALID_DATE", "—");
-    };
-    if (pe_day - bond_day).num_days().abs() > 7 {
-        return Feature::missing("index_erp", R_NO_ALIGNED_PE_BOND, "—");
+    if pe_outcome.latest.is_none() {
+        return Feature {
+            metric: "index_erp",
+            value: None,
+            status: pe_outcome.status,
+            as_of: pe_outcome.as_of.clone(),
+            missing_reason: Some(pe_outcome.reason.unwrap_or(R_PE_LATEST_INVALID)),
+            source: "csindex + 国债",
+        };
     }
+    if parts.bond.is_empty() {
+        return Feature::missing("index_erp", R_BOND10_UNAVAILABLE, "—");
+    }
+    let pe_map = value_map(&parts.pe, date);
+    let bond_map = value_map(&parts.bond, date);
+    let Some(common) = pe_map
+        .keys()
+        .rev()
+        .find(|day| bond_map.contains_key(*day))
+    else {
+        return Feature::missing("index_erp", R_NO_COMMON_DATE, "—");
+    };
+    let pe_value = pe_map[common];
+    let bond_value = bond_map[common];
     let value = 100.0 / pe_value - bond_value;
     if !value.is_finite() {
         return Feature::missing("index_erp", R_INVALID_VALUE, "—");
     }
-    let as_of = if pe_date < bond_date {
-        pe_date
-    } else {
-        bond_date
-    };
-    Feature::available("index_erp", value, as_of, "csindex + 国债")
+    Feature::available("index_erp", value, common.clone(), "csindex + 国债")
 }
 
 fn snapshot_feature(
@@ -485,29 +642,35 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
         if idx < MIN_MA200_SAMPLES {
             continue;
         }
-        if !parts.pe.is_empty() && pe_percentile(&parts.pe, &point.date).value.is_none() {
+        let input = build_input(parts, &point.date)?;
+        if !parts.pe.is_empty() && input.pe_percentile.value.is_none() {
             continue;
         }
-        inputs.push(build_input(parts, &point.date)?);
+        inputs.push(input);
     }
     Ok(inputs)
 }
 
 fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
     let mut input = CompassInput::empty(parts.index_code, date);
-    let pe = latest_positive(&parts.pe, date);
     let dividend = latest_non_negative(&parts.dividend, date);
-    let bond = latest_positive(&parts.bond, date);
-    let pe_pct = pe_percentile(&parts.pe, date);
+    let pe_outcome = (parts.index_code != "399006")
+        .then(|| pe_series_outcome(&parts.pe, date));
+    let pe_pct = pe_outcome
+        .as_ref()
+        .map(pct_from_pe_outcome)
+        .unwrap_or(PctOutcome {
+            value: None,
+            as_of: None,
+            status: Status::Missing,
+            reason: Some(R_PE_HISTORY_MISSING),
+        });
     let price_pct = price_percentile(&parts.points, date);
     let volume_pct = volume_percentile(&parts.points, date);
 
-    input.pe = match (&pe, parts.index_code) {
-        (_, "399006") => Feature::missing("index_pe", "NO_PE_SOURCE", "—"),
-        (Some((as_of, value)), _) => {
-            Feature::available("index_pe", *value, as_of.clone(), "csindex")
-        }
-        (None, _) => Feature::missing("index_pe", R_PE_HISTORY_MISSING, "—"),
+    input.pe = match pe_outcome.as_ref() {
+        None => Feature::missing("index_pe", "NO_PE_SOURCE", "—"),
+        Some(outcome) => pe_feature_from_outcome(outcome),
     };
     input.pb = Feature::missing("index_pb", "NO_PB_SERIES", "—");
     input.dividend_yield = if parts.index_code == "399006" {
@@ -520,7 +683,7 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
             None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
         }
     };
-    input.erp = erp_feature(parts.index_code, pe, bond);
+    input.erp = erp_feature(parts, date, pe_outcome.as_ref());
     input.pe_percentile = if parts.index_code == "399006" {
         Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—")
     } else {
@@ -1367,6 +1530,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn pe_latest_invalid_does_not_fall_back_to_older_value() {
+        let mut parts = synthetic_parts("000300", 2600);
+        let last = parts.points.last().unwrap().date.clone();
+        parts.pe.retain(|(date, _)| date != &last);
+        parts.pe.push((last.clone(), -1.0));
+        let outcome = pe_series_outcome(&parts.pe, &last);
+        assert_eq!(outcome.status, Status::Missing);
+        assert_eq!(outcome.reason, Some(R_PE_LATEST_INVALID));
+        assert!(outcome.latest.is_none());
+        assert!(outcome.percentile.is_none());
+        assert!(pe_feature(&parts.pe, &last).value.is_none());
+    }
+
+    #[test]
+    fn pe_same_day_conflict_is_order_independent_and_never_banded() {
+        let mut parts = synthetic_parts("000300", 2600);
+        let last = parts.points.last().unwrap().date.clone();
+        parts.pe.retain(|(date, _)| date != &last);
+        let mut rows = vec![(last.clone(), 10.0), (last.clone(), 11.0)];
+        let normal = pe_series_outcome(&rows, &last);
+        rows.reverse();
+        let reversed = pe_series_outcome(&rows, &last);
+        for outcome in [normal, reversed] {
+            assert_eq!(outcome.status, Status::Missing);
+            assert_eq!(outcome.reason, Some(R_PE_DATE_CONFLICT));
+            assert_eq!(outcome.reason, Some("PE_VALUE_CONFLICT"));
+            assert!(outcome.percentile.is_none());
+        }
+    }
+
+    #[test]
+    fn pe_stale_even_with_enough_five_year_sample() {
+        let parts = synthetic_parts("000300", 2600);
+        let last = parts.points.last().unwrap().date.clone();
+        let eval = (NaiveDate::parse_from_str(&last, "%Y-%m-%d").unwrap()
+            + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+        let outcome = pe_series_outcome(&parts.pe, &eval);
+        assert_eq!(outcome.status, Status::Stale);
+        assert_eq!(outcome.reason, Some(R_PE_STALE));
+        assert!(outcome.percentile.is_none());
+    }
+
+    #[test]
+    fn erp_uses_last_common_trading_day_and_no_common_is_missing() {
+        let mut parts = synthetic_parts("000300", 2600);
+        let last = parts.points.last().unwrap().date.clone();
+        let previous = parts.points[parts.points.len() - 2].date.clone();
+        // 国债最后一天缺失，但和 PE 在 previous 有共同日。
+        parts.bond.retain(|(date, _)| date != &last);
+        let pe_outcome = pe_series_outcome(&parts.pe, &last);
+        let erp = erp_feature(&parts, &last, Some(&pe_outcome));
+        assert_eq!(erp.status, Status::Available);
+        assert_eq!(erp.as_of.as_deref(), Some(previous.as_str()));
+        assert!(erp.value.is_some());
+
+        // PE 只有 last，国债只有更早日期：没有共同日。
+        parts.pe.retain(|(date, _)| date == &last);
+        parts.bond.retain(|(date, _)| date != &last);
+        let pe_outcome = pe_series_outcome(&parts.pe, &last);
+        let erp = erp_feature(&parts, &last, Some(&pe_outcome));
+        assert_eq!(erp.status, Status::Missing);
+        assert_eq!(erp.missing_reason, Some(R_NO_COMMON_DATE));
+        assert!(erp.value.is_none());
     }
 
     #[test]
