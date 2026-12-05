@@ -627,6 +627,8 @@
       index_code: code,
       index_name: name,
       as_of: asOf,
+      // S2 起后端返回独立评估截止日；演示与 as_of 相同，走「（评估日同数据日）」文案。
+      eval_date: asOf,
       representative_etf: fund,
       price_basis: "unadjusted_price_only_no_dividends",
       blockers: [

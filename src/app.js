@@ -548,19 +548,13 @@ function dataSourcesHtml(m) {
   if (!list.length) return modeLine;
   const rows = list.map((s) => {
     const dataDate = s.data_date ? `数据日期 ${esc(s.data_date)}` : "数据日期未知";
-    const noDate = s.reason === "NO_VALID_DATE";
-    const failed = s.reason && s.reason !== "OK" && s.reason !== "CACHE_FALLBACK" && !noDate;
     const origin = RM.originLabel(s.origin);
     const originPart = origin ? ` · ${esc(origin)}` : "";
     const cacheDate = s.cache_date ? ` · 缓存日期 ${esc(s.cache_date)}` : "";
-    // 本地 Pack 来源不标“回退缓存”，避免把 Pack 当成在线缓存。
-    const cache = s.origin === "pack"
-      ? ""
-      : s.stale
-        ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）`
-        : noDate ? " · 源可用，日期未知"
-        : failed ? ` · 失败/无数据：${esc(s.reason)}` : " · 本次/当日缓存";
-    return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${originPart}${cacheDate}${cache} · ${esc(s.source || "—")}</span></div>`;
+    // KLINE_INCOMPLETE → 「主源不完整/备源不足（target… latest…）」；真实缓存回退仍是「回退缓存」。
+    const note = RM.sourceNote(s);
+    const notePart = note ? ` · ${esc(note)}` : "";
+    return `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${dataDate}${originPart}${cacheDate}${notePart} · ${esc(s.source || "—")}</span></div>`;
   }).join("");
   return `${modeLine}<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
 }
@@ -1833,8 +1827,9 @@ async function loadEtfVerify(code, container) {
     const srcRow = (label, s) => {
       if (!s) return "";
       const date = s.as_of ? `数据日期 ${esc(s.as_of)}` : "数据日期未知";
-      const cache = s.stale ? ` · 回退缓存（抓取日 ${esc(s.cache_date || "—")}）` : " · 本次/当日缓存";
-      return `<div class="rs-kv"><span class="k">${esc(label)}</span><span class="v">${esc(RM.statusLabel(s.status))} · ${date}${cache} · ${esc(s.reason)}</span></div>`;
+      // 与「数据来源与日期」同口径：KLINE_INCOMPLETE 不标「回退缓存」，说明主源不完整/备源不足。
+      const note = RM.sourceNote(s);
+      return `<div class="rs-kv"><span class="k">${esc(label)}</span><span class="v">${esc(RM.statusLabel(s.status))} · ${date}${note ? ` · ${esc(note)}` : ""} · ${esc(s.reason)}</span></div>`;
     };
     rows.push(srcRow("净值", m.metrics.nav_source));
     rows.push(srcRow("ETF 收盘价", m.metrics.quote_source));
@@ -4970,7 +4965,7 @@ function compassAssessmentHtml() {
     <div class="rs-card" aria-label="四问证据">
       <div class="rs-card-head">
         <span class="rs-card-title">${esc(v.indexName || v.indexCode)} · 四问证据</span>
-        <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
+        <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)}${esc(RM.compassEvalSuffix(v.evalDate, v.asOf))} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
         <span class="spacer"></span>
         ${refreshNote}
         <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? ` aria-busy="true"` : ""}>重新读取</button>

@@ -460,6 +460,13 @@
     HISTORY_UNDER_10Y: "历史不足 10 年",
     INSUFFICIENT_COMPLETED_BARS: "已完成 bar 不足",
     INSUFFICIENT_PRICE_POINTS: "价格样本不足",
+    // 1.4.0.2/S2 起后端新增的原因码：未知码仍原样透出，不自造语义。
+    PE_VALUE_CONFLICT: "PE 同日数值冲突",
+    PE_LATEST_INVALID: "最新 PE 数值无效",
+    PE_STALE: "PE 数据过期",
+    NO_COMMON_DATE: "无共同日期",
+    FEATURE_BAR_INCOMPLETE: "未完成 bar（周期未收满）",
+    HISTORICAL_AVAILABILITY_UNVERIFIED: "历史可得性未核验",
     INDEX_PRICE_NO_ADJUSTMENT: "指数点位无复权（不适用）",
     NOT_PROVIDED: "未提供",
     INVALID_VALUE: "数值无效",
@@ -531,6 +538,40 @@
   }
   function compassFixed(v, digits = 2) {
     return Number.isFinite(v) ? v.toFixed(digits) : "—";
+  }
+
+  /** 从 `KLINE_INCOMPLETE: target=… latest=… [tag]` 提取 target/latest（无则空串）。 */
+  function klineReasonDetail(reason) {
+    const match = /target=([^\s]+)\s+latest=([^\s]+)/.exec(String(reason ?? ""));
+    return match ? `target ${match[1]} · latest ${match[2]}` : "";
+  }
+
+  /**
+   * 数据来源行的缓存/失败说明（页面负责转义）。
+   * KLINE_INCOMPLETE 表示主源日线不完整、退到备源/缓存：不能笼统标「回退缓存」，
+   * 要说清主源不完整并透出 reason 里的 target/latest；真实旧日期缓存回退仍显示「回退缓存」。
+   */
+  function sourceNote(source) {
+    const s = source || {};
+    const reason = String(s.reason ?? "").trim();
+    if (reason.startsWith("KLINE_INCOMPLETE")) {
+      const detail = klineReasonDetail(reason);
+      return `主源不完整/备源不足${detail ? `（${detail}）` : ""}`;
+    }
+    if (s.origin === "pack") return "";
+    if (s.stale) return `回退缓存（抓取日 ${s.cache_date || "—"}）`;
+    if (reason === "NO_VALID_DATE") return "源可用，日期未知";
+    if (reason && reason !== "OK" && reason !== "CACHE_FALLBACK") return `失败/无数据：${reason}`;
+    return "本次/当日缓存";
+  }
+
+  /** 四问卡头评估日后缀：与 as_of 相同只说明一次；不同则并列显示。 */
+  function compassEvalSuffix(evalDate, asOf) {
+    const evalRaw = String(evalDate ?? "").trim();
+    if (!evalRaw) return "";
+    return evalRaw === String(asOf ?? "").trim()
+      ? "（评估日同数据日）"
+      : ` · 评估日 ${evalRaw}`;
   }
 
   function etfCandidateView(c) {
@@ -641,6 +682,8 @@
       indexCode: String(data.index_code ?? ""),
       indexName: String(data.index_name ?? ""),
       asOf: String(data.as_of ?? ""),
+      // 评估截止日（S2 起后端返回；旧响应可能没有，渲染时只在存在时显示）。
+      evalDate: String(data.eval_date ?? ""),
       priceBasis: String(data.price_basis ?? ""),
       representativeEtf: String(data.representative_etf ?? ""),
       conclusionAllowed: data.conclusion_allowed === true,
@@ -895,6 +938,9 @@
     compassStateChip,
     compassPct01,
     compassFixed,
+    klineReasonDetail,
+    sourceNote,
+    compassEvalSuffix,
     compassReadinessView,
     compassAssessmentView,
     compassWalkforwardView,

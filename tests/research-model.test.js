@@ -593,6 +593,7 @@ test("compassAssessmentView passes through four questions and never claims a con
   const resp = {
     rule_version: "shisui-compass-analysis/1", index_code: "000300", index_name: "沪深300",
     as_of: "2026-12-04", representative_etf: "510300",
+    eval_date: "2026-12-06",
     price_basis: "unadjusted_price_only_no_dividends",
     blockers: ["PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS", "ETF_FEES_MISSING"],
     conclusion_allowed: false, stage_conclusion: null,
@@ -634,6 +635,7 @@ test("compassAssessmentView passes through four questions and never claims a con
   const view = RM.compassAssessmentView(resp);
   assert.equal(view.conclusionAllowed, false);
   assert.equal(view.stageConclusion, null);
+  assert.equal(view.evalDate, "2026-12-06", "评估日独立于 as_of 透出");
   assert.equal(view.valuation.label, "估值居中");
   assert.equal(view.valuation.pePercentile.sample, 1212);
   assert.equal(RM.compassPct01(view.valuation.pePercentile.pct), "69.1%");
@@ -771,4 +773,50 @@ test("demo get_compass_assessment rejects unknown/empty codes instead of falling
   // fixtures 本身也不回退（防止别的调用方绕开适配器拿到沪深300）。
   assert.throws(() => demo.fixtures.buildCompassAssessment("000001"), /FEATURE_UNKNOWN_INDEX/);
   assert.throws(() => demo.fixtures.buildCompassAssessment(""), /FEATURE_UNKNOWN_INDEX/);
+});
+
+/* ---------- W2：S2 新原因码标签、来源行说明、评估日显示 ---------- */
+
+test("new compass reason codes get Chinese labels while unknown codes pass through", () => {
+  const expected = {
+    HISTORICAL_AVAILABILITY_UNVERIFIED: "历史可得性未核验",
+    PE_VALUE_CONFLICT: "PE 同日数值冲突",
+    PE_LATEST_INVALID: "最新 PE 数值无效",
+    PE_STALE: "PE 数据过期",
+    NO_COMMON_DATE: "无共同日期",
+    FEATURE_BAR_INCOMPLETE: "未完成 bar（周期未收满）",
+  };
+  for (const [code, label] of Object.entries(expected)) {
+    assert.equal(RM.compassReasonLabel(code), label, code);
+    assert.notEqual(RM.compassReasonLabel(code), code, `${code} 必须有中文标签`);
+  }
+  assert.equal(RM.compassReasonLabel("SOME_FUTURE_CODE"), "SOME_FUTURE_CODE", "未知码原样透出");
+  assert.equal(RM.compassReasonLabel(" PE_STALE "), "PE 数据过期", "允许两侧空白");
+});
+
+test("sourceNote explains KLINE_INCOMPLETE without claiming cache fallback", () => {
+  const kline = { key: "kline", reason: "KLINE_INCOMPLETE: target=2026-12-04 latest=2026-12-03 lagging", stale: true, cache_date: "20261205", origin: "cache" };
+  const note = RM.sourceNote(kline);
+  assert.equal(note, "主源不完整/备源不足（target 2026-12-04 · latest 2026-12-03）");
+  assert.ok(!note.includes("回退缓存"), "KLINE_INCOMPLETE 不得标回退缓存");
+  assert.ok(note.includes("target 2026-12-04") && note.includes("latest 2026-12-03"), "透出 reason 里的 target/latest");
+  // 真实的旧日期缓存回退仍显示「回退缓存（抓取日 …）」。
+  assert.equal(RM.sourceNote({ reason: "OK", stale: true, cache_date: "20261205", origin: "cache" }), "回退缓存（抓取日 20261205）");
+  assert.equal(RM.sourceNote({ reason: "CACHE_FALLBACK", stale: true, cache_date: "20261205" }), "回退缓存（抓取日 20261205）");
+  // 其余分支保持不变。
+  assert.equal(RM.sourceNote({ origin: "pack", stale: true, cache_date: "20261205" }), "", "Pack 来源不加缓存文案");
+  assert.equal(RM.sourceNote({ reason: "NO_VALID_DATE" }), "源可用，日期未知");
+  assert.equal(RM.sourceNote({ reason: "HTTP_500" }), "失败/无数据：HTTP_500");
+  assert.equal(RM.sourceNote({ reason: "OK" }), "本次/当日缓存");
+  // 缺少 target/latest 时只给结论，不编造日期。
+  assert.equal(RM.sourceNote({ reason: "KLINE_INCOMPLETE" }), "主源不完整/备源不足");
+  assert.equal(RM.klineReasonDetail("KLINE_INCOMPLETE: target=2026-12-04 latest=2026-12-03"), "target 2026-12-04 · latest 2026-12-03");
+  assert.equal(RM.klineReasonDetail("OK"), "");
+});
+
+test("compassEvalSuffix renders eval_date alongside as_of and collapses when identical", () => {
+  assert.equal(RM.compassEvalSuffix("2026-12-06", "2026-12-04"), " · 评估日 2026-12-06");
+  assert.equal(RM.compassEvalSuffix("2026-12-04", "2026-12-04"), "（评估日同数据日）");
+  assert.equal(RM.compassEvalSuffix("", "2026-12-04"), "", "旧响应无 eval_date 时保持原样");
+  assert.equal(RM.compassEvalSuffix(null, null), "");
 });
