@@ -101,6 +101,8 @@ const state = {
     assessmentError: null,
     // 请求代次：每次选择递增；只有代次匹配的响应才能写入当前选中的四问。
     assessmentSeq: 0,
+    // 当前显示结果对应的抓取日（缓存按抓取日失效；as_of 只是数据日期，照常显示）。
+    assessmentFetchedOn: "",
     // 键盘触发「重新读取」后按钮被读取态替换：渲染完把焦点还给重建的按钮。
     refocusReload: false,
     walkforward: null,
@@ -4708,7 +4710,8 @@ function renderReportPage() {
    目标价、买卖指令或系统仓位比例。四问只在选中指数时按需请求。 */
 
 const COMPASS_LOG_KEY = "cm-compass-decision-log";
-// index_code → 四问响应。按日期失效：as_of（最新数据点日期）不是今天即过期并重新请求。
+// index_code → { resp, fetchedOn }。按「抓取日」失效：fetchedOn 不是今天即过期并重新请求
+//（不再比对 as_of——后端 as_of 是最新数据点日期，周末/发布前恒不是今天，会天天触发重取）。
 const compassAssessmentCache = new Map();
 // index_code → 进行中的请求：同一指数不重复发起（刷新撞上读取中时复用）。
 const compassAssessmentInflight = new Map();
@@ -4725,9 +4728,9 @@ function compassToday() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/** 四问缓存是否仍是当天的；as_of 缺失或不是今天一律视为过期。 */
-function compassCacheFresh(resp) {
-  return String(resp?.as_of ?? "").slice(0, 10) === compassToday();
+/** 四问缓存是否当天抓取；fetchedOn 缺失或不是今天一律视为过期（与 as_of 无关）。 */
+function compassCacheEntryFresh(entry) {
+  return !!entry && String(entry.fetchedOn ?? "") === compassToday();
 }
 
 /** 状态 chip：统一中性色，原 state id 放 title（映射见 RM.compassStateChip）。 */
@@ -4970,7 +4973,7 @@ function compassAssessmentHtml() {
         <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
         <span class="spacer"></span>
         ${refreshNote}
-        <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? " disabled" : ""}>重新读取</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? ` aria-busy="true"` : ""}>重新读取</button>
       </div>
       <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项</div>
       <div class="cp-q-grid">
@@ -5171,7 +5174,8 @@ async function selectCompassIndex(code, force = false) {
   if (!force) {
     // 同一指数读取中：不重复请求。
     if (sameIndex && c.assessmentLoading) return;
-    if (sameIndex && c.assessment && compassCacheFresh(c.assessment)) {
+    // 同一指数、结果就是今天抓的：直接命中，不再请求（as_of 不是今天也照样命中——那是数据日期）。
+    if (sameIndex && c.assessment && c.assessmentFetchedOn === compassToday()) {
       renderCompassAssessment();
       return;
     }
@@ -5180,10 +5184,11 @@ async function selectCompassIndex(code, force = false) {
   // 请求代次：响应回来时只有代次仍匹配，才能写入当前选中的四问。
   const seq = ++c.assessmentSeq;
   const cached = force ? null : compassAssessmentCache.get(code);
-  const usable = cached && compassCacheFresh(cached) ? cached : null;
+  const usable = compassCacheEntryFresh(cached) ? cached : null;
   if (cached && !usable) compassAssessmentCache.delete(code);
-  // 同一指数重新读取时保留正在显示的结果（失败也仍显示上次 as_of 的数据）；换指数才清空。
-  c.assessment = usable || (sameIndex ? c.assessment : null);
+  // 同一指数重新读取时保留正在显示的结果（失败也仍显示上次抓取的数据）；换指数才清空。
+  c.assessment = usable ? usable.resp : (sameIndex ? c.assessment : null);
+  c.assessmentFetchedOn = usable ? usable.fetchedOn : (sameIndex ? c.assessmentFetchedOn : "");
   c.assessmentError = null;
   c.assessmentLoading = !usable;
   syncCompassCardSelection();
@@ -5198,9 +5203,11 @@ async function selectCompassIndex(code, force = false) {
   }
   try {
     const resp = await task;
-    compassAssessmentCache.set(code, resp);
+    const fetchedOn = compassToday();
+    compassAssessmentCache.set(code, { resp, fetchedOn });
     if (seq !== c.assessmentSeq) return; // 过期响应：只进缓存，不覆盖当前选中
     c.assessment = resp;
+    c.assessmentFetchedOn = fetchedOn;
   } catch (e) {
     if (seq !== c.assessmentSeq) return;
     c.assessmentError = String(e);
@@ -5311,8 +5318,8 @@ function renderCompass() {
   if (!c.readiness && !c.readinessLoading) loadCompassReadiness();
   if (!c.walkforward && !c.walkforwardLoading) loadCompassWalkforward();
   if (!IS_DEMO && !state.packStatus && !state.packStatusLoading) refreshCompassHealth();
-  // 已选指数的四问已过期（as_of 不是今天）：按日期失效，重新请求这一个指数。
-  if (c.selected && !c.assessmentLoading && !c.assessmentError && !compassCacheFresh(c.assessment)) {
+  // 已选指数是过去某天抓的（跨天）：回到页面首次渲染时自动重取这一个指数；同日重渲染不请求。
+  if (c.selected && c.assessment && !c.assessmentLoading && !c.assessmentError && c.assessmentFetchedOn !== compassToday()) {
     selectCompassIndex(c.selected, true);
   }
 }
@@ -5348,6 +5355,8 @@ document.addEventListener("click", (e) => {
   }
   if (e.target.closest("#compass-assessment-reload")) {
     e.preventDefault();
+    // 读取中不重复触发（按钮保持可聚焦，焦点不因 disabled 掉到 body）。
+    if (state.compass.assessmentLoading) return;
     if (state.compass.selected) selectCompassIndex(state.compass.selected, true);
     return;
   }
@@ -5436,10 +5445,11 @@ document.addEventListener("input", (e) => {
   const field = e.target.closest ? e.target.closest("#cp-log-form [name]") : null;
   if (!field) return;
   state.compass.logDraft = compassFormValues();
-  // 改成合法值即清掉该字段的错误标记。
+  // 改成合法值即清掉该字段的错误标记；若提示仍是这条校验错误，一并清掉，不残留过期提示。
   if (field.name === state.compass.logInvalidField && !RM.compassPlannedBatchesIssue(field.value)) {
     state.compass.logInvalidField = "";
     field.removeAttribute("aria-invalid");
+    if (state.compass.logMsg === "计划批次需为正整数") setCompassLogMsg("", "settings-status");
   }
   syncCompassLogStatus();
 });

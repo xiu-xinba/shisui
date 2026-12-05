@@ -256,7 +256,7 @@
 #cp-log-status[data-dirty="true"] { color: var(--orange); font-weight: 650; }
 #cp-log-status[data-dirty="true"]::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
 .cp-log-form [aria-invalid="true"] { border-color: var(--red); }
-[data-compass-pick][aria-busy="true"] { cursor: progress; }
+[data-compass-pick][aria-busy="true"], #compass-assessment-reload[aria-busy="true"] { cursor: progress; }
 @media (max-width: 1280px) {
   .cp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
