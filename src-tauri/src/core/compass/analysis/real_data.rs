@@ -1051,6 +1051,7 @@ pub struct CompassAssessmentResponse {
     pub rule_version: &'static str,
     pub index_code: String,
     pub index_name: &'static str,
+    pub eval_date: String,
     pub as_of: String,
     pub representative_etf: Option<String>,
     pub price_basis: &'static str,
@@ -1248,7 +1249,13 @@ pub fn walkforward_report_summary_from_dir(dir: &Path) -> CompassWalkforwardRepo
             })
             .unwrap_or_default();
         let blockers = wf
-            .map(|w| string_array(w.get("conclusion_blockers")))
+            .map(|w| {
+                let mut blockers = string_array(w.get("conclusion_blockers"));
+                if !blockers.iter().any(|b| b == R_HISTORICAL_AVAILABILITY_UNVERIFIED) {
+                    blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED.to_string());
+                }
+                blockers
+            })
             .unwrap_or_default();
         indices.push(WalkforwardIndexSummary {
             index_code: string_field(row, "index_code").unwrap_or_default(),
@@ -1302,10 +1309,15 @@ pub fn assess_from_parts(parts: &IndexParts) -> Result<CompassAssessmentResponse
         rule_version: ANALYSIS_RULE_VERSION,
         index_code: parts.index_code.to_string(),
         index_name: parts.index_name,
+        eval_date: input.as_of.clone(),
         as_of: input.as_of.clone(),
         representative_etf: parts.etf.as_ref().map(|e| e.fund_code.clone()),
         price_basis: PRICE_BASIS,
-        blockers: BacktestAssumptions::default().blockers(),
+        blockers: {
+            let mut blockers = BacktestAssumptions::default().blockers();
+            blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED);
+            blockers
+        },
         conclusion_allowed: false,
         stage_conclusion: None,
         gaps,
@@ -1605,8 +1617,13 @@ mod tests {
         let parts = synthetic_parts("000300", 2600);
         let response = assess_from_parts(&parts).unwrap();
         assert_eq!(response.rule_version, ANALYSIS_RULE_VERSION);
+        assert_eq!(response.eval_date, response.as_of);
+        assert!(response
+            .blockers
+            .contains(&R_HISTORICAL_AVAILABILITY_UNVERIFIED));
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["rule_version"], ANALYSIS_RULE_VERSION);
+        assert_eq!(value["eval_date"], value["as_of"]);
         assert_eq!(response.index_code, "000300");
         assert_eq!(response.price_basis, PRICE_BASIS);
         assert!(!response.conclusion_allowed);
@@ -1710,6 +1727,10 @@ mod tests {
         );
         assert_eq!(summary.indices[0].oos_count, Some(575));
         assert_eq!(summary.indices[0].states[0].samples, Some(251));
+        assert!(summary.indices[0]
+            .blockers
+            .iter()
+            .any(|b| b == R_HISTORICAL_AVAILABILITY_UNVERIFIED));
         assert!(summary.indices[0]
             .gaps
             .iter()

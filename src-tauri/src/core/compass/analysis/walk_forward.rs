@@ -302,6 +302,7 @@ pub fn walk_forward(
     }
 
     let mut conclusion_blockers = config.assumptions.blockers();
+    conclusion_blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED);
     if !sufficient {
         conclusion_blockers.push(R_OOS_SAMPLE_INSUFFICIENT);
     }
@@ -351,6 +352,10 @@ mod tests {
 
     fn wf_input(index: &str, as_of: &str, pe_pct: f64) -> CompassInput {
         let mut input = CompassInput::empty(index, as_of);
+        let macd_as_of = (NaiveDate::parse_from_str(as_of, "%Y-%m-%d").unwrap()
+            - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
         input.pe_percentile = Feature::available(
             "index_pe_percentile",
             Percentile {
@@ -378,7 +383,7 @@ mod tests {
                 hist: 1.0,
                 bars_used: 60,
             },
-            as_of,
+            &macd_as_of,
             "fixture",
         );
         input.macd_monthly = Feature::available(
@@ -389,7 +394,7 @@ mod tests {
                 hist: 1.0,
                 bars_used: 60,
             },
-            as_of,
+            &macd_as_of,
             "fixture",
         );
         input
@@ -447,6 +452,9 @@ mod tests {
         assert!(result
             .conclusion_blockers
             .contains(&"PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"));
+        assert!(result
+            .conclusion_blockers
+            .contains(&R_HISTORICAL_AVAILABILITY_UNVERIFIED));
         assert!(result
             .conclusion_blockers
             .contains(&"TOTAL_RETURN_SERIES_MISSING"));

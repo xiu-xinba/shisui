@@ -57,6 +57,8 @@ pub const R_FORWARD_WINDOW_INCOMPLETE: &str = "FORWARD_WINDOW_INCOMPLETE";
 pub const R_PRICE_DATE_MISSING: &str = "PRICE_DATE_MISSING";
 pub const R_INPUT_NOT_SORTED: &str = "INPUT_NOT_SORTED";
 pub const R_INDEX_MISMATCH: &str = "INDEX_MISMATCH";
+pub const R_HISTORICAL_AVAILABILITY_UNVERIFIED: &str = "HISTORICAL_AVAILABILITY_UNVERIFIED";
+pub const R_FEATURE_BAR_INCOMPLETE: &str = "FEATURE_BAR_INCOMPLETE";
 
 // ---------- 特征容器 ----------
 
@@ -577,6 +579,7 @@ const NOTES: &[&str] = &[
     "缺失/过期一律保持 missing，不补 0、不找第三方冒充。",
     "情景只是观测组合与失效条件，不是买卖指令、目标价或收益承诺。",
     "纪律字段由用户填写，系统不代填，不输出系统仓位比例。",
+    "历史输入的发布时间未验证：HISTORICAL_AVAILABILITY_UNVERIFIED，不伪称已完整回放。",
 ];
 
 fn matrix() -> &'static CompassReadiness {
@@ -683,6 +686,21 @@ fn check_feature_as_of<T>(feature: &Feature<T>, eval: NaiveDate) -> Result<(), S
     Ok(())
 }
 
+/// 周/月 MACD 只能来自已完成周期：as_of（最后完成 bar 的结束日）必须严格早于 eval。
+fn check_completed_macd(feature: &Feature<MacdPoint>, eval: NaiveDate) -> Result<(), String> {
+    if feature.usable() {
+        let raw = feature.as_of.as_ref().expect("usable 必有 as_of");
+        let date = parse_date(raw)?;
+        if date >= eval {
+            return Err(format!(
+                "{}：{} 的 as_of {} 不早于评估日 {}（未完成周期不得使用）",
+                R_FEATURE_BAR_INCOMPLETE, feature.metric, raw, eval
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_dates(input: &CompassInput, eval: NaiveDate) -> Result<(), String> {
     check_feature_as_of(&input.pe, eval)?;
     check_feature_as_of(&input.pb, eval)?;
@@ -693,6 +711,8 @@ fn validate_dates(input: &CompassInput, eval: NaiveDate) -> Result<(), String> {
     check_feature_as_of(&input.ma200, eval)?;
     check_feature_as_of(&input.macd_weekly, eval)?;
     check_feature_as_of(&input.macd_monthly, eval)?;
+    check_completed_macd(&input.macd_weekly, eval)?;
+    check_completed_macd(&input.macd_monthly, eval)?;
     check_feature_as_of(&input.volume_percentile, eval)?;
     check_feature_as_of(&input.etf_fee, eval)?;
     check_feature_as_of(&input.etf_scale, eval)?;
@@ -1491,15 +1511,23 @@ mod tests {
         }
     }
 
+    fn previous_day(date: &str) -> String {
+        (NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()
+            - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string()
+    }
+
     fn set_trend(input: &mut CompassInput, above: bool, weekly: f64, monthly: f64) {
         let as_of = input.as_of.clone();
+        let macd_as_of = previous_day(&as_of);
         input.ma200 = available(
             "ma200",
             ma(4000.0, if above { 3800.0 } else { 4200.0 }),
             &as_of,
         );
-        input.macd_weekly = available("macd_weekly", macd(weekly), &as_of);
-        input.macd_monthly = available("macd_monthly", macd(monthly), &as_of);
+        input.macd_weekly = available("macd_weekly", macd(weekly), &macd_as_of);
+        input.macd_monthly = available("macd_monthly", macd(monthly), &macd_as_of);
     }
 
     fn full_input(index: &str, as_of: &str, pe_pct: f64, trend_up: bool) -> CompassInput {
@@ -1706,7 +1734,7 @@ mod tests {
                 hist: 0.0,
                 bars_used: 60,
             },
-            AS_OF,
+            &previous_day(AS_OF),
         );
         let a = assess(&weekly_zero).unwrap();
         assert_eq!(
@@ -1715,6 +1743,22 @@ mod tests {
             "周柱为 0 不算确认"
         );
         assert_eq!(a.valuation.confirmation, Some(false));
+    }
+
+    #[test]
+    fn eval_date_rejects_incomplete_weekly_bar() {
+        let mut input = full_input("000300", AS_OF, 0.20, true);
+        input.macd_weekly = available("macd_weekly", macd(1.0), AS_OF);
+        let err = assess(&input).unwrap_err();
+        assert!(err.contains(R_FEATURE_BAR_INCOMPLETE), "{err}");
+    }
+
+    #[test]
+    fn eval_date_rejects_future_feature_rows() {
+        let mut input = full_input("000300", AS_OF, 0.20, true);
+        input.ma200.as_of = Some("2026-12-05".into());
+        let err = assess(&input).unwrap_err();
+        assert!(err.contains(R_FEATURE_AS_OF_FUTURE), "{err}");
     }
 
     #[test]
