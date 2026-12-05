@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.4.0.1] - 2026-12-05
+
+### Fixed
+
+- 修复桌面版罗盘「四问证据」读取失败：前端按 Tauri 命令契约传 `indexCode`（`--serve` 的 dispatch 两种键名都接受），不再报 `missing required key indexCode`。
+
 ## [1.4.0] - 2026-12-05
 
 ### Added
