@@ -487,11 +487,15 @@
     RULE_VERSION_MISMATCH: "规则版本不一致",
   };
 
+  // 展示文案不含动作词（后端预注册 state id 不变，原 id 放 title）。
+  // 估值/趋势的 EvidenceInsufficient 序列化为 insufficient_evidence，
+  // 质量的是 evidence_insufficient——两个 id 都映射成「证据不足」。
   const COMPASS_STATE_LABELS = {
-    undervalued_unconfirmed: "低估未确认",
-    undervalued_confirmed: "低估确认",
-    fair_hold: "合理持有",
-    overvalued_tighten: "高估收紧",
+    undervalued_unconfirmed: "估值偏低·趋势未确认",
+    undervalued_confirmed: "估值偏低·趋势已确认",
+    fair_hold: "估值居中",
+    overvalued_tighten: "估值偏高",
+    insufficient_evidence: "证据不足",
     evidence_insufficient: "证据不足",
     uptrend: "上行",
     mixed: "混合",
@@ -510,6 +514,16 @@
   function compassStateLabel(state) {
     const raw = String(state ?? "").trim();
     return COMPASS_STATE_LABELS[raw] || raw || "未知";
+  }
+
+  /**
+   * 状态 chip 视图：统一中性（chip-dim），不以颜色表达估值/趋势的好坏；
+   * 原 state id 放 title。趋势方向如需配色，必须沿用研判页约定
+   * （toneClass：上=红、下=绿），不得另立语义。
+   */
+  function compassStateChip(state) {
+    const id = String(state ?? "").trim();
+    return { id, label: compassStateLabel(id), tone: "chip-dim" };
   }
 
   function compassPct01(v, digits = 1) {
@@ -571,7 +585,9 @@
           detail: String(selection.detail ?? ""),
         },
         rows,
-        missingRows: rows.filter((row) => row.availability !== "available"),
+        // 缺失与不适用分开：not_applicable（如指数点位无复权）不是数据缺口，不并入「缺失」。
+        missingRows: rows.filter((row) => row.availability !== "available" && row.availability !== "not_applicable"),
+        naRows: rows.filter((row) => row.availability === "not_applicable"),
         unverifiedRows: rows.filter((row) => row.licenseStatus === "unverified"),
         gaps: rows.filter((row) => row.availability !== "available")
           .map((row) => `${row.metric}:${row.missingReason || "MISSING"}`),
@@ -753,13 +769,19 @@
     };
   }
 
-  /** 决策日志：纯规范化（去空白、批次数整数化）；不生成任何默认值。 */
+  /**
+   * 决策日志：纯规范化（去空白、批次数整数化）；不生成任何默认值。
+   * 计划批次与保存前校验（compassPlannedBatchesIssue）同一判定：
+   * 留空或不是正整数即 null，不会出现「校验放行却被丢弃」或「被拦下却被改写」。
+   */
   function compassDecisionLogView(raw) {
     const r = raw || {};
     const text = (v) => String(v ?? "").trim();
     const batchesRaw = r.plannedBatches ?? r.planned_batches;
-    const batchesNum = Number(batchesRaw);
-    const plannedBatches = Number.isInteger(batchesNum) && batchesNum > 0 ? batchesNum : null;
+    const batchesText = text(batchesRaw);
+    const plannedBatches = batchesText !== "" && compassPlannedBatchesIssue(batchesText) === ""
+      ? Number(batchesText)
+      : null;
     const view = {
       horizon: text(r.horizon),
       riskBudget: text(r.riskBudget ?? r.risk_budget),
@@ -772,6 +794,36 @@
     view.empty = !view.horizon && !view.riskBudget && !view.plannedBatches
       && !view.triggers && !view.counterfactual && !view.reviewDate;
     return view;
+  }
+
+  /**
+   * 计划批次校验：可留空；填写则必须是十进制写法的正整数
+   * （"4"/"2.0" 通过，"0"/"2.5"/"abc"/"1e3" 拦下）。返回提示文案，合法时返回空串。
+   * 保存前先校验，避免用户填的值被规范化静默丢弃或改写。
+   */
+  function compassPlannedBatchesIssue(raw) {
+    const text = String(raw ?? "").trim();
+    if (text === "") return "";
+    const n = /^\d+(?:\.\d+)?$/.test(text) ? Number(text) : NaN;
+    return Number.isInteger(n) && n > 0 ? "" : "计划批次需为正整数";
+  }
+
+  /**
+   * 草稿与已保存日志的比较快照：文本去空白，计划批次统一成文本
+   * （表单原始输入与已保存的数字可比）。只用于判断「是否有未保存的修改」。
+   */
+  function compassLogSnapshot(raw) {
+    const r = raw || {};
+    const text = (v) => String(v ?? "").trim();
+    const batches = r.plannedBatches ?? r.planned_batches;
+    return {
+      horizon: text(r.horizon),
+      riskBudget: text(r.riskBudget ?? r.risk_budget),
+      plannedBatches: batches == null || batches === "" ? "" : text(batches),
+      triggers: text(r.triggers),
+      counterfactual: text(r.counterfactual),
+      reviewDate: text(r.reviewDate ?? r.review_date),
+    };
   }
 
   /**
@@ -840,11 +892,14 @@
     compassMetricLabel,
     compassReasonLabel,
     compassStateLabel,
+    compassStateChip,
     compassPct01,
     compassFixed,
     compassReadinessView,
     compassAssessmentView,
     compassWalkforwardView,
     compassDecisionLogView,
+    compassPlannedBatchesIssue,
+    compassLogSnapshot,
   };
 });

@@ -99,10 +99,18 @@ const state = {
     assessment: null,
     assessmentLoading: false,
     assessmentError: null,
+    // 请求代次：每次选择递增；只有代次匹配的响应才能写入当前选中的四问。
+    assessmentSeq: 0,
+    // 键盘触发「重新读取」后按钮被读取态替换：渲染完把焦点还给重建的按钮。
+    refocusReload: false,
     walkforward: null,
     walkforwardLoading: false,
     walkforwardError: null,
     log: null,
+    // 会话内草稿（未保存输入）：只存内存，重建表单时回填，不写 localStorage。
+    logDraft: null,
+    // 校验未过的字段名：整页重建表单时保留 aria-invalid。
+    logInvalidField: "",
     logMsg: "",
     logMsgTone: "",
   },
@@ -492,6 +500,8 @@ async function loadMarket(force = false) {
     else if (currentPage === "research") renderResearch();
     else if (currentPage === "holdings") renderHoldings();
     else if (currentPage === "report") renderReportPage();
+    // 罗盘页只更新健康条（data_mode 随新快照变化），不重建页面以免冲掉表单草稿。
+    else if (currentPage === "compass") renderCompassHealth();
   }
 }
 
@@ -502,7 +512,7 @@ async function refreshMarket() {
   document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
   state.refreshGen += 1;
   try {
-    await Promise.all([loadMarket(true), computeSignals()]);
+    await Promise.all([loadMarket(true), computeSignals(), refreshCompassFromTopBar()]);
   } finally {
     if (top && top.isConnected) top.disabled = false;
     document.querySelectorAll("[data-retry-market]").forEach((b) => {
@@ -4698,7 +4708,10 @@ function renderReportPage() {
    目标价、买卖指令或系统仓位比例。四问只在选中指数时按需请求。 */
 
 const COMPASS_LOG_KEY = "cm-compass-decision-log";
+// index_code → 四问响应。按日期失效：as_of（最新数据点日期）不是今天即过期并重新请求。
 const compassAssessmentCache = new Map();
+// index_code → 进行中的请求：同一指数不重复发起（刷新撞上读取中时复用）。
+const compassAssessmentInflight = new Map();
 const COMPASS_PRICE_BASIS_LABELS = {
   unadjusted_price_only_no_dividends: "未复权价格、不含分红",
 };
@@ -4707,22 +4720,20 @@ function compassPriceBasisLabel(value) {
   return COMPASS_PRICE_BASIS_LABELS[value] || value || "—";
 }
 
-function compassStateTone(state) {
-  switch (state) {
-    case "undervalued_confirmed":
-    case "uptrend":
-      return "chip-teal";
-    case "undervalued_unconfirmed":
-      return "chip-blue";
-    case "fair_hold":
-    case "mixed":
-      return "chip-hold";
-    case "overvalued_tighten":
-    case "downtrend":
-      return "chip-red";
-    default:
-      return "chip-dim";
-  }
+function compassToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** 四问缓存是否仍是当天的；as_of 缺失或不是今天一律视为过期。 */
+function compassCacheFresh(resp) {
+  return String(resp?.as_of ?? "").slice(0, 10) === compassToday();
+}
+
+/** 状态 chip：统一中性色，原 state id 放 title（映射见 RM.compassStateChip）。 */
+function compassStateChipHtml(state) {
+  const chip = RM.compassStateChip(state);
+  return `<span class="chip ${chip.tone}" title="${esc(chip.id || "未知")}">${esc(chip.label)}</span>`;
 }
 
 function compassLogRead() {
@@ -4771,15 +4782,23 @@ function compassHealthHtml() {
     ? dataModeHtml({ data_mode: mode, pack_id: packId, pack_as_of: packAsOf })
     : `<div class="rs-kv"><span class="k">数据模式</span><span class="v">—（未读取）</span></div>`;
   const packValue = `<span class="chip ${packTone}">${esc(packText)}</span>${!IS_DEMO && packId ? ` ${esc(packId)}` : ""}${!IS_DEMO && packAsOf ? `（as_of ${esc(packAsOf)}）` : ""}`;
+  // 行情刷新失败时旧快照仍在（data_mode 是旧值）：在健康条里明说，不冒充刷新成功。
+  const marketLine = state.marketError
+    ? `<div class="rs-kv"><span class="k">行情刷新</span><span class="v">失败${state.market ? "（健康条仍是上次数据）" : ""}：${esc(state.marketError)}</span></div>`
+    : "";
   return `${modeLine}
+    ${marketLine}
     <div class="rs-kv"><span class="k">本地 Pack</span><span class="v">${packValue}</span></div>
     <div class="cp-health-actions"><button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存设置</button></div>`;
 }
 
 function compassCardHtml(card) {
+  const c = state.compass;
   const s = card.selection;
   const rep = s.representative;
-  const selected = state.compass.selected === card.code;
+  const selected = c.selected === card.code;
+  // 选中且读取中：按钮显示读取中（aria-busy），但不禁用——其它卡片始终可点。
+  const loading = selected && c.assessmentLoading;
   const metaParts = [];
   if (rep && rep.scaleYi != null) metaParts.push(`规模 ${RM.compassFixed(rep.scaleYi, 2)} 亿`);
   if (rep && rep.feePct != null) metaParts.push(`费率 ${RM.compassFixed(rep.feePct, 2)}%`);
@@ -4790,19 +4809,23 @@ function compassCardHtml(card) {
   const missingRows = card.missingRows
     .map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">${esc(RM.statusLabel(r.availability))}${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`)
     .join("");
+  const naRows = card.naRows
+    .map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">不适用${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`)
+    .join("");
   return `<article class="cp-card${selected ? " selected" : ""}" id="cp-card-${esc(card.code)}" aria-labelledby="cp-name-${esc(card.code)}">
     <header class="cp-card-head">
       <div class="cp-title"><b id="cp-name-${esc(card.code)}">${esc(card.name)}</b><span class="cp-code">${esc(card.code)}</span></div>
-      <button type="button" class="btn ${selected ? "btn-primary" : "btn-ghost"} btn-sm" data-compass-pick="${esc(card.code)}" id="cp-pick-${esc(card.code)}" aria-pressed="${selected ? "true" : "false"}">${selected ? "已选" : "查看四问"}</button>
+      <button type="button" class="btn ${selected ? "btn-primary" : "btn-ghost"} btn-sm" data-compass-pick="${esc(card.code)}" id="cp-pick-${esc(card.code)}" aria-pressed="${selected ? "true" : "false"}"${loading ? ` aria-busy="true"` : ""}>${loading ? "读取中…" : selected ? "已选" : "查看四问"}</button>
     </header>
     <div class="cp-rep"><span class="cp-rep-label">代表 ETF</span><b class="cp-rep-name">${rep ? `${esc(rep.code)} ${esc(rep.name)}` : "—"}</b></div>
     <div class="cp-meta">${esc(meta)}${rep?.scaleAsOf && rep?.scaleYi != null ? `（规模 ${esc(rep.scaleAsOf)}）` : ""}</div>
     <div class="cp-meta">证据核验 ${esc(rep?.verifiedAt || "—")} · ${esc(card.quoteSymbol || "—")}</div>
     ${s.alternatives.length ? `<details class="cp-alts"><summary>备选 ${s.alternatives.length} 只</summary>${altRows}</details>` : `<div class="cp-meta">备选：无</div>`}
     <details class="cp-details">
-      <summary>缺失 ${card.missingRows.length} 项 · 许可未核对 ${card.unverifiedRows.length} 项</summary>
+      <summary>缺失 ${card.missingRows.length} 项 · 不适用 ${card.naRows.length} 项 · 许可未核对 ${card.unverifiedRows.length} 项</summary>
       <div class="cp-detail-body">
         ${missingRows || `<div class="rs-note">无缺失项。</div>`}
+        ${card.naRows.length ? `<div class="rs-note">不适用（口径上不适用，不算数据缺口）：</div>${naRows}` : ""}
         <div class="rs-note">许可：${card.unverifiedRows.length} 项来源标注「未核对」，再分发前需逐源确认。</div>
         <div class="rs-note">代表选择规则：${esc(s.rankingRule || "—")}</div>
       </div>
@@ -4847,10 +4870,11 @@ function compassAssessmentHtml() {
   if (!c.selected) {
     return `<div class="rs-card cp-empty"><b>选择指数查看四问</b><div class="rs-note">只在你选中的指数上请求真实证据，不会同时拉取六个指数。</div></div>`;
   }
-  if (c.assessmentLoading) {
+  // 只有「没有可显示的结果」时才整块换成读取中/失败卡；同一指数重新读取时保留结果，只在头部标注。
+  if (c.assessmentLoading && !c.assessment) {
     return `<div class="rs-card cp-loading" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取 ${esc(c.selected)} 四问证据…（联网抓取该指数、利率、两融与涨跌家数）</div>`;
   }
-  if (c.assessmentError) {
+  if (c.assessmentError && !c.assessment) {
     return `<div class="rs-card">
       <div class="rs-card-head"><span class="rs-card-title">${esc(c.selected)} · 四问证据</span><span class="rs-card-sub">读取失败</span></div>
       <div class="settings-status err">${esc(c.assessmentError)}</div>
@@ -4875,9 +4899,8 @@ function compassAssessmentHtml() {
     compassKv("趋势确认", esc(val.confirmationDetail || "—")),
   ].join("");
 
-  const qualityChip = quality.state === "evidence_insufficient"
-    ? `<span class="chip chip-dim">质量证据不足</span>`
-    : `<span class="chip chip-teal">仅可用证据</span>`;
+  // 质量/纪律/产品 chip 同样只陈述状态，不用颜色表示好坏。
+  const qualityChip = compassStateChipHtml(quality.state);
   const qualityRows = quality.items.length
     ? quality.items.map((item) => compassKv(item.label, esc(RM.compassFixed(item.value, 2)), item.asOf ? `截至 ${item.asOf}` : "")).join("")
     : ["index_weighted_roe", "index_earnings_growth", "index_payout_ratio"]
@@ -4931,6 +4954,12 @@ function compassAssessmentHtml() {
     }).join("")
     : `<div class="rs-note">无缺口记录。</div>`;
 
+  // 重新读取中 / 重新读取失败：结果保留，只在头部说明（失败时仍是上次 as_of 的数据）。
+  const refreshNote = c.assessmentLoading
+    ? `<span class="cp-refresh-note" role="status">正在重新读取…</span>`
+    : c.assessmentError
+      ? `<span class="cp-refresh-note err" role="status">重新读取失败：${esc(c.assessmentError)}；以下仍是 as_of ${esc(v.asOf)} 的数据。</span>`
+      : "";
   return `<div class="rs-card cp-verdict" role="note">
       <b>当前策略结论未认证（conclusion_allowed=false）</b>
       <div class="rs-note">只展示四问证据、状态与缺口；不提供收益判断、目标价、买卖指令或系统仓位比例。</div>
@@ -4939,18 +4968,21 @@ function compassAssessmentHtml() {
       <div class="rs-card-head">
         <span class="rs-card-title">${esc(v.indexName || v.indexCode)} · 四问证据</span>
         <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
+        <span class="spacer"></span>
+        ${refreshNote}
+        <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? " disabled" : ""}>重新读取</button>
       </div>
       <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项</div>
       <div class="cp-q-grid">
-        ${compassQuestionHtml("估值", `<span class="chip ${compassStateTone(val.state)}">${esc(val.label)}</span>`, valuationRows, val.detail)}
+        ${compassQuestionHtml("估值", compassStateChipHtml(val.state), valuationRows, val.detail)}
         ${compassQuestionHtml("质量", qualityChip, qualityRows, quality.detail)}
-        ${compassQuestionHtml("趋势量能", `<span class="chip ${compassStateTone(trend.state)}">${esc(trend.label)}</span>`, trendRows, trend.detail)}
+        ${compassQuestionHtml("趋势量能", compassStateChipHtml(trend.state), trendRows, trend.detail)}
         <div class="cp-q">
-          <div class="cp-q-head"><b>纪律</b><span class="chip ${disc.status === "available" ? "chip-teal" : "chip-dim"}">${disc.status === "available" ? "已填写" : "缺失"}</span></div>
+          <div class="cp-q-head"><b>纪律</b><span class="chip chip-dim" title="discipline_${esc(disc.status)}">${disc.status === "available" ? "已填写" : "缺失"}</span></div>
           ${disciplineRows}
           <div class="rs-note cp-q-detail">${esc(disc.detail)} <button type="button" class="btn btn-ghost btn-sm" data-compass-log-jump>前往决策日志</button></div>
         </div>
-        ${compassQuestionHtml("ETF 产品证据", `<span class="chip ${prod.status === "available" ? "chip-teal" : "chip-dim"}">${esc(RM.statusLabel(prod.status))}</span>`, productRows, prod.detail)}
+        ${compassQuestionHtml("ETF 产品证据", `<span class="chip chip-dim" title="product_${esc(prod.status)}">${esc(RM.statusLabel(prod.status))}</span>`, productRows, prod.detail)}
         <div class="cp-q">
           <div class="cp-q-head"><b>Blockers 与缺口</b><span class="chip chip-dim">${v.blockers.length + v.gaps.length} 项</span></div>
           <div class="cp-blockers">${blockerChips}</div>
@@ -5015,28 +5047,50 @@ function compassWalkforwardHtml() {
   </div>`;
 }
 
-function compassLogHtml() {
+/** 日志卡状态：有草稿且与已保存日志不同 → 「未保存的修改」。 */
+function compassLogDirty() {
+  const c = state.compass;
+  if (!c.logDraft) return false;
+  const saved = c.log || RM.compassDecisionLogView({});
+  return JSON.stringify(RM.compassLogSnapshot(c.logDraft)) !== JSON.stringify(RM.compassLogSnapshot(saved));
+}
+
+function compassLogStatusText() {
+  if (compassLogDirty()) return "未保存的修改";
   const entry = state.compass.log || RM.compassDecisionLogView({});
-  const savedText = entry.empty
-    ? "未保存"
-    : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
+  return entry.empty ? "未保存" : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
+}
+
+function syncCompassLogStatus() {
+  const node = $("#cp-log-status");
+  if (!node || !node.isConnected) return;
+  node.textContent = compassLogStatusText();
+  node.dataset.dirty = compassLogDirty() ? "true" : "false";
+}
+
+function compassLogHtml() {
+  const c = state.compass;
+  const saved = c.log || RM.compassDecisionLogView({});
+  // 有草稿先回填草稿（用户原样输入，含未通过校验的值）；否则显示已保存日志。
+  const v = (name, fallback = "") => (c.logDraft ? c.logDraft[name] ?? "" : fallback);
+  const invalid = (name) => (c.logInvalidField === name ? ` aria-invalid="true"` : "");
   return `<div class="rs-card" aria-label="决策日志">
-    <div class="rs-card-head"><span class="rs-card-title">决策日志（本地）</span><span class="rs-card-sub" id="cp-log-status">${esc(savedText)}</span></div>
-    <div class="rs-note">由你逐项填写，保存在本机 localStorage；不自动填充、不上传、不写 APPDATA、不做同步。</div>
+    <div class="rs-card-head"><span class="rs-card-title">决策日志（本地）</span><span class="rs-card-sub" id="cp-log-status" data-dirty="${compassLogDirty() ? "true" : "false"}">${esc(compassLogStatusText())}</span></div>
+    <div class="rs-note">由你逐项填写，保存在本机 localStorage；不自动填充、不上传、不写 APPDATA、不做同步。未保存的修改只留在本次会话。</div>
     <form id="cp-log-form" class="cp-log-form" autocomplete="off">
-      <label>期限<input name="horizon" value="${esc(entry.horizon)}" placeholder="如：3 年"></label>
-      <label>风险预算<input name="riskBudget" value="${esc(entry.riskBudget)}" placeholder="如：单指数不超过总资产 10%"></label>
-      <label>计划批次<input name="plannedBatches" type="number" min="1" step="1" value="${entry.plannedBatches != null ? entry.plannedBatches : ""}" placeholder="如：4"></label>
-      <label>复盘日期<input name="reviewDate" type="date" value="${esc(entry.reviewDate)}"></label>
-      <label class="cp-log-wide">触发条件<textarea name="triggers" rows="3" placeholder="逐条写下触发条件（天气/估值/趋势），不写系统仓位比例">${esc(entry.triggers)}</textarea></label>
-      <label class="cp-log-wide">反事实<textarea name="counterfactual" rows="3" placeholder="如果判断错误，如何退出或修正">${esc(entry.counterfactual)}</textarea></label>
+      <label>期限<input name="horizon" value="${esc(v("horizon", saved.horizon))}" placeholder="如：3 年"${invalid("horizon")}></label>
+      <label>风险预算<input name="riskBudget" value="${esc(v("riskBudget", saved.riskBudget))}" placeholder="如：单指数不超过总资产 10%"${invalid("riskBudget")}></label>
+      <label>计划批次<input name="plannedBatches" type="number" min="1" step="1" value="${esc(v("plannedBatches", saved.plannedBatches != null ? String(saved.plannedBatches) : ""))}" placeholder="如：4" aria-describedby="cp-log-msg"${invalid("plannedBatches")}></label>
+      <label>复盘日期<input name="reviewDate" type="date" value="${esc(v("reviewDate", saved.reviewDate))}"${invalid("reviewDate")}></label>
+      <label class="cp-log-wide">触发条件<textarea name="triggers" rows="3" placeholder="逐条写下触发条件（天气/估值/趋势），不写系统仓位比例"${invalid("triggers")}>${esc(v("triggers", saved.triggers))}</textarea></label>
+      <label class="cp-log-wide">反事实<textarea name="counterfactual" rows="3" placeholder="如果判断错误，如何退出或修正">${esc(v("counterfactual", saved.counterfactual))}</textarea></label>
     </form>
     <div class="setting-actions" style="margin-top:10px">
       <button type="button" class="btn btn-primary btn-sm" id="cp-log-save">保存到本机</button>
       <button type="button" class="btn btn-ghost btn-sm" id="cp-log-clear">清空</button>
       <button type="button" class="btn btn-ghost btn-sm" id="cp-log-export">导出 JSON</button>
     </div>
-    <div class="settings-status" id="cp-log-msg" role="status" aria-live="polite">${esc(state.compass.logMsg)}</div>
+    <div class="${esc(c.logMsgTone || "settings-status")}" id="cp-log-msg" role="status" aria-live="polite">${esc(c.logMsg)}</div>
   </div>`;
 }
 
@@ -5055,6 +5109,7 @@ function compassFormValues() {
 
 function setCompassLogMsg(text, cls = "settings-status") {
   state.compass.logMsg = text;
+  state.compass.logMsgTone = cls;
   const node = $("#cp-log-msg");
   if (node && node.isConnected) {
     node.textContent = text;
@@ -5062,18 +5117,49 @@ function setCompassLogMsg(text, cls = "settings-status") {
   }
 }
 
+/** 校验未过：记入 state（重建表单后 aria-invalid 仍在）、标出字段、聚焦并选中已填内容。 */
+function flagCompassField(name, message) {
+  state.compass.logInvalidField = name;
+  const form = $("#cp-log-form");
+  const field = form && form.elements[name];
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+    if (typeof field.select === "function") field.select();
+  }
+  setCompassLogMsg(message, "settings-status err");
+}
+
 function renderCompassAssessment() {
   const box = $("#compass-assessment");
-  if (box && box.isConnected) box.innerHTML = compassAssessmentHtml();
+  if (!box || !box.isConnected) return;
+  const c = state.compass;
+  if (!c.selected) c.refocusReload = false;
+  else if (document.activeElement && document.activeElement.id === "compass-assessment-reload") c.refocusReload = true;
+  box.innerHTML = compassAssessmentHtml();
+  // 键盘触发「重新读取」后按钮被读取态替换：读取结束把焦点还给重建的按钮/重试键；
+  // 期间用户已把焦点移到别处（别的卡片、表单）则不抢回。
+  if (c.refocusReload) {
+    const target = box.querySelector("#compass-assessment-reload, [data-compass-retry]");
+    const active = document.activeElement;
+    if (target) {
+      if (active === document.body || box.contains(active)) target.focus({ preventScroll: true });
+      c.refocusReload = false;
+    }
+  }
 }
 
 function syncCompassCardSelection() {
+  const c = state.compass;
   document.querySelectorAll("[data-compass-pick]").forEach((btn) => {
-    const active = btn.dataset.compassPick === state.compass.selected;
+    const active = btn.dataset.compassPick === c.selected;
+    const loading = active && c.assessmentLoading;
     btn.setAttribute("aria-pressed", active ? "true" : "false");
+    if (loading) btn.setAttribute("aria-busy", "true");
+    else btn.removeAttribute("aria-busy");
     btn.classList.toggle("btn-primary", active);
     btn.classList.toggle("btn-ghost", !active);
-    btn.textContent = active ? "已选" : "查看四问";
+    btn.textContent = loading ? "读取中…" : active ? "已选" : "查看四问";
     const card = btn.closest(".cp-card");
     if (card) card.classList.toggle("selected", active);
   });
@@ -5081,34 +5167,48 @@ function syncCompassCardSelection() {
 
 async function selectCompassIndex(code, force = false) {
   const c = state.compass;
-  if (c.assessmentLoading) return;
+  const sameIndex = c.selected === code;
+  if (!force) {
+    // 同一指数读取中：不重复请求。
+    if (sameIndex && c.assessmentLoading) return;
+    if (sameIndex && c.assessment && compassCacheFresh(c.assessment)) {
+      renderCompassAssessment();
+      return;
+    }
+  }
   c.selected = code;
-  syncCompassCardSelection();
-  if (c.assessment && c.assessment.index_code === code && !force) {
-    renderCompassAssessment();
-    return;
-  }
-  const cached = compassAssessmentCache.get(code);
-  if (cached && !force) {
-    c.assessment = cached;
-    c.assessmentError = null;
-    renderCompassAssessment();
-    return;
-  }
-  c.assessment = null;
+  // 请求代次：响应回来时只有代次仍匹配，才能写入当前选中的四问。
+  const seq = ++c.assessmentSeq;
+  const cached = force ? null : compassAssessmentCache.get(code);
+  const usable = cached && compassCacheFresh(cached) ? cached : null;
+  if (cached && !usable) compassAssessmentCache.delete(code);
+  // 同一指数重新读取时保留正在显示的结果（失败也仍显示上次 as_of 的数据）；换指数才清空。
+  c.assessment = usable || (sameIndex ? c.assessment : null);
   c.assessmentError = null;
-  c.assessmentLoading = true;
+  c.assessmentLoading = !usable;
+  syncCompassCardSelection();
   renderCompassAssessment();
+  if (usable) return;
+  let task = compassAssessmentInflight.get(code);
+  if (!task) {
+    task = Promise.resolve().then(() => inv("get_compass_assessment", { index_code: code }));
+    compassAssessmentInflight.set(code, task);
+    const done = () => { if (compassAssessmentInflight.get(code) === task) compassAssessmentInflight.delete(code); };
+    task.then(done, done);
+  }
   try {
-    const resp = await inv("get_compass_assessment", { index_code: code });
+    const resp = await task;
     compassAssessmentCache.set(code, resp);
-    if (c.selected === code) c.assessment = resp;
+    if (seq !== c.assessmentSeq) return; // 过期响应：只进缓存，不覆盖当前选中
+    c.assessment = resp;
   } catch (e) {
-    if (c.selected === code) c.assessmentError = String(e);
+    if (seq !== c.assessmentSeq) return;
+    c.assessmentError = String(e);
   } finally {
-    if (c.selected === code) {
+    if (seq === c.assessmentSeq) {
       c.assessmentLoading = false;
       renderCompassAssessment();
+      syncCompassCardSelection();
     }
   }
 }
@@ -5151,15 +5251,36 @@ async function loadCompassWalkforward(force = false) {
   }
 }
 
+function renderCompassHealth() {
+  const box = $("#compass-health");
+  if (box && box.isConnected) box.innerHTML = compassHealthHtml();
+}
+
+/** 健康条局部更新：先重读 Pack 状态/健康再渲染；不重建页面，表单草稿与焦点不受影响。 */
+async function refreshCompassHealth() {
+  if (!IS_DEMO) {
+    try { await refreshPackState(); } catch (e) {}
+  }
+  renderCompassHealth();
+}
+
+/** 顶栏「刷新」在罗盘页生效：刷新健康条并重新请求当前已选指数（force，绕过当日缓存）。 */
+async function refreshCompassFromTopBar() {
+  if (currentPage !== "compass" || !state.compass.selected) return;
+  await Promise.all([refreshCompassHealth(), selectCompassIndex(state.compass.selected, true)]);
+}
+
 function renderCompass() {
   const pane = $("#tab-compass");
   if (!pane) return;
   const c = state.compass;
   if (!c.log) c.log = compassLogRead();
-  if (c.selected && !c.assessment && !c.assessmentLoading && !c.assessmentError) {
-    const cached = compassAssessmentCache.get(c.selected);
-    if (cached) c.assessment = cached;
-  }
+  // 整页重建前记下表单内的焦点与光标，重建后还原（输入本身由 logDraft 回填）。
+  const active = document.activeElement;
+  const inForm = !!(active && active.closest && active.closest("#cp-log-form") && active.name);
+  const canSelect = inForm && (active.tagName === "TEXTAREA" || !/^(number|date)$/.test(active.type));
+  const focusName = inForm ? active.name : "";
+  const selection = canSelect ? [active.selectionStart, active.selectionEnd] : null;
   pane.innerHTML = `
     ${pageHead("罗盘", {
       badge: IS_DEMO ? "演示数据" : "",
@@ -5178,13 +5299,21 @@ function renderCompass() {
     <section id="compass-assessment" aria-live="polite">${compassAssessmentHtml()}</section>
     <section id="compass-walkforward" aria-live="polite">${compassWalkforwardHtml()}</section>
     <section id="compass-log">${compassLogHtml()}</section>`;
+  if (focusName) {
+    const field = $("#cp-log-form")?.elements[focusName];
+    if (field) {
+      field.focus({ preventScroll: true });
+      if (selection && typeof field.setSelectionRange === "function") {
+        try { field.setSelectionRange(selection[0], selection[1]); } catch (e) {}
+      }
+    }
+  }
   if (!c.readiness && !c.readinessLoading) loadCompassReadiness();
   if (!c.walkforward && !c.walkforwardLoading) loadCompassWalkforward();
-  if (!IS_DEMO && !state.packStatus && !state.packStatusLoading) {
-    refreshPackState().then(() => {
-      const box = $("#compass-health");
-      if (box && box.isConnected) box.innerHTML = compassHealthHtml();
-    });
+  if (!IS_DEMO && !state.packStatus && !state.packStatusLoading) refreshCompassHealth();
+  // 已选指数的四问已过期（as_of 不是今天）：按日期失效，重新请求这一个指数。
+  if (c.selected && !c.assessmentLoading && !c.assessmentError && !compassCacheFresh(c.assessment)) {
+    selectCompassIndex(c.selected, true);
   }
 }
 
@@ -5217,6 +5346,11 @@ document.addEventListener("click", (e) => {
     loadCompassWalkforward(true);
     return;
   }
+  if (e.target.closest("#compass-assessment-reload")) {
+    e.preventDefault();
+    if (state.compass.selected) selectCompassIndex(state.compass.selected, true);
+    return;
+  }
   if (e.target.closest("[data-compass-log-jump]")) {
     e.preventDefault();
     const form = $("#cp-log-form");
@@ -5229,7 +5363,14 @@ document.addEventListener("click", (e) => {
   }
   if (e.target.closest("#cp-log-save")) {
     e.preventDefault();
-    const view = RM.compassDecisionLogView(compassFormValues());
+    const values = compassFormValues();
+    // 先校验再规范化：计划批次不是正整数就阻止保存，用户填的值留在输入框里。
+    const batchesIssue = RM.compassPlannedBatchesIssue(values.plannedBatches);
+    if (batchesIssue) {
+      flagCompassField("plannedBatches", batchesIssue);
+      return;
+    }
+    const view = RM.compassDecisionLogView(values);
     if (view.empty) {
       setCompassLogMsg("日志为空：请至少填写一项后再保存。", "settings-status err");
       return;
@@ -5240,22 +5381,30 @@ document.addEventListener("click", (e) => {
       return;
     }
     state.compass.log = view;
-    const status = $("#cp-log-status");
-    if (status && status.isConnected) status.textContent = `已保存 · ${view.savedAt}`;
+    state.compass.logDraft = null;
+    state.compass.logInvalidField = "";
+    syncCompassLogStatus();
     setCompassLogMsg("已保存到本机（localStorage）；不上传、不写 APPDATA。", "settings-status ok");
     return;
   }
   if (e.target.closest("#cp-log-clear")) {
     e.preventDefault();
-    if (!confirm("清空本机决策日志？只删除 localStorage 中的决策日志，不影响持仓与其他设置。")) return;
+    const dirty = compassLogDirty();
+    if (!confirm(dirty
+      ? "清空决策日志？将删除本机已保存的日志，并丢弃当前未保存的修改。"
+      : "清空本机决策日志？只删除 localStorage 中的决策日志，不影响持仓与其他设置。")) return;
     compassLogClear();
     state.compass.log = RM.compassDecisionLogView({});
+    state.compass.logDraft = null;
+    state.compass.logInvalidField = "";
     const form = $("#cp-log-form");
     if (form) {
-      form.querySelectorAll("input, textarea").forEach((input) => { input.value = ""; });
+      form.querySelectorAll("input, textarea").forEach((input) => {
+        input.value = "";
+        input.removeAttribute("aria-invalid");
+      });
     }
-    const status = $("#cp-log-status");
-    if (status && status.isConnected) status.textContent = "未保存";
+    syncCompassLogStatus();
     setCompassLogMsg("已清空本机决策日志。", "settings-status ok");
     return;
   }
@@ -5275,8 +5424,24 @@ document.addEventListener("click", (e) => {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    setCompassLogMsg("已导出本地 JSON 文件。", "settings-status ok");
+    // 导出的是已保存日志；未保存的修改不在文件里，明说以免误以为已带走。
+    setCompassLogMsg(compassLogDirty()
+      ? "已导出已保存的日志；当前未保存的修改不在文件里，需先保存再导出。"
+      : "已导出本地 JSON 文件。", "settings-status ok");
   }
+});
+
+// 决策日志草稿：input 事件即记入会话内 state，整页重建（主题切换/页面往返）时回填。
+document.addEventListener("input", (e) => {
+  const field = e.target.closest ? e.target.closest("#cp-log-form [name]") : null;
+  if (!field) return;
+  state.compass.logDraft = compassFormValues();
+  // 改成合法值即清掉该字段的错误标记。
+  if (field.name === state.compass.logInvalidField && !RM.compassPlannedBatchesIssue(field.value)) {
+    state.compass.logInvalidField = "";
+    field.removeAttribute("aria-invalid");
+  }
+  syncCompassLogStatus();
 });
 
 /** P1.7b：本地 Pack 状态区（设置 → 数据与缓存）。demo 不调用桌面命令。 */

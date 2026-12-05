@@ -545,13 +545,47 @@ test("compassReadinessView keeps representative rule, missing rows and license f
   assert.ok(Math.abs(card.selection.representative.feePct - 0.2) < 1e-9);
   assert.equal(card.selection.alternatives.length, 1);
   assert.ok(card.selection.rankingRule.includes("规模"));
-  assert.equal(card.missingRows.length, 3, "missing + not_applicable 都算非可用行");
+  assert.equal(card.missingRows.length, 2, "缺失不含 not_applicable");
   assert.equal(card.missingRows[0].label, "指数 PB");
   assert.equal(card.missingRows[0].reasonLabel, "无 PB 序列");
+  assert.equal(card.naRows.length, 1, "不适用单独计数");
+  assert.equal(card.naRows[0].availability, "not_applicable");
+  assert.equal(card.naRows[0].label, "指数复权价");
   assert.equal(card.unverifiedRows.length, 2);
   assert.ok(card.gaps.includes("index_pb:NO_PB_SERIES"));
+  assert.ok(card.gaps.includes("index_adjusted_price:INDEX_PRICE_NO_ADJUSTMENT"), "gaps 仍覆盖全部非可用行");
   assert.equal(view.unavailableMetrics[0].label, "指数加权 ROE");
   assert.ok(!JSON.stringify(view).includes("\"scale_yi\":0"), "不得补 0");
+});
+
+test("compass state labels carry no action words and state chips stay neutral", () => {
+  // 展示文案：不含持有/收紧/确认等动作词；后端预注册 state id 不变（放 title）。
+  const expected = {
+    fair_hold: "估值居中",
+    overvalued_tighten: "估值偏高",
+    undervalued_confirmed: "估值偏低·趋势已确认",
+    undervalued_unconfirmed: "估值偏低·趋势未确认",
+    // 后端预注册全集：ValuationState / TrendState 的 InsufficientEvidence 序列化为
+    // insufficient_evidence，QualityState 的是 evidence_insufficient（真实数据两种都会出现）。
+    insufficient_evidence: "证据不足",
+    evidence_insufficient: "证据不足",
+    uptrend: "上行",
+    mixed: "混合",
+    downtrend: "下行",
+  };
+  for (const [id, label] of Object.entries(expected)) {
+    const chip = RM.compassStateChip(id);
+    assert.equal(chip.label, label, id);
+    assert.equal(chip.tone, "chip-dim", `${id} 状态 chip 统一中性`);
+    assert.equal(chip.id, id, "原 state id 透出");
+    assert.ok(!/持有|收紧|买入|卖出|加仓|减仓/.test(chip.label), `${label} 不含动作词`);
+  }
+  // 未知/缺失状态同样中性：不自造好坏。
+  for (const id of ["", null, undefined, "some_future_state"]) {
+    assert.equal(RM.compassStateChip(id).tone, "chip-dim");
+  }
+  assert.equal(RM.compassStateChip("").label, "未知");
+  assert.equal(RM.compassStateChip("some_future_state").label, "some_future_state");
 });
 
 test("compassAssessmentView passes through four questions and never claims a conclusion", () => {
@@ -599,7 +633,7 @@ test("compassAssessmentView passes through four questions and never claims a con
   const view = RM.compassAssessmentView(resp);
   assert.equal(view.conclusionAllowed, false);
   assert.equal(view.stageConclusion, null);
-  assert.equal(view.valuation.label, "合理持有");
+  assert.equal(view.valuation.label, "估值居中");
   assert.equal(view.valuation.pePercentile.sample, 1212);
   assert.equal(RM.compassPct01(view.valuation.pePercentile.pct), "69.1%");
   assert.equal(view.valuation.pb, null, "PB 缺失保持 null");
@@ -642,7 +676,7 @@ test("compassWalkforwardView distinguishes not_run / invalid / valid and hides r
   });
   assert.equal(valid.status, "valid");
   assert.equal(valid.indexCount, 1);
-  assert.equal(valid.indices[0].states[0].label, "合理持有");
+  assert.equal(valid.indices[0].states[0].label, "估值居中");
   assert.equal(valid.indices[0].oosCount, 42);
   assert.ok(!JSON.stringify(valid).includes("mean"), "不出现收益均值字段");
 });
@@ -664,4 +698,28 @@ test("compassDecisionLogView trims user input and never invents defaults", () =>
   assert.equal(filled.empty, false);
   assert.equal(RM.compassDecisionLogView({ plannedBatches: "3.5" }).plannedBatches, null);
   assert.equal(RM.compassDecisionLogView({ plannedBatches: 0 }).plannedBatches, null);
+});
+
+test("compassPlannedBatchesIssue blocks non-positive-integers before normalization can drop them", () => {
+  const ok = ["", "   ", "4", "04", "2.0", " 6 ", null, undefined];
+  for (const v of ok) assert.equal(RM.compassPlannedBatchesIssue(v), "", JSON.stringify(v));
+  const bad = ["0", "2.5", "-1", "abc", "1e3", "0x10", "4,5", "NaN", "Infinity", "4."];
+  for (const v of bad) {
+    assert.equal(RM.compassPlannedBatchesIssue(v), "计划批次需为正整数", JSON.stringify(v));
+    // 与规范化一致：凡被拦下的值，规范化都会丢弃（否则就是静默丢弃）。
+    assert.equal(RM.compassDecisionLogView({ plannedBatches: v }).plannedBatches, null, JSON.stringify(v));
+  }
+  // 通过校验且非空的值规范化后必然保留，不会丢。
+  for (const v of ok.filter((x) => String(x ?? "").trim() !== "")) {
+    assert.ok(RM.compassDecisionLogView({ plannedBatches: v }).plannedBatches > 0, JSON.stringify(v));
+  }
+});
+
+test("compassLogSnapshot compares a form draft with the saved entry field by field", () => {
+  const saved = RM.compassDecisionLogView({ horizon: "3 年", plannedBatches: 4, triggers: "回撤" });
+  const sameDraft = { horizon: " 3 年 ", riskBudget: "", plannedBatches: "4", triggers: "回撤", counterfactual: "", reviewDate: "" };
+  assert.deepEqual(RM.compassLogSnapshot(sameDraft), RM.compassLogSnapshot(saved), "仅空白差异不算修改");
+  const changedDraft = { ...sameDraft, plannedBatches: "5" };
+  assert.notDeepEqual(RM.compassLogSnapshot(changedDraft), RM.compassLogSnapshot(saved));
+  assert.equal(RM.compassLogSnapshot({ plannedBatches: null }).plannedBatches, "", "未填与 null 等价");
 });

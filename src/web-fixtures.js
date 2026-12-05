@@ -613,6 +613,11 @@
     const meta = COMPASS_INDEX_DEMO.find(([code]) => code === indexCode) || COMPASS_INDEX_DEMO[0];
     const [code, name, , fund, fundName] = meta;
     const asOf = TRADE_DATE;
+    // 演示状态沿用真实数据的形态（2026-12-04）：创业板估值证据不足、上证50/科创50 估值偏高、
+    // 红利低波趋势混合；其余 fair_hold / downtrend。label 字段照后端口径，展示文案以前端中性映射为准。
+    const valuationState = code === "399006" ? "insufficient_evidence" : (code === "000016" || code === "000688") ? "overvalued_tighten" : "fair_hold";
+    const valuationLabel = { insufficient_evidence: "证据不足", overvalued_tighten: "高估收紧" }[valuationState] || "合理持有";
+    const trendState = code === "H30269" ? "mixed" : "downtrend";
     return {
       rule_version: "shisui-compass-analysis/1",
       index_code: code,
@@ -643,13 +648,19 @@
           verified_at: "2026-12-03", source_url: "https://example.com/demo",
         },
         valuation: {
-          state: "fair_hold", label: "合理持有", status: "available", as_of: asOf,
+          state: valuationState, label: valuationLabel, status: valuationState === "insufficient_evidence" ? "insufficient_sample" : "available", as_of: asOf,
           pe: 13.13, pb: null, dividend_yield: 3, erp: 6.06,
-          pe_percentile: { pct: 0.6914, sample: 1212 }, price_percentile: { pct: 0.567, sample: 2500 },
+          pe_percentile: valuationState === "insufficient_evidence" ? null : { pct: 0.6914, sample: 1212 },
+          price_percentile: { pct: 0.567, sample: 2500 },
           confirmation: null, confirmation_detail: "趋势确认不适用于当前估值状态（演示）。",
           evidence_ids: [`${code}:index_pe`, `${code}:index_dividend_yield`],
-          missing: [{ evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" }],
-          detail: "演示：30% < PE 分位 < 70%，估值处于中间区间。",
+          missing: [{ evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" }]
+            .concat(valuationState === "insufficient_evidence"
+              ? [{ evidence_id: `${code}:index_pe_percentile`, metric: "index_pe_percentile", reason: "SAMPLE_INSUFFICIENT" }]
+              : []),
+          detail: valuationState === "insufficient_evidence"
+            ? "演示：PE 分位样本不足，估值证据不足。"
+            : "演示：30% < PE 分位 < 70%，估值处于中间区间。",
         },
         quality: {
           state: "evidence_insufficient", status: "missing", as_of: asOf, available: [],
@@ -662,7 +673,7 @@
           detail: "演示：质量证据不足，不编分数。",
         },
         trend: {
-          state: "downtrend", label: "下行", status: "available", as_of: asOf,
+          state: trendState, label: trendState === "mixed" ? "混合" : "下行", status: "available", as_of: asOf,
           ma200: { close: 4005.79, ma200: 4566.42, samples: 2500 }, ma200_position: "below",
           macd_weekly: { dif: -178.12, dea: -133.3, hist: -89.62, bars_used: 526 },
           macd_monthly: { dif: 94.01, dea: 174.71, hist: -161.39, bars_used: 124 },
