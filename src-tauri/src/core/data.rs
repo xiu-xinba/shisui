@@ -78,7 +78,8 @@ pub struct IndexPoint {
 pub struct ValuationRow {
     pub name: String,
     pub value: f64,
-    pub pct: f64,       // 0..1，10 年点位分位
+    /// None = 不足 2500 个交易日（约 10 年），不得用短历史冒充长窗口分位。
+    pub pct: Option<f64>,
     pub as_of: String,  // 该指数最后一条 K 线日期（YYYY-MM-DD）
     pub hist: Vec<u32>, // 20 档价格分布（近 10 年收盘价直方图）
     pub min: f64,
@@ -333,26 +334,152 @@ fn csindex_index_code(symbol: &str) -> Option<&'static str> {
 
 type KlineFetch<'a> = Box<dyn FnOnce() -> Result<Vec<IndexPoint>> + 'a>;
 type KlineAttempt<'a> = (&'static str, KlineFetch<'a>);
+type IncompleteKline = (
+    i64,
+    bool,
+    usize,
+    &'static str,
+    Vec<IndexPoint>,
+    String,
+    chrono::NaiveDate,
+);
+
+fn kline_latest_date(points: &[IndexPoint]) -> Option<chrono::NaiveDate> {
+    points
+        .iter()
+        .filter_map(|p| chrono::NaiveDate::parse_from_str(normalize_date(&p.date).as_str(), "%Y-%m-%d").ok())
+        .max()
+}
+
+/// 目标交易日：交易日历已收盘的最近交易日；日历未知时回退请求日。
+fn target_trading_day(
+    calendar: &crate::core::trading_calendar::TradingCalendar,
+    as_of: chrono::NaiveDate,
+    after_close: bool,
+) -> chrono::NaiveDate {
+    use crate::core::trading_calendar::DayStatus;
+    match calendar.is_trading_day(as_of) {
+        DayStatus::Trading if after_close => as_of,
+        DayStatus::Trading | DayStatus::Closed => {
+            calendar.previous_trading_day(as_of).unwrap_or(as_of)
+        }
+        DayStatus::Unknown => as_of,
+    }
+}
+
+fn current_kline_target() -> chrono::NaiveDate {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    let calendar = crate::core::trading_calendar::TradingCalendar::load(
+        &crate::core::trading_calendar::calendar_dir(),
+        chrono::Datelike::year(&now),
+    );
+    target_trading_day(&calendar, now.date_naive(), now.hour() >= 15)
+}
+
+/// 最新行必须覆盖目标日且 close/volume 为正；否则说明该源不完整。
+fn kline_incomplete_reason(points: &[IndexPoint], target: chrono::NaiveDate) -> Option<String> {
+    let target_text = target.format("%Y-%m-%d").to_string();
+    let latest = kline_latest_date(points);
+    let latest_text = latest
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "none".into());
+    let Some(target_point) = points
+        .iter()
+        .rev()
+        .find(|p| normalize_date(&p.date) == target_text)
+    else {
+        return Some(format!(
+            "KLINE_INCOMPLETE: target={target_text} latest={latest_text} missing_target_row"
+        ));
+    };
+    if latest != Some(target) {
+        return Some(format!(
+            "KLINE_INCOMPLETE: target={target_text} latest={latest_text} lagging"
+        ));
+    }
+    if !target_point.close.is_finite() || target_point.close <= 0.0 {
+        return Some(format!(
+            "KLINE_INCOMPLETE: target={target_text} latest={latest_text} close_invalid"
+        ));
+    }
+    if !target_point.volume.is_finite() || target_point.volume <= 0.0 {
+        return Some(format!(
+            "KLINE_INCOMPLETE: target={target_text} latest={latest_text} volume_invalid"
+        ));
+    }
+    None
+}
+
+fn mark_kline_last(points: &mut [IndexPoint], provider: &str, fallback_reason: Option<String>) {
+    if let Some(last) = points.last_mut() {
+        last.provider = Some(provider.to_string());
+        last.fallback_reason = fallback_reason;
+    }
+}
 
 /// 按顺序尝试 K 线源；成功时把真实 provider 与之前失败原因写到点上。
+#[cfg(test)]
 fn run_kline_chain(attempts: Vec<KlineAttempt<'_>>) -> Result<Vec<IndexPoint>> {
+    run_kline_chain_at(attempts, None)
+}
+
+/// P1-05：有目标交易日时，只有“最新行完整且覆盖目标日”才采用；
+/// 全部不完整时采用最接近目标的可用序列，并把缺口写到 last.fallback_reason。
+fn run_kline_chain_at(
+    attempts: Vec<KlineAttempt<'_>>,
+    target: Option<chrono::NaiveDate>,
+) -> Result<Vec<IndexPoint>> {
     let mut errors: Vec<String> = Vec::new();
-    for (provider, fetch) in attempts {
+    let mut incomplete: Vec<(usize, &'static str, Vec<IndexPoint>, String, chrono::NaiveDate)> =
+        Vec::new();
+    for (order, (provider, fetch)) in attempts.into_iter().enumerate() {
         match fetch() {
             Ok(mut points) if !points.is_empty() => {
+                if let Some(target) = target {
+                    if let Some(reason) = kline_incomplete_reason(&points, target) {
+                        errors.push(format!("{provider}: {reason}"));
+                        if let Some(latest) = kline_latest_date(&points) {
+                            incomplete.push((order, provider, points, reason, latest));
+                        }
+                        continue;
+                    }
+                }
                 let fallback = if errors.is_empty() {
                     None
                 } else {
                     Some(errors.join("；"))
                 };
-                if let Some(last) = points.last_mut() {
-                    last.provider = Some(provider.to_string());
-                    last.fallback_reason = fallback;
-                }
+                mark_kline_last(&mut points, provider, fallback);
                 return Ok(points);
             }
             Ok(_) => errors.push(format!("{provider}: 空数据")),
             Err(e) => errors.push(format!("{provider}: {e:#}")),
+        }
+    }
+    if let Some(target) = target {
+        let mut best: Option<IncompleteKline> = None;
+        for (order, provider, points, reason, latest) in incomplete {
+            let distance = (latest - target).num_days().abs();
+            let future = latest > target;
+            let replace = match &best {
+                None => true,
+                Some((best_distance, best_future, best_order, _, _, _, _)) => {
+                    (distance, future, order) < (*best_distance, *best_future, *best_order)
+                }
+            };
+            if replace {
+                best = Some((distance, future, order, provider, points, reason, latest));
+            }
+        }
+        if let Some((_, _, _, provider, mut points, reason, _)) = best {
+            let fallback = if errors.is_empty() {
+                Some(reason)
+            } else {
+                Some(format!("{reason}；其他源：{}", errors.join("；")))
+            };
+            mark_kline_last(&mut points, provider, fallback);
+            return Ok(points);
         }
     }
     Err(anyhow!("全部 K 线源失败：{}", errors.join("；")))
@@ -360,26 +487,33 @@ fn run_kline_chain(attempts: Vec<KlineAttempt<'_>>) -> Result<Vec<IndexPoint>> {
 
 /// 指数日线路由：CSIndex 覆盖的四个指数按 CSIndex → 新浪 → 腾讯；
 /// 其他指数与 ETF 保持 新浪 → 腾讯。
-fn routed_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+fn routed_kline_uncached(
+    symbol: &str,
+    datalen: u32,
+    target: Option<chrono::NaiveDate>,
+) -> Result<Vec<IndexPoint>> {
     let Some(code) = csindex_index_code(symbol) else {
-        return sina_kline_uncached(symbol, datalen);
+        return sina_kline_uncached(symbol, datalen, target);
     };
     let symbol_sina = symbol.to_string();
     let symbol_tencent = symbol.to_string();
-    run_kline_chain(vec![
-        (
-            "csindex",
-            Box::new(move || csindex_kline_uncached(code, datalen)),
-        ),
-        (
-            "sina",
-            Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
-        ),
-        (
-            "tencent",
-            Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
-        ),
-    ])
+    run_kline_chain_at(
+        vec![
+            (
+                "csindex",
+                Box::new(move || csindex_kline_uncached(code, datalen)),
+            ),
+            (
+                "sina",
+                Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
+            ),
+            (
+                "tencent",
+                Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
+            ),
+        ],
+        target,
+    )
 }
 
 // ---------- 新浪：K线 ----------
@@ -422,19 +556,26 @@ fn parse_tencent_kline(text: &str, symbol: &str) -> Result<Vec<IndexPoint>> {
 }
 
 /// symbol 形如 sh000300 / sh510300；新浪失败时尝试腾讯同口径不复权日线。
-fn sina_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+fn sina_kline_uncached(
+    symbol: &str,
+    datalen: u32,
+    target: Option<chrono::NaiveDate>,
+) -> Result<Vec<IndexPoint>> {
     let symbol_sina = symbol.to_string();
     let symbol_tencent = symbol.to_string();
-    run_kline_chain(vec![
-        (
-            "sina",
-            Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
-        ),
-        (
-            "tencent",
-            Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
-        ),
-    ])
+    run_kline_chain_at(
+        vec![
+            (
+                "sina",
+                Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
+            ),
+            (
+                "tencent",
+                Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
+            ),
+        ],
+        target,
+    )
 }
 
 fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
@@ -1405,6 +1546,14 @@ pub fn percentile_last(series: &[f64]) -> f64 {
     le as f64 / series.len() as f64
 }
 
+/// 只在整个窗口都有样本时计算末值分位；短历史返回 None，不拿短序列冒充长窗口。
+pub(crate) fn percentile_last_window(series: &[f64], window: usize) -> Option<f64> {
+    if window == 0 || series.len() < window {
+        return None;
+    }
+    Some(percentile_last(&series[series.len() - window..]))
+}
+
 fn sma_last(series: &[f64], n: usize) -> Option<f64> {
     if series.len() < n {
         return None;
@@ -1726,6 +1875,10 @@ fn kline_source_status(
         .unwrap_or_default();
     let provider = points.last().and_then(|p| p.provider.as_deref());
     let fallback = points.last().and_then(|p| p.fallback_reason.clone());
+    let incomplete = fallback
+        .as_deref()
+        .filter(|f| f.starts_with("KLINE_INCOMPLETE:"))
+        .map(str::to_string);
     let no_date = data_date.is_empty();
     let is_pack = cached.origin == DataOrigin::Pack;
     let source = if is_pack {
@@ -1735,6 +1888,8 @@ fn kline_source_status(
     };
     let reason = if is_pack {
         "PACK_FALLBACK".to_string()
+    } else if let Some(reason) = incomplete.clone() {
+        reason
     } else if cached.stale {
         match &fallback {
             Some(f) => format!("CACHE_FALLBACK：{f}"),
@@ -1749,15 +1904,16 @@ fn kline_source_status(
     } else {
         "OK".to_string()
     };
+    let incomplete_flag = incomplete.is_some();
     SourceStatus {
         key: key.to_string(),
         label: label.to_string(),
         data_date,
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
-        stale: cached.stale || is_pack,
+        stale: cached.stale || is_pack || incomplete_flag,
         source: source.to_string(),
         reason,
-        status: if cached.stale || is_pack {
+        status: if cached.stale || is_pack || incomplete_flag {
             "stale"
         } else if no_date {
             "missing"
@@ -2420,17 +2576,16 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         _ => None,
     };
 
-    // 量能分位：上证指数成交量 120 日分位
+    // 量能分位：上证指数成交量 120 日分位；短历史不得用缩窗冒充 120 日。
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
-    let vol_missing = vols.is_empty();
+    let vol_window = percentile_last_window(&vols, 120);
+    let vol_missing = vol_window.is_none();
     let vol_stale = sh_index_stale;
-    let vol_pct = if vol_missing {
-        0.0
-    } else {
-        percentile_last(&vols[vols.len().saturating_sub(120)..])
-    };
-    let vol_reason = if vol_missing {
+    let vol_pct = vol_window.unwrap_or(0.0);
+    let vol_reason = if vols.is_empty() {
         "VOLUME_SERIES_EMPTY".to_string()
+    } else if vol_window.is_none() {
+        "VOLUME_INSUFFICIENT_SAMPLE".to_string()
     } else if vol_stale {
         "VOLUME_STALE".to_string()
     } else {
@@ -2481,7 +2636,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         valuations.push(ValuationRow {
             name: name.to_string(),
             value: *closes.last().unwrap_or(&0.0),
-            pct: percentile_last(&closes),
+            pct: percentile_last_window(&closes, 2500),
             as_of,
             hist,
             min,
@@ -2598,12 +2753,9 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
             sources.push(failed_source("kline_sh510300_60", "510300 日线", "新浪/腾讯 K线", &format!("ETF_QUOTE_FETCH_FAILED: {e}")));
         }
     }
-    let etf_vol_pct = etf_c.map(|c| {
-        let pts = c.value;
-        let vols: Vec<f64> = pts.iter().map(|p| p.volume).collect();
-        let last = *vols.last().unwrap_or(&0.0);
-        let le = vols.iter().filter(|v| **v <= last).count();
-        le as f64 / vols.len().max(1) as f64
+    let etf_vol_pct = etf_c.and_then(|c| {
+        let vols: Vec<f64> = c.value.iter().map(|p| p.volume).collect();
+        percentile_last_window(&vols, 60)
     });
 
     // 6) 温度与风险
@@ -2662,7 +2814,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let hs300_price_pct = valuations
         .iter()
         .find(|v| v.name == "沪深300")
-        .map(|v| v.pct);
+        .and_then(|v| v.pct);
     let review = valuation::build_review(&valuation::ReviewInput {
         eval: eval_date,
         pe_series: pe_inputs
@@ -2811,9 +2963,27 @@ pub fn sina_kline_with(
     datalen: u32,
     force: bool,
 ) -> Result<Cached<Vec<IndexPoint>>> {
-    cached_json_with(&format!("kline_{symbol}_{datalen}"), force, || {
-        routed_kline_uncached(symbol, datalen)
-    })
+    let is_index = kline_dataset(symbol) == crate::core::source_registry::DatasetId::IndexDaily;
+    let target = is_index.then(current_kline_target);
+    let mut cached = cached_json_with(&format!("kline_{symbol}_{datalen}"), force, || {
+        routed_kline_uncached(symbol, datalen, target)
+    })?;
+    if let Some(target) = target {
+        if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
+            cached.stale = true;
+            if let Some(last) = cached.value.last_mut() {
+                if last
+                    .fallback_reason
+                    .as_deref()
+                    .map(|f| !f.starts_with("KLINE_INCOMPLETE:"))
+                    .unwrap_or(true)
+                {
+                    last.fallback_reason = Some(reason);
+                }
+            }
+        }
+    }
+    Ok(cached)
 }
 
 /// CSIndex 日线（直接代码；支持 H30269 等字母数字代码）。
@@ -2830,9 +3000,26 @@ pub fn csindex_kline_with(
     if !valid_csindex_code(code) {
         return Err(anyhow!("CSIndex 代码不合法：{code}"));
     }
-    cached_json_with(&format!("kline_csindex_{code}_{datalen}"), force, || {
+    let target = Some(current_kline_target());
+    let mut cached = cached_json_with(&format!("kline_csindex_{code}_{datalen}"), force, || {
         csindex_kline_uncached(code, datalen)
-    })
+    })?;
+    if let Some(target) = target {
+        if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
+            cached.stale = true;
+            if let Some(last) = cached.value.last_mut() {
+                if last
+                    .fallback_reason
+                    .as_deref()
+                    .map(|f| !f.starts_with("KLINE_INCOMPLETE:"))
+                    .unwrap_or(true)
+                {
+                    last.fallback_reason = Some(reason);
+                }
+            }
+        }
+    }
+    Ok(cached)
 }
 
 pub fn csindex_pe_series(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
@@ -3230,6 +3417,124 @@ mod tests {
     }
 
     #[test]
+    fn target_trading_day_uses_calendar_and_falls_back_to_as_of() {
+        use crate::core::trading_calendar::TradingCalendar;
+        let empty = TradingCalendar::default();
+        let as_of = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert_eq!(
+            target_trading_day(&empty, as_of, true),
+            as_of,
+            "无日历时用请求 as_of 兜底"
+        );
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("kline-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let calendar = TradingCalendar::load(&dir, 2026);
+        let friday = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        assert_eq!(target_trading_day(&calendar, friday, true), friday);
+        assert_eq!(
+            target_trading_day(&calendar, friday, false),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()
+        );
+        assert_eq!(
+            target_trading_day(
+                &calendar,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+                true
+            ),
+            friday
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn kline_point(date: &str, close: f64, volume: f64) -> IndexPoint {
+        IndexPoint {
+            date: date.into(),
+            close,
+            volume,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kline_chain_requires_complete_target_row_and_uses_fallback() {
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let missing_volume = run_kline_chain_at(
+            vec![
+                (
+                    "csindex",
+                    Box::new(|| {
+                        Ok(vec![kline_point("2026-12-02", 1.0, 0.0)])
+                    }),
+                ),
+                (
+                    "sina",
+                    Box::new(|| {
+                        Ok(vec![kline_point("2026-12-02", 2.0, 10.0)])
+                    }),
+                ),
+            ],
+            Some(target),
+        )
+        .unwrap();
+        assert_eq!(missing_volume[0].provider.as_deref(), Some("sina"));
+        assert!(missing_volume[0]
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("KLINE_INCOMPLETE"));
+
+        let lagging = run_kline_chain_at(
+            vec![
+                (
+                    "csindex",
+                    Box::new(|| Ok(vec![kline_point("2026-12-01", 1.0, 10.0)])),
+                ),
+                (
+                    "sina",
+                    Box::new(|| Ok(vec![kline_point("2026-12-02", 2.0, 10.0)])),
+                ),
+            ],
+            Some(target),
+        )
+        .unwrap();
+        assert_eq!(lagging[0].provider.as_deref(), Some("sina"));
+
+        let closest = run_kline_chain_at(
+            vec![
+                (
+                    "csindex",
+                    Box::new(|| Ok(vec![kline_point("2026-12-01", 1.0, 10.0)])),
+                ),
+                (
+                    "sina",
+                    Box::new(|| Ok(vec![kline_point("2026-12-02", 2.0, 10.0)])),
+                ),
+            ],
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(closest[0].provider.as_deref(), Some("sina"));
+        assert!(closest[0]
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("KLINE_INCOMPLETE:"));
+    }
+
+    #[test]
+    fn short_history_does_not_fake_long_window_percentiles() {
+        let short: Vec<f64> = (0..119).map(|i| i as f64).collect();
+        assert_eq!(percentile_last_window(&short, 120), None);
+        let full: Vec<f64> = (0..120).map(|i| i as f64).collect();
+        assert_eq!(percentile_last_window(&full, 120), Some(1.0));
+        assert_eq!(percentile_last_window(&[1.0], 0), None);
+    }
+
+    #[test]
     fn kline_source_status_uses_provider_and_stale_reason() {
         let mut points = vec![IndexPoint {
             date: "2026-11-25".into(),
@@ -3615,6 +3920,22 @@ mod tests {
             .collect()
     }
 
+    /// 120 日窗口完整、最后一天为 2026-11-27 的量能序列。
+    fn p16_long_points(n: usize, close: f64, volume: f64) -> Vec<IndexPoint> {
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        (0..n)
+            .map(|i| {
+                let date = end - chrono::Duration::days((n - 1 - i) as i64);
+                IndexPoint {
+                    date: date.format("%Y-%m-%d").to_string(),
+                    close,
+                    volume,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
     fn p16_breadth(date: &str) -> Breadth {
         Breadth {
             adv: 3000,
@@ -3627,7 +3948,7 @@ mod tests {
     fn p16_online_all() -> OnlineMarketData {
         let dates = ["2026-11-26", "2026-11-27"];
         let hs300 = p16_cached(p16_points(&dates, 4063.0, 100.0));
-        let sh_index = p16_cached(p16_points(&dates, 3606.0, 120.0));
+        let sh_index = p16_cached(p16_long_points(120, 3606.0, 120.0));
         let quotes = p16_cached(vec![
             SinaQuote { name: "沪深300".into(), price: 4063.0, pct: 1.0, amount_wan: 100.0 },
             SinaQuote { name: "上证指数".into(), price: 3606.0, pct: 0.5, amount_wan: 100.0 },
@@ -3715,14 +4036,30 @@ mod tests {
         };
         let mut files = Vec::new();
         for (symbol, close) in [("sh000001", 3606.0), ("sh000016", 2800.0), ("sh000300", 4063.0), ("sh000905", 6300.0)] {
+            let rows = if symbol == "sh000001" {
+                p16_long_points(120, close, 120.0)
+                    .into_iter()
+                    .map(|p| {
+                        p16_pack_row(
+                            "IndexDaily",
+                            symbol,
+                            &p.date,
+                            "csindex",
+                            serde_json::json!({"close": p.close, "volume": p.volume}),
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![
+                    p16_pack_row("IndexDaily", symbol, "2026-11-26", "csindex", serde_json::json!({"close": close - 1.0, "volume": 100.0})),
+                    p16_pack_row("IndexDaily", symbol, "2026-11-27", "csindex", serde_json::json!({"close": close, "volume": 120.0})),
+                ]
+            };
             files.push(file(
                 "IndexDaily",
                 symbol,
                 if symbol == "sh000300" { "sina" } else { "csindex" },
-                vec![
-                    p16_pack_row("IndexDaily", symbol, "2026-11-26", "csindex", serde_json::json!({"close": close - 1.0, "volume": 100.0})),
-                    p16_pack_row("IndexDaily", symbol, "2026-11-27", "csindex", serde_json::json!({"close": close, "volume": 120.0})),
-                ],
+                rows,
             ));
         }
         files.push(file("EtfDaily", "510300", "sina", vec![
