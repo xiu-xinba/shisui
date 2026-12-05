@@ -191,6 +191,27 @@ fn normalize_row_date(raw: &str) -> Result<String, String> {
     Ok(date.format("%Y-%m-%d").to_string())
 }
 
+/// Bond10 按日期归并；同日不同值视为冲突，整段不可用（与在线 bond_display 一致）。
+fn bond_series_by_date(
+    series: &[(String, f64)],
+) -> Result<(BTreeMap<String, f64>, Vec<String>), String> {
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for (date, value) in series {
+        let date = normalize_row_date(date)?;
+        match by_date.get(&date) {
+            Some(previous) if (*previous - *value).abs() < 1e-9 => {}
+            Some(_) => {
+                conflicts.insert(date);
+            }
+            None => {
+                by_date.insert(date, *value);
+            }
+        }
+    }
+    Ok((by_date, conflicts.into_iter().collect()))
+}
+
 /// 纯装配：必需四项核心指数 + 现有 ETF/Bond/Breadth/Margin；缺失只写 gaps。
 pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpec, String> {
     let as_of = input.snapshot.core_date.clone();
@@ -237,36 +258,43 @@ pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpe
 
     match input.bond_series {
         Some(cached) if cached.origin != DataOrigin::Pack && !cached.value.is_empty() => {
-            let rows = cached
-                .value
-                .iter()
-                .map(|(date, value)| {
-                    let mut data = Map::new();
-                    data.insert("yield".into(), Value::from(*value));
-                    Ok(pack::PackRow {
-                        dataset: "Bond10".into(),
-                        symbol: "10y".into(),
-                        date: normalize_row_date(date)?,
-                        source: "eastmoney".into(),
-                        as_of: as_of.clone(),
-                        stale: cached.stale,
-                        reason: if cached.stale {
-                            Some("CACHE_FALLBACK".into())
-                        } else {
-                            None
-                        },
-                        data,
+            let (by_date, conflicts) = bond_series_by_date(&cached.value)?;
+            if !conflicts.is_empty() {
+                gaps.push(format!(
+                    "Bond10：同日冲突值（{}），整段不写入 Pack",
+                    conflicts.join("、")
+                ));
+            } else {
+                let rows = by_date
+                    .into_iter()
+                    .map(|(date, value)| {
+                        let mut data = Map::new();
+                        data.insert("yield".into(), Value::from(value));
+                        Ok(pack::PackRow {
+                            dataset: "Bond10".into(),
+                            symbol: "10y".into(),
+                            date,
+                            source: "eastmoney".into(),
+                            as_of: as_of.clone(),
+                            stale: cached.stale,
+                            reason: if cached.stale {
+                                Some("CACHE_FALLBACK".into())
+                            } else {
+                                None
+                            },
+                            data,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            files.push(pack::PackFileInput {
-                dataset: "Bond10".into(),
-                symbol: "10y".into(),
-                source: "eastmoney".into(),
-                provider: Some("eastmoney".into()),
-                fallback_reason: None,
-                rows,
-            });
+                    .collect::<Result<Vec<_>, String>>()?;
+                files.push(pack::PackFileInput {
+                    dataset: "Bond10".into(),
+                    symbol: "10y".into(),
+                    source: "eastmoney".into(),
+                    provider: Some("eastmoney".into()),
+                    fallback_reason: None,
+                    rows,
+                });
+            }
         }
         _ => gaps.push("Bond10：数据缺失".to_string()),
     }
@@ -718,6 +746,69 @@ mod tests {
         let health = health_from_snapshot(&loaded_health_snapshot(&data), Some(&loaded.manifest));
         assert_eq!(health.data_mode, "online");
         assert!(health.sources.iter().any(|s| s.origin == "online"));
+    }
+
+    #[test]
+    fn bond_same_day_conflict_is_order_independent_and_not_packed() {
+        let conflict = |reverse: bool| {
+            let mut values = vec![
+                ("2026-11-27".to_string(), 1.60),
+                ("2026-11-27".to_string(), 1.70),
+            ];
+            if reverse {
+                values.reverse();
+            }
+            let mut input = input();
+            input.bond_series = Some(Cached {
+                value: values,
+                stale: false,
+                cache_date: None,
+                origin: DataOrigin::Online,
+            });
+            input
+        };
+        let normal = assemble_pack_spec(conflict(false)).unwrap();
+        let reversed = assemble_pack_spec(conflict(true)).unwrap();
+        assert!(
+            !normal.files.iter().any(|f| f.dataset == "Bond10"),
+            "冲突时整段 Bond10 不得写入 Pack"
+        );
+        assert!(!reversed.files.iter().any(|f| f.dataset == "Bond10"));
+        assert_eq!(normal.gaps, reversed.gaps, "正序/反序 gaps 必须一致");
+        assert!(normal.gaps.iter().any(|g| g.contains("同日冲突")));
+
+        let data = scratch("bond-conflict");
+        let result = update_pack_with_input(&data, conflict(false)).unwrap();
+        assert!(result.gaps.iter().any(|g| g.contains("同日冲突")));
+        let loaded = pack::load_current(&data).unwrap();
+        assert!(!loaded
+            .manifest
+            .files
+            .iter()
+            .any(|f| f.dataset == "Bond10"));
+        assert!(crate::core::data::pack_bond_for_test(&loaded).is_none());
+    }
+
+    #[test]
+    fn bond_same_day_equal_values_are_deduplicated_without_conflict() {
+        let mut input = input();
+        input.bond_series = Some(Cached {
+            value: vec![
+                ("2026-11-27".to_string(), 1.60),
+                ("2026-11-27".to_string(), 1.60),
+            ],
+            stale: false,
+            cache_date: None,
+            origin: DataOrigin::Online,
+        });
+        let spec = assemble_pack_spec(input).unwrap();
+        let bond = spec
+            .files
+            .iter()
+            .find(|f| f.dataset == "Bond10")
+            .expect("同值重复不应误报冲突");
+        assert_eq!(bond.rows.len(), 1);
+        assert!(!spec.gaps.iter().any(|g| g.contains("同日冲突")));
     }
 
     fn loaded_health_snapshot(_data: &std::path::Path) -> MarketSnapshot {

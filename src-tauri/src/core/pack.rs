@@ -768,16 +768,22 @@ pub fn load_current(data_dir: &Path) -> Result<LoadedPack, String> {
 }
 
 /// 回滚到最近一个可用且不同于当前的历史 pack。失败时不写 current。
+/// 当前指针/当前 JSONL 损坏时不得阻断回滚：从历史包中选最新且完整校验通过者。
 pub fn rollback(data_dir: &Path) -> Result<PackManifest, String> {
     let root = canonical_dir(&pack_root(data_dir), "pack 根目录")?;
-    let current = load_current(data_dir)?;
+    let current_id = load_current(data_dir)
+        .ok()
+        .map(|current| current.current.pack_id);
     let packs = packs_dir(&root)?;
     let mut candidates: Vec<(String, String, PackManifest)> = Vec::new();
     let entries = std::fs::read_dir(&packs)
         .map_err(|e| format!("读取 packs 目录失败：{e}"))?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !valid_id(&name) || !name.starts_with("pack-") || name == current.current.pack_id {
+        if !valid_id(&name)
+            || !name.starts_with("pack-")
+            || current_id.as_deref() == Some(name.as_str())
+        {
             continue;
         }
         let path = entry.path();
@@ -1306,6 +1312,35 @@ mod tests {
         assert!(rollback(&data).is_err(), "没有有效历史包时回滚应失败");
         assert_eq!(std::fs::read(data.join("pack/current.json")).unwrap(), before);
         load_current(&data).expect("当前 pack 仍可用");
+    }
+
+    #[test]
+    fn rollback_does_not_depend_on_current_pointer_or_current_rows() {
+        let data = scratch("rollback-broken-current");
+        let first = build_pack(&data, &full_spec("2026-11-25")).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = build_pack(&data, &full_spec("2026-11-26")).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let third = build_pack(&data, &full_spec("2026-11-27")).unwrap();
+
+        // 当前指针损坏：不能因此拒绝回滚；选最新完整包（third）。
+        std::fs::write(data.join("pack/current.json"), b"{broken").unwrap();
+        let restored = rollback(&data).unwrap();
+        assert_eq!(restored.pack_id, third.pack_id);
+        load_current(&data).expect("回滚后 current 必须可读");
+
+        // 当前 JSONL 损坏：跳过 third，选 second。
+        let current = load_current(&data).unwrap();
+        let file_path = current.manifest.files[0].path.clone();
+        std::fs::write(
+            data.join("pack/packs").join(&third.pack_id).join(file_path),
+            b"broken\n",
+        )
+        .unwrap();
+        let restored = rollback(&data).unwrap();
+        assert_eq!(restored.pack_id, second.pack_id);
+        load_current(&data).expect("回滚到 second 后 current 必须可读");
+        assert_ne!(restored.pack_id, first.pack_id);
     }
 
     #[test]

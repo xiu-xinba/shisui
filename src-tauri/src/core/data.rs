@@ -2060,23 +2060,38 @@ fn pack_breadth(pack: &crate::core::pack::LoadedPack) -> Option<Breadth> {
 
 fn pack_bond(pack: &crate::core::pack::LoadedPack) -> Option<Cached<Vec<(String, f64)>>> {
     let rows = pack_file_rows(pack, "Bond10", None)?;
-    let mut out = Vec::new();
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
     for row in rows {
         let value = pack_number(row, "yield").or_else(|| pack_number(row, "value"))?;
-        if value.is_finite() {
-            out.push((row.date.clone(), value));
+        if !value.is_finite() {
+            continue;
+        }
+        match by_date.get(&row.date) {
+            Some(previous) if (*previous - value).abs() < 1e-9 => {}
+            // Pack 中若仍残留同日不同值（旧包/外部导入），整段不可用，不能后行覆盖前行。
+            Some(_) => return None,
+            None => {
+                by_date.insert(row.date.clone(), value);
+            }
         }
     }
-    if out.is_empty() {
+    if by_date.is_empty() {
         None
     } else {
         Some(Cached {
-            value: out,
+            value: by_date.into_iter().collect(),
             stale: true,
             cache_date: None,
             origin: DataOrigin::Pack,
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn pack_bond_for_test(
+    pack: &crate::core::pack::LoadedPack,
+) -> Option<Cached<Vec<(String, f64)>>> {
+    pack_bond(pack)
 }
 
 fn pack_margin(pack: &crate::core::pack::LoadedPack) -> Option<Cached<MarginInfo>> {
@@ -4085,6 +4100,38 @@ mod tests {
             },
         )
         .expect("fixture pack 应构建")
+    }
+
+    #[test]
+    fn pack_bond_rejects_same_day_conflict_on_offline_load() {
+        let data = p16_dir("bond-conflict-pack");
+        p16_build_pack(&data);
+        let mut loaded = crate::core::pack::load_current(&data).unwrap();
+        let path = loaded
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.dataset == "Bond10")
+            .expect("Bond10 fixture")
+            .path
+            .clone();
+        let rows = loaded.files.get_mut(&path).expect("Bond10 rows");
+        let mut conflict = rows[0].clone();
+        conflict.data.insert("yield".into(), serde_json::json!(1.70));
+        rows.push(conflict);
+        assert!(
+            pack_bond(&loaded).is_none(),
+            "离线 Pack 同日冲突不得当作有效序列"
+        );
+
+        let rows = loaded.files.get_mut(&path).expect("Bond10 rows");
+        rows.pop();
+        let same = rows[0].clone();
+        rows.push(same);
+        assert!(
+            pack_bond(&loaded).is_some(),
+            "同日同值重复不应误报冲突"
+        );
     }
 
     #[test]
