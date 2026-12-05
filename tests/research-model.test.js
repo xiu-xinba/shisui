@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const RM = require("../src/research-model.js");
+const { makeDemoAdapter } = require("./web-adapter-sandbox.js");
 
 /** 合成 review（与 Rust valuation::build_review 输出同形）。 */
 function reviewFixture(overrides = {}) {
@@ -722,4 +723,52 @@ test("compassLogSnapshot compares a form draft with the saved entry field by fie
   const changedDraft = { ...sameDraft, plannedBatches: "5" };
   assert.notDeepEqual(RM.compassLogSnapshot(changedDraft), RM.compassLogSnapshot(saved));
   assert.equal(RM.compassLogSnapshot({ plannedBatches: null }).plannedBatches, "", "未填与 null 等价");
+});
+
+/* ---------- 1.4.0.1 回归：演示适配器罗盘参数（indexCode 与 index_code） ---------- */
+
+test("demo get_compass_assessment returns the selected index for all six (camelCase & snake_case)", async () => {
+  const demo = makeDemoAdapter();
+  const expected = [
+    ["000300", "沪深300", "510300"],
+    ["000016", "上证50", "510050"],
+    ["000905", "中证500", "510500"],
+    ["399006", "创业板", "159915"],
+    ["000688", "科创50", "588000"],
+    ["H30269", "红利低波", "512890"],
+  ];
+  for (const [code, name, fund] of expected) {
+    const byCamel = await demo.invoke("get_compass_assessment", { indexCode: code });
+    assert.equal(byCamel.index_code, code, `indexCode=${code}`);
+    assert.equal(byCamel.index_name, name, `indexCode=${code}`);
+    assert.equal(byCamel.representative_etf, fund, `indexCode=${code}`);
+    // serve/旧调用方可能仍传 snake_case：与 commands::dispatch 同口径。
+    const bySnake = await demo.invoke("get_compass_assessment", { index_code: code });
+    assert.equal(bySnake.index_code, code, `index_code=${code}`);
+    assert.equal(bySnake.index_name, name, `index_code=${code}`);
+  }
+  const names = new Set();
+  for (const [code] of expected) {
+    names.add((await demo.invoke("get_compass_assessment", { indexCode: code })).index_name);
+  }
+  assert.equal(names.size, 6, "六个指数不得串成同一个（沪深300）");
+});
+
+test("demo get_compass_assessment rejects unknown/empty codes instead of falling back to 000300", async () => {
+  const demo = makeDemoAdapter();
+  for (const bad of ["999999", "000001", "", "  ", null, undefined]) {
+    const args = bad == null ? {} : { indexCode: bad };
+    await assert.rejects(
+      () => demo.invoke("get_compass_assessment", args),
+      (e) => String(e).startsWith("FEATURE_UNKNOWN_INDEX"),
+      `code=${JSON.stringify(bad)} 必须报 FEATURE_UNKNOWN_INDEX`,
+    );
+  }
+  await assert.rejects(
+    () => demo.invoke("get_compass_assessment", { index_code: "999999" }),
+    (e) => String(e).startsWith("FEATURE_UNKNOWN_INDEX"),
+  );
+  // fixtures 本身也不回退（防止别的调用方绕开适配器拿到沪深300）。
+  assert.throws(() => demo.fixtures.buildCompassAssessment("000001"), /FEATURE_UNKNOWN_INDEX/);
+  assert.throws(() => demo.fixtures.buildCompassAssessment(""), /FEATURE_UNKNOWN_INDEX/);
 });

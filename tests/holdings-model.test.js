@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const HM = require("../src/holdings-model.js");
+const { makeDemoAdapter } = require("./web-adapter-sandbox.js");
 
 test("normalizeRow trims strings, converts numbers and preserves unknown fields", () => {
   const out = HM.normalizeRow({
@@ -670,5 +671,61 @@ test("two tabs loaded at the same revision: stale second submit conflicts and ke
   assert.equal(tabB.revision(), "sha256:r1", "冲突标签页必须重新读取才能获得新 revision");
   assert.deepEqual(stored.map((r) => r.code).sort(), ["510300", "510500"],
     "第二个标签页不得覆盖第一个标签页的写入");
+});
+
+/* ---------- 1.4.0.1 修复：演示适配器 save_holdings_checked 的 check-then-write 竞态 ---------- */
+
+test("demo save_holdings_checked: two concurrent saves from the same revision — exactly one wins", async () => {
+  const demo = makeDemoAdapter();
+  const initial = await demo.invoke("load_holdings_state");
+  const base = initial.revision;
+  assert.ok(typeof base === "string" && base.length > 0, "需要初始 revision");
+  const rowsA = [{ code: "510300", name: "沪深300ETF", cost: 3.9, shares: 1000 }];
+  const rowsB = [{ code: "159915", name: "创业板ETF", cost: 2.1, shares: 500 }];
+  const results = await Promise.allSettled([
+    demo.invoke("save_holdings_checked", { holdings: rowsA, expected_revision: base }),
+    demo.invoke("save_holdings_checked", { holdings: rowsB, expected_revision: base }),
+  ]);
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "并发同基线恰好一个成功");
+  assert.equal(rejected.length, 1, "并发同基线恰好一个冲突");
+  assert.ok(String(rejected[0].reason).startsWith("HOLDINGS_CONFLICT:"), String(rejected[0].reason));
+  const state = await demo.invoke("load_holdings_state");
+  assert.equal(state.holdings.length, 1, "存储里只有胜者的数据（未被后到者覆盖）");
+  const winner = state.holdings[0].code;
+  assert.ok(winner === "510300" || winner === "159915", winner);
+  assert.notEqual(state.revision, base, "成功后 revision 必须前进");
+  // 失败方草稿（调用方持有的 rows 数组）不得被清空或改写。
+  const loserRows = winner === "510300" ? rowsB : rowsA;
+  assert.equal(loserRows.length, 1, "失败方草稿不丢");
+  assert.equal(loserRows[0].code, winner === "510300" ? "159915" : "510300");
+});
+
+test("demo save_holdings_checked: fresh revision still saves; stale revision never overwrites", async () => {
+  const demo = makeDemoAdapter();
+  const initial = await demo.invoke("load_holdings_state");
+  const first = await demo.invoke("save_holdings_checked", {
+    holdings: [{ code: "510300", name: "甲", cost: 1, shares: 100 }],
+    expected_revision: initial.revision,
+  });
+  assert.ok(first.revision && first.revision !== initial.revision);
+  const second = await demo.invoke("save_holdings_checked", {
+    holdings: [{ code: "510500", name: "乙", cost: 2, shares: 200 }],
+    expected_revision: first.revision,
+  });
+  assert.ok(second.revision && second.revision !== first.revision, "顺序保存可继续");
+  let state = await demo.invoke("load_holdings_state");
+  assert.equal(state.holdings[0].code, "510500");
+  // 用旧 revision 再写：冲突且不落盘。
+  await assert.rejects(
+    () => demo.invoke("save_holdings_checked", {
+      holdings: [{ code: "000001", name: "丙", cost: 3, shares: 300 }],
+      expected_revision: first.revision,
+    }),
+    (e) => String(e).startsWith("HOLDINGS_CONFLICT:"),
+  );
+  state = await demo.invoke("load_holdings_state");
+  assert.equal(state.holdings[0].code, "510500", "旧 revision 不得覆盖");
 });
 

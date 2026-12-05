@@ -610,7 +610,11 @@
   }
 
   function buildCompassAssessment(indexCode) {
-    const meta = COMPASS_INDEX_DEMO.find(([code]) => code === indexCode) || COMPASS_INDEX_DEMO[0];
+    const wanted = String(indexCode ?? "").trim();
+    // 不回退：未知/空代码必须像真实命令一样报 FEATURE_UNKNOWN_INDEX，
+    // 否则演示会把沪深300 的数据当成所选指数的数据缓存/展示。
+    const meta = COMPASS_INDEX_DEMO.find(([code]) => code === wanted);
+    if (!meta) throw `FEATURE_UNKNOWN_INDEX：${wanted || "（空）"}`;
     const [code, name, , fund, fundName] = meta;
     const asOf = TRADE_DATE;
     // 演示状态沿用真实数据的形态（2026-12-04）：创业板估值证据不足、上证50/科创50 估值偏高、

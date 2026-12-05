@@ -168,6 +168,10 @@
     const raw = readRaw(KEYS.holdings);
     const current = raw == null ? ABSENT_REVISION : await holdingsRevision(raw);
     if (!expected || expected !== current) throw HOLDINGS_CONFLICT;
+    // 校验与写入之间不能再有 await：先同步重读当前 raw，await 期间被并发写入改过就冲突。
+    // 并发同基线：先到者写入成功，后到者在此处失败，不会双双覆盖。
+    const freshRaw = readRaw(KEYS.holdings);
+    if (freshRaw !== raw) throw HOLDINGS_CONFLICT;
     const clean = rows.map(normalizeStoredHolding);
     writeJson(KEYS.holdings, clean);
     return { revision: await holdingsRevision(JSON.stringify(clean)) };
@@ -567,7 +571,12 @@
     get_app_status: () => fixtures().buildAppStatus(),
     /* 1.4.0c：罗盘三命令在 demo 用明确标注的演示 fixtures，不读真实本机数据。 */
     get_compass_readiness: () => fixtures().buildCompassReadiness(),
-    get_compass_assessment: (args) => fixtures().buildCompassAssessment(String(args && args.index_code ? args.index_code : "")),
+    /* 1.4.0.1：前端改传 camelCase（indexCode）。演示处理器与 commands::dispatch 同口径，
+       同时接受 index_code / indexCode（snake_case 优先）。 */
+    get_compass_assessment: (args) => {
+      const code = args && (args.index_code ?? args.indexCode);
+      return fixtures().buildCompassAssessment(String(code ?? ""));
+    },
     get_compass_walkforward_report: () => fixtures().buildCompassWalkforward(),
     dev_ocr_test: () => null,
   };
