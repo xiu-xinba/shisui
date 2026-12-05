@@ -664,6 +664,8 @@ fn exit_app(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), S
 
 const PREVIEW_PREFIX: &str = "preview_";
 const PREVIEW_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
+/// 至少保留当前选择和上一批次；复制第三个成功批次后才清理最早批次。
+const PREVIEW_RETAIN: usize = 2;
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn preview_extension(source: &Path) -> Result<String, String> {
@@ -706,21 +708,38 @@ fn is_generated_preview(path: &Path) -> bool {
         && seq.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// 只删除本程序生成的预览图，保留预览目录里的其他文件。
-fn cleanup_old_previews(dir: &Path, keep: &[&Path]) {
+/// 只删除本程序生成且超出保留数量的旧预览图；保留目录里的其他文件。
+fn cleanup_old_previews(dir: &Path, keep: &[&Path], retain: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut generated: Vec<(u128, u64, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if keep.iter().any(|kept| path == *kept)
-            || !path.is_file()
-            || !is_generated_preview(&path)
-        {
+        if !path.is_file() || !is_generated_preview(&path) {
+            continue;
+        }
+        let Some((nanos, seq)) = preview_sort_key(&path) else {
+            continue;
+        };
+        generated.push((nanos, seq, path));
+    }
+    generated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut protected: Vec<PathBuf> = keep.iter().map(|path| path.to_path_buf()).collect();
+    protected.extend(generated.iter().take(retain).map(|(_, _, path)| path.clone()));
+    for (_, _, path) in generated {
+        if protected.iter().any(|kept| kept == &path) {
             continue;
         }
         let _ = std::fs::remove_file(path);
     }
+}
+
+fn preview_sort_key(path: &Path) -> Option<(u128, u64)> {
+    let stem = path.file_stem().and_then(|stem| stem.to_str())?;
+    let rest = stem.strip_prefix(PREVIEW_PREFIX)?;
+    let (nanos, seq) = rest.rsplit_once('_')?;
+    Some((nanos.parse().ok()?, seq.parse().ok()?))
 }
 
 fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, String> {
@@ -735,8 +754,12 @@ fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, Stri
     let dest = preview_dir.join(format!("{PREVIEW_PREFIX}{nanos}_{seq}.{ext}"));
 
     std::fs::copy(source, &dest).map_err(|e| format!("复制 OCR 预览图失败：{e}"))?;
-    // 复制成功后再清理旧文件；keep 防止误删本次目标，source 防止误删用户刚选中的文件。
-    cleanup_old_previews(preview_dir, &[dest.as_path(), source]);
+    // 复制成功后才清理；保留最近 N 个（当前+上一批），失败路径不调用本清理。
+    cleanup_old_previews(
+        preview_dir,
+        &[dest.as_path(), source],
+        PREVIEW_RETAIN,
+    );
     Ok(dest)
 }
 
@@ -1433,6 +1456,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
+            // P1-02：启动只清更旧预览；至少保留最近两份，避免旧批次/当前选择被提前删除。
+            let preview_dir = core::store::data_dir().join("ocr_preview");
+            cleanup_old_previews(&preview_dir, &[], PREVIEW_RETAIN);
             if let Some(win) = app.get_webview_window("main") {
                 if let Err(e) = core::window_state::restore(&win) {
                     eprintln!("restore window state failed: {e}");
@@ -1836,7 +1862,7 @@ mod task_status_tests {
 
 #[cfg(test)]
 mod ocr_preview_tests {
-    use super::copy_preview_image;
+    use super::{cleanup_old_previews, copy_preview_image, PREVIEW_RETAIN};
     use std::path::{Path, PathBuf};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1875,16 +1901,62 @@ mod ocr_preview_tests {
         assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("png"));
         assert_eq!(std::fs::read(&first).expect("读取第一份预览"), b"source-image");
         assert!(source.exists(), "用户原图必须保留");
-        assert!(!old_preview.exists(), "旧预览图应被清理");
+        assert!(
+            old_preview.exists(),
+            "只保留最近 N=2：当前 A 与上一份旧预览都应存在"
+        );
         assert!(unrelated.exists(), "非本程序生成的文件不能删除");
         assert!(lookalike.exists(), "仅前缀相同但非本程序命名的文件不能删除");
 
         let second = copy_preview_image(&source, &preview_dir).expect("第二次复制预览图");
         assert_ne!(first, second, "每次预览图文件名必须唯一");
-        assert!(!first.exists(), "上一份预览图应被清理");
+        assert!(first.exists(), "复制 B 后 A（上一批次）必须仍可读");
+        assert!(!old_preview.exists(), "更旧的第三份预览才允许清理");
         assert!(second.exists());
         assert!(source.exists(), "连续复制不能删除用户原图");
 
+        let third = copy_preview_image(&source, &preview_dir).expect("第三次复制预览图");
+        assert!(second.exists(), "复制 C 后 B 仍应保留");
+        assert!(third.exists());
+        assert!(!first.exists(), "连续 3 批后只保留最近 N=2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_copy_does_not_delete_previous_preview() {
+        let dir = scratch("failed-copy");
+        let source = dir.join("source.png");
+        write(&source, b"good-image");
+        let preview_dir = dir.join("ocr_preview");
+        let first = copy_preview_image(&source, &preview_dir).expect("第一次复制");
+        let bad = dir.join("bad.gif");
+        write(&bad, b"not-supported");
+        assert!(copy_preview_image(&bad, &preview_dir).is_err());
+        assert!(first.exists(), "失败的 B 不能影响 A 的可读性");
+        assert_eq!(std::fs::read(&first).unwrap(), b"good-image");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_cleanup_keeps_recent_two_and_foreign_files() {
+        let dir = scratch("startup-cleanup");
+        let preview_dir = dir.join("ocr_preview");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        for index in 1..=4 {
+            write(
+                &preview_dir.join(format!("preview_{index}_0.png")),
+                b"preview",
+            );
+        }
+        let foreign = preview_dir.join("keep.png");
+        write(&foreign, b"foreign");
+        cleanup_old_previews(&preview_dir, &[], PREVIEW_RETAIN);
+        assert!(preview_dir.join("preview_4_0.png").exists());
+        assert!(preview_dir.join("preview_3_0.png").exists());
+        assert!(!preview_dir.join("preview_2_0.png").exists());
+        assert!(!preview_dir.join("preview_1_0.png").exists());
+        assert!(foreign.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
