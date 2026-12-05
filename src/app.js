@@ -5196,7 +5196,8 @@ async function selectCompassIndex(code, force = false) {
   if (usable) return;
   let task = compassAssessmentInflight.get(code);
   if (!task) {
-    task = Promise.resolve().then(() => inv("get_compass_assessment", { index_code: code }));
+    // Tauri 命令参数必须是 camelCase（indexCode）；--serve 的 dispatch 两种键名都接受。
+    task = Promise.resolve().then(() => inv("get_compass_assessment", { indexCode: code }));
     compassAssessmentInflight.set(code, task);
     const done = () => { if (compassAssessmentInflight.get(code) === task) compassAssessmentInflight.delete(code); };
     task.then(done, done);

@@ -370,6 +370,16 @@ mod tests {
             .await
             .expect_err("unknown index must fail");
             assert!(err.starts_with("FEATURE_UNKNOWN_INDEX"), "{err}");
+
+            // Tauri 直连用 camelCase（indexCode）；--serve dispatch 必须同样接受，
+            // 否则网页端在 serve 下会失败或两侧契约漂移。
+            let err_camel = dispatch(
+                "get_compass_assessment",
+                json!({ "indexCode": "999999" }),
+            )
+            .await
+            .expect_err("unknown index must fail with camelCase args too");
+            assert!(err_camel.starts_with("FEATURE_UNKNOWN_INDEX"), "{err_camel}");
         });
     }
 }
