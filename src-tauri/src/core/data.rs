@@ -602,9 +602,16 @@ fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SinaQuote {
     pub name: String,
-    pub price: f64,
-    pub pct: f64,
-    pub amount_wan: f64, // 成交额（万元）
+    pub price: Option<f64>,
+    pub pct: Option<f64>,
+    pub amount_wan: Option<f64>, // 成交额（万元）
+}
+
+fn quote_number(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// symbols 形如 s_sh000001（简称行情：名称,现价,涨跌,涨跌幅,成交量(手),成交额(万元)）
@@ -616,6 +623,14 @@ fn sina_quotes_uncached(symbols: &[&str]) -> Result<Vec<SinaQuote>> {
         "sina",
         crate::core::source_registry::DatasetId::Quotes,
     )?;
+    let out = parse_sina_quotes_text(&text);
+    if out.is_empty() {
+        return Err(anyhow!("sina quotes 返回空"));
+    }
+    Ok(out)
+}
+
+fn parse_sina_quotes_text(text: &str) -> Vec<SinaQuote> {
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(start) = line.find('"') else { continue };
@@ -630,15 +645,12 @@ fn sina_quotes_uncached(symbols: &[&str]) -> Result<Vec<SinaQuote>> {
         }
         out.push(SinaQuote {
             name: fields[0].to_string(),
-            price: fields[1].parse().unwrap_or(0.0),
-            pct: fields[3].parse().unwrap_or(0.0),
-            amount_wan: fields[5].parse().unwrap_or(0.0),
+            price: quote_number(fields[1]).filter(|value| *value > 0.0),
+            pct: quote_number(fields[3]),
+            amount_wan: quote_number(fields[5]).filter(|value| *value >= 0.0),
         });
     }
-    if out.is_empty() {
-        return Err(anyhow!("sina quotes 返回空"));
-    }
-    Ok(out)
+    out
 }
 
 #[allow(dead_code)]
@@ -658,6 +670,11 @@ pub struct Breadth {
     pub dec: u32,
     pub flat: u32,
     pub date: String,
+}
+
+/// A 股全市场不可能上涨/下跌/平盘三者全为 0；带日期也视为缺失。
+fn breadth_counts_ok(b: &Breadth) -> bool {
+    u64::from(b.adv) + u64::from(b.dec) + u64::from(b.flat) > 0
 }
 
 /// 涨跌家数在线/缓存结果；None 表示不可用，不允许自动变成 0/0/0。
@@ -707,6 +724,7 @@ fn parse_breadth_em(v: &Value) -> Result<Breadth> {
         .as_array()
         .ok_or_else(|| anyhow!("push2ex 无 fenbu"))?;
     let (mut adv, mut dec, mut flat) = (0u32, 0u32, 0u32);
+    let (mut seen_adv, mut seen_dec, mut seen_flat) = (false, false, false);
     let mut valid_buckets = 0usize;
     let mut total_count = 0u64;
     for bucket in fenbu {
@@ -724,16 +742,19 @@ fn parse_breadth_em(v: &Value) -> Result<Breadth> {
             total_count = total_count.saturating_add(n);
             let n = n.min(u32::MAX as u64) as u32;
             if key > 0 {
+                seen_adv = true;
                 adv = adv.saturating_add(n);
             } else if key < 0 {
+                seen_dec = true;
                 dec = dec.saturating_add(n);
             } else {
+                seen_flat = true;
                 flat = flat.saturating_add(n);
             }
         }
     }
-    if valid_buckets == 0 || total_count == 0 {
-        return Err(anyhow!("push2ex 无有效 fenbu bucket"));
+    if valid_buckets == 0 || total_count == 0 || !(seen_adv && seen_dec && seen_flat) {
+        return Err(anyhow!("push2ex 无有效/完整 fenbu bucket"));
     }
     Ok(Breadth { adv, dec, flat, date })
 }
@@ -835,7 +856,11 @@ pub fn breadth_legu() -> Result<Breadth> {
     let dec = cap("下跌").ok_or_else(|| anyhow!("legu 无下跌家数"))?;
     let flat = cap("平盘").ok_or_else(|| anyhow!("legu 无平盘家数"))?;
     let date = parse_legu_date(&html).unwrap_or_default();
-    Ok(Breadth { adv, dec, flat, date })
+    let breadth = Breadth { adv, dec, flat, date };
+    if !breadth_counts_ok(&breadth) {
+        return Err(anyhow!("legu 涨跌家数全零（即使带日期也视为缺失）"));
+    }
+    Ok(breadth)
 }
 
 fn breadth_online() -> Result<(Breadth, String)> {
@@ -853,7 +878,14 @@ fn breadth_with_cache_in(
     dir: &std::path::Path,
     fetch: impl FnOnce() -> Result<(Breadth, String)>,
 ) -> BreadthOutcome {
-    match fetch() {
+    let fetched = fetch().and_then(|(breadth, source)| {
+        if breadth_counts_ok(&breadth) {
+            Ok((breadth, source))
+        } else {
+            Err(anyhow!("BREADTH_ALL_ZERO：涨跌平全零，即使带日期也视为缺失"))
+        }
+    });
+    match fetched {
         Ok((breadth, source)) => {
             let file = dir.join(format!("breadth_{}.json", today_yyyymmdd()));
             let payload = BreadthCacheFile {
@@ -897,7 +929,7 @@ fn breadth_with_cache_in(
                 let Ok(cached) = serde_json::from_str::<BreadthCacheFile>(&text) else {
                     continue;
                 };
-                if cached.breadth.date.is_empty() {
+                if cached.breadth.date.is_empty() || !breadth_counts_ok(&cached.breadth) {
                     continue;
                 }
                 return BreadthOutcome {
@@ -923,6 +955,11 @@ fn breadth_with_cache_in(
 
 fn breadth_with_cache() -> BreadthOutcome {
     breadth_with_cache_in(&cache_dir(), breadth_online)
+}
+
+/// 供罗盘等核心模块复用同一套 breadth 校验/缓存/stale 语义。
+pub(crate) fn breadth_current() -> BreadthOutcome {
+    breadth_with_cache()
 }
 
 // ---------- 指标计算 ----------
@@ -1639,7 +1676,8 @@ fn turnover_yi(quotes: &[SinaQuote]) -> f64 {
             let name = q.name.trim();
             name == "上证指数" || name == "深证成指"
         })
-        .map(|q| q.amount_wan / 10_000.0) // 万元 → 亿元
+        .filter_map(|q| q.amount_wan)
+        .map(|amount_wan| amount_wan / 10_000.0) // 万元 → 亿元
         .sum()
 }
 
@@ -2050,12 +2088,13 @@ fn pack_breadth(pack: &crate::core::pack::LoadedPack) -> Option<Breadth> {
     let adv = pack_number(row, "adv").filter(|v| *v >= 0.0)? as u32;
     let dec = pack_number(row, "dec").filter(|v| *v >= 0.0)? as u32;
     let flat = pack_number(row, "flat").filter(|v| *v >= 0.0)? as u32;
-    Some(Breadth {
+    let breadth = Breadth {
         adv,
         dec,
         flat,
         date: row.date.clone(),
-    })
+    };
+    breadth_counts_ok(&breadth).then_some(breadth)
 }
 
 fn pack_bond(pack: &crate::core::pack::LoadedPack) -> Option<Cached<Vec<(String, f64)>>> {
@@ -2331,7 +2370,26 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let core_quote_stale = quotes_c.as_ref().map(|c| c.stale).unwrap_or(true);
     if let Some(cached) = &quotes_c {
         note_stale(cached, &mut stale_dates);
-        sources.push(source_status("quotes", "宽基快照", String::new(), cached, "新浪快照"));
+        let usable = cached
+            .value
+            .iter()
+            .any(|q| q.price.is_some() && q.pct.is_some());
+        if usable {
+            sources.push(source_status(
+                "quotes",
+                "宽基快照",
+                String::new(),
+                cached,
+                "新浪快照",
+            ));
+        } else {
+            sources.push(failed_source(
+                "quotes",
+                "宽基快照",
+                "新浪快照",
+                "QUOTES_FIELDS_MISSING：价格/涨跌幅等必填字段全缺失",
+            ));
+        }
     } else if let Some(error) = &quotes_error {
         sources.push(failed_source(
             "quotes",
@@ -2355,7 +2413,10 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
             };
         }
     }
-    let breadth = breadth_outcome.breadth.clone();
+    let breadth = breadth_outcome.breadth.clone().filter(breadth_counts_ok);
+    if breadth.is_none() && breadth_outcome.breadth.is_some() {
+        breadth_outcome.error = "BREADTH_ALL_ZERO：涨跌平全零".to_string();
+    }
     let breadth_source = breadth_outcome.source.clone();
     let breadth_failure = breadth_outcome.error.clone();
     let (breadth_adv, breadth_dec, breadth_flat, breadth_date) = match &breadth {
@@ -2367,7 +2428,11 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let mut breadth_missing = breadth.is_none() || breadth_date_missing;
     let breadth_stale = !breadth_missing && (breadth_date_stale || breadth_outcome.stale);
     let mut breadth_reason = if breadth.is_none() {
-        "BREADTH_UNAVAILABLE".to_string()
+        if breadth_failure.contains("BREADTH_ALL_ZERO") {
+            "BREADTH_ALL_ZERO".to_string()
+        } else {
+            "BREADTH_UNAVAILABLE".to_string()
+        }
     } else {
         String::new()
     };
@@ -2526,16 +2591,23 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     };
 
     let amount_yi = turnover_yi(&quotes);
-    // A7：缺报价时 sum() 会落到 0；用标记把「真 0」与「缺失」分开。
-    let amount_missing = !quotes.iter().any(|q| q.name.trim() == "上证指数")
-        || !quotes.iter().any(|q| q.name.trim() == "深证成指");
+    // A7：缺报价/缺成交额时 sum() 会落到 0；用标记把「真 0」与「缺失」分开。
+    let amount_missing = ["上证指数", "深证成指"].iter().any(|name| {
+        quotes
+            .iter()
+            .find(|q| q.name.trim() == *name)
+            .and_then(|q| q.amount_wan)
+            .is_none()
+    });
     let mut last_pct = 0.0f64;
     let mut pct_missing = true;
     for q in &quotes {
         if q.name.contains("沪深300") {
-            // 新浪返回的涨跌幅为百分数（如 -0.59），统一换算为小数
-            last_pct = q.pct / 100.0;
-            pct_missing = false;
+            if let Some(pct) = q.pct {
+                // 新浪返回的涨跌幅为百分数（如 -0.59），统一换算为小数
+                last_pct = pct / 100.0;
+                pct_missing = false;
+            }
         }
     }
     let last_price = hs300.last().map(|p| p.close).unwrap_or(0.0);
@@ -2544,15 +2616,17 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         .map(|p| !(p.close.is_finite() && p.close > 0.0))
         .unwrap_or(true);
 
-    // 宽基指数快照（结构分化展示）
+    // 宽基指数快照（结构分化展示）；价格或涨跌幅缺失时不伪造 0。
     let mut indices = Vec::new();
     for wanted in ["上证指数", "上证50", "沪深300", "中证500", "创业板50"] {
         if let Some(q) = quotes.iter().find(|q| q.name == wanted) {
-            indices.push(IndexQuote {
-                name: q.name.clone(),
-                price: q.price,
-                pct: q.pct / 100.0,
-            });
+            if let (Some(price), Some(pct)) = (q.price, q.pct) {
+                indices.push(IndexQuote {
+                    name: q.name.clone(),
+                    price,
+                    pct: pct / 100.0,
+                });
+            }
         }
     }
 
@@ -2591,17 +2665,38 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         _ => None,
     };
 
-    // 量能分位：上证指数成交量 120 日分位；短历史不得用缩窗冒充 120 日。
+    // 量能分位：上证指数成交量 120 日分位；短历史/缺量/落后目标日均不得冒充。
     let vols: Vec<f64> = sh_index.iter().map(|p| p.volume).collect();
-    let vol_window = percentile_last_window(&vols, 120);
+    // 只校验真正进入 120 日分位的窗口；更早的休市占位行不应污染当前证据。
+    let volume_invalid = sh_index
+        .iter()
+        .rev()
+        .take(120)
+        .any(|p| !p.volume.is_finite() || p.volume <= 0.0);
+    let sh_last_date = sh_index
+        .last()
+        .map(|p| normalize_date(&p.date))
+        .unwrap_or_default();
+    let volume_lagging = !sh_last_date.is_empty()
+        && !core_date.is_empty()
+        && sh_last_date < core_date;
+    let vol_window = if volume_invalid || volume_lagging {
+        None
+    } else {
+        percentile_last_window(&vols, 120)
+    };
     let vol_missing = vol_window.is_none();
-    let vol_stale = sh_index_stale;
+    let vol_stale = sh_index_stale || volume_lagging;
     let vol_pct = vol_window.unwrap_or(0.0);
     let vol_reason = if vols.is_empty() {
         "VOLUME_SERIES_EMPTY".to_string()
+    } else if volume_invalid {
+        "VOLUME_INVALID".to_string()
+    } else if volume_lagging {
+        "VOLUME_LAGGING".to_string()
     } else if vol_window.is_none() {
         "VOLUME_INSUFFICIENT_SAMPLE".to_string()
-    } else if vol_stale {
+    } else if sh_index_stale {
         "VOLUME_STALE".to_string()
     } else {
         String::new()
@@ -2769,7 +2864,17 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         }
     }
     let etf_vol_pct = etf_c.and_then(|c| {
-        let vols: Vec<f64> = c.value.iter().map(|p| p.volume).collect();
+        let last_date = c.value.last().map(|p| normalize_date(&p.date))?;
+        if !core_date.is_empty() && last_date < core_date {
+            return None;
+        }
+        let mut vols = Vec::with_capacity(c.value.len());
+        for point in &c.value {
+            if !point.volume.is_finite() || point.volume <= 0.0 {
+                return None;
+            }
+            vols.push(point.volume);
+        }
         percentile_last_window(&vols, 60)
     });
 
@@ -3090,7 +3195,7 @@ mod tests {
     fn quote(name: &str, amount_wan: f64) -> SinaQuote {
         SinaQuote {
             name: name.to_string(),
-            amount_wan,
+            amount_wan: Some(amount_wan),
             ..Default::default()
         }
     }
@@ -3284,6 +3389,7 @@ mod tests {
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": []}}),
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{}]}}),
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 0}]}}),
+            serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 5}]}}),
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"not-a-key": 3}]}}),
             serde_json::json!({"data": {}}),
         ] {
@@ -3965,9 +4071,9 @@ mod tests {
         let hs300 = p16_cached(p16_points(&dates, 4063.0, 100.0));
         let sh_index = p16_cached(p16_long_points(120, 3606.0, 120.0));
         let quotes = p16_cached(vec![
-            SinaQuote { name: "沪深300".into(), price: 4063.0, pct: 1.0, amount_wan: 100.0 },
-            SinaQuote { name: "上证指数".into(), price: 3606.0, pct: 0.5, amount_wan: 100.0 },
-            SinaQuote { name: "深证成指".into(), price: 12000.0, pct: 0.8, amount_wan: 100.0 },
+            SinaQuote { name: "沪深300".into(), price: Some(4063.0), pct: Some(1.0), amount_wan: Some(100.0) },
+            SinaQuote { name: "上证指数".into(), price: Some(3606.0), pct: Some(0.5), amount_wan: Some(100.0) },
+            SinaQuote { name: "深证成指".into(), price: Some(12000.0), pct: Some(0.8), amount_wan: Some(100.0) },
         ]);
         let valuations = VALUATION_SYMBOLS[1..]
             .iter()
@@ -4132,6 +4238,160 @@ mod tests {
             pack_bond(&loaded).is_some(),
             "同日同值重复不应误报冲突"
         );
+    }
+
+    #[test]
+    fn breadth_full_zero_with_date_is_missing_and_not_cached() {
+        let dir = p16_dir("breadth-zero-date");
+        let outcome = breadth_with_cache_in(&dir, || {
+            Ok((
+                Breadth {
+                    adv: 0,
+                    dec: 0,
+                    flat: 0,
+                    date: "2026-11-25".into(),
+                },
+                "乐咕".into(),
+            ))
+        });
+        assert!(outcome.breadth.is_none(), "全零带日期也不得 available");
+        assert!(outcome.error.contains("BREADTH_ALL_ZERO"), "{}", outcome.error);
+        assert!(
+            !dir.join("cache")
+                .read_dir()
+                .map(|mut entries| entries.any(|e| e
+                    .map(|e| e.file_name().to_string_lossy().starts_with("breadth_"))
+                    .unwrap_or(false)))
+                .unwrap_or(false),
+            "全零不得写入 breadth 缓存"
+        );
+        assert!(breadth_counts_ok(&Breadth {
+            adv: 0,
+            dec: 5,
+            flat: 1,
+            date: "2026-11-25".into()
+        }));
+    }
+
+    #[test]
+    fn breadth_cache_full_zero_is_skipped() {
+        let dir = p16_dir("breadth-zero-cache");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let payload = serde_json::json!({
+            "breadth": {"adv":0,"dec":0,"flat":0,"date":"2026-11-25"},
+            "source": "乐咕"
+        });
+        std::fs::write(
+            cache.join("breadth_20261125.json"),
+            payload.to_string(),
+        )
+        .unwrap();
+        let outcome = breadth_with_cache_in(&cache, || Err(anyhow!("online down")));
+        assert!(outcome.breadth.is_none());
+    }
+
+    #[test]
+    fn hs300_missing_pct_and_partial_amount_stay_missing() {
+        let data = p16_dir("quote-fields-missing");
+        let mut online = p16_online_all();
+        online.quotes_result = Ok(p16_cached(vec![
+            SinaQuote {
+                name: "沪深300".into(),
+                price: Some(4063.0),
+                pct: None,
+                amount_wan: Some(100.0),
+            },
+            SinaQuote {
+                name: "上证指数".into(),
+                price: Some(3606.0),
+                pct: Some(0.5),
+                amount_wan: None,
+            },
+            SinaQuote {
+                name: "深证成指".into(),
+                price: Some(12000.0),
+                pct: Some(0.8),
+                amount_wan: Some(100.0),
+            },
+        ]));
+        let snap = assemble_market(online, &data).unwrap();
+        assert!(snap.pct_missing, "沪深300 缺涨跌字段必须 missing");
+        assert!(snap.amount_missing, "成交额单字段缺失必须 missing");
+        assert!((snap.amount_yi - 0.01).abs() < 1e-9, "只累计有值的一侧");
+        assert!(
+            !snap.indices.iter().any(|index| index.name == "沪深300"),
+            "缺涨跌幅不得伪造 0 进入指数快照"
+        );
+    }
+
+    #[test]
+    fn zero_or_lagging_volume_marks_volume_missing() {
+        let data = p16_dir("volume-zero");
+        let mut online = p16_online_all();
+        let mut points = p16_long_points(120, 3606.0, 120.0);
+        points.last_mut().unwrap().volume = 0.0;
+        online.sh_index_result = Ok(p16_cached(points));
+        let snap = assemble_market(online, &data).unwrap();
+        assert!(snap.vol_missing);
+        assert_eq!(snap.vol_reason, "VOLUME_INVALID");
+        assert_eq!(snap.vol_pct, 0.0);
+
+        let data = p16_dir("volume-old-zero");
+        let mut online = p16_online_all();
+        let mut points = p16_long_points(130, 3606.0, 120.0);
+        // 窗口外的历史休市占位行不参与 120 日分位，不应让当前量能缺失。
+        points[0].volume = 0.0;
+        online.sh_index_result = Ok(p16_cached(points));
+        let snap = assemble_market(online, &data).unwrap();
+        assert!(!snap.vol_missing, "{}", snap.vol_reason);
+        assert_eq!(snap.vol_reason, "");
+
+        let data = p16_dir("volume-lagging");
+        let mut online = p16_online_all();
+        let mut points = p16_long_points(120, 3606.0, 120.0);
+        points.last_mut().unwrap().date = "2026-11-26".into();
+        online.sh_index_result = Ok(p16_cached(points));
+        let snap = assemble_market(online, &data).unwrap();
+        assert!(snap.vol_missing);
+        assert_eq!(snap.vol_reason, "VOLUME_LAGGING");
+    }
+
+    #[test]
+    fn sina_quote_bad_numbers_stay_none_not_zero() {
+        let text = r#"var hq_str_s_sh000300="沪深300,abc,1,0.5,100,NaN";
+var hq_str_s_sh000001="上证指数,3606.0,1,0.5,100,100.0";"#;
+        let quotes = parse_sina_quotes_text(text);
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0].name, "沪深300");
+        assert!(quotes[0].price.is_none());
+        assert_eq!(quotes[0].pct, Some(0.5));
+        assert!(quotes[0].amount_wan.is_none());
+        assert_eq!(quotes[1].price, Some(3606.0));
+        assert_eq!(quotes[1].amount_wan, Some(100.0));
+    }
+
+    #[test]
+    fn snapshot_breadth_full_zero_is_missing_even_with_date() {
+        let data = p16_dir("breadth-zero-snapshot");
+        let mut online = p16_online_all();
+        online.breadth_result = BreadthOutcome {
+            breadth: Some(Breadth {
+                adv: 0,
+                dec: 0,
+                flat: 0,
+                date: "2026-11-27".into(),
+            }),
+            source: "乐咕".into(),
+            stale: false,
+            cache_date: None,
+            error: String::new(),
+            origin: DataOrigin::Online,
+        };
+        let snap = assemble_market(online, &data).unwrap();
+        assert!(snap.breadth_missing);
+        assert_eq!(snap.breadth_reason, "BREADTH_ALL_ZERO");
+        assert!(snap.temperature_missing);
     }
 
     #[test]

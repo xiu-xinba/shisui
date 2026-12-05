@@ -36,6 +36,7 @@ pub const REAL_WF_SPLIT_NUM: usize = 3;
 pub const REAL_WF_SPLIT_DEN: usize = 4;
 
 const R_PRICE_HISTORY_INSUFFICIENT: &str = "HISTORY_UNDER_10Y";
+const R_VOLUME_INVALID: &str = "VOLUME_INVALID";
 const R_PE_HISTORY_MISSING: &str = "PE_HISTORY_MISSING";
 const R_PE_DATE_CONFLICT: &str = "PE_VALUE_CONFLICT";
 const R_PE_LATEST_INVALID: &str = "PE_LATEST_INVALID";
@@ -455,13 +456,26 @@ fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
 }
 
 fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
+    // 只看会参与分位计算的最近 MIN_VOLUME_SAMPLES 根日线：
+    // 窗口内出现 0/非有限即缺失，更早的历史占位行不影响当前证据。
     let mut window: Vec<(String, f64)> = points
         .iter()
-        .filter(|p| p.date.as_str() <= date && p.volume.is_finite() && p.volume >= 0.0)
+        .filter(|p| p.date.as_str() <= date)
         .map(|p| (p.date.clone(), p.volume))
         .collect();
     if window.len() > MIN_VOLUME_SAMPLES {
         window = window.split_off(window.len() - MIN_VOLUME_SAMPLES);
+    }
+    if window
+        .iter()
+        .any(|(_, volume)| !volume.is_finite() || *volume <= 0.0)
+    {
+        return PctOutcome {
+            value: None,
+            as_of: Some(date.to_string()),
+            status: Status::Missing,
+            reason: Some(R_VOLUME_INVALID),
+        };
     }
     let Some((last_date, current)) = window.last().cloned() else {
         return PctOutcome {
@@ -471,6 +485,14 @@ fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_SAMPLE_INSUFFICIENT),
         };
     };
+    if last_date != date {
+        return PctOutcome {
+            value: None,
+            as_of: Some(last_date),
+            status: Status::Stale,
+            reason: Some(R_VOLUME_INVALID),
+        };
+    }
     if window.len() < MIN_VOLUME_SAMPLES {
         return PctOutcome {
             value: None,
@@ -927,8 +949,8 @@ fn fetch_context() -> ContextFetch {
             None
         }
     };
-    let breadth = match data::breadth_em() {
-        Ok(b) => {
+    let breadth = match data::breadth_current().breadth {
+        Some(b) => {
             let total = b.adv.saturating_add(b.dec) as f64;
             let date = normalize_date(&b.date).unwrap_or(b.date);
             if total > 0.0 && !date.is_empty() {
@@ -938,8 +960,8 @@ fn fetch_context() -> ContextFetch {
                 None
             }
         }
-        Err(e) => {
-            gaps.push(format!("BREADTH_FETCH_FAILED:{e:#}"));
+        None => {
+            gaps.push("BREADTH_UNAVAILABLE".into());
             None
         }
     };
@@ -1610,6 +1632,28 @@ mod tests {
         assert_eq!(erp.status, Status::Missing);
         assert_eq!(erp.missing_reason, Some(R_NO_COMMON_DATE));
         assert!(erp.value.is_none());
+    }
+
+    #[test]
+    fn zero_volume_is_missing_in_compass_not_real_zero() {
+        let mut parts = synthetic_parts("000300", 2600);
+        parts.points.last_mut().unwrap().volume = 0.0;
+        let inputs = build_inputs(&parts).unwrap();
+        let last = inputs.last().unwrap();
+        assert!(last.volume_percentile.value.is_none());
+        assert_eq!(last.volume_percentile.missing_reason, Some(R_VOLUME_INVALID));
+    }
+
+    #[test]
+    fn old_zero_volume_outside_window_does_not_poison_current_evidence() {
+        let mut parts = synthetic_parts("000300", 2600);
+        // 窗口外的休市占位行（0 量）不应影响最近 120 日的量能分位。
+        parts.points[0].volume = 0.0;
+        let inputs = build_inputs(&parts).unwrap();
+        let last = inputs.last().unwrap();
+        assert!(last.volume_percentile.value.is_some());
+        assert_eq!(last.volume_percentile.status, Status::Available);
+        assert_eq!(last.volume_percentile.missing_reason, None);
     }
 
     #[test]
