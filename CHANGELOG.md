@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.4.0.5] - 2026-12-06
+
+### Fixed
+
+- 乐咕/东财 breadth 全零（即使带日期）判缺失；缓存、Pack、在线同校验；单侧为 0 仍保留。
+- 新浪快照 price/pct/amount 改为可空：坏数字不落 0；沪深300 缺涨跌、成交额单字段缺失各自标记 missing；缺价格/涨跌的指数不进入指数快照。
+- 量能只校验进入 120 日分位的窗口：窗口内 0/非有限→`VOLUME_INVALID`，日线落后目标日→`VOLUME_LAGGING`；ETF 60 日同样；窗口外历史休市占位行不再污染当前证据。
+- 罗盘上下文改用 `data::breadth_current`，与快照共用 missing/stale 语义。
+- 罗盘新原因码/blocker 中文标签；`KLINE_INCOMPLETE` 来源行改为「主源不完整/备源不足（target/latest）」；四问卡头显示评估日（同数据日折叠）。
+
 ## [1.4.0.4] - 2026-12-05
 
 ### Fixed
