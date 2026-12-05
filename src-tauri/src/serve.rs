@@ -4,7 +4,7 @@
 //! 静态页注入 token meta，API 校验 token/Host/Origin；不做 CORS。
 //! 业务命令统一走 [`crate::commands::dispatch`]。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use http_body_util::{BodyExt, Full};
@@ -364,6 +364,28 @@ fn open_browser(url: &str) {
     }
 }
 
+/// P1-01：serve 必须使用隔离数据目录，禁止省略或指向真实桌面 APPDATA。
+fn resolve_data_dir(selected: Option<&Path>, real_app: &Path) -> Result<PathBuf, String> {
+    let Some(selected) = selected else {
+        return Err(
+            "--serve 必须显式指定 --data-dir；拒绝使用真实 %APPDATA%\\ashare-quant（桌面端与 serve 会并发写同一份数据）"
+                .to_string(),
+        );
+    };
+    std::fs::create_dir_all(selected)
+        .map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+    let dir = std::fs::canonicalize(selected)
+        .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    let real = std::fs::canonicalize(real_app).unwrap_or_else(|_| real_app.to_path_buf());
+    if dir == real {
+        return Err(
+            "SERVE_DATA_DIR_IS_REAL_APPDATA：--serve 不得使用真实 %APPDATA%\\ashare-quant；请指定隔离目录"
+                .to_string(),
+        );
+    }
+    Ok(dir)
+}
+
 /// 命令行入口：解析参数、设置数据目录、绑定 127.0.0.1、进入服务循环。
 pub fn run_from_args(raw: &[String]) -> Result<(), String> {
     let args = parse_args(raw)?;
@@ -372,14 +394,12 @@ pub fn run_from_args(raw: &[String]) -> Result<(), String> {
     }
     let web_dir = std::fs::canonicalize(&args.web_dir)
         .map_err(|e| format!("canonicalize --web-dir 失败：{e}"))?;
-    if let Some(dir) = &args.data_dir {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
-        let dir = std::fs::canonicalize(dir).map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
-        if !crate::core::store::set_data_dir_override(dir) {
-            return Err("数据目录覆盖已被设置，不能重复指定".to_string());
-        }
-    } else {
-        println!("[serve] 未指定 --data-dir：使用真实 %APPDATA%\\ashare-quant；不要同时运行桌面版，两者会并发写同一份数据");
+    let data_dir = resolve_data_dir(
+        args.data_dir.as_deref(),
+        &crate::core::store::default_app_data_dir(),
+    )?;
+    if !crate::core::store::set_data_dir_override(data_dir) {
+        return Err("数据目录覆盖已被设置，不能重复指定".to_string());
     }
     let token = random_token()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -420,6 +440,29 @@ mod tests {
             dir
         });
         let _ = crate::core::store::set_data_dir_override(dir.clone());
+    }
+
+    #[test]
+    fn serve_requires_isolated_data_dir() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("serve-isolation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real-appdata");
+        let isolated = root.join("isolated");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+
+        let err = resolve_data_dir(None, &real).unwrap_err();
+        assert!(err.contains("--data-dir"), "{err}");
+        assert!(err.contains("真实"), "{err}");
+
+        let err = resolve_data_dir(Some(&real), &real).unwrap_err();
+        assert!(err.contains("SERVE_DATA_DIR_IS_REAL_APPDATA"), "{err}");
+
+        let resolved = resolve_data_dir(Some(&isolated), &real).unwrap();
+        assert_eq!(resolved, isolated.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn start_server() -> (Arc<ServeConfig>, SocketAddr) {

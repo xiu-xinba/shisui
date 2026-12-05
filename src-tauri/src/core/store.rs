@@ -60,13 +60,19 @@ pub fn set_data_dir_override(path: PathBuf) -> bool {
     DATA_DIR_OVERRIDE.set(path).is_ok()
 }
 
+/// 真实桌面应用数据目录（%APPDATA%\ashare-quant）；不创建目录。
+/// serve 用它做“禁止与桌面共用”的拒绝基准。
+pub fn default_app_data_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("ashare-quant")
+}
+
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = DATA_DIR_OVERRIDE.get() {
         let _ = std::fs::create_dir_all(dir);
         return dir.clone();
     }
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = PathBuf::from(base).join("ashare-quant");
+    let dir = default_app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
