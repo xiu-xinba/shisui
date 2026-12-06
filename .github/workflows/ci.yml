@@ -43,6 +43,23 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/check_versions.ps1
 
+      - name: Installer self-tests
+        shell: powershell
+        run: |
+          $tests = @(
+            "installer/setup_flow_selftest.ps1",
+            "installer/task_migrate_selftest.ps1",
+            "installer/updateview_task_selftest.ps1",
+            "installer/uninstall_manifest_selftest.ps1",
+            "installer/retire_old_selftest.ps1",
+            "installer/conflict_selftest.ps1",
+            "installer/release_chain_selftest.ps1"
+          )
+          foreach ($test in $tests) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File $test
+            if ($LASTEXITCODE -ne 0) { throw "$test failed (exit $LASTEXITCODE)" }
+          }
+
       - name: Rust lint
         shell: pwsh
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
@@ -50,6 +67,14 @@ jobs:
       - name: Rust tests
         shell: pwsh
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Build runnable artifact (locked)
+        shell: pwsh
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Runtime smoke (version, serve isolation, compass states)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_release.ps1
 
       - name: Frontend syntax (app.js)
         shell: pwsh

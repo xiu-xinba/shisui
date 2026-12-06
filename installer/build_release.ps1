@@ -92,10 +92,10 @@ try {
 
     if ($FailStage -eq "prereq") { throw "（测试钩子）FailStage=prereq：模拟预检失败，旧安装包与旧清单必须保留。" }
 
-    Write-Output "== cargo build --release --offline =="
+    Write-Output "== cargo build --release --offline --locked =="
     Push-Location $srcTauri
-    try { & cargo build --release --offline; $cargoExit = $LASTEXITCODE } finally { Pop-Location }
-    if ($cargoExit -ne 0) { throw "cargo build --release --offline 失败（exit $cargoExit）" }
+    try { & cargo build --release --offline --locked; $cargoExit = $LASTEXITCODE } finally { Pop-Location }
+    if ($cargoExit -ne 0) { throw "cargo build --release --offline --locked 失败（exit $cargoExit）" }
     if ($FailStage -eq "cargo") { throw "（测试钩子）FailStage=cargo：模拟 cargo 成功后构建失败，旧包与旧清单必须保留。" }
     if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) { throw "未找到 release 产物：$targetExe" }
 
@@ -174,7 +174,7 @@ try {
     Write-Output "== collect crate licenses (target $targetTriple) =="
     Push-Location $srcTauri
     try {
-        & cargo metadata --format-version 1 --filter-platform $targetTriple | Out-File -LiteralPath (Join-Path $stageDir "cargo-metadata.json") -Encoding UTF8
+        & cargo metadata --format-version 1 --filter-platform $targetTriple --locked | Out-File -LiteralPath (Join-Path $stageDir "cargo-metadata.json") -Encoding UTF8
         if ($LASTEXITCODE -ne 0) { throw "cargo metadata 失败（exit $LASTEXITCODE）" }
     } finally { Pop-Location }
     $metaText = (Get-Content -LiteralPath (Join-Path $stageDir "cargo-metadata.json") -Raw -Encoding UTF8) -replace '^\xEF\xBB\xBF', ''
