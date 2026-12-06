@@ -55,5 +55,33 @@ if ($finishAt -lt 0) {
     }
 }
 
+# S6-1：模拟 schtasks 创建失败（返回非 0）——函数必须消费返回码，
+# 失败分支必须写日志/交互提示，并设置非 0 安装退出码；成功分支才允许报成功。
+$createAt = $nsi.IndexOf("Function CreateDailyTask")
+if ($createAt -lt 0) {
+    Fail "缺少 CreateDailyTask"
+} else {
+    $createEnd = $nsi.IndexOf("FunctionEnd", $createAt)
+    if ($createEnd -lt 0) {
+        Fail "CreateDailyTask 未闭合"
+    } else {
+        $createBlock = $nsi.Substring($createAt, $createEnd - $createAt)
+        if ($createBlock -notmatch 'nsExec::ExecToLog\s+''schtasks /Create') { Fail "CreateDailyTask 未调用 schtasks /Create" }
+        if ($createBlock -notmatch 'Pop\s+\$0') { Fail "CreateDailyTask 未消费 schtasks 返回码" }
+        if ($createBlock -notmatch '\$\{If\}\s+\$0\s*==\s*0') { Fail "CreateDailyTask 未区分成功/失败返回码" }
+        if ($createBlock -notmatch 'SetErrorLevel\s+9') { Fail "计划任务创建失败未设置非 0 安装退出码" }
+        if ($createBlock -notmatch 'IfSilent') { Fail "计划任务创建失败未区分静默安装" }
+        if ($createBlock -notmatch 'MB_ICONSTOP') { Fail "交互安装计划任务创建失败缺少明确提示" }
+        $successAt = $createBlock.IndexOf('计划任务创建成功')
+        $failAt = $createBlock.IndexOf('计划任务创建失败')
+        $errorLevelAt = $createBlock.IndexOf('SetErrorLevel 9')
+        if ($successAt -lt 0 -or $failAt -lt 0 -or $errorLevelAt -lt 0) {
+            Fail "计划任务创建成功/失败分支锚点缺失"
+        } elseif (-not ($successAt -lt $errorLevelAt -and $errorLevelAt -lt $failAt)) {
+            Fail "计划任务创建成功提示必须只在成功分支，失败分支需先写日志再返回非 0"
+        }
+    }
+}
+
 if ($failed -gt 0) { Write-Output "SETUP_FLOW_SELFTEST_FAILED"; exit 1 }
 Write-Output "SETUP_FLOW_SELFTEST_OK"

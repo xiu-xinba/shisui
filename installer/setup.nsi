@@ -642,9 +642,21 @@ Function un.CloseRunningApps
   un_close_done:
 FunctionEnd
 
-; 仅在确认任务不存在且需要创建时调用；/F 只在这里用于幂等创建
+; 仅在确认任务不存在且需要创建时调用；/F 只在这里用于幂等创建。
+; S6-1：必须消费 schtasks 返回码；失败不得以成功结束（静默安装同样返回非 0）。
 Function CreateDailyTask
+  ClearErrors
   nsExec::ExecToLog 'schtasks /Create /F /TN "Shisui Daily Report" /TR "\$\"$INSTDIR\${PRODUCT_EXE}\$\" --report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 16:10'
+  Pop $0
+  ${If} $0 == 0
+    DetailPrint "计划任务创建成功（schtasks exit 0）。"
+  ${Else}
+    SetErrorLevel 9
+    DetailPrint "计划任务创建失败（schtasks exit $0）：程序已安装，但每日自动研判未启用。"
+    IfSilent task_create_failed_done
+    MessageBox MB_OK|MB_ICONSTOP "每日自动研判计划任务创建失败（schtasks exit $0）。程序已安装，但每日自动研判未启用；请以管理员身份重新运行安装程序，或在 Windows 任务计划程序中手动创建。" /SD IDOK
+    task_create_failed_done:
+  ${EndIf}
 FunctionEnd
 
 ; C2/C3：升级且目录变化时迁移已有任务的程序路径。
