@@ -939,7 +939,7 @@ fn ai_http_call(
         target = core::ai_endpoint::redirect_target(&target, location, has_key)
             .map_err(AiHttpError::Message)?;
         // 301/302/303 对 POST 按浏览器语义改为 GET；307/308 保持方法与请求体。
-        if method != "GET" && matches!(status, 301 | 302 | 303) {
+        if method != "GET" && matches!(status, 301..=303) {
             method = "GET".into();
             body = None;
         }
