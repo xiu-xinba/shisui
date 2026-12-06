@@ -873,9 +873,84 @@ fn ai_session_id() -> String {
     format!("{:032x}", mix)
 }
 
+#[derive(Debug)]
+enum AiHttpError {
+    Status(u16),
+    Message(String),
+}
+
+impl std::fmt::Display for AiHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AiHttpError::Status(code) => write!(f, "HTTP {code}"),
+            AiHttpError::Message(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// AI 出站请求统一入口：连接层 DNS 校验 + 手动重定向 + 带 Key 强制 HTTPS。
+fn ai_http_call(
+    method: &str,
+    url: &str,
+    api_key: &str,
+    body: Option<&serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<ureq::Response, AiHttpError> {
+    let has_key = !api_key.trim().is_empty();
+    let mut target = core::ai_endpoint::validate_ai_target(url, has_key)
+        .map_err(AiHttpError::Message)?;
+    let agent = core::ai_endpoint::safe_agent();
+    let mut method = method.to_string();
+    let mut body = body.cloned();
+    for hop in 0..=5 {
+        let mut req = agent
+            .request(&method, &target)
+            .set("User-Agent", AI_UA)
+            .set("x-opencode-session", &ai_session_id())
+            .timeout(timeout);
+        if has_key {
+            req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+        }
+        let result = match &body {
+            Some(json) => req
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_json(json.clone()),
+            None => req
+                .set("Accept", "application/json")
+                .call(),
+        };
+        let resp = match result {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => resp,
+            Err(ureq::Error::Status(code, _)) => return Err(AiHttpError::Status(code)),
+            Err(e) => return Err(AiHttpError::Message(e.to_string())),
+        };
+        let status = resp.status();
+        if !(300..400).contains(&status) {
+            return Ok(resp);
+        }
+        if hop == 5 {
+            return Err(AiHttpError::Message("AI 接口重定向次数过多".into()));
+        }
+        let location = resp
+            .header("Location")
+            .ok_or_else(|| AiHttpError::Message("AI 接口重定向缺少 Location".into()))?;
+        target = core::ai_endpoint::redirect_target(&target, location, has_key)
+            .map_err(AiHttpError::Message)?;
+        // 301/302/303 对 POST 按浏览器语义改为 GET；307/308 保持方法与请求体。
+        if method != "GET" && matches!(status, 301 | 302 | 303) {
+            method = "GET".into();
+            body = None;
+        }
+    }
+    Err(AiHttpError::Message("AI 接口重定向次数过多".into()))
+}
+
 pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
-    // SSRF 防护：所有 AI 出站请求统一走公网 http/https 主机校验。
-    let base = core::ai_endpoint::validate_base_url(base_url)?;
+    // SSRF 防护：所有 AI 出站请求统一走公网 http/https 主机校验；带 Key 必须 HTTPS。
+    let has_key = !api_key.trim().is_empty();
+    let base = core::ai_endpoint::validate_ai_target(base_url, has_key)?;
     let url = format!("{base}/chat/completions");
     let body = serde_json::json!({
         "model": model,
@@ -885,15 +960,14 @@ pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &st
             { "role": "user", "content": prompt }
         ]
     });
-    let resp = ureq::post(&url)
-        .set("Authorization", &format!("Bearer {api_key}"))
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
-        .set("User-Agent", AI_UA)
-        .set("x-opencode-session", &ai_session_id())
-        .timeout(std::time::Duration::from_secs(90))
-        .send_json(body)
-        .map_err(|e| format!("AI 请求失败：{e}"))?;
+    let resp = ai_http_call(
+        "POST",
+        &url,
+        api_key,
+        Some(&body),
+        std::time::Duration::from_secs(90),
+    )
+    .map_err(|e| format!("AI 请求失败：{e}"))?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("响应解析失败：{e}"))?;
@@ -950,20 +1024,20 @@ async fn fetch_ai_models(
             &api_key,
             "",
         )?;
-        let base = core::ai_endpoint::validate_base_url(&base)?;
+        let base = core::ai_endpoint::validate_ai_target(&base, true)?;
         if key.trim().is_empty() {
             return Err("尚未配置 API Key，无法获取模型列表".to_string());
         }
         let url = format!("{base}/models");
-        let resp = match ureq::get(&url)
-            .set("Authorization", &format!("Bearer {}", key.trim()))
-            .set("User-Agent", AI_UA)
-            .set("x-opencode-session", &ai_session_id())
-            .timeout(std::time::Duration::from_secs(15))
-            .call()
-        {
+        let resp = match ai_http_call(
+            "GET",
+            &url,
+            &key,
+            None,
+            std::time::Duration::from_secs(15),
+        ) {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(AiHttpError::Status(code)) => {
                 return Err(match code {
                     401 | 403 => format!("Key 无效或无权限（HTTP {code}），请检查 API Key"),
                     404 => "该接口不支持模型列表，请手动填写模型".to_string(),
@@ -971,10 +1045,10 @@ async fn fetch_ai_models(
                     _ => format!("接口返回异常状态 {code}"),
                 });
             }
-            Err(e) if e.to_string().to_lowercase().contains("timed out") => {
+            Err(AiHttpError::Message(e)) if e.to_lowercase().contains("timed out") => {
                 return Err("获取模型列表超时（15 秒），请检查网络或稍后重试".to_string());
             }
-            Err(e) => return Err(format!("获取模型列表失败：{e}")),
+            Err(AiHttpError::Message(e)) => return Err(format!("获取模型列表失败：{e}")),
         };
         let text = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
             .map_err(|e| format!("读取模型列表响应失败：{e:#}"))?;

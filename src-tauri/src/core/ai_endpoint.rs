@@ -2,16 +2,16 @@
 //!
 //! AI 请求（`ai_chat` / 报告生成）与模型列表拉取都只在用户配置的 Base URL 上发起；
 //! 这里统一做主机校验：只允许 http/https，拒绝 localhost、环回、私有与保留地址，
-//! 避免被注入的页面代码把请求引向本机或内网服务。DNS 解析结果不在本层校验
-//! （连接目标由 ureq 解析），但十进制/八进制等纯数字主机变体一并拒绝。
+//! 避免被注入的页面代码把请求引向本机或内网服务。DNS 解析结果在连接层再次校验
+//! （[`SafeResolver`]），重定向目标也必须通过同一套主机/同源/HTTPS 规则。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 fn blocked() -> String {
     "该地址指向本机或内网（SSRF 防护），请填写公网 http/https 接口地址".to_string()
 }
 
-fn blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -87,9 +87,154 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
     Ok(base)
 }
 
+/// 携带 API Key 时必须使用 HTTPS；无 Key 时允许公网 HTTP。
+pub fn validate_ai_target(raw: &str, has_key: bool) -> Result<String, String> {
+    let base = validate_base_url(raw)?;
+    if has_key && !base.to_ascii_lowercase().starts_with("https://") {
+        return Err("携带 API Key 时必须使用 HTTPS 接口".to_string());
+    }
+    Ok(base)
+}
+
+/// 连接层 DNS 解析校验：解析结果里的任一地址命中本机/内网/保留段即拒绝。
+/// ureq 使用本 resolver 的返回值连接，避免“先校验域名、再重新解析”的绕过。
+pub struct SafeResolver;
+
+impl ureq::Resolver for SafeResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = netloc
+            .to_socket_addrs()
+            .map_err(std::io::Error::other)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "域名没有可用地址",
+            ));
+        }
+        if addrs.iter().any(|addr| blocked_ip(addr.ip())) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                blocked(),
+            ));
+        }
+        Ok(addrs)
+    }
+}
+
+/// 统一关闭自动重定向；调用方只跟随通过 [`redirect_target`] 校验的目标。
+pub fn safe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(SafeResolver)
+        .build()
+}
+
+fn url_parts(raw: &str) -> Option<(&'static str, String, u16)> {
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("https://") {
+        ("https", &raw[8..])
+    } else if lower.starts_with("http://") {
+        ("http", &raw[7..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
+        let end = after.find(']')?;
+        let host = &after[..end];
+        let port = after[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        (host.to_string(), port)
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            (host.to_string(), port.parse::<u16>().ok())
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else {
+        (host_port.to_string(), None)
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    Some((
+        scheme,
+        host.trim_end_matches('.').to_ascii_lowercase(),
+        port.unwrap_or(default_port),
+    ))
+}
+
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (url_parts(a), url_parts(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn reject_userinfo(location: &str) -> Result<(), String> {
+    let lower = location.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &location[8..]
+    } else if lower.starts_with("http://") {
+        &location[7..]
+    } else {
+        location
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("重定向地址不得包含用户名/密码".to_string());
+    }
+    Ok(())
+}
+
+fn build_redirect_url(current: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.chars().any(|c| c.is_control()) {
+        return Err("重定向地址为空或包含控制字符".to_string());
+    }
+    if loc.contains('\\') || loc.contains('\0') {
+        return Err("重定向地址包含非法字符".to_string());
+    }
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        reject_userinfo(loc)?;
+        return Ok(loc.to_string());
+    }
+    let Some((scheme, _, _)) = url_parts(current) else {
+        return Err("当前地址不是有效的 http/https 地址".to_string());
+    };
+    if let Some(rest) = loc.strip_prefix("//") {
+        reject_userinfo(&format!("{scheme}://{rest}"))?;
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    if loc.starts_with('/') {
+        if loc.split('/').any(|seg| seg == "..") {
+            return Err("重定向路径不得包含 ..".to_string());
+        }
+        let rest = current
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(current);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    Err("重定向地址必须是绝对 URL 或同源绝对路径".to_string())
+}
+
+/// 校验并返回重定向目标：必须公网、带 Key 时必须 HTTPS、且必须与当前地址同源。
+pub fn redirect_target(current: &str, location: &str, has_key: bool) -> Result<String, String> {
+    let target = build_redirect_url(current, location)?;
+    let target = validate_ai_target(&target, has_key)?;
+    if !same_origin(current, &target) {
+        return Err("拒绝跨域重定向，避免向其他主机发送请求内容".to_string());
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_base_url;
+    use super::*;
 
     fn ok(url: &str) {
         assert!(validate_base_url(url).is_ok(), "应接受：{url}");
@@ -162,5 +307,51 @@ mod tests {
             validate_base_url("https://example.com/v1///").unwrap(),
             "https://example.com/v1"
         );
+    }
+
+    #[test]
+    fn carrying_a_key_requires_https() {
+        assert!(validate_ai_target("http://example.com/v1", true).is_err());
+        assert!(validate_ai_target("https://example.com/v1", true).is_ok());
+        assert!(validate_ai_target("http://example.com/v1", false).is_ok());
+    }
+
+    #[test]
+    fn safe_resolver_rejects_resolved_loopback_private_and_reserved() {
+        use ureq::Resolver as _;
+        assert!(SafeResolver.resolve("localhost:80").is_err());
+        assert!(SafeResolver.resolve("127.0.0.1:80").is_err());
+        assert!(SafeResolver.resolve("10.0.0.1:80").is_err());
+        assert!(SafeResolver.resolve("169.254.1.1:80").is_err());
+        assert!(SafeResolver.resolve("1.1.1.1:443").is_ok());
+    }
+
+    #[test]
+    fn redirect_target_checks_scheme_origin_and_private_hosts() {
+        let current = "https://api.example.com/v1/chat";
+        assert_eq!(
+            redirect_target(current, "/v1/next", true).unwrap(),
+            "https://api.example.com/v1/next"
+        );
+        assert!(redirect_target(current, "https://api.example.com/v2", true).is_ok());
+        assert!(redirect_target(current, "http://api.example.com/v2", true).is_err());
+        assert!(redirect_target(current, "https://other.example.com/v2", true).is_err());
+        assert!(redirect_target(current, "https://127.0.0.1/v2", false).is_err());
+        assert!(redirect_target(current, "//127.0.0.1/v2", false).is_err());
+        assert!(redirect_target(current, "next", false).is_err());
+        assert!(redirect_target(current, "https://user:pass@api.example.com/v2", true).is_err());
+    }
+
+    #[test]
+    fn same_origin_uses_scheme_host_and_effective_port() {
+        assert!(same_origin(
+            "https://Example.com/v1",
+            "https://example.com:443/v2"
+        ));
+        assert!(!same_origin("https://example.com", "http://example.com"));
+        assert!(!same_origin(
+            "https://example.com",
+            "https://example.com:8443"
+        ));
     }
 }
