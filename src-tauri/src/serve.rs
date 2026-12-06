@@ -285,19 +285,30 @@ async fn handle(
 
 pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("serve accept 失败：{e}");
                 continue;
             }
         };
+        let same_user = match stream.local_addr() {
+            Ok(local) => peer_is_current_user(local, peer),
+            Err(_) => false,
+        };
         let cfg = cfg.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| {
                 let cfg = cfg.clone();
-                async move { handle(req, cfg).await }
+                async move {
+                    // S6-3：token 仍校验，但连接必须来自当前 Windows 用户/会话；
+                    // 共享主机上的其他用户即使读到页面 token 也无法调用 /api/invoke。
+                    if !same_user {
+                        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+                    }
+                    handle(req, cfg).await
+                }
             });
             if let Err(e) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, svc)
@@ -308,6 +319,237 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
         });
     }
 }
+
+/// 仅允许当前 Windows 用户/会话的进程连接；非 Windows 开发环境保留原行为。
+fn peer_is_current_user(local: std::net::SocketAddr, peer: std::net::SocketAddr) -> bool {
+    #[cfg(windows)]
+    {
+        win_peer::same_user_session(local, peer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local, peer);
+        true
+    }
+}
+
+#[cfg(windows)]
+mod win_peer {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB,
+        TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+    use windows::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TokenSessionId, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY：句柄由 OpenProcess/OpenProcessToken 返回，且仅在此处关闭一次。
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn process_identity(pid: u32) -> Option<(Vec<u8>, u32)> {
+        // SAFETY：OpenProcess 只查询进程，不写内存；句柄由 guard 关闭。
+        let process = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?
+        };
+        let _guard = HandleGuard(process);
+        token_identity(process)
+    }
+
+    fn token_identity(process: HANDLE) -> Option<(Vec<u8>, u32)> {
+        let mut token = HANDLE(std::ptr::null_mut());
+        // SAFETY：process 是有效进程句柄；成功后 token 由 guard 关闭。
+        unsafe {
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        }
+        let _guard = HandleGuard(token);
+
+        let mut needed = 0u32;
+        // SAFETY：第一次调用只查询所需缓冲区大小。
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        }
+        if needed == 0 {
+            return None;
+        }
+        // u64 缓冲区保证 TOKEN_USER 的 8 字节对齐。
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY：缓冲区按 needed 向上取整分配；TokenUser 写回后在同一缓冲区内读取 SID。
+        let user = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut _),
+                needed,
+                &mut needed,
+            )
+            .ok()?;
+            &*(buf.as_ptr() as *const TOKEN_USER)
+        };
+        let sid = user.User.Sid;
+        // SAFETY：sid 指向上述仍存活的 TOKEN_USER 缓冲区。
+        let sid_len = unsafe { GetLengthSid(sid) };
+        if sid_len == 0 {
+            return None;
+        }
+        // SAFETY：SID 长度由 GetLengthSid 给出，且缓冲区仍在作用域内。
+        let sid_bytes = unsafe {
+            std::slice::from_raw_parts(sid.0 as *const u8, sid_len as usize).to_vec()
+        };
+
+        let mut session = 0u32;
+        let mut returned = 0u32;
+        // SAFETY：TokenSessionId 输出固定为 u32。
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenSessionId,
+                Some(&mut session as *mut _ as *mut _),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+            .ok()?;
+        }
+        Some((sid_bytes, session))
+    }
+
+    fn current_identity() -> Option<&'static (Vec<u8>, u32)> {
+        static ID: std::sync::OnceLock<Option<(Vec<u8>, u32)>> = std::sync::OnceLock::new();
+        ID.get_or_init(|| {
+            // SAFETY：GetCurrentProcess 返回伪句柄，仅用于 OpenProcessToken。
+            unsafe { token_identity(GetCurrentProcess()) }
+        })
+        .as_ref()
+    }
+
+    /// 在 IPv4 TCP 所有权表中定位这条已建立连接，返回拥有者 PID。
+    fn connection_owner_pid(local_port: u16, peer_port: u16) -> Option<u32> {
+        let mut size = 0u32;
+        // SAFETY：第一次调用只查询表大小。
+        let first = unsafe {
+            GetExtendedTcpTable(
+                None,
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if first != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+        // SAFETY：缓冲区按返回的字节数向上取整为 u32；成功后按 MIB_TCPTABLE_OWNER_PID 读取。
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if ret != 0 {
+            return None;
+        }
+        // SAFETY：结构以 dwNumEntries + 变长 table 布局写回，长度由 API 保证。
+        let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+        // SAFETY：dwNumEntries 行均在分配的缓冲区内。
+        let rows = unsafe {
+            std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+        };
+        rows.iter()
+            .find(|row| {
+                // 端口/地址在该结构中以网络字节序存放。
+                row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
+                    && u16::from_be(row.dwLocalPort as u16) == local_port
+                    && u16::from_be(row.dwRemotePort as u16) == peer_port
+                    && Ipv4Addr::from(u32::from_be(row.dwLocalAddr)) == Ipv4Addr::LOCALHOST
+                    && Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)) == Ipv4Addr::LOCALHOST
+            })
+            .map(|row| row.dwOwningPid)
+    }
+
+    pub(super) fn same_user_session(local: SocketAddr, peer: SocketAddr) -> bool {
+        if !local.ip().is_loopback() || !peer.ip().is_loopback() {
+            return false;
+        }
+        let Some((server_sid, server_session)) = current_identity() else {
+            return false;
+        };
+        // 连接刚建立时 TCP 表可能尚未落行，短暂重试后仍失败则 fail closed。
+        let mut owner = None;
+        for _ in 0..5 {
+            owner = connection_owner_pid(local.port(), peer.port());
+            if owner.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Some(pid) = owner else { return false };
+        let Some((peer_sid, peer_session)) = process_identity(pid) else {
+            return false;
+        };
+        // SAFETY：两个 SID 都是本进程内仍存活的字节缓冲。
+        let same_sid = unsafe {
+            windows::Win32::Security::EqualSid(
+                windows::Win32::Security::PSID(server_sid.as_ptr() as *mut _),
+                windows::Win32::Security::PSID(peer_sid.as_ptr() as *mut _),
+            )
+            .is_ok()
+        };
+        same_sid && *server_session == peer_session
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn connection_owner_is_current_process_and_non_loopback_is_rejected() {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let client = std::net::TcpStream::connect(addr).expect("connect");
+            let (server, _) = listener.accept().expect("accept");
+            let local = server.local_addr().expect("local");
+            let peer = server.peer_addr().expect("peer");
+            let mut pid = None;
+            for _ in 0..10 {
+                pid = connection_owner_pid(local.port(), peer.port());
+                if pid.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(pid, Some(std::process::id()), "TCP 所有权表应定位到当前进程");
+            assert!(same_user_session(local, peer), "同用户/同会话应放行");
+            assert!(
+                !same_user_session(
+                    SocketAddr::from(([192, 168, 1, 10], local.port())),
+                    peer
+                ),
+                "非环回来源必须拒绝"
+            );
+            drop(client);
+        }
+    }
+}
+
 
 struct ServeArgs {
     port: u16,
