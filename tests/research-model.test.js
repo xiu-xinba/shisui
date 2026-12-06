@@ -820,3 +820,27 @@ test("compassEvalSuffix renders eval_date alongside as_of and collapses when ide
   assert.equal(RM.compassEvalSuffix("", "2026-12-04"), "", "旧响应无 eval_date 时保持原样");
   assert.equal(RM.compassEvalSuffix(null, null), "");
 });
+
+/* ---------- W3：研报降级原因 ---------- */
+
+test("reportDegradationNote shows ai_degraded reason but never claims a validation failure", () => {
+  const note = RM.reportDegradationNote({
+    mode: "ai_degraded",
+    degradation_reason: "模型超时，已回退本地研报",
+    validation_errors: [],
+  });
+  assert.equal(note, "降级原因：模型超时，已回退本地研报");
+  assert.ok(!/校验失败|校验/.test(note), "降级原因不是阻断错误，不得写成校验失败");
+  // 有校验错误时两者独立：降级原因照常显示（校验行由视图另行渲染）。
+  assert.equal(RM.reportDegradationNote({ mode: "ai_degraded", degradation_reason: "格式无效", validation_errors: ["包含禁止表述"] }), "降级原因：格式无效");
+});
+
+test("reportDegradationNote keeps old bundles and non-degraded modes unchanged", () => {
+  assert.equal(RM.reportDegradationNote({ mode: "ai_degraded", validation_errors: [] }), "", "旧 bundle 无字段 → 不显示");
+  assert.equal(RM.reportDegradationNote({ mode: "ai_degraded", degradation_reason: "" }), "");
+  assert.equal(RM.reportDegradationNote({ mode: "ai_degraded", degradation_reason: "   " }), "");
+  assert.equal(RM.reportDegradationNote({ mode: "ai", degradation_reason: "模型失败" }), "", "仅 ai_degraded 显示");
+  assert.equal(RM.reportDegradationNote({ mode: "deterministic", degradation_reason: "模型失败" }), "");
+  assert.equal(RM.reportDegradationNote({}), "");
+  assert.equal(RM.reportDegradationNote(null), "");
+});

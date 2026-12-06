@@ -2706,6 +2706,8 @@ function researchWorkbenchHtml() {
   const w = state.researchWorkbench;
   const snapshot = w.snapshot;
   const report = w.bundle?.report;
+  // 降级不是阻断错误：只陈述原因，不写「校验失败」（validation_errors 可能为空）。
+  const degradationNote = RM.reportDegradationNote(report);
   const itemLabels = new Map(snapshot?.items.map((item) => [item.id, item.label]));
   const unavailable = workbenchInput(w.scope);
   const disabled = w.busy ? " disabled" : "";
@@ -2770,6 +2772,7 @@ function researchWorkbenchHtml() {
         </div>
         ${report ? `<div class="rw-report">
           <p class="section-meta">${esc(REPORT_MODE[report.mode] || "已导入研报")}</p>
+          ${degradationNote ? `<p class="rs-note" id="rw-degradation">${esc(degradationNote)}</p>` : ""}
           <h3>${esc(report.title)}</h3>
           <p>${esc(report.overview)}</p>
           <ul>${report.findings.map((finding) => `<li>${esc(finding.text)}

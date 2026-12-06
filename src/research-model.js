@@ -574,6 +574,18 @@
       : ` · 评估日 ${evalRaw}`;
   }
 
+  /**
+   * 研报降级说明（研报工作台）。
+   * 只有 mode=ai_degraded 且带 degradation_reason 才显示；旧 bundle 无该字段 / 空串 → 不显示，界面保持原样。
+   * 降级不是阻断错误（validation_errors 可以为空），因此文案只陈述原因，不得写成「校验失败」。
+   */
+  function reportDegradationNote(report) {
+    const r = report || {};
+    if (String(r.mode ?? "") !== "ai_degraded") return "";
+    const reason = String(r.degradation_reason ?? "").trim();
+    return reason ? `降级原因：${reason}` : "";
+  }
+
   function etfCandidateView(c) {
     return {
       code: String(c?.fund_code ?? ""),
@@ -941,6 +953,7 @@
     klineReasonDetail,
     sourceNote,
     compassEvalSuffix,
+    reportDegradationNote,
     compassReadinessView,
     compassAssessmentView,
     compassWalkforwardView,
