@@ -832,6 +832,13 @@ mod tests {
     }
 
     #[test]
+    fn install_without_prepare_is_rejected() {
+        *prepared_slot().lock().expect("prepared slot") = None;
+        let err = install().unwrap_err();
+        assert!(err.contains("prepare_update"), "{err}");
+    }
+
+    #[test]
     fn install_plan_rejects_package_changed_after_prepare() {
         let dir = test_dir("prepared-tamper");
         let installer = dir.join("Shisui-Setup-1.4.0.6.exe");
