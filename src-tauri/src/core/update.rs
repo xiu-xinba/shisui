@@ -468,7 +468,7 @@ __VERSION_CHECK__
     # 防止 1.4.0.6 / 1.4.0.7 这类同三段不同修订被误判为已安装成功。
     $versionFile = Join-Path ([IO.Path]::GetTempPath()) ("Shisui-Version-" + [guid]::NewGuid().ToString("N") + ".txt")
     try {
-        $vp = Start-Process -FilePath $exe -ArgumentList @("--version-info", "`"$versionFile`"") -Wait -PassThru
+        $vp = Start-Process -FilePath $exe -ArgumentList @("--version-info", "`"$versionFile`"") -Wait -PassThru -NoNewWindow
         if ($vp.ExitCode -ne 0) {
             throw "运行版本回读退出码 $($vp.ExitCode)"
         }
