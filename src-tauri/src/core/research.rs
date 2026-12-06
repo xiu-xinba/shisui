@@ -112,6 +112,10 @@ pub struct ResearchReport {
     pub disclaimer: String,
     #[serde(default)]
     pub validation_errors: Vec<String>,
+    /// 模型失败/格式错误时保留的降级原因；降级本身不记为阻断错误，
+    /// 但其文本仍进入 Markdown 禁用表述检查。
+    #[serde(default)]
+    pub degradation_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -366,14 +370,29 @@ pub fn deterministic_report(s: &EvidenceSnapshot) -> ResearchReport {
         checklist: vec!["核对数据日期与来源".into(), "确认缺口是否影响结论".into(), "复核组合暴露与资金纪律".into()],
         disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供交易指令、价位或收益承诺。".into(),
         validation_errors: vec![],
+        degradation_reason: None,
     }
 }
 
+/// 研报唯一校验入口。
+///
+/// 先对当前（原始）字段收集全部错误，再剔除未知引用；已记录的错误只增不减，
+/// 因此同一报告重复校验结果不变，清洗后的引用也不会让首次错误消失。
+/// 需要从零开始校验时，应新建报告对象。
 pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
     let allowed: std::collections::BTreeSet<&str> = s.items.iter().map(|i| i.id.as_str()).collect();
     let mut errs = Vec::new();
     if r.snapshot_id != s.id {
         errs.push("快照标识不匹配".into());
+    }
+    if !["market", "portfolio", "stock"].contains(&r.scope.as_str()) {
+        errs.push("研报范围无效".into());
+    }
+    if !["market", "portfolio", "stock"].contains(&s.scope.as_str()) {
+        errs.push("快照范围无效".into());
+    }
+    if r.scope != s.scope {
+        errs.push("研报范围与快照范围不一致".into());
     }
     if r.findings.len() > 20 {
         errs.push("发现条目过多".into());
@@ -396,15 +415,60 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
             errs.push("发现条目过长".into());
         }
     }
+    // 所有会进入 Markdown 的文本都做禁用表述检查；不只看 overview/findings。
     let banned = ["买入", "卖出", "加仓", "减仓", "目标价", "收益预测", "保证收益"];
-    let all = format!("{} {} {}", r.overview, r.findings.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "), r.disclaimer);
+    let mut markdown_text = String::new();
+    for text in [
+        &r.title,
+        &r.scope,
+        &r.overview,
+        &r.disclaimer,
+        &r.generated_at,
+        &r.mode,
+        &s.id,
+        &s.structure_version,
+        &s.rule_version,
+        &s.eval_date,
+        &s.scope,
+    ] {
+        markdown_text.push_str(text);
+        markdown_text.push(' ');
+    }
+    if let Some(reason) = &r.degradation_reason {
+        markdown_text.push_str(reason);
+        markdown_text.push(' ');
+    }
+    for f in &r.findings {
+        markdown_text.push_str(&f.text);
+        markdown_text.push(' ');
+        for id in &f.evidence_ids {
+            markdown_text.push_str(id);
+            markdown_text.push(' ');
+        }
+    }
+    for text in r
+        .contradictions
+        .iter()
+        .chain(r.gaps.iter())
+        .chain(r.checklist.iter())
+    {
+        markdown_text.push_str(text);
+        markdown_text.push(' ');
+    }
     for b in banned {
-        if all.contains(b) {
+        if markdown_text.contains(b) {
             errs.push(format!("包含禁止表述：{b}"));
         }
     }
     r.references = r.findings.iter().flat_map(|f| f.evidence_ids.clone()).collect();
-    r.validation_errors = errs;
+    // 保留首次校验结论；后续清洗/重校验只能追加，不能覆盖。
+    let mut merged = Vec::new();
+    for err in std::mem::take(&mut r.validation_errors).into_iter().chain(errs) {
+        if !merged.contains(&err) {
+            merged.push(err);
+        }
+    }
+    r.validation_errors = merged;
     if !r.validation_errors.is_empty() && r.mode != "deterministic" {
         r.mode = "ai_degraded".into();
     }
@@ -466,8 +530,12 @@ fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
 }
 
 pub fn report_markdown(r: &ResearchReport, s: &EvidenceSnapshot) -> String {
-    let mut out = format!("# {}\n\n- 快照：{}（{}）\n- 范围：{}\n- 生成：{} / {}\n- 数据截至：{}\n- 规则：{}\n\n{}\n\n## 主要发现\n\n",
-        r.title, s.id, s.structure_version, r.scope, r.generated_at, r.mode, s.eval_date, s.rule_version, r.overview);
+    let mut out = format!("# {}\n\n- 快照：{}（{}）\n- 范围：{}\n- 生成：{} / {}\n- 数据截至：{}\n- 规则：{}\n",
+        r.title, s.id, s.structure_version, r.scope, r.generated_at, r.mode, s.eval_date, s.rule_version);
+    if let Some(reason) = &r.degradation_reason {
+        out.push_str(&format!("- 降级原因：{reason}\n"));
+    }
+    out.push_str(&format!("\n{}\n\n## 主要发现\n\n", r.overview));
     for f in &r.findings { out.push_str(&format!("- {} [{}]\n", f.text, f.evidence_ids.join(", "))); }
     if !r.validation_errors.is_empty() {
         out.push_str("\n## 校验错误\n\n");
@@ -602,5 +670,79 @@ mod tests {
         validate_report(&mut r, &s);
         assert!(!r.findings[0].evidence_ids.contains(&"unknown".to_string()));
         assert!(!r.validation_errors.is_empty());
+    }
+
+    #[test]
+    fn mixed_reference_error_is_idempotent_and_not_cleaned_away() {
+        let s = snap();
+        let mut r = deterministic_report(&s);
+        let valid = r.findings[0].evidence_ids[0].clone();
+        r.findings[0].evidence_ids = vec![valid.clone(), "unknown".into()];
+        validate_report(&mut r, &s);
+        let first = r.validation_errors.clone();
+        assert!(
+            first.iter().any(|e| e.contains("无效引用") && e.contains("unknown")),
+            "{first:?}"
+        );
+        assert_eq!(r.findings[0].evidence_ids, vec![valid.clone()]);
+        assert!(r.references.contains(&valid));
+        assert!(!r.references.iter().any(|id| id == "unknown"));
+        validate_report(&mut r, &s);
+        assert_eq!(r.validation_errors, first, "重复校验不得清除首次错误");
+    }
+
+    #[test]
+    fn validation_scans_every_markdown_text_field() {
+        type Mut = fn(&mut ResearchReport);
+        let cases: [(&str, Mut); 8] = [
+            ("title", |r| r.title = "建议买入".into()),
+            ("overview", |r| r.overview = "建议卖出".into()),
+            ("checklist", |r| r.checklist = vec!["目标价 4000".into()]),
+            ("contradictions", |r| r.contradictions = vec!["建议加仓".into()]),
+            ("gaps", |r| r.gaps = vec!["收益预测".into()]),
+            ("disclaimer", |r| r.disclaimer = "保证收益".into()),
+            ("finding", |r| r.findings[0].text = "建议减仓".into()),
+            ("degradation", |r| r.degradation_reason = Some("卖出".into())),
+        ];
+        for (tag, mutate) in cases {
+            let s = snap();
+            let mut r = deterministic_report(&s);
+            mutate(&mut r);
+            validate_report(&mut r, &s);
+            assert!(
+                r.validation_errors.iter().any(|e| e.contains("包含禁止表述")),
+                "{tag}: {:?}",
+                r.validation_errors
+            );
+        }
+    }
+
+    #[test]
+    fn validation_checks_scope_against_snapshot() {
+        let s = snap();
+        let mut r = deterministic_report(&s);
+        r.scope = "portfolio".into();
+        validate_report(&mut r, &s);
+        assert!(r
+            .validation_errors
+            .iter()
+            .any(|e| e.contains("范围与快照范围不一致")));
+
+        let mut r = deterministic_report(&s);
+        r.scope = "其他".into();
+        validate_report(&mut r, &s);
+        assert!(r.validation_errors.iter().any(|e| e.contains("研报范围无效")));
+    }
+
+    #[test]
+    fn markdown_exposes_degradation_reason_without_blocking_gate() {
+        let s = snap();
+        let mut r = deterministic_report(&s);
+        r.mode = "ai_degraded".into();
+        r.degradation_reason = Some("AI 请求失败：timeout".into());
+        validate_report(&mut r, &s);
+        assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
+        let md = report_markdown(&r, &s);
+        assert!(md.contains("降级原因：AI 请求失败：timeout"));
     }
 }

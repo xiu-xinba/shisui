@@ -144,9 +144,27 @@ fn ai_report(text: &str, snapshot: &R::EvidenceSnapshot) -> Option<R::ResearchRe
         checklist: strings("checklist"),
         disclaimer: "本报告只整理公开证据与缺口，不构成投资建议；不提供交易指令、价位或收益承诺。".into(),
         validation_errors: vec![],
+        degradation_reason: None,
     };
     R::validate_report(&mut report, snapshot);
     Some(report)
+}
+
+fn degraded_report(snapshot: &R::EvidenceSnapshot, reason: String) -> R::ResearchReport {
+    let mut report = R::deterministic_report(snapshot);
+    report.mode = "ai_degraded".into();
+    report.degradation_reason = Some(reason);
+    report
+}
+
+/// AI 结果到研报的唯一降级路径；原因写入独立字段，不混入阻断性校验错误。
+fn report_from_ai_result(ai: Result<String, String>, snapshot: &R::EvidenceSnapshot) -> R::ResearchReport {
+    match ai {
+        Ok(text) => ai_report(&text, snapshot).unwrap_or_else(|| {
+            degraded_report(snapshot, "AI 返回不是合法研报结构，已降级为本地模板".into())
+        }),
+        Err(e) => degraded_report(snapshot, format!("AI 请求失败：{e}")),
+    }
 }
 
 #[tauri::command]
@@ -161,20 +179,7 @@ pub async fn generate_research_report(snapshot: R::EvidenceSnapshot, scope: Stri
         let prompt = format!("你是拾穗研报助手。只解释下面的冻结证据，不得新增数据。允许引用 id：{}。返回严格 JSON：title,overview,findings:[{{text,evidence_ids}}],contradictions,gaps,checklist；禁止买入/卖出/加仓/减仓/目标价/收益预测/保证收益。证据：{}", allowed.join(", "), payload);
         let cfg2 = cfg.clone();
         let ai = tauri::async_runtime::spawn_blocking(move || crate::ai_request(&prompt, &cfg2.base_url, &cfg2.api_key, &cfg2.model)).await.map_err(|e| e.to_string())?;
-        match ai {
-            Ok(text) => ai_report(&text, &snapshot).unwrap_or_else(|| {
-                let mut r = R::deterministic_report(&snapshot);
-                r.mode = "ai_degraded".into();
-                r.validation_errors.push("AI 返回不是合法研报结构，已降级为本地模板".into());
-                r
-            }),
-            Err(e) => {
-                let mut r = R::deterministic_report(&snapshot);
-                r.mode = "ai_degraded".into();
-                r.validation_errors.push(format!("AI 请求失败：{e}"));
-                r
-            }
-        }
+        report_from_ai_result(ai, &snapshot)
     };
     bundle_from_report(report, snapshot)
 }
@@ -296,10 +301,7 @@ fn export_evidence_pack_in(dir: &std::path::Path, snapshot: &R::EvidenceSnapshot
 pub fn import_research_bundle(text: String) -> Result<R::ResearchBundle, String> {
     if text.len() > 4 * 1024 * 1024 { return Err("研报文件超过 4MB，拒绝导入".into()); }
     let mut bundle: R::ResearchBundle = serde_json::from_str(&text).map_err(|e| format!("研报 JSON 解析失败：{e}"))?;
-    R::validate_report(&mut bundle.report, &bundle.snapshot);
-    if !bundle.report.validation_errors.is_empty() {
-        return Err(format!("研报引用校验失败：{}", bundle.report.validation_errors.join("；")));
-    }
+    ensure_bundle_valid(&mut bundle).map_err(|e| format!("研报引用校验失败：{e}"))?;
     Ok(bundle)
 }
 
@@ -367,6 +369,22 @@ mod tests {
         }
     }
 
+    fn first_evidence_id(snapshot: &R::EvidenceSnapshot) -> String {
+        snapshot.items.first().expect("有证据").id.clone()
+    }
+
+    fn ai_ok_text(ids: &[&str], title: &str, checklist: &[&str]) -> String {
+        serde_json::json!({
+            "title": title,
+            "overview": "基于冻结证据的摘要。",
+            "findings": [{"text": "证据观察", "evidence_ids": ids}],
+            "contradictions": [],
+            "gaps": [],
+            "checklist": checklist
+        })
+        .to_string()
+    }
+
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/test-tmp")
@@ -428,6 +446,207 @@ mod tests {
         }];
         let err = bundle_from_report(too_long.report, too_long.snapshot).unwrap_err();
         assert!(err.contains("发现条目过长"), "{err}");
+    }
+
+    #[test]
+    fn ai_response_parses_and_saves_exports_through_gate() {
+        let snapshot = market_snapshot();
+        let valid = first_evidence_id(&snapshot);
+        let text = ai_ok_text(&[valid.as_str()], "证据周报", &["核对数据日期"]);
+        let report = ai_report(&text, &snapshot).expect("AI JSON 应解析");
+        let mut bundle = bundle_from_report(report, snapshot).expect("合法 AI 研报应通过门槛");
+        assert!(bundle.report.validation_errors.is_empty());
+        assert_eq!(bundle.report.degradation_reason, None);
+
+        let save_dir = scratch("ai-chain-save");
+        let json_path = save_research_bundle_in(&save_dir, &mut bundle).expect("保存应成功");
+        let saved: R::ResearchBundle =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(saved.report.title, "证据周报");
+        assert_eq!(saved.report.validation_errors, Vec::<String>::new());
+        assert_eq!(saved.report.degradation_reason, None);
+        assert!(saved.report.findings[0].evidence_ids.contains(&valid));
+        let md = std::fs::read_to_string(json_path.with_extension("md")).unwrap();
+        assert!(md.contains("# 证据周报"), "{md}");
+        assert!(md.contains("证据观察"), "{md}");
+        assert!(md.contains("核对数据日期"), "{md}");
+        assert!(!md.contains("## 校验错误"), "{md}");
+
+        let export_dir = scratch("ai-chain-export");
+        let paths = export_research_bundle_in(&export_dir, &mut bundle).expect("导出应成功");
+        assert_eq!(paths.len(), 2);
+        let exported: R::ResearchBundle =
+            serde_json::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
+        assert_eq!(exported.report.title, "证据周报");
+        assert!(std::fs::read_to_string(&paths[1]).unwrap().contains("# 证据周报"));
+    }
+
+    #[test]
+    fn ai_mixed_reference_error_survives_all_gates() {
+        let snapshot = market_snapshot();
+        let valid = first_evidence_id(&snapshot);
+        let text = ai_ok_text(&[valid.as_str(), "unknown-id"], "证据周报", &[]);
+        let report = ai_report(&text, &snapshot).expect("结构合法");
+        let first = report.validation_errors.clone();
+        assert!(
+            first.iter().any(|e| e.contains("无效引用") && e.contains("unknown-id")),
+            "{first:?}"
+        );
+        assert!(!report.findings[0]
+            .evidence_ids
+            .iter()
+            .any(|id| id == "unknown-id"));
+        let mut again = report.clone();
+        R::validate_report(&mut again, &snapshot);
+        assert_eq!(again.validation_errors, first);
+
+        let save_dir = scratch("ai-mixed-save");
+        let mut bundle = R::ResearchBundle {
+            report: report.clone(),
+            snapshot: snapshot.clone(),
+        };
+        let save_err = save_research_bundle_in(&save_dir, &mut bundle).unwrap_err();
+        assert!(save_err.contains("unknown-id"), "{save_err}");
+        assert_no_files(&save_dir);
+
+        let export_dir = scratch("ai-mixed-export");
+        let mut bundle = R::ResearchBundle {
+            report: report.clone(),
+            snapshot: snapshot.clone(),
+        };
+        let export_err = export_research_bundle_in(&export_dir, &mut bundle).unwrap_err();
+        assert!(export_err.contains("unknown-id"), "{export_err}");
+        assert_no_files(&export_dir);
+
+        let err = bundle_from_report(report, snapshot).unwrap_err();
+        assert!(err.contains("无效引用"), "{err}");
+        assert!(err.contains("unknown-id"), "{err}");
+    }
+
+    #[test]
+    fn ai_parsed_title_and_checklist_violations_fail() {
+        let snapshot = market_snapshot();
+        let valid = first_evidence_id(&snapshot);
+        for text in [
+            ai_ok_text(&[valid.as_str()], "建议买入", &[]),
+            ai_ok_text(&[valid.as_str()], "证据周报", &["目标价 4000"]),
+        ] {
+            let report = ai_report(&text, &snapshot).expect("结构合法");
+            assert!(
+                report
+                    .validation_errors
+                    .iter()
+                    .any(|e| e.contains("包含禁止表述")),
+                "{:?}",
+                report.validation_errors
+            );
+            assert!(bundle_from_report(report, snapshot.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn title_checklist_and_scope_violations_are_rejected_by_all_entries() {
+        let snapshot = market_snapshot();
+        let valid = first_evidence_id(&snapshot);
+        let base = ai_report(
+            &ai_ok_text(&[valid.as_str()], "证据周报", &["核对数据日期"]),
+            &snapshot,
+        )
+        .expect("基准研报");
+        type Mut = fn(&mut R::ResearchReport);
+        let cases: [(&str, Mut, &str); 3] = [
+            ("title", |r| r.title = "建议买入".into(), "包含禁止表述：买入"),
+            (
+                "checklist",
+                |r| r.checklist = vec!["目标价 4000".into()],
+                "包含禁止表述：目标价",
+            ),
+            (
+                "scope",
+                |r| r.scope = "portfolio".into(),
+                "范围与快照范围不一致",
+            ),
+        ];
+        for (tag, mutate, expected) in cases {
+            let mut generated = base.clone();
+            mutate(&mut generated);
+            let generate_err =
+                bundle_from_report(generated, snapshot.clone()).unwrap_err();
+            assert!(generate_err.contains(expected), "generate {tag}: {generate_err}");
+
+            let save_dir = scratch(&format!("gate-save-{tag}"));
+            let mut bundle = R::ResearchBundle {
+                report: base.clone(),
+                snapshot: snapshot.clone(),
+            };
+            mutate(&mut bundle.report);
+            let save_err = save_research_bundle_in(&save_dir, &mut bundle).unwrap_err();
+            assert!(save_err.contains(expected), "save {tag}: {save_err}");
+            assert_no_files(&save_dir);
+
+            let export_dir = scratch(&format!("gate-export-{tag}"));
+            let mut bundle = R::ResearchBundle {
+                report: base.clone(),
+                snapshot: snapshot.clone(),
+            };
+            mutate(&mut bundle.report);
+            let export_err = export_research_bundle_in(&export_dir, &mut bundle).unwrap_err();
+            assert!(export_err.contains(expected), "export {tag}: {export_err}");
+            assert_no_files(&export_dir);
+        }
+    }
+
+    #[test]
+    fn ai_timeout_and_format_error_reasons_survive_save_and_export() {
+        let snapshot = market_snapshot();
+        let cases = [
+            (
+                "timeout",
+                report_from_ai_result(Err("timeout".into()), &snapshot),
+            ),
+            (
+                "format",
+                report_from_ai_result(Ok("not-json".into()), &snapshot),
+            ),
+        ];
+        for (tag, report) in cases {
+            assert_eq!(report.mode, "ai_degraded");
+            assert!(
+                report.validation_errors.is_empty(),
+                "{tag}: {:?}",
+                report.validation_errors
+            );
+            let reason = report.degradation_reason.clone().expect("降级原因");
+            let mut bundle =
+                bundle_from_report(report, snapshot.clone()).expect("降级模板应通过门槛");
+
+            let save_dir = scratch(&format!("degraded-save-{tag}"));
+            let json_path = save_research_bundle_in(&save_dir, &mut bundle).expect("保存应成功");
+            let saved: R::ResearchBundle =
+                serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+            assert_eq!(saved.report.mode, "ai_degraded");
+            assert_eq!(
+                saved.report.degradation_reason.as_deref(),
+                Some(reason.as_str())
+            );
+            assert!(saved.report.validation_errors.is_empty());
+            let md = std::fs::read_to_string(json_path.with_extension("md")).unwrap();
+            assert!(md.contains(&format!("降级原因：{reason}")), "{md}");
+
+            let export_dir = scratch(&format!("degraded-export-{tag}"));
+            let paths = export_research_bundle_in(&export_dir, &mut bundle).expect("导出应成功");
+            let exported: R::ResearchBundle =
+                serde_json::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
+            assert_eq!(
+                exported.report.degradation_reason.as_deref(),
+                Some(reason.as_str())
+            );
+            assert!(
+                std::fs::read_to_string(&paths[1])
+                    .unwrap()
+                    .contains(&format!("降级原因：{reason}"))
+            );
+        }
     }
 
     type BundleMutator = fn(&mut R::ResearchBundle);
