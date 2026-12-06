@@ -1417,8 +1417,20 @@ fn run_compass_walkforward(argv: &[String]) -> Result<(), String> {
 }
 
 fn main() {
-    // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
+    // --version-info <file>：供更新助手在安装后回读四段运行版本（与 AppStatus 同源）。
     let argv: Vec<String> = std::env::args().collect();
+    if let Some(pos) = argv.iter().position(|a| a == "--version-info") {
+        let Some(path) = argv.get(pos + 1) else {
+            eprintln!("--version-info 缺少输出文件路径");
+            std::process::exit(2);
+        };
+        if let Err(e) = core::update::write_version_info(Path::new(path)) {
+            eprintln!("--version-info 失败：{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
     if argv.iter().skip(1).any(|a| a == "--compass-walkforward") {
         if let Err(e) = run_compass_walkforward(&argv) {
             eprintln!("--compass-walkforward 失败：{e}");

@@ -350,6 +350,20 @@ if (-not $versionOk) {
 }
 "#;
 
+/// 安装后从实际 exe 回读四段运行版本（`--version-info`，与 get_app_status.version 同源）。
+/// 目标 1.4.0.6 与回读 1.4.0.7 同属三段 1.4.0，也必须拒绝。
+const PS_RUNTIME_VERSION_CHECK: &str = r#"
+$reportedParts = ConvertTo-VersionParts $reportedVersion
+if ($null -eq $reportedParts) {
+    throw "运行版本 $reportedVersion 不是有效的三段/四段数字版本"
+}
+for ($i = 0; $i -lt 4; $i++) {
+    if ($reportedParts[$i] -ne $targetParts[$i]) {
+        throw "运行版本 $reportedVersion 与目标 $targetVersion 不一致"
+    }
+}
+"#;
+
 fn helper_script(
     installer: &str,
     exe: &str,
@@ -450,6 +464,21 @@ try {
     Write-Log "installed version=$installed"
 __VERSION_CHECK__
 
+    # S6-2：FileVersion 只有三段；再从实际 exe 回读四段运行版本（与 AppStatus 同源），
+    # 防止 1.4.0.6 / 1.4.0.7 这类同三段不同修订被误判为已安装成功。
+    $versionFile = Join-Path ([IO.Path]::GetTempPath()) ("Shisui-Version-" + [guid]::NewGuid().ToString("N") + ".txt")
+    try {
+        $vp = Start-Process -FilePath $exe -ArgumentList @("--version-info", "`"$versionFile`"") -Wait -PassThru
+        if ($vp.ExitCode -ne 0) {
+            throw "运行版本回读退出码 $($vp.ExitCode)"
+        }
+        $reportedVersion = (Get-Content -LiteralPath $versionFile -Raw -ErrorAction Stop).Trim()
+    } finally {
+        Remove-Item -LiteralPath $versionFile -Force -ErrorAction SilentlyContinue
+    }
+    Write-Log "runtime version=$reportedVersion"
+__RUNTIME_VERSION_CHECK__
+
     Write-Result "success" "更新完成"
     Write-Log "restarting app"
     Start-Process -FilePath $exe
@@ -475,6 +504,7 @@ __VERSION_CHECK__
         .replace("__RESULT__", &ps_quote(result))
         .replace("__LOG__", &ps_quote(log))
         .replace("__VERSION_CHECK__", PS_VERSION_CHECK.trim())
+        .replace("__RUNTIME_VERSION_CHECK__", PS_RUNTIME_VERSION_CHECK.trim())
 }
 
 /// 更新安装进行中标记：防止重复启动更新助手（成功后进程随即退出，无需复位）。
@@ -492,8 +522,38 @@ pub struct PreparedUpdate {
     pub notes: String,
 }
 
+/// prepare 时冻结的安装目标：安装阶段只使用这份快照，不再读取可变 latest.json。
+#[derive(Clone, Debug)]
+struct PreparedSnapshot {
+    info: PreparedUpdate,
+    path: PathBuf,
+}
+
+fn prepared_slot() -> &'static std::sync::Mutex<Option<PreparedSnapshot>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<PreparedSnapshot>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 安装助手回读运行版本用的 CLI 输出；与 `get_app_status.version` 同源。
+pub fn write_version_info(path: &Path) -> Result<(), String> {
+    std::fs::write(path, format!("{}\n", current_version()))
+        .map_err(|e| format!("写入运行版本失败：{e}"))
+}
+
 /// 只做本地包校验与元数据读取，不启动安装助手；供更新界面展示“已验签/可安装”。
+/// 校验通过后把版本/SHA/实际路径冻结在进程内，后续 install 不再读取 latest.json。
 pub fn prepare() -> Result<PreparedUpdate, String> {
+    let snapshot = prepare_snapshot()?;
+    let info = snapshot.info.clone();
+    let mut guard = prepared_slot()
+        .lock()
+        .map_err(|_| "更新准备状态锁失败".to_string())?;
+    *guard = Some(snapshot);
+    Ok(info)
+}
+
+fn prepare_snapshot() -> Result<PreparedSnapshot, String> {
     let current = current_version();
     let text = std::fs::read_to_string(manifest_path())
         .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;
@@ -520,7 +580,10 @@ pub fn prepare() -> Result<PreparedUpdate, String> {
         return Err("更新包 SHA-256 校验失败".to_string());
     }
     let size = canonical.metadata().map(|x| x.len()).map_err(|e| format!("读取更新包大小失败：{e}"))?;
-    Ok(PreparedUpdate { version: m.version, file: m.file, size, sha256: actual, notes: m.notes })
+    Ok(PreparedSnapshot {
+        info: PreparedUpdate { version: m.version, file: m.file, size, sha256: actual, notes: m.notes },
+        path: canonical,
+    })
 }
 
 pub fn install() -> Result<String, String> {
@@ -528,52 +591,58 @@ pub fn install() -> Result<String, String> {
     if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return Err("已有更新正在进行，请勿重复启动".to_string());
     }
-    let result = install_inner();
+    let prepared = match prepared_slot().lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => {
+            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return Err("更新准备状态锁失败".to_string());
+        }
+    };
+    let Some(snapshot) = prepared else {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+        return Err("尚未校验更新包，请先执行 prepare_update".to_string());
+    };
+    let result = install_prepared(&snapshot);
     if result.is_err() {
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
     result
 }
 
-fn install_inner() -> Result<String, String> {
-    let current = current_version();
-    let text = std::fs::read_to_string(manifest_path())
-        .map_err(|_| "未发现更新清单，请先放置 latest.json".to_string())?;
-    let m: Manifest =
-        serde_json::from_str(&text).map_err(|e| format!("更新清单解析失败：{e}"))?;
-    verify_manifest(&m)?;
-    if !version_gt(&m.version, &current) {
+#[derive(Debug)]
+struct InstallPlan {
+    installer: PathBuf,
+    version: String,
+    sha256: String,
+}
+
+/// 安装计划只接受 prepare 冻结的版本/SHA/路径；不读取 latest.json。
+fn install_plan(snapshot: &PreparedSnapshot, current: &str) -> Result<InstallPlan, String> {
+    if !version_gt(&snapshot.info.version, current) {
         return Err("当前已是最新版本".to_string());
     }
-    if m.file.is_empty()
-        || m.file.contains('/')
-        || m.file.contains('\\')
-        || m.file.contains("..")
-    {
-        return Err("更新文件名无效".to_string());
+    if snapshot.info.sha256.trim().is_empty() {
+        return Err("更新快照缺少 sha256，拒绝安装".to_string());
     }
-    let dir = updates_dir();
-    let path = dir.join(&m.file);
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| format!("更新包不存在：{e}"))?;
-    let dir_canonical = dir
-        .canonicalize()
-        .map_err(|e| format!("更新目录不可用：{e}"))?;
-    if !canonical.starts_with(&dir_canonical) {
-        return Err("更新包路径越界".to_string());
+    let actual = sha256_file(&snapshot.path)?;
+    if !actual.eq_ignore_ascii_case(snapshot.info.sha256.trim()) {
+        return Err("更新包 SHA-256 校验失败（prepare 后文件已变化）".to_string());
     }
-    if m.sha256.trim().is_empty() {
-        return Err("更新清单缺少 sha256，拒绝安装".to_string());
-    }
-    let actual = sha256_file(&canonical)?;
-    if !actual.eq_ignore_ascii_case(m.sha256.trim()) {
-        return Err("更新包 SHA-256 校验失败".to_string());
-    }
+    Ok(InstallPlan {
+        installer: snapshot.path.clone(),
+        version: snapshot.info.version.clone(),
+        sha256: actual,
+    })
+}
+
+fn install_prepared(snapshot: &PreparedSnapshot) -> Result<String, String> {
+    let current = current_version();
+    let plan = install_plan(snapshot, &current)?;
     let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
 
     #[cfg(not(windows))]
     {
+        let _ = plan;
         return Err("仅支持 Windows".to_string());
     }
 
@@ -581,13 +650,13 @@ fn install_inner() -> Result<String, String> {
     {
         use std::os::windows::process::CommandExt;
 
-        let helper = dir.join(format!("update_{}.ps1", std::process::id()));
+        let helper = updates_dir().join(format!("update_{}.ps1", std::process::id()));
         let script = helper_script(
-            &display_path(&path),
+            &display_path(&plan.installer),
             &display_path(&exe),
             std::process::id(),
-            &m.version,
-            m.sha256.trim(),
+            &plan.version,
+            &plan.sha256,
             &display_path(&result_path()),
             &display_path(&log_path()),
         );
@@ -596,7 +665,7 @@ fn install_inner() -> Result<String, String> {
         if let Err(e) = std::fs::write(&helper, bytes) {
             let _ = write_result(&UpdateResult {
                 status: "failed".into(),
-                version: m.version.clone(),
+                version: plan.version.clone(),
                 message: format!("写入更新脚本失败：{e}"),
             });
             return Err(format!("写入更新脚本失败：{e}"));
@@ -604,7 +673,7 @@ fn install_inner() -> Result<String, String> {
 
         let _ = write_result(&UpdateResult {
             status: "running".into(),
-            version: m.version.clone(),
+            version: plan.version.clone(),
             message: "正在启动更新助手".into(),
         });
 
@@ -624,7 +693,7 @@ fn install_inner() -> Result<String, String> {
             .map_err(|e| {
                 let _ = write_result(&UpdateResult {
                     status: "failed".into(),
-                    version: m.version.clone(),
+                    version: plan.version.clone(),
                     message: format!("启动更新助手失败：{e}"),
                 });
                 format!("启动更新助手失败：{e}")
@@ -650,6 +719,20 @@ mod tests {
             notes: "测试".to_string(),
             signature: TEST_SIGNATURE_HEX.to_string(),
         }
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("update-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create update test dir");
+        dir
     }
 
     #[test]
@@ -697,6 +780,79 @@ mod tests {
         assert!(!version_gt("1.3.10", "1.3.10.0"));
         assert!(version_gt("1.3.11", "1.3.10.9"));
     }
+
+    #[test]
+    fn version_info_writes_current_four_part_or_three_part_version() {
+        let dir = test_dir("version-info");
+        let path = dir.join("version.txt");
+        write_version_info(&path).expect("write version info");
+        let text = std::fs::read_to_string(&path).expect("read version info");
+        assert_eq!(text.trim(), current_version());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_plan_uses_prepared_version_and_sha_not_mutable_manifest() {
+        let dir = test_dir("prepared-binding");
+        let installer = dir.join("Shisui-Setup-1.4.0.6.exe");
+        std::fs::write(&installer, b"prepared package bytes").unwrap();
+        let sha = sha256_file(&installer).unwrap();
+        let snapshot = PreparedSnapshot {
+            info: PreparedUpdate {
+                version: "1.4.0.6".into(),
+                file: "Shisui-Setup-1.4.0.6.exe".into(),
+                size: 22,
+                sha256: sha.clone(),
+                notes: "测试".into(),
+            },
+            path: installer.canonicalize().unwrap(),
+        };
+        // prepare 之后切换清单：install_plan 不读取它，仍使用冻结的 1.4.0.6/SHA。
+        std::fs::write(
+            dir.join("latest.json"),
+            r#"{"version":"1.4.0.7","file":"Shisui-Setup-1.4.0.7.exe","sha256":"ffff"}"#,
+        )
+        .unwrap();
+        let plan = install_plan(&snapshot, "1.4.0.5").expect("plan");
+        assert_eq!(plan.version, "1.4.0.6");
+        assert_eq!(plan.sha256, sha);
+        let script = helper_script(
+            &display_path(&plan.installer),
+            r"E:\Shisui\Shisui.exe",
+            1,
+            &plan.version,
+            &plan.sha256,
+            r"C:\updates\update_result.json",
+            r"C:\updates\update.log",
+        );
+        assert!(script.contains("$targetVersion = '1.4.0.6'"), "{script}");
+        assert!(script.contains(&format!("$expectedSha = '{sha}'")), "{script}");
+        assert!(!script.contains("$targetVersion = '1.4.0.7'"), "不得使用切换后的清单版本");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_plan_rejects_package_changed_after_prepare() {
+        let dir = test_dir("prepared-tamper");
+        let installer = dir.join("Shisui-Setup-1.4.0.6.exe");
+        std::fs::write(&installer, b"original bytes").unwrap();
+        let sha = sha256_file(&installer).unwrap();
+        let snapshot = PreparedSnapshot {
+            info: PreparedUpdate {
+                version: "1.4.0.6".into(),
+                file: "Shisui-Setup-1.4.0.6.exe".into(),
+                size: 14,
+                sha256: sha,
+                notes: String::new(),
+            },
+            path: installer.canonicalize().unwrap(),
+        };
+        std::fs::write(&installer, b"replaced bytes").unwrap();
+        let err = install_plan(&snapshot, "1.4.0.5").unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn version_comparison_is_numeric() {
@@ -750,6 +906,12 @@ mod tests {
         // C5：禁止字符串前缀比较。
         assert!(script.contains("function ConvertTo-VersionParts"));
         assert!(script.contains("安装后版本为 $installed，与目标 $targetVersion 不一致"));
+        // S6-2：安装后必须从实际 exe 回读四段运行版本，不能只比三段 FileVersion。
+        assert!(script.contains("--version-info"));
+        assert!(script.contains("运行版本 $reportedVersion 与目标 $targetVersion 不一致"));
+        let runtime_at = script
+            .find("--version-info")
+            .expect("缺少运行版本回读");
         assert!(!script.contains("-notlike"));
         assert!(!script.contains("\\\\?\\"));
         assert!(!script.contains("taskkill"));
@@ -765,6 +927,8 @@ mod tests {
             .expect("缺少 success 写入");
         assert!(exit_check < success, "安装器非 0 必须先于 success 判定");
         assert!(version_fail < success, "版本不一致必须先于 success 判定");
+        assert!(exit_check < runtime_at, "运行版本回读必须在安装器成功后");
+        assert!(runtime_at < success, "运行版本不一致必须先于 success 判定");
         assert!(script.contains("throw \"安装程序退出码"));
     }
 
@@ -867,6 +1031,63 @@ mod tests {
             assert_eq!(
                 passed, *should_pass,
                 "installed={installed} 应{}：stderr={}",
+                if *should_pass { "通过" } else { "拒绝" },
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_version_check_rejects_same_three_part_different_revision() {
+        let cases: &[(&str, bool)] = &[
+            ("1.4.0.6", true),
+            ("1.4.0.6.0", false),
+            ("1.4.0.7", false),
+            ("1.4.0.0", false),
+            ("1.4.0", false),
+            ("1.4.0.60", false),
+            ("1.4.0.invalid", false),
+        ];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&dir).expect("create test temp");
+        for (reported, should_pass) in cases {
+            let script = format!(
+                "$targetVersion = '1.4.0.6'\n$installed = '1.4.0.0'\n$reportedVersion = '{}'\n{}\n{}\nexit 0\n",
+                reported,
+                PS_VERSION_CHECK.trim(),
+                PS_RUNTIME_VERSION_CHECK.trim()
+            );
+            let path = dir.join(format!(
+                "runvercheck-{}-{}-{}.ps1",
+                reported.replace('.', "_"),
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(script.as_bytes());
+            std::fs::write(&path, bytes).expect("write runtime version check script");
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run powershell runtime version check");
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(
+                output.status.success(),
+                *should_pass,
+                "reported={reported} 应{}：stderr={}",
                 if *should_pass { "通过" } else { "拒绝" },
                 String::from_utf8_lossy(&output.stderr)
             );
