@@ -3763,6 +3763,10 @@ function aiProviderListHtml() {
     .join("");
 }
 
+// 档案变化或重新查询时递增，用于丢弃旧请求的结果；quotaLoading 统计在途请求，避免重复点击。
+let quotaSeq = 0;
+let quotaLoading = 0;
+
 /** 额度查询是否需要「当前档案 + Key」：不自动查询，只决定按钮可用性与说明文案。 */
 function quotaQueryAvailability() {
   const view = aiProvidersView();
@@ -3779,9 +3783,10 @@ function syncQuotaQueryButton() {
   const avail = quotaQueryAvailability();
   const btn = $("#btn-quota-query");
   if (btn && btn.isConnected) {
-    btn.disabled = !avail.ok;
+    const disabled = !avail.ok || quotaLoading > 0;
+    btn.disabled = disabled;
     btn.title = avail.reason;
-    btn.setAttribute("aria-disabled", avail.ok ? "false" : "true");
+    btn.setAttribute("aria-disabled", disabled ? "true" : "false");
   }
   const hint = $("#quota-query-hint");
   if (hint && hint.isConnected) hint.textContent = avail.reason;
@@ -3793,10 +3798,12 @@ function syncQuotaQueryButton() {
 
 /** 档案变化后作废已查询的额度（不自动重查，等用户点「查询额度」）。 */
 function resetQuotaGrid() {
+  quotaSeq += 1;
   state.quotas = null;
   state.quotasAt = 0;
   const grid = $("#quota-grid");
   if (grid && grid.isConnected) {
+    grid.removeAttribute("aria-busy");
     grid.innerHTML = `<div class="quota-not-queried" id="quota-not-queried">尚未查询。点击「查询额度」读取各厂商官方用量。</div>`;
   }
   const upd = $("#quota-updated");
@@ -4496,20 +4503,25 @@ async function loadQuotas(force = false) {
     renderQuotaCards(state.quotas);
     return;
   }
-  const btn = $("#btn-quota-query");
-  if (btn) btn.disabled = true;
+  const seq = ++quotaSeq;
+  quotaLoading += 1;
+  syncQuotaQueryButton();
   grid.setAttribute("aria-busy", "true");
   grid.innerHTML = `<div class="quota-loading">正在读取本机额度…</div>`;
   try {
     const cards = await inv("fetch_quotas");
+    // 档案在请求期间变化或又发起了新查询：旧结果直接丢弃，不覆盖当前界面。
+    if (seq !== quotaSeq) return;
     state.quotas = Array.isArray(cards) ? cards : [];
     state.quotasAt = Date.now();
     renderQuotaCards(state.quotas);
   } catch (e) {
+    if (seq !== quotaSeq) return;
     grid.innerHTML = `<div class="quota-error" role="alert" aria-atomic="true">读取失败：${esc(String(e))}</div>`;
   } finally {
-    if (grid.isConnected) grid.removeAttribute("aria-busy");
-    if (btn && btn.isConnected) btn.disabled = false;
+    quotaLoading -= 1;
+    if (seq === quotaSeq && grid.isConnected) grid.removeAttribute("aria-busy");
+    syncQuotaQueryButton();
   }
 }
 
