@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [1.4.0.7] - 2026-12-08
+
+### Fixed
+
+- 安装器：计划任务创建失败（`schtasks` 非 0）时写日志、交互提示并设置安装退出码 9，不再显示成功；静默安装同样返回非 0。
+- 更新：`prepare_update` 冻结版本/SHA/包路径，`install_update` 不再读 `latest.json`；安装前重哈希；安装后通过 `--version-info` 回读四段运行版本，同三段不同修订不再误判。
+- serve：API 访问绑定当前 Windows 用户/登录会话（TCP 所有者 + SID/session），其他用户即使拿到页面 token 也拒绝；默认数据目录隔离保持。
+- AI：连接层 DNS 解析拒绝本机/内网/保留地址（SafeResolver），关闭自动重定向，仅允许同源且重新校验；携带 Key 强制 HTTPS；README 补充研报外发范围。
+- CI：release build/metadata 加 `--locked`；CI 增加安装器自检、locked 构建与运行入口 smoke；新增 `scripts/smoke_release.ps1`。
+- 研报工作台：`ai_degraded` 显示降级原因，不写成校验失败；旧 bundle 保持原样。
+
 ## [1.4.0.6] - 2026-12-06
 
 ### Fixed
