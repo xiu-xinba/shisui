@@ -435,8 +435,16 @@ mod win_peer {
         .as_ref()
     }
 
-    /// 在 IPv4 TCP 所有权表中定位这条已建立连接，返回拥有者 PID。
-    fn connection_owner_pid(local_port: u16, peer_port: u16) -> Option<u32> {
+    /// 在 IPv4 TCP 所有权表中定位这条连接的**客户端方向**行，返回客户端 PID。
+    ///
+    /// 服务端视角：local=服务地址/端口，peer=客户端地址/端口。
+    /// 客户端行则是 local=peer、remote=local；不能反过来匹配，否则永远拿到服务端 PID。
+    fn connection_owner_pid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+        let (std::net::IpAddr::V4(local_ip), std::net::IpAddr::V4(peer_ip)) =
+            (local.ip(), peer.ip())
+        else {
+            return None;
+        };
         let mut size = 0u32;
         // SAFETY：第一次调用只查询表大小。
         let first = unsafe {
@@ -475,12 +483,14 @@ mod win_peer {
         };
         rows.iter()
             .find(|row| {
-                // 端口/地址在该结构中以网络字节序存放。
+                // 端口/地址在该结构中以网络字节序存放；这里匹配客户端方向：
+                // dwLocalPort=peer.port、dwRemotePort=local.port，
+                // dwLocalAddr=peer.ip、dwRemoteAddr=local.ip。
                 row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
-                    && u16::from_be(row.dwLocalPort as u16) == local_port
-                    && u16::from_be(row.dwRemotePort as u16) == peer_port
-                    && Ipv4Addr::from(u32::from_be(row.dwLocalAddr)) == Ipv4Addr::LOCALHOST
-                    && Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)) == Ipv4Addr::LOCALHOST
+                    && u16::from_be(row.dwLocalPort as u16) == peer.port()
+                    && u16::from_be(row.dwRemotePort as u16) == local.port()
+                    && Ipv4Addr::from(u32::from_be(row.dwLocalAddr)) == peer_ip
+                    && Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)) == local_ip
             })
             .map(|row| row.dwOwningPid)
     }
@@ -495,7 +505,7 @@ mod win_peer {
         // 连接刚建立时 TCP 表可能尚未落行，短暂重试后仍失败则 fail closed。
         let mut owner = None;
         for _ in 0..5 {
-            owner = connection_owner_pid(local.port(), peer.port());
+            owner = connection_owner_pid(local, peer);
             if owner.is_some() {
                 break;
             }
@@ -519,25 +529,73 @@ mod win_peer {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
 
         #[test]
-        fn connection_owner_is_current_process_and_non_loopback_is_rejected() {
+        fn connection_owner_is_independent_client_process() {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
             let addr = listener.local_addr().expect("addr");
-            let client = std::net::TcpStream::connect(addr).expect("connect");
-            let (server, _) = listener.accept().expect("accept");
+            let script = format!(
+                "$c = New-Object System.Net.Sockets.TcpClient; $c.Connect('127.0.0.1', {}); Start-Sleep -Milliseconds 1500; $c.Close()",
+                addr.port()
+            );
+            let mut child = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .spawn()
+                .expect("spawn independent client");
+            assert_ne!(child.id(), std::process::id(), "必须是独立客户端进程");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut server = None;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        server = Some(stream);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            panic!("客户端进程在连接前退出：{status}");
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept 失败：{e}"),
+                }
+            }
+            let server = server.unwrap_or_else(|| {
+                let _ = child.kill();
+                panic!("独立客户端未在 10 秒内连接");
+            });
             let local = server.local_addr().expect("local");
             let peer = server.peer_addr().expect("peer");
             let mut pid = None;
-            for _ in 0..10 {
-                pid = connection_owner_pid(local.port(), peer.port());
+            for _ in 0..20 {
+                pid = connection_owner_pid(local, peer);
                 if pid.is_some() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(pid, Some(std::process::id()), "TCP 所有权表应定位到当前进程");
-            assert!(same_user_session(local, peer), "同用户/同会话应放行");
+            assert_eq!(pid, Some(child.id()), "必须返回客户端进程 PID");
+            assert_ne!(pid, Some(std::process::id()), "不得返回服务端自身 PID");
+            assert!(same_user_session(local, peer), "同用户/同会话客户端应放行");
+            drop(server);
+            let _ = child.wait();
+        }
+
+        #[test]
+        fn missing_row_open_process_and_non_loopback_fail_closed() {
+            let a = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener a");
+            let b = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener b");
+            let local = a.local_addr().expect("local");
+            let peer = b.local_addr().expect("peer");
+            // 两条监听 socket 没有对应 ESTABLISHED 客户端行 → 拒绝。
+            assert_eq!(connection_owner_pid(local, peer), None);
+            assert!(!same_user_session(local, peer));
+            // OpenProcess 失败（不存在的 PID）→ 拒绝身份查询。
+            assert!(process_identity(u32::MAX).is_none());
             assert!(
                 !same_user_session(
                     SocketAddr::from(([192, 168, 1, 10], local.port())),
@@ -545,7 +603,6 @@ mod win_peer {
                 ),
                 "非环回来源必须拒绝"
             );
-            drop(client);
         }
     }
 }
@@ -803,6 +860,29 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&body).expect("JSON 响应");
         assert_eq!(value["ok"], true);
         assert!(value["data"].is_array(), "load_holdings 必须返回数组：{body}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn independent_client_process_can_invoke_with_token() {
+        let (cfg, addr) = start_server();
+        let body = r#"{"cmd":"load_holdings","args":{}}"#;
+        let script = format!(
+            "$wc = New-Object System.Net.WebClient; $wc.Headers['x-shisui-token'] = '{}'; $wc.Headers['Content-Type'] = 'application/json'; try {{ $r = $wc.UploadString('http://127.0.0.1:{}/api/invoke', 'POST', '{}') }} catch {{ exit 3 }}; if ($r -notmatch '\"ok\":true') {{ exit 4 }}",
+            cfg.token,
+            addr.port(),
+            body
+        );
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("run independent API client");
+        assert!(
+            output.status.success(),
+            "独立客户端调用失败：stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
