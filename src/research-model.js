@@ -575,6 +575,14 @@
   }
 
   /**
+   * AI 外发与本地生成的边界说明（研报工作台「生成研报」与 AI 解读共用）。
+   * 只陈述发送范围与不发送的内容，不承诺任何收益或结论。
+   */
+  function aiOutboundNote() {
+    return "发送范围：组合/个股快照含持仓代码/名称、共享报价、技术观察、导入财报的字段数值；不含成本、份额或报表原文件；本地确定性研报不联网。";
+  }
+
+  /**
    * 研报降级说明（研报工作台）。
    * 只有 mode=ai_degraded 且带 degradation_reason 才显示；旧 bundle 无该字段 / 空串 → 不显示，界面保持原样。
    * 降级不是阻断错误（validation_errors 可以为空），因此文案只陈述原因，不得写成「校验失败」。
@@ -954,6 +962,7 @@
     sourceNote,
     compassEvalSuffix,
     reportDegradationNote,
+    aiOutboundNote,
     compassReadinessView,
     compassAssessmentView,
     compassWalkforwardView,

@@ -17,6 +17,28 @@
   };
   const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名与 SHA-256 在安装前校验</div></div></details>" : "";
 
+  // 展示中的 A 与 prepare 实际可装的 B 是否同一份更新：版本/文件/大小（有 SHA 时也比）。
+  // check_update 的展示信息没有 sha256，prepare 才有；因此 SHA 只在一侧存在时不参与比较。
+  function updateIdentityOf(source) {
+    const s = source || {};
+    const version = String(s.version ?? s.latest ?? "").trim();
+    const file = String(s.file ?? "").trim();
+    const size = Number.isFinite(Number(s.size)) && Number(s.size) > 0 ? Number(s.size) : null;
+    const sha = String(s.sha256 ?? s.sha ?? "").trim().toLowerCase();
+    return { version, file, size, sha };
+  }
+
+  function updateIdentityDiffers(shown, prepared) {
+    const a = updateIdentityOf(shown);
+    const b = updateIdentityOf(prepared);
+    if (!b.version) return true;
+    if (a.version !== b.version) return true;
+    if (a.file && b.file && a.file !== b.file) return true;
+    if (a.size && b.size && a.size !== b.size) return true;
+    if (a.sha && b.sha && a.sha !== b.sha) return true;
+    return false;
+  }
+
   function renderAvailable(body, info, token, errorHtml) {
     const size = fmtSize(info.size);
     body.innerHTML = '<div class="update-hero">' +
@@ -165,9 +187,39 @@
     }
   }
 
+  /** prepare 返回的 B 与用户确认的 A 不同：不安装，重新展示 B 并等用户再次确认。 */
+  function reconfirm(prepared, token) {
+    const shown = state.updateInfo && state.updateInfo.latest ? state.updateInfo.latest : "—";
+    state.updateInstalling = false;
+    state.updatePhase = "idle";
+    state.updatePercent = 0;
+    state.updateMessage = "";
+    state.updatePrepared = null;
+    state.updateError = null;
+    state.updateInfo = Object.assign({}, state.updateInfo, {
+      available: true,
+      latest: prepared.version,
+      notes: prepared.notes || "",
+      file: prepared.file,
+      size: prepared.size,
+    });
+    renderSheet(state.updateInfo, token, "更新清单已变化：此前展示 v" + shown + "，当前可安装 v" + prepared.version + "。已载入新版本说明，请确认后再点「安装并重启」。");
+    syncUpdateBadge();
+    syncAboutUpdate();
+  }
+
   async function startInstall(token) {
     const info = state.updateInfo;
     if (!info?.available || state.updateInstalling || token !== updateSheetRun) return;
+    let ok = false;
+    try {
+      ok = await confirm("将关闭软件并安装 v" + info.latest + "，完成后自动重启。继续？");
+    } catch (e) {
+      ok = false;
+    }
+    if (!ok || token !== updateSheetRun) return;
+    const alive = () => state.updateInstalling && token === updateSheetRun;
+    const confirmed = updateIdentityOf(info);
     state.updateInstalling = true;
     state.updateError = null;
     state.updatePhase = "verifying";
@@ -179,12 +231,25 @@
     syncAboutUpdate();
     try {
       const prepared = await inv("prepare_update");
-      if (!state.updateInstalling || token !== updateSheetRun) return;
+      if (!alive()) return;
+      // 窗口一（检查后、准备前）：prepare 拿到的是 B → 不得直接安装。
+      if (updateIdentityDiffers(confirmed, prepared)) {
+        reconfirm(prepared, token);
+        return;
+      }
       state.updatePrepared = prepared;
       setProgress(null, "签名有效，SHA-256 与清单一致");
       state.updateMessage = "签名有效，SHA-256 与清单一致";
       await new Promise((r) => setTimeout(r, 450));
-      if (!state.updateInstalling || token !== updateSheetRun) return;
+      if (!alive()) return;
+      // 窗口二（准备后、执行前）：再 prepare 一次；清单若又变了也不能按旧确认安装。
+      const recheck = await inv("prepare_update");
+      if (!alive()) return;
+      if (updateIdentityDiffers(updateIdentityOf(prepared), recheck)) {
+        reconfirm(recheck, token);
+        return;
+      }
+      state.updatePrepared = recheck;
       state.updatePhase = "installing";
       state.updateMessage = "正在启动安装助手，软件即将关闭并自动重启…";
       renderSheet(info, token);
@@ -242,6 +307,8 @@
   API.check = check;
   API.startInstall = startInstall;
   API.afterCheck = afterCheck;
+  API.updateIdentityOf = updateIdentityOf;
+  API.updateIdentityDiffers = updateIdentityDiffers;
   window.ShisuiUpdateUI = API;
   // 覆盖 app.js 中的旧更新实现，保留原有入口与事件绑定。
   window.renderUpdateSheet = (info, token, err) => renderSheet(info, token, err);

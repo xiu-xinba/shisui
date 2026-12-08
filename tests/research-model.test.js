@@ -844,3 +844,14 @@ test("reportDegradationNote keeps old bundles and non-degraded modes unchanged",
   assert.equal(RM.reportDegradationNote({}), "");
   assert.equal(RM.reportDegradationNote(null), "");
 });
+
+/* ---------- W4：AI 外发说明 ---------- */
+
+test("aiOutboundNote states the full outbound scope and the local-only report", () => {
+  const note = RM.aiOutboundNote();
+  for (const phrase of ["持仓代码", "名称", "共享报价", "技术观察", "导入财报", "字段数值", "不含成本", "份额", "报表原文件", "本地确定性研报不联网"]) {
+    assert.ok(note.includes(phrase), "缺少：" + phrase);
+  }
+  assert.ok(!/买入|卖出|加仓|减仓|目标价|仓位比例/.test(note), "外发说明不夹带指令或仓位表述");
+  assert.equal(RM.aiOutboundNote(), note, "同一文案供研报工作台与 AI 解读共用");
+});

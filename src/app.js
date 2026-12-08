@@ -2724,6 +2724,7 @@ function researchWorkbenchHtml() {
         <input type="file" id="rw-import-file" accept=".json,application/json" hidden>
       </div>
     </div>
+    <div class="rs-note ai-outbound-note" id="rw-ai-outbound">${esc(RM.aiOutboundNote())}</div>
     <p class="rw-status${w.statusError ? " err" : ""}" id="rw-status" role="status" aria-live="polite">${esc(w.status || unavailable)}</p>
 
     ${w.scope === "stock" ? `<section class="workbench-panel rw-fin" aria-labelledby="rw-fin-heading">
@@ -3762,8 +3763,50 @@ function aiProviderListHtml() {
     .join("");
 }
 
+/** 额度查询是否需要「当前档案 + Key」：不自动查询，只决定按钮可用性与说明文案。 */
+function quotaQueryAvailability() {
+  const view = aiProvidersView();
+  if (!view.providers.length) {
+    return { ok: false, reason: "还没有接口档案：先在左侧新增档案并保存 Key，才能查询额度。" };
+  }
+  const active = view.active_id ? aiProviderById(view.active_id) : null;
+  if (!active) return { ok: false, reason: "尚未指定当前档案：先「设为当前」，额度查询跟随当前档案。" };
+  if (!active.has_key) return { ok: false, reason: "当前档案缺少 API Key：保存 Key 后才能查询额度。" };
+  return { ok: true, reason: "只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。点击时才查询。" };
+}
+
+function syncQuotaQueryButton() {
+  const avail = quotaQueryAvailability();
+  const btn = $("#btn-quota-query");
+  if (btn && btn.isConnected) {
+    btn.disabled = !avail.ok;
+    btn.title = avail.reason;
+    btn.setAttribute("aria-disabled", avail.ok ? "false" : "true");
+  }
+  const hint = $("#quota-query-hint");
+  if (hint && hint.isConnected) hint.textContent = avail.reason;
+  const placeholder = $("#quota-not-queried");
+  if (placeholder && placeholder.isConnected) {
+    placeholder.textContent = avail.ok ? "尚未查询。点击「查询额度」读取各厂商官方用量。" : "尚未查询。" + avail.reason;
+  }
+}
+
+/** 档案变化后作废已查询的额度（不自动重查，等用户点「查询额度」）。 */
+function resetQuotaGrid() {
+  state.quotas = null;
+  state.quotasAt = 0;
+  const grid = $("#quota-grid");
+  if (grid && grid.isConnected) {
+    grid.innerHTML = `<div class="quota-not-queried" id="quota-not-queried">尚未查询。点击「查询额度」读取各厂商官方用量。</div>`;
+  }
+  const upd = $("#quota-updated");
+  if (upd && upd.isConnected) upd.textContent = "";
+  syncQuotaQueryButton();
+}
+
 function aiQuotaSectionHtml() {
   const open = state.aiQuotaOpen !== false;
+  const avail = quotaQueryAvailability();
   return `<div class="settings-section ai-quota-section">
     <div class="ai-quota-head">
       <button type="button" class="ai-quota-toggle" id="ai-quota-toggle" aria-expanded="${open}" aria-controls="ai-quota-body">
@@ -3771,12 +3814,12 @@ function aiQuotaSectionHtml() {
         <span class="rs-card-title">模型套餐额度</span>
         <span class="rs-card-sub">OpenCode Go · Codex · Copilot · Claude</span>
       </button>
-      <button class="btn btn-quiet btn-sm" id="btn-quota-refresh">${icon("refresh")}刷新</button>
+      <button class="btn btn-quiet btn-sm" id="btn-quota-query"${avail.ok ? "" : " disabled"} title="${esc(avail.reason)}">${icon("refresh")}查询额度</button>
     </div>
     <div id="ai-quota-body"${open ? "" : " hidden"}>
-      <div class="desc" style="margin-top:10px">只读取本机凭据与各厂商官方用量接口；不显示、不记录 Token。OpenCode 卡跟随「当前档案」。</div>
+      <div class="desc" id="quota-query-hint" style="margin-top:10px">${esc(avail.reason)}</div>
       <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:10px"></div>
-      <div id="quota-grid" class="quota-grid"><div class="quota-loading">正在读取额度…</div></div>
+      <div id="quota-grid" class="quota-grid"><div class="quota-not-queried" id="quota-not-queried">${esc(avail.ok ? "尚未查询。点击「查询额度」读取各厂商官方用量。" : "尚未查询。" + avail.reason)}</div></div>
       <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>
     </div>
   </div>`;
@@ -3875,6 +3918,8 @@ function applyAiProvidersState() {
     editor.innerHTML = aiProviderEditorHtml();
     bindAiEditor(editor);
   }
+  // 档案变化（异步加载/保存/切换/删除）后同步额度按钮的可用性与说明；不发起查询。
+  syncQuotaQueryButton();
 }
 
 async function reloadAiProviders(preferredId) {
@@ -3980,10 +4025,12 @@ function renderAiPackagePanel(panel) {
       toggle.setAttribute("aria-expanded", String(state.aiQuotaOpen));
       toggle.querySelector(".ai-quota-caret")?.classList.toggle("open", state.aiQuotaOpen);
     }
-    if (state.aiQuotaOpen) loadQuotas();
+    // 展开/收起不查询额度：只有「查询额度」按钮会请求（进入设置 0 次请求）。
   });
-  $("#btn-quota-refresh")?.addEventListener("click", () => loadQuotas(true));
-  if (state.aiQuotaOpen !== false) loadQuotas();
+  $("#btn-quota-query")?.addEventListener("click", () => loadQuotas(true));
+  // 已有查询结果时直接展示缓存（这里不发起请求）；否则保持「尚未查询」占位。
+  if (Array.isArray(state.quotas)) renderQuotaCards(state.quotas);
+  syncQuotaQueryButton();
   if (state.aiProviders) applyAiProvidersState();
   else reloadAiProviders();
 }
@@ -4275,7 +4322,7 @@ function bindAiEditor(panel) {
         fresh.className = "settings-status ok";
       }
       state.quotasAt = 0;
-      if (state.aiQuotaOpen !== false) loadQuotas(true);
+      resetQuotaGrid();
     } catch (e) {
       setStatus("保存失败：" + e, "settings-status err");
     } finally {
@@ -4329,7 +4376,7 @@ function bindAiEditor(panel) {
         fresh.className = "settings-status ok";
       }
       state.quotasAt = 0;
-      if (state.aiQuotaOpen !== false) loadQuotas(true);
+      resetQuotaGrid();
     } catch (e) {
       setStatus("切换失败：" + e, "settings-status err");
     } finally {
@@ -4384,7 +4431,7 @@ function bindAiEditor(panel) {
         fresh.className = "settings-status ok";
       }
       state.quotasAt = 0;
-      if (state.aiQuotaOpen !== false) loadQuotas(true);
+      resetQuotaGrid();
       const nextCard = document.querySelector("#ai-provider-list [data-provider-id]");
       if (nextCard) nextCard.focus();
       else $("#ai-provider-add")?.focus();
@@ -4413,8 +4460,8 @@ function aiReviewCardHtml() {
       <span class="spacer"></span>
       <span class="ai-review-model" id="ai-review-default-model">读取中…</span>
     </div>
-    <div class="rs-note">发送内容只有两类：市场证据快照（估值/情绪/价差的数值与状态）与持仓技术观察（事实描述）。不发送成本、份额，也不发送任何报表文件；Key 只发往你在设置里配置的接口。</div>
-    <div class="rs-note">解读只解释证据与缺口（状态/原因码/截至日期），不提供加减仓、仓位比例或买卖时点。</div>
+    <div class="rs-note" id="ai-outbound-scope">${esc(RM.aiOutboundNote())}</div>
+    <div class="rs-note">Key 只发往你在设置里配置的接口；解读只解释证据与缺口（状态/原因码/截至日期），不提供加减仓、仓位比例或买卖时点。</div>
     <div class="setting-actions" style="margin-top:14px">
       <button class="btn btn-primary btn-sm" id="ai-open-review">${icon("sparkle")}打开 AI 解读</button>
       <button class="btn btn-quiet btn-sm" id="ai-review-goto-settings">${icon("gear")}模型设置</button>
@@ -4449,7 +4496,7 @@ async function loadQuotas(force = false) {
     renderQuotaCards(state.quotas);
     return;
   }
-  const btn = $("#btn-quota-refresh");
+  const btn = $("#btn-quota-query");
   if (btn) btn.disabled = true;
   grid.setAttribute("aria-busy", "true");
   grid.innerHTML = `<div class="quota-loading">正在读取本机额度…</div>`;
@@ -6234,6 +6281,7 @@ async function openAiReview() {
     return;
   }
   openSheet(`${sheetHead("AI 解读")}
+    <div class="rs-note ai-outbound-note" id="ai-sheet-outbound">${esc(RM.aiOutboundNote())}</div>
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
     <div id="ai-body"></div>`, { wide: true, kind: "ai" });
   sheetToken = sheetSeq;

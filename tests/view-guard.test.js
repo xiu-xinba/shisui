@@ -101,3 +101,26 @@ test("A3 aiResultAllowed drops late config/AI responses after holdings or signal
   // rev2 正常完成：允许显示/发送
   assert.equal(VG.aiResultAllowed(base), true);
 });
+
+/* ---------- W4：更新二次确认的身份比较（update-ui.js 只读纯函数） ---------- */
+// update-ui.js 在加载期只写 window.*，函数体内才用 document/state；用最小 window 即可在 Node 里加载。
+global.window = { ShisuiUpdateUI: undefined };
+global.document = { querySelector: () => null };
+require("../src/update-ui.js");
+const UU = global.window.ShisuiUpdateUI;
+
+test("updateIdentityDiffers detects version/file/size/sha changes and tolerates missing sha", () => {
+  const shown = { latest: "1.4.0.8", file: "Shisui-Setup-1.4.0.8.exe", size: 100, notes: "说明" };
+  const same = { version: "1.4.0.8", file: "Shisui-Setup-1.4.0.8.exe", size: 100 };
+  assert.equal(UU.updateIdentityDiffers(shown, same), false, "同一份更新");
+  assert.equal(UU.updateIdentityDiffers(shown, { ...same, version: "1.4.0.9" }), true, "版本变化");
+  assert.equal(UU.updateIdentityDiffers(shown, { ...same, file: "other.exe" }), true, "文件变化");
+  assert.equal(UU.updateIdentityDiffers(shown, { ...same, size: 200 }), true, "大小变化");
+  // check_update 展示没有 sha256；只有 prepare 一侧存在时不误判。
+  assert.equal(UU.updateIdentityDiffers(shown, { ...same, sha256: "abc" }), false, "单侧 sha 不参与比较");
+  const withSha = { latest: "1.4.0.8", file: "x.exe", size: 100, sha256: "aaa" };
+  assert.equal(UU.updateIdentityDiffers(withSha, { version: "1.4.0.8", file: "x.exe", size: 100, sha256: "bbb" }), true, "sha 变化");
+  assert.equal(UU.updateIdentityDiffers(withSha, { version: "1.4.0.8", file: "x.exe", size: 100, sha256: "AAA" }), false, "sha 大小写不敏感");
+  assert.equal(UU.updateIdentityDiffers(shown, { version: "" }), true, "prepare 返回空版本视为不同");
+  assert.deepEqual(UU.updateIdentityOf({ latest: "1.4.0.8", file: "a.exe", size: 100 }), { version: "1.4.0.8", file: "a.exe", size: 100, sha: "" });
+});
