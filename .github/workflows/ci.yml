@@ -105,6 +105,11 @@ jobs:
           node --check src/web-import-model.js
           node --check src/update-ui.js
 
+      - name: Syntax check layout-model.js
+        run: node --check src/layout-model.js
+      - name: Test layout-model.js
+        run: node --test tests/layout-model.test.js
+
       - name: Holdings model tests
         shell: pwsh
         run: node --test tests/holdings-model.test.js

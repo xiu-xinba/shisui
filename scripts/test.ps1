@@ -28,7 +28,8 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\research-model.test.js"),
     (Join-Path $repoRoot "tests\view-guard.test.js"),
     (Join-Path $repoRoot "tests\ai-providers-model.test.js"),
-    (Join-Path $repoRoot "tests\web-import-model.test.js")
+    (Join-Path $repoRoot "tests\web-import-model.test.js"),
+    (Join-Path $repoRoot "tests\layout-model.test.js")
 )
 
 function Stop-WithError([string]$Message) {
@@ -194,6 +195,10 @@ try {
     Write-Step "前端语法检查（node --check src/update-ui.js）"
     & $nodeExe --check (Join-Path $repoRoot "src\update-ui.js")
     Assert-LastExit "node --check src/update-ui.js"
+
+    Write-Step "前端语法检查（node --check src/layout-model.js）"
+    & $nodeExe --check (Join-Path $repoRoot "src\layout-model.js")
+    Assert-LastExit "node --check src/layout-model.js"
 
     foreach ($testFile in $nodeTestFiles) {
         Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"
