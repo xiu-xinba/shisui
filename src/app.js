@@ -283,7 +283,7 @@ function ledgerMetrics(label, entries) {
   /* valueHtml：含 .unit 单位标记的 HTML 值（fmtWanH/fmtAmount 系，代码内生成，不经 esc）；
      value：纯文本值（走 esc）。两者二选一。 */
   return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, valueHtml, note, tone }) => `
-    <div class="ledger-metric">
+    <div class="ledger-metric"${note ? ` title="${esc(note)}"` : ""}>
       <dt>${esc(name)}</dt>
       <dd class="ledger-value num${tone ? ` ${tone}` : ""}">${valueHtml != null ? valueHtml : esc(value)}</dd>
       ${note ? `<dd class="ledger-note">${esc(note)}</dd>` : ""}
@@ -1144,6 +1144,12 @@ function holdingsRowHtml(item) {
   </tr>`;
 }
 
+function holdingsClearSearch() {
+  state.holdingsSearch = "";
+  renderHoldings();
+  requestAnimationFrame(() => $("#holdings-search")?.focus({ preventScroll: true }));
+}
+
 function renderHoldingsRows(sigByCode) {
   const box = $("#hold-rows");
   if (!box) return;
@@ -1156,8 +1162,10 @@ function renderHoldingsRows(sigByCode) {
     ? items.map(holdingsRowHtml).join("")
     : `<tr><td class="hold-empty hold-empty-search" colspan="7">
         <div class="t1">没有匹配的持仓</div>
-        <div class="t2">换个名称或代码关键词试试。</div>
+        <div class="t2">换个名称或代码关键词，或清除搜索查看全部。</div>
+        <button type="button" class="btn btn-ghost btn-sm" id="hold-empty-clear">清除搜索</button>
       </td></tr>`;
+  $("#hold-empty-clear")?.addEventListener("click", holdingsClearSearch);
   box.querySelectorAll("[data-hold-index]").forEach((row) => {
     row.addEventListener("click", () => openHoldingDetailByCode(row.querySelector("[data-hold-code]").dataset.holdCode));
   });
@@ -1311,9 +1319,8 @@ function renderHoldings() {
   const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
   const holdNotesRepeated = holdNotesText === lastHoldNotesText;
   lastHoldNotesText = holdNotesText;
-  const holdNotesHtml = holdNoteEntries.length
-    ? holdNoteEntries.map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("")
-    : `<div class="rs-note dim">&nbsp;</div>`;
+  const holdNotesHtml = holdNoteEntries
+    .map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("");
 
   const sortLabel = (key, text) => {
     const active = state.holdingsSort.key === key;
@@ -1345,9 +1352,9 @@ function renderHoldings() {
       <button type="button" class="btn btn-ghost" id="btn-ai">${icon("sparkle")}AI 解读</button>
       <button type="button" class="btn btn-primary" id="btn-add">${icon("plus")}添加持仓</button>` })}
 
-    ${marketErrorBanner()}
+    ${pageStatusHtml(marketStatusModel())}
 
-    <div class="hold-summary">
+    <div class="hold-summary is-compact">
       ${ledgerMetrics("持仓汇总", [
         { name: "市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
         { name: "成本", valueHtml: stats.cost > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
@@ -1362,9 +1369,7 @@ function renderHoldings() {
       ])}
     </div>
 
-    <div class="hold-notes" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">
-      ${holdNotesHtml}
-    </div>
+    ${holdNotesText ? `<div class="hold-notes is-inline" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">${holdNotesHtml}</div>` : ""}
 
     ${state.rows.length ? `
     <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
@@ -1374,7 +1379,7 @@ function renderHoldings() {
 
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
-        <div class="hold-card">
+        <div class="hold-card hold-card-table">
           ${state.rows.length ? `
             <div class="hold-toolbar">
               <div class="hold-search">
@@ -1784,7 +1789,7 @@ function renderDetailPanel() {
   const { html, v } = holdingDetailBody(index);
   panel.hidden = false;
   panel.innerHTML = `
-    <div class="dp-head">
+    <div class="dp-head is-sticky" data-detail-code="${esc(r.code)}">
       <span class="dp-title">${esc(r.name || r.code || "持仓详情")}</span>
       <button class="sheet-close" id="dp-close" aria-label="关闭详情">${icon("x")}</button>
     </div>

@@ -408,14 +408,25 @@
 .hold-empty .t1 { color: var(--label); font-size: 14px; font-weight: 600; }
 .hold-empty .t2 { max-width: 48ch; margin: 4px auto 12px; color: var(--label-3); font-size: 13px; }
 .hold-empty-search .t2 { margin-bottom: 0; }
-.pf-brief { margin-bottom: var(--space-3); padding-block: 9px; padding-inline: 14px; border: 1px solid var(--hairline); border-radius: var(--radius-control); background: var(--surface); }
+.hold-summary.is-compact { margin-bottom: 6px; }
+.hold-summary.is-compact .ledger-metric { padding: 5px 10px; }
+.hold-summary.is-compact .ledger-value { font-size: 19px; margin: 0; }
+.hold-summary.is-compact .ledger-note { display: none; }
+.hold-notes.is-inline { min-height: 0; margin: 0 0 6px; }
+.hold-notes.is-inline .rs-note { margin: 0; }
+.hold-card-table { padding-top: 0; }
+.hold-toolbar { padding: 4px 10px; }
+.hold-table-scroll { max-height: max(240px, calc(100dvh - 392px)); }
+.hold-table tr.is-selected > * { background: var(--selection); }
+.hold-table tr.is-selected > th:first-child { box-shadow: inset 3px 0 0 var(--accent-ink); }
+.pf-brief { margin-bottom: 6px; padding-block: 4px; padding-inline: 14px; border: 1px solid var(--hairline); border-radius: var(--radius-control); background: var(--surface); }
 .pf-brief > summary {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-height: 38px;
   color: var(--label-2);
-  font-size: var(--font-aux);
+  font-size: 12px;
   cursor: pointer;
   list-style: none;
 }
@@ -438,6 +449,14 @@
   background: var(--surface);
 }
 .dp-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.detail-panel .dp-head.is-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--hairline);
+}
 .dp-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 17px/1.2 var(--serif); }
 .dp-head .sheet-close { margin-left: auto; }
 .detail-evidence { margin-top: 16px; padding-top: 13px; border-top: 1px solid var(--hairline); }
