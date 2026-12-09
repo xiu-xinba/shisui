@@ -29,3 +29,6 @@ update-signing-key.pem
 
 # Repo-root scratch (GUI 隔离测试环境等)
 /target/
+
+# Isolated git worktrees
+/.worktrees/
