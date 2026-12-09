@@ -281,9 +281,9 @@ function pageStatusHtml(status) {
 
 function ledgerMetrics(label, entries) {
   /* valueHtml：含 .unit 单位标记的 HTML 值（fmtWanH/fmtAmount 系，代码内生成，不经 esc）；
-     value：纯文本值（走 esc）。两者二选一。 */
-  return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, valueHtml, note, tone }) => `
-    <div class="ledger-metric"${note ? ` title="${esc(note)}"` : ""}>
+     value：纯文本值（走 esc）。两者二选一。tooltip：可选的悬停说明（如紧凑摘要隐藏的注释）。 */
+  return `<dl class="ledger-metrics" aria-label="${esc(label)}">${entries.map(({ name, value, valueHtml, note, tone, tooltip }) => `
+    <div class="ledger-metric"${tooltip ? ` title="${esc(tooltip)}"` : ""}>
       <dt>${esc(name)}</dt>
       <dd class="ledger-value num${tone ? ` ${tone}` : ""}">${valueHtml != null ? valueHtml : esc(value)}</dd>
       ${note ? `<dd class="ledger-note">${esc(note)}</dd>` : ""}
@@ -1352,7 +1352,7 @@ function renderHoldings() {
       <button type="button" class="btn btn-ghost" id="btn-ai">${icon("sparkle")}AI 解读</button>
       <button type="button" class="btn btn-primary" id="btn-add">${icon("plus")}添加持仓</button>` })}
 
-    ${pageStatusHtml(marketStatusModel())}
+    <div class="hold-status">${pageStatusHtml(marketStatusModel())}</div>
 
     <div class="hold-summary is-compact">
       ${ledgerMetrics("持仓汇总", [
@@ -1366,16 +1366,8 @@ function renderHoldings() {
           tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
         },
         { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
-      ])}
+      ].map((entry) => ({ ...entry, tooltip: entry.note })))}
     </div>
-
-    ${holdNotesText ? `<div class="hold-notes is-inline" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">${holdNotesHtml}</div>` : ""}
-
-    ${state.rows.length ? `
-    <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
-      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span>${icon("chevron")}</summary>
-      <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
-    </details>` : ""}
 
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
@@ -1409,7 +1401,15 @@ function renderHoldings() {
       </div>
       <aside id="detail-panel" class="detail-panel" role="region" aria-label="持仓详情"
         tabindex="-1" ${detailPanelOpen ? "" : "hidden"}></aside>
-    </div>`;
+    </div>
+
+    ${holdNotesText ? `<div class="hold-notes is-inline" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">${holdNotesHtml}</div>` : ""}
+
+    ${state.rows.length ? `
+    <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
+      <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span>${icon("chevron")}</summary>
+      <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
+    </details>` : ""}`;
 
   $("#btn-add")?.addEventListener("click", () => openHoldingForm(null));
   $("#btn-empty-add")?.addEventListener("click", () => openHoldingForm(null));
