@@ -6670,10 +6670,13 @@ function focusableIn(root) {
 }
 
 function focusFirstInSheet() {
-  // 打开弹层先回到顶部，并聚焦顶部关闭按钮而不是首个正文控件：
-  // 详情正文很长时，聚焦底部编辑按钮会把 sheet 滚到末尾，看不到标的标题。
-  const target = sheetEl.querySelector(".sheet-close") || sheetEl;
+  // 打开弹层先回到顶部：表单优先聚焦首个可见输入框；详情等无输入框的弹层
+  // 聚焦顶部关闭按钮，避免聚焦底部编辑按钮把 sheet 滚到末尾、看不到标的标题。
   sheetEl.scrollTop = 0;
+  const field = [...sheetEl.querySelectorAll(
+    'input:not([disabled]), select:not([disabled]), textarea:not([disabled])'
+  )].find((el) => el.getClientRects().length > 0 && !el.hidden);
+  const target = field || sheetEl.querySelector(".sheet-close") || sheetEl;
   target.focus({ preventScroll: true });
 }
 
