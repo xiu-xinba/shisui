@@ -408,11 +408,11 @@
 .hold-empty .t1 { color: var(--label); font-size: 14px; font-weight: 600; }
 .hold-empty .t2 { max-width: 48ch; margin: 4px auto 12px; color: var(--label-3); font-size: 13px; }
 .hold-empty-search .t2 { margin-bottom: 8px; }
-.hold-status .page-status { padding: 4px 8px; margin-bottom: 8px; }
+.hold-status .page-status { padding: 4px 8px; margin-bottom: 8px; gap: 2px 10px; }
 .hold-status .page-status .btn { min-height: 22px; padding: 1px 8px; font-size: 11px; }
-.hold-status .page-status details { display: none; }
+.hold-status .page-status details { font-size: 11px; line-height: 1.25; }
 .hold-summary.is-compact { margin-bottom: 6px; }
-.hold-summary.is-compact .ledger-metric { padding: 5px 10px; }
+.hold-summary.is-compact .ledger-metric { padding: 4px 10px; }
 .hold-summary.is-compact .ledger-value { font-size: 19px; margin: 0; }
 .hold-summary.is-compact .ledger-note { display: none; }
 .hold-notes.is-inline { min-height: 0; margin: 0 0 6px; }
