@@ -269,7 +269,7 @@ function pageStatusHtml(status) {
   return `<div class="page-status ${status.kind}" role="status">
     <div class="page-status-main"><b>${esc(status.reason)}</b>${status.affected ? `<span>${esc(status.affected)}</span>` : ""}</div>
     <div class="page-status-actions">${actions}</div>
-    ${status.details ? `<details><summary>技术细节</summary><pre>${esc(status.details)}</pre></details>` : ""}
+    ${status.details ? `<details><summary>技术细节</summary><pre>${esc(status.details)}</pre><div class="setting-actions"><button type="button" class="btn btn-ghost btn-sm" data-copy-status>复制诊断</button><span class="settings-status" data-copy-status-msg role="status" aria-live="polite"></span></div></details>` : ""}
   </div>`;
 }
 ```
@@ -297,6 +297,25 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("[data-open-data]")) {
     e.preventDefault();
     navigate("settings", { section: "data" });
+  }
+});
+```
+
+Add a copy handler for the page-status details:
+
+```js
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-copy-status]");
+  if (!btn) return;
+  const box = btn.closest(".page-status");
+  const raw = box?.querySelector("pre")?.textContent || "";
+  const text = raw.replace(/[A-Za-z]:\\[^\s]+/g, "[本地路径]");
+  const msg = box?.querySelector("[data-copy-status-msg]");
+  try {
+    await navigator.clipboard.writeText(text);
+    if (msg) { msg.textContent = "已复制。"; msg.className = "settings-status ok"; }
+  } catch (err) {
+    if (msg) { msg.textContent = "剪贴板不可用，请手动选择文本。"; msg.className = "settings-status"; }
   }
 });
 ```
