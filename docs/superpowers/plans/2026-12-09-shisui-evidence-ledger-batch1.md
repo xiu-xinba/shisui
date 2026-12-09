@@ -256,7 +256,6 @@ function marketStatusModel() {
     market: state.market,
     marketError: state.marketError,
     marketLoading: state.marketLoading,
-    demo: IS_DEMO,
   });
 }
 
