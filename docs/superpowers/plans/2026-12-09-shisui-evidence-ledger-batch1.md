@@ -972,8 +972,9 @@ In `compassAssessmentHtml`, change the card head to:
 In `research.css`:
 
 ```css
-.cp-health-line { margin-bottom: 10px; font-size: var(--font-aux); }
-.cp-health-line .cp-health-actions { display: inline-flex; margin-left: 8px; }
+.cp-health-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 10px; font-size: var(--font-aux); }
+.cp-health-item { color: var(--label-3); }
+.cp-health-line .btn { margin-left: auto; }
 .cp-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
 .cp-index-panel .rs-card-head { padding-bottom: 6px; }
 .cp-list { display: grid; gap: 0; border-top: 1px solid var(--hairline); }
@@ -982,9 +983,14 @@ In `research.css`:
 .cp-row-main { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .cp-row-main b { font: 600 14px/1.3 var(--serif); }
 .cp-row-meta { color: var(--label-3); font-size: 11.5px; overflow-wrap: anywhere; }
-.cp-row-side { display: flex; align-items: center; gap: 8px; }
+.cp-row-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .cp-row .cp-details { grid-column: 1 / -1; }
+.cp-secondary { margin-top: 10px; padding: 8px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-card); background: var(--surface); }
+.cp-secondary > summary { cursor: pointer; color: var(--label-2); font-size: 12px; }
+.cp-secondary .rs-card { border: 0; padding: 8px 0 0; background: transparent; }
 .cp-back-list { display: none; }
+.cp-evidence-panel #compass-assessment { scroll-margin-top: 8px; }
+.cp-evidence-panel .rs-card-head { flex-wrap: wrap; }
 @media (min-width: 1280px) {
   .cp-work { grid-template-columns: minmax(340px, 380px) minmax(0, 1fr); }
   .cp-evidence-panel { position: sticky; top: 0; max-height: calc(100dvh - 190px); overflow: auto; scrollbar-gutter: stable; }
