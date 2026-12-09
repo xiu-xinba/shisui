@@ -4890,26 +4890,22 @@ function compassKv(label, value, reason = "") {
 function compassHealthHtml() {
   const m = state.market;
   const h = state.packHealth;
-  const mode = m?.data_mode || h?.data_mode || "";
-  const packId = m?.pack_id ?? h?.pack_id ?? null;
-  const packAsOf = m?.pack_as_of ?? h?.pack_as_of ?? null;
+  const mode = m?.data_mode || h?.data_mode || "—";
   const view = RM.packStatusView(state.packStatus);
   const packText = IS_DEMO
-    ? "网页演示（不读写本机 Pack）"
-    : view.valid ? "Pack 可用" : view.invalid ? "Pack 校验失败" : state.packStatusError ? "Pack 状态读取失败" : "Pack 未初始化";
-  const packTone = IS_DEMO ? "chip-dim" : view.valid ? "chip-teal" : view.invalid ? "chip-red" : "chip-dim";
-  const modeLine = mode
-    ? dataModeHtml({ data_mode: mode, pack_id: packId, pack_as_of: packAsOf })
-    : `<div class="rs-kv"><span class="k">数据模式</span><span class="v">—（未读取）</span></div>`;
-  const packValue = `<span class="chip ${packTone}">${esc(packText)}</span>${!IS_DEMO && packId ? ` ${esc(packId)}` : ""}${!IS_DEMO && packAsOf ? `（as_of ${esc(packAsOf)}）` : ""}`;
-  // 行情刷新失败时旧快照仍在（data_mode 是旧值）：在健康条里明说，不冒充刷新成功。
-  const marketLine = state.marketError
-    ? `<div class="rs-kv"><span class="k">行情刷新</span><span class="v">失败${state.market ? "（健康条仍是上次数据）" : ""}：${esc(state.marketError)}</span></div>`
-    : "";
-  return `${modeLine}
-    ${marketLine}
-    <div class="rs-kv"><span class="k">本地 Pack</span><span class="v">${packValue}</span></div>
-    <div class="cp-health-actions"><button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存设置</button></div>`;
+    ? "网页演示"
+    : view.valid
+      ? "Pack 可用"
+      : view.invalid
+        ? "Pack 校验失败"
+        : state.packStatusError
+          ? "Pack 读取失败"
+          : "Pack 未初始化";
+  const refresh = state.marketError ? ` · 行情刷新失败${state.market ? "（显示上次数据）" : ""}` : "";
+  return `<span class="cp-health-item">模式 ${esc(mode)}</span>
+    <span class="cp-health-item">${esc(packText)}${h?.pack_as_of ? ` · as_of ${esc(h.pack_as_of)}` : ""}</span>
+    <span class="cp-health-item">${esc(refresh.replace(/^ · /, ""))}</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存</button>`;
 }
 
 function compassCardHtml(card) {
@@ -4953,6 +4949,40 @@ function compassCardHtml(card) {
   </article>`;
 }
 
+function compassCompactCardHtml(card) {
+  const c = state.compass;
+  const s = card.selection;
+  const rep = s.representative;
+  const selected = c.selected === card.code;
+  const loading = selected && c.assessmentLoading;
+  return `<article class="cp-row${selected ? " selected" : ""}" id="cp-card-${esc(card.code)}">
+    <div class="cp-row-main">
+      <b id="cp-name-${esc(card.code)}">${esc(card.name)}</b>
+      <span class="cp-code">${esc(card.code)}</span>
+      <span class="cp-row-meta">${rep ? `${esc(rep.code)} ${esc(rep.name)}` : "代表 ETF 缺失"}</span>
+    </div>
+    <div class="cp-row-side">
+      <span class="cp-row-meta">缺失 ${card.missingRows.length} · 不适用 ${card.naRows.length}</span>
+      <button type="button" class="btn ${selected ? "btn-primary" : "btn-ghost"} btn-sm"
+        data-compass-pick="${esc(card.code)}" id="cp-pick-${esc(card.code)}"
+        aria-pressed="${selected ? "true" : "false"}"${loading ? ` aria-busy="true"` : ""}>
+        ${loading ? "读取中…" : selected ? "已选" : "查看四问"}
+      </button>
+    </div>
+    <details class="cp-details">
+      <summary>证据与缺口</summary>
+      <div class="cp-detail-body">
+        <div class="rs-kv"><span class="k">规模 / 费率</span><span class="v">${rep && rep.scaleYi != null ? `${esc(RM.compassFixed(rep.scaleYi, 2))} 亿` : "—"} / ${rep && rep.feePct != null ? `${esc(RM.compassFixed(rep.feePct, 2))}%` : "—"}</span></div>
+        <div class="rs-kv"><span class="k">核验 / 行情</span><span class="v">${esc(rep?.verifiedAt || "—")} · ${esc(card.quoteSymbol || "—")}</span></div>
+        ${s.alternatives.map((a) => `<div class="rs-kv"><span class="k">${esc(a.code)} ${esc(a.name)}</span><span class="v">${a.scaleYi != null ? `${esc(RM.compassFixed(a.scaleYi, 2))} 亿` : "—"} · ${a.feePct != null ? `${esc(RM.compassFixed(a.feePct, 2))}%` : "—"}</span></div>`).join("")}
+        ${card.missingRows.map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">${esc(RM.statusLabel(r.availability))}${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`).join("")}
+        ${card.naRows.map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">不适用${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`).join("")}
+        <div class="rs-note">许可未核对 ${card.unverifiedRows.length} 项${s.rankingRule ? ` · 代表选择规则：${esc(s.rankingRule)}` : ""}</div>
+      </div>
+    </details>
+  </article>`;
+}
+
 function compassCardsHtml() {
   const c = state.compass;
   if (c.readinessLoading && !c.readiness) {
@@ -4964,7 +4994,7 @@ function compassCardsHtml() {
   }
   if (!c.readiness) return "";
   const view = RM.compassReadinessView(c.readiness);
-  return `<div class="cp-grid">${view.indices.map(compassCardHtml).join("")}</div>
+  return `<div class="cp-list">${view.indices.map(compassCompactCardHtml).join("")}</div>
     <div class="rs-note">证据核验 ${esc(view.evidenceCheckedAt || "—")} · 规模口径 ${esc(view.scaleAsOf || "—")} · ${esc(view.evidenceSource || "—")}；缺失/不适用不补 0。</div>
     <details class="cp-details">
       <summary>全局不可用指标（${view.unavailableMetrics.length} 项）· 矩阵缺口 ${view.gaps.length} 条 · 说明</summary>
@@ -5086,11 +5116,12 @@ function compassAssessmentHtml() {
     </div>
     <div class="rs-card" aria-label="四问证据">
       <div class="rs-card-head">
-        <span class="rs-card-title">${esc(v.indexName || v.indexCode)} · 四问证据</span>
+        <span class="rs-card-title cp-evidence-title" tabindex="-1">${esc(v.indexName || v.indexCode)} · 四问证据</span>
         <span class="rs-card-sub">${esc(v.ruleVersion)} · as_of ${esc(v.asOf)}${esc(RM.compassEvalSuffix(v.evalDate, v.asOf))} · 代表 ETF ${esc(v.representativeEtf || "—")}</span>
         <span class="spacer"></span>
         ${refreshNote}
         <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? ` aria-busy="true"` : ""}>重新读取</button>
+        <button type="button" class="btn btn-quiet btn-sm cp-back-list" data-compass-back>返回指数列表</button>
       </div>
       <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项</div>
       <div class="cp-q-grid">
@@ -5181,11 +5212,30 @@ function compassLogStatusText() {
   return entry.empty ? "未保存" : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
 }
 
+/** 二级折叠区的状态 chip：walk-forward 三态与日志保存状态。 */
+function syncCompassSecondarySummary() {
+  const wf = state.compass.walkforward;
+  const wfChip = $("#cp-wf-summary-chip");
+  if (wfChip) {
+    wfChip.textContent = !wf
+      ? "未运行"
+      : wf.status === "valid"
+        ? "valid"
+        : wf.status === "invalid"
+          ? "invalid"
+          : "未运行";
+  }
+  const logChip = $("#cp-log-summary-chip");
+  if (logChip) logChip.textContent = compassLogStatusText();
+}
+
 function syncCompassLogStatus() {
   const node = $("#cp-log-status");
-  if (!node || !node.isConnected) return;
-  node.textContent = compassLogStatusText();
-  node.dataset.dirty = compassLogDirty() ? "true" : "false";
+  if (node && node.isConnected) {
+    node.textContent = compassLogStatusText();
+    node.dataset.dirty = compassLogDirty() ? "true" : "false";
+  }
+  syncCompassSecondarySummary();
 }
 
 function compassLogHtml() {
@@ -5280,9 +5330,54 @@ function syncCompassCardSelection() {
     btn.classList.toggle("btn-primary", active);
     btn.classList.toggle("btn-ghost", !active);
     btn.textContent = loading ? "读取中…" : active ? "已选" : "查看四问";
-    const card = btn.closest(".cp-card");
+    const card = btn.closest(".cp-card, .cp-row");
     if (card) card.classList.toggle("selected", active);
   });
+}
+
+/** 窄窗选中指数后把四问证据滚入视口，并把焦点放到可聚焦的标题上。 */
+function focusCompassEvidence() {
+  if (isWideEnough()) return;
+  const target = $("#compass-assessment");
+  if (!target) return;
+  target.scrollIntoView({ block: "start", behavior: "auto" });
+  const heading = target.querySelector(".cp-evidence-title");
+  if (heading) {
+    heading.setAttribute("tabindex", "-1");
+    heading.focus({ preventScroll: true });
+    return;
+  }
+  // 首次读取时四问还没回来：标题稍后才出现，等它出现再补焦点；
+  // 但用户若已把焦点移到别处（例如日志表单），就不抢焦点。
+  if (target.dataset.cpFocusPending === "true") return;
+  target.dataset.cpFocusPending = "true";
+  const observer = new MutationObserver(() => {
+    const title = target.querySelector(".cp-evidence-title");
+    if (!title) return;
+    observer.disconnect();
+    clearTimeout(timer);
+    delete target.dataset.cpFocusPending;
+    const active = document.activeElement;
+    const pick = document.querySelector(`[data-compass-pick="${CSS.escape(state.compass.selected || "")}"]`);
+    if (active === document.body || active === pick) {
+      title.setAttribute("tabindex", "-1");
+      title.focus({ preventScroll: true });
+    }
+  });
+  const timer = setTimeout(() => {
+    observer.disconnect();
+    delete target.dataset.cpFocusPending;
+  }, 15000);
+  observer.observe(target, { childList: true, subtree: true });
+}
+
+/** 返回指数列表：滚回列表并聚焦当前选中的「查看四问」按钮。 */
+function returnToCompassList() {
+  const list = $("#compass-cards");
+  if (!list) return;
+  list.scrollIntoView({ block: "start", behavior: "auto" });
+  const pick = document.querySelector(`[data-compass-pick="${CSS.escape(state.compass.selected || "")}"]`);
+  if (pick) pick.focus({ preventScroll: true });
 }
 
 async function selectCompassIndex(code, force = false) {
@@ -5310,6 +5405,7 @@ async function selectCompassIndex(code, force = false) {
   c.assessmentLoading = !usable;
   syncCompassCardSelection();
   renderCompassAssessment();
+  requestAnimationFrame(focusCompassEvidence);
   if (usable) return;
   let task = compassAssessmentInflight.get(code);
   if (!task) {
@@ -5373,6 +5469,7 @@ async function loadCompassWalkforward(force = false) {
     c.walkforwardLoading = false;
     const box = $("#compass-walkforward");
     if (box && box.isConnected) box.innerHTML = compassWalkforwardHtml();
+    syncCompassSecondarySummary();
   }
 }
 
@@ -5400,6 +5497,8 @@ function renderCompass() {
   if (!pane) return;
   const c = state.compass;
   if (!c.log) c.log = compassLogRead();
+  // 日志折叠区的展开状态与表单焦点一起保留：否则整页重建会把正在编辑的表单藏起来。
+  const logWrapOpen = !!$("#compass-log-wrap")?.open;
   // 整页重建前记下表单内的焦点与光标，重建后还原（输入本身由 logDraft 回填）。
   const active = document.activeElement;
   const inForm = !!(active && active.closest && active.closest("#cp-log-form") && active.name);
@@ -5411,19 +5510,34 @@ function renderCompass() {
       badge: IS_DEMO ? "演示数据" : "",
       description: "ETF 决策罗盘：只读证据与四问状态。当前策略结论未认证，不展示策略结论、收益判断、目标价或买卖指令。",
     })}
-    <div class="rs-card cp-health-card" id="compass-health">${compassHealthHtml()}</div>
-    <section class="rs-card" aria-label="指数就绪矩阵">
-      <div class="rs-card-head">
-        <span class="rs-card-title">指数就绪矩阵</span>
-        <span class="rs-card-sub">六指数 · 代表 ETF 与证据缺口</span>
-        <span class="spacer"></span>
-        <button type="button" class="btn btn-ghost btn-sm" id="compass-reload">重新读取</button>
-      </div>
-      <div id="compass-cards">${compassCardsHtml()}</div>
-    </section>
-    <section id="compass-assessment" aria-live="polite">${compassAssessmentHtml()}</section>
-    <section id="compass-walkforward" aria-live="polite">${compassWalkforwardHtml()}</section>
-    <section id="compass-log">${compassLogHtml()}</section>`;
+    ${pageStatusHtml(marketStatusModel())}
+    <div class="cp-health-line" id="compass-health">${compassHealthHtml()}</div>
+    <div class="cp-work">
+      <section class="cp-index-panel" aria-label="指数就绪矩阵">
+        <div class="rs-card-head">
+          <span class="rs-card-title">六指数</span>
+          <span class="rs-card-sub">代表 ETF 与证据缺口</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="compass-reload">重新读取</button>
+        </div>
+        <div id="compass-cards">${compassCardsHtml()}</div>
+      </section>
+      <aside class="cp-evidence-panel" aria-label="当前四问证据">
+        <section id="compass-assessment" aria-live="polite">${compassAssessmentHtml()}</section>
+        <details class="cp-secondary" id="compass-walkforward-wrap">
+          <summary>Walk-forward 报告 <span class="chip chip-dim" id="cp-wf-summary-chip">读取中…</span></summary>
+          <div id="compass-walkforward">${compassWalkforwardHtml()}</div>
+        </details>
+        <details class="cp-secondary" id="compass-log-wrap">
+          <summary>本地决策日志 <span class="chip chip-dim" id="cp-log-summary-chip">未保存</span></summary>
+          <section id="compass-log">${compassLogHtml()}</section>
+        </details>
+      </aside>
+    </div>`;
+  if (logWrapOpen) {
+    const logWrap = $("#compass-log-wrap");
+    if (logWrap) logWrap.open = true;
+  }
   if (focusName) {
     const field = $("#cp-log-form")?.elements[focusName];
     if (field) {
@@ -5440,10 +5554,16 @@ function renderCompass() {
   if (c.selected && c.assessment && !c.assessmentLoading && !c.assessmentError && c.assessmentFetchedOn !== compassToday()) {
     selectCompassIndex(c.selected, true);
   }
+  syncCompassSecondarySummary();
 }
 
 // 罗盘按钮统一走文档级委托：卡片/评估区/报告区局部重渲染后无需重新绑定。
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-compass-back]")) {
+    e.preventDefault();
+    returnToCompassList();
+    return;
+  }
   const pick = e.target.closest("[data-compass-pick]");
   if (pick) {
     e.preventDefault();
@@ -5480,6 +5600,9 @@ document.addEventListener("click", (e) => {
   }
   if (e.target.closest("[data-compass-log-jump]")) {
     e.preventDefault();
+    // 日志在二级折叠区里：先展开，否则隐藏的表单无法滚动或聚焦。
+    const wrap = $("#compass-log-wrap");
+    if (wrap) wrap.open = true;
     const form = $("#cp-log-form");
     if (form) {
       form.scrollIntoView({ block: "center" });
