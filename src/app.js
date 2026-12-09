@@ -6670,9 +6670,11 @@ function focusableIn(root) {
 }
 
 function focusFirstInSheet() {
-  const items = focusableIn(sheetEl);
-  const content = items.find((el) => !el.classList.contains("sheet-close"));
-  (content || items[0] || sheetEl).focus();
+  // 打开弹层先回到顶部，并聚焦顶部关闭按钮而不是首个正文控件：
+  // 详情正文很长时，聚焦底部编辑按钮会把 sheet 滚到末尾，看不到标的标题。
+  const target = sheetEl.querySelector(".sheet-close") || sheetEl;
+  sheetEl.scrollTop = 0;
+  target.focus({ preventScroll: true });
 }
 
 function openSheet(html, opts = {}) {
