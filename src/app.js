@@ -564,7 +564,7 @@ async function refreshMarket() {
 /* 阅读主线（D2）：页面与数据日期 → 组合概览 → 需要关注的持仓 →
    市场快照与风险 → 研判依据与入口 → 口径说明。不伪造数据：
    持仓市值≠总资产、浮动盈亏仅可计算部分、信号评分不是胜率。 */
-const OVERVIEW_FOCUS_LIMIT = 6;
+const OVERVIEW_FOCUS_LIMIT = 4;
 
 /** P1.7b：data_mode 与本地 Pack 来源逐项展示；offline 不冒充在线。 */
 function dataModeHtml(m) {
