@@ -638,19 +638,23 @@ function overviewFocusHtml(focusShown, focusHidden, emptyText) {
 }
 
 function overviewUnavailableHtml(status) {
-  const rows = state.rows.slice(0, 6).map((r) => `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
+  const rows = state.rows.slice(0, 6).map((r) => {
+    const costOk = Number.isFinite(Number(r.cost)) && Number(r.cost) > 0;
+    const sharesOk = Number.isFinite(Number(r.shares)) && Number(r.shares) > 0;
+    return `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
     <span class="ov-focus-name">${esc(r.name || r.code)}<span class="ov-signal-code">${esc(r.code)}</span></span>
-    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—"} · 份额 ${fmtShares(r.shares)}</span></span>
-  </button>`).join("");
+    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${costOk ? Number(r.cost).toFixed(3) : "—"} · 份额 ${sharesOk ? fmtShares(r.shares) : "—"}</span></span>
+  </button>`;
+  }).join("");
   return `${pageHead("总览", { context: true })}
     ${pageStatusHtml(status)}
     <section class="overview-ledger">
       <div class="section-head"><h2>组合概览</h2><span class="section-meta">${state.rows.length} 只持仓 · 本地数据</span></div>
-      <div class="ledger-metrics is-unavailable">
+      <dl class="ledger-metrics is-unavailable">
         <div class="ledger-metric"><dt>持仓市值</dt><dd class="ledger-value">—</dd><dd class="ledger-note">行情不可用，仍显示本地成本</dd></div>
         <div class="ledger-metric"><dt>可计算浮盈</dt><dd class="ledger-value">—</dd><dd class="ledger-note">需要有效报价</dd></div>
         <div class="ledger-metric"><dt>技术观察</dt><dd class="ledger-value">—</dd><dd class="ledger-note">行情不可用</dd></div>
-      </div>
+      </dl>
     </section>
     <div class="overview-work">
       <section class="ov-card">
