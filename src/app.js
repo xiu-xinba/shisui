@@ -624,6 +624,50 @@ function packFailureNoteHtml() {
   return "";
 }
 
+function overviewFocusHtml(focusShown, focusHidden, emptyText) {
+  return `<div class="ov-focus-list">
+    ${focusShown.length ? focusShown.map((f) => `
+      <button type="button" class="ov-focus ${f.tone}" data-focus-code="${esc(f.code)}"
+        aria-label="打开 ${esc(f.name)}（${esc(f.code)}）详情">
+        <span class="ov-focus-name">${esc(f.name)}<span class="ov-signal-code">${esc(f.code)}</span></span>
+        <span class="ov-focus-right">${f.right}${f.note ? `<span class="ov-focus-note">${esc(f.note)}</span>` : ""}</span>
+      </button>`).join("")
+    : `<div class="ov-empty">${esc(emptyText)}</div>`}
+    ${focusHidden > 0 ? `<button type="button" class="btn btn-quiet btn-sm" data-nav="holdings">在持仓查看其余 ${focusHidden} 项 ${icon("chevron")}</button>` : ""}
+  </div>`;
+}
+
+function overviewUnavailableHtml(status) {
+  const rows = state.rows.slice(0, 6).map((r) => `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
+    <span class="ov-focus-name">${esc(r.name || r.code)}<span class="ov-signal-code">${esc(r.code)}</span></span>
+    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—"} · 份额 ${fmtShares(r.shares)}</span></span>
+  </button>`).join("");
+  return `${pageHead("总览", { context: true })}
+    ${pageStatusHtml(status)}
+    <section class="overview-ledger">
+      <div class="section-head"><h2>组合概览</h2><span class="section-meta">${state.rows.length} 只持仓 · 本地数据</span></div>
+      <div class="ledger-metrics is-unavailable">
+        <div class="ledger-metric"><dt>持仓市值</dt><dd class="ledger-value">—</dd><dd class="ledger-note">行情不可用，仍显示本地成本</dd></div>
+        <div class="ledger-metric"><dt>可计算浮盈</dt><dd class="ledger-value">—</dd><dd class="ledger-note">需要有效报价</dd></div>
+        <div class="ledger-metric"><dt>技术观察</dt><dd class="ledger-value">—</dd><dd class="ledger-note">行情不可用</dd></div>
+      </div>
+    </section>
+    <div class="overview-work">
+      <section class="ov-card">
+        <div class="section-head"><h2>持仓关注</h2><span class="section-meta">本地持仓</span></div>
+        <div class="ov-focus-list">${rows || `<div class="ov-empty">还没有持仓。行情恢复后可继续添加或导入。</div>`}</div>
+      </section>
+      <section class="ov-card ov-market-empty">
+        <div class="section-head"><h2>市场证据</h2></div>
+        <div class="ov-empty">行情尚未读取成功，市场温度、量能、估值与结构证据暂不可用。</div>
+        <div class="ov-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-retry-market>重试行情</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-open-data>数据与缓存</button>
+        </div>
+      </section>
+    </div>`;
+}
+
 function renderOverview() {
   const pane = $("#tab-overview");
   if (!pane) return;
@@ -648,8 +692,15 @@ function renderOverview() {
     return;
   }
   if (!state.market) {
-    if (state.marketError && !state.marketLoading) pane.innerHTML = marketFailurePage("总览");
-    else pane.innerHTML = loadingPage("总览", "正在拉取行情数据…");
+    if (state.marketError && !state.marketLoading) {
+      pane.innerHTML = overviewUnavailableHtml(marketStatusModel());
+      pane.querySelectorAll("[data-focus-code]").forEach((b) => {
+        b.addEventListener("click", () => openHoldingDetailByCode(b.dataset.focusCode));
+      });
+    } else {
+      pane.innerHTML = `${pageHead("总览")}${pageStatusHtml(marketStatusModel())}
+        <div class="rs-card" role="status"><span class="spinner on"></span> 正在拉取行情数据…</div>`;
+    }
     return;
   }
   const m = state.market;
@@ -773,13 +824,10 @@ function renderOverview() {
 
   pane.innerHTML = `
     ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
-    ${marketErrorBanner()}
+    ${pageStatusHtml(marketStatusModel())}
 
     <section class="overview-ledger" aria-labelledby="ov-portfolio-title">
-      <div class="section-head">
-        <h2 id="ov-portfolio-title">组合概览</h2>
-        <span class="section-meta">${state.rows.length} 只持仓</span>
-      </div>
+      <div class="section-head"><h2 id="ov-portfolio-title">组合概览</h2><span class="section-meta">${state.rows.length} 只持仓</span></div>
       ${ledgerMetrics("组合指标", [
         { name: "持仓市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
         {
@@ -794,67 +842,33 @@ function renderOverview() {
       ${signalFailure || signalStatus ? `<p class="overview-notice" role="status">${esc(signalFailure || signalStatus)}</p>` : ""}
     </section>
 
-    <div class="overview-grid">
+    <div class="overview-work">
       <section class="ov-card overview-attention" aria-labelledby="ov-focus-title">
-        <div class="section-head">
-          <h2 id="ov-focus-title">持仓关注</h2>
-          <span class="section-meta">${uniqueFocus.length ? `${uniqueFocus.length} 项` : ""}</span>
-        </div>
-        <div class="ov-focus-list">
-          ${focusShown.length ? focusShown.map((f) => `
-            <button type="button" class="ov-focus ${f.tone}" data-focus-code="${esc(f.code)}">
-              <span class="ov-focus-name">${esc(f.name)}<span class="ov-signal-code">${esc(f.code)}</span></span>
-              <span class="ov-focus-right">${f.right}${f.note ? `<span class="ov-focus-note">${esc(f.note)}</span>` : ""}</span>
-            </button>`).join("")
-          : `<div class="ov-empty">${esc(emptyFocusText)}</div>`}
-          ${focusHidden > 0 ? `<button type="button" class="btn btn-quiet btn-sm" data-nav="holdings">在持仓查看其余 ${focusHidden} 项 ${icon("chevron")}</button>` : ""}
-        </div>
+        <div class="section-head"><h2 id="ov-focus-title">持仓关注</h2><span class="section-meta">${uniqueFocus.length ? `${uniqueFocus.length} 项` : ""}</span></div>
+        ${overviewFocusHtml(focusShown, focusHidden, emptyFocusText)}
       </section>
-
-      <div class="overview-market">
-      <section class="ov-card" aria-labelledby="ov-market-title">
-        <div class="section-head">
-          <h2 id="ov-market-title">市场快照</h2>
-        </div>
-        ${dataModeHtml(m)}
+      <section class="ov-card ov-market-brief" aria-labelledby="ov-market-title">
+        <div class="section-head"><h2 id="ov-market-title">市场关键证据</h2><span class="section-meta">${esc(m.trade_date || "日期未知")}</span></div>
         <div class="ov-kv"><span>市场温度</span><b class="num">${tempUnavailable ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${temperatureSub}</span></div>
-        ${!tempUnavailable ? `<div class="ov-tempbar ${tempTone}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, temp))}%"></i></div>` : ""}
         <div class="ov-kv"><span>沪深300</span><b class="num">${hs300PriceUnavailable ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${hs300PctUnavailable ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${hs300Notes.join(" · ")}</span></div>
         <div class="ov-kv"><span>两市成交额</span><b class="num">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountNote}${volumeNote}</span></div>
         <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
-        <div class="ov-kv"><span>两融 / ETF 活跃度</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
-        ${risks.length
-          ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
-          : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
+        <div class="ov-kv"><span>两融 / ETF</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
       </section>
-
-      <section class="ov-card ov-conclusion" aria-labelledby="ov-evidence-title">
-        <div class="section-head">
-          <h2 id="ov-evidence-title">市场证据</h2>
-          ${chip(model.badge, badgeToneOf(model.badge))}
-        </div>
-        <p class="ov-verdict">${esc(model.summary)}</p>
-        ${model.conflicts.length
-          ? model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")
-          : ""}
-        <div class="ov-pe-block">
-          ${peRows.length ? `<div class="ov-pe-row ov-pe-head" aria-hidden="true"><span>指数</span><span>PE</span><span>历史分位</span><span>分位与分档</span></div>
-          ${peRows.map((p) => peEvidenceRow(p)).join("")}`
-          : `<div class="ov-empty">PE 证据不可用（价值研判模块未运行或数据缺失）；点位分位仅作价格背景。</div>`}
-        </div>
-        <div class="ov-actions">
-          <button class="btn btn-primary btn-sm" data-nav="research" data-research-mode="market">查看完整研判</button>
-          <button class="btn btn-ghost btn-sm" id="ov-ai">${icon("sparkle")}AI 解读</button>
-        </div>
-      </section>
-      </div>
     </div>
 
-    <details class="overview-sources">
-      <summary>口径与数据来源</summary>
-      <p class="rs-note">持仓市值仅含有报价的持仓，浮动盈亏还需要有效成本。技术观察与估值、情绪证据独立展示。</p>
-      ${dataSourcesHtml(m)}
-    </details>`;
+    <section class="ov-card ov-conclusion" aria-labelledby="ov-evidence-title">
+      <div class="section-head"><h2 id="ov-evidence-title">市场证据</h2>${chip(model.badge, badgeToneOf(model.badge))}</div>
+      <p class="ov-verdict">${esc(model.summary)}</p>
+      ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
+      <div class="ov-pe-block">${peRows.length ? `<div class="ov-pe-row ov-pe-head" aria-hidden="true"><span>指数</span><span>PE</span><span>历史分位</span><span>分位与分档</span></div>${peRows.map((p) => peEvidenceRow(p)).join("")}` : `<div class="ov-empty">PE 证据不可用（价值研判模块未运行或数据缺失）；点位分位仅作价格背景。</div>`}</div>
+      <div class="ov-actions">
+        <button class="btn btn-primary btn-sm" data-nav="research" data-research-mode="market">查看完整研判</button>
+        <button class="btn btn-ghost btn-sm" id="ov-ai">${icon("sparkle")}AI 解读</button>
+      </div>
+    </section>
+
+    <details class="overview-sources"><summary>口径与数据来源</summary><p class="rs-note">持仓市值仅含有报价的持仓，浮动盈亏还需要有效成本。技术观察与估值、情绪证据独立展示。</p>${dataSourcesHtml(m)}</details>`;
 
   $("#ov-ai")?.addEventListener("click", openAiReview);
   pane.querySelectorAll("[data-focus-code]").forEach((button) => {
