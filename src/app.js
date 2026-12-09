@@ -478,8 +478,8 @@ document.addEventListener("click", (e) => {
 function redactDiagnosticText(raw) {
   return String(raw ?? "").split(/\r?\n/).map((line) =>
     line
-      .replace(/\\\\[^\r\n]*?(?=:\s|\s+\(|$)/g, "[本地路径]")
-      .replace(/[A-Za-z]:\\[^\r\n]*?(?=:\s|\s+\(|$)/g, "[本地路径]")
+      .replace(/\\\\[^\r\n]*?(?=:\s|$)/g, "[本地路径]")
+      .replace(/[A-Za-z]:\\[^\r\n]*?(?=:\s|$)/g, "[本地路径]")
   ).join("\n");
 }
 
