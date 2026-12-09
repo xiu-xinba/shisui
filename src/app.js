@@ -442,7 +442,7 @@ document.addEventListener("click", async (e) => {
   if (!btn) return;
   const box = btn.closest(".page-status");
   const raw = box?.querySelector("pre")?.textContent || "";
-  const text = raw.replace(/[A-Za-z]:\\[^\s]+/g, "[本地路径]");
+  const text = raw.split(/\r?\n/).map((line) => line.replace(/[A-Za-z]:\\.*$/, "[本地路径]")).join("\n");
   const msg = box?.querySelector("[data-copy-status-msg]");
   try {
     await navigator.clipboard.writeText(text);
@@ -469,14 +469,14 @@ function setSideDate() {
 
 function setStatus() {
   setSideDate();
-  const d = document.querySelector(".context-bar .ctx-date");
-  const s = document.querySelector(".context-bar .ctx-src");
-  if (d) d.innerHTML = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
-  if (s) s.textContent = state.marketLoading
+  const dateText = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
+  const srcText = state.marketLoading
     ? "正在获取行情…"
     : state.marketError
       ? (state.market ? "显示上次数据 · 点刷新重试" : "行情加载失败 · 点刷新重试")
       : state.market?.source_note || "来源未读取";
+  document.querySelectorAll(".context-bar .ctx-date").forEach((d) => { d.innerHTML = dateText; });
+  document.querySelectorAll(".context-bar .ctx-src").forEach((s) => { s.textContent = srcText; });
 }
 
 function loadingPage(title, text) {
@@ -6572,7 +6572,8 @@ function closeSheet(opts = {}) {
   // 延后到下一帧再归还焦点，元素已消失时自然回退到当前导航或刷新按钮。
   requestAnimationFrame(() => {
     if (overlayEl.classList.contains("open")) return;
-    const fallback = document.querySelector(".context-bar [data-retry-market]") || document.querySelector(".nav-item.active");
+    const contextRefresh = Array.from(document.querySelectorAll(".context-bar [data-retry-market]")).find((b) => b.offsetParent);
+    const fallback = document.querySelector(".nav-item.active") || contextRefresh;
     (target && target.isConnected ? target : fallback)?.focus?.();
   });
 }
