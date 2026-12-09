@@ -5340,6 +5340,10 @@ function focusCompassEvidence() {
   if (isWideEnough()) return;
   const target = $("#compass-assessment");
   if (!target) return;
+  const active = document.activeElement;
+  const pick = document.querySelector(`[data-compass-pick="${CSS.escape(state.compass.selected || "")}"]`);
+  // 用户已把焦点移到别处（日志表单、重新读取按钮等）时不抢焦点，也不滚动。
+  if (active !== document.body && active !== pick) return;
   target.scrollIntoView({ block: "start", behavior: "auto" });
   const heading = target.querySelector(".cp-evidence-title");
   if (heading) {
@@ -5380,7 +5384,7 @@ function returnToCompassList() {
   if (pick) pick.focus({ preventScroll: true });
 }
 
-async function selectCompassIndex(code, force = false) {
+async function selectCompassIndex(code, force = false, focusEvidence = false) {
   const c = state.compass;
   const sameIndex = c.selected === code;
   if (!force) {
@@ -5389,6 +5393,8 @@ async function selectCompassIndex(code, force = false) {
     // 同一指数、结果就是今天抓的：直接命中，不再请求（as_of 不是今天也照样命中——那是数据日期）。
     if (sameIndex && c.assessment && c.assessmentFetchedOn === compassToday()) {
       renderCompassAssessment();
+      // 从「返回指数列表」再点同一指数：缓存分支也要把焦点送回四问标题。
+      if (focusEvidence) requestAnimationFrame(focusCompassEvidence);
       return;
     }
   }
@@ -5405,7 +5411,7 @@ async function selectCompassIndex(code, force = false) {
   c.assessmentLoading = !usable;
   syncCompassCardSelection();
   renderCompassAssessment();
-  requestAnimationFrame(focusCompassEvidence);
+  if (focusEvidence) requestAnimationFrame(focusCompassEvidence);
   if (usable) return;
   let task = compassAssessmentInflight.get(code);
   if (!task) {
@@ -5567,7 +5573,8 @@ document.addEventListener("click", (e) => {
   const pick = e.target.closest("[data-compass-pick]");
   if (pick) {
     e.preventDefault();
-    selectCompassIndex(pick.dataset.compassPick);
+    // 只有用户点指数按钮才把焦点移到四问证据；重新读取/重试/顶栏刷新保持原焦点。
+    selectCompassIndex(pick.dataset.compassPick, false, true);
     return;
   }
   const retry = e.target.closest("[data-compass-retry]");
