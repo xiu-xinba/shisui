@@ -308,7 +308,9 @@ document.addEventListener("click", async (e) => {
   if (!btn) return;
   const box = btn.closest(".page-status");
   const raw = box?.querySelector("pre")?.textContent || "";
-  const text = raw.replace(/[A-Za-z]:\\[^\s]+/g, "[本地路径]");
+  const text = raw.split(/\r?\n/)
+    .map((line) => line.replace(/[A-Za-z]:\\[^\r\n]*/g, "[本地路径]"))
+    .join("\n");
   const msg = box?.querySelector("[data-copy-status-msg]");
   try {
     await navigator.clipboard.writeText(text);
@@ -334,7 +336,8 @@ document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = f
 At the bottom fallback (around line 6538), replace `$("#btn-refresh")` with:
 
 ```js
-document.querySelector(".context-bar [data-retry-market]") || document.querySelector(".nav-item.active")
+document.querySelector(".nav-item.active") ||
+  Array.from(document.querySelectorAll(".context-bar [data-retry-market]")).find((b) => b.offsetParent)
 ```
 
 Remove the topbar date and refresh button from `src/index.html`; keep the update badge:
@@ -355,14 +358,16 @@ Replace the body of `setStatus` with:
 ```js
 function setStatus() {
   setSideDate();
-  const d = document.querySelector(".context-bar .ctx-date");
-  const s = document.querySelector(".context-bar .ctx-src");
-  if (d) d.innerHTML = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
-  if (s) s.textContent = state.marketLoading
-    ? "正在获取行情…"
-    : state.marketError
-      ? (state.market ? "显示上次数据 · 点刷新重试" : "行情加载失败 · 点刷新重试")
-      : state.market?.source_note || "来源未读取";
+  document.querySelectorAll(".context-bar").forEach((bar) => {
+    const d = bar.querySelector(".ctx-date");
+    const s = bar.querySelector(".ctx-src");
+    if (d) d.innerHTML = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
+    if (s) s.textContent = state.marketLoading
+      ? "正在获取行情…"
+      : state.marketError
+        ? (state.market ? "显示上次数据 · 点刷新重试" : "行情加载失败 · 点刷新重试")
+        : state.market?.source_note || "来源未读取";
+  });
 }
 ```
 
@@ -652,6 +657,12 @@ ${holdNotesText ? `<div class="hold-notes is-inline" role="status" aria-live="${
 
 Remove the always-present empty note (`<div class="rs-note dim">&nbsp;</div>`), so no 20px placeholder remains.
 
+To keep the coverage/date note available when the compact CSS hides it visually, add it as a tooltip on the metric container:
+
+```js
+<div class="ledger-metric"${note ? ` title="${esc(note)}"` : ""}>
+```
+
 - [ ] **Step 3: Add the page status and compact table toolbar**
 
 Insert `${pageStatusHtml(marketStatusModel())}` immediately after `pageHead` and remove `${marketErrorBanner()}`.
@@ -664,15 +675,19 @@ In `renderDetailPanel`, add a `data-detail-code` attribute and a sticky header c
 
 ```js
 panel.innerHTML = `
-  <div class="dp-head is-sticky">
+  <div class="dp-head is-sticky" data-detail-code="${esc(r.code)}">
     <span class="dp-title">${esc(r.name || r.code || "持仓详情")}</span>
     <button class="sheet-close" id="dp-close" aria-label="关闭详情">${icon("x")}</button>
   </div>
   ${html}
-  <div class="sheet-actions">...</div>`;
+  <div class="sheet-actions">
+    <button class="btn btn-ghost btn-sm" id="dp-edit">${icon("edit")}编辑</button>
+    <span class="spacer"></span>
+    <button class="btn btn-quiet btn-sm" id="dp-close-btn">关闭</button>
+  </div>`;
 ```
 
-In `renderHoldings`, when `detailPanelOpen`, add `aria-label` to the selected row via the existing `.is-selected` class (no code change needed).
+The selected row already receives `.is-selected` from `holdingsRowHtml` when `state.detailCode` matches and the window is wide; only the CSS below is needed for the marker.
 
 - [ ] **Step 5: CSS budget for 980×640**
 
