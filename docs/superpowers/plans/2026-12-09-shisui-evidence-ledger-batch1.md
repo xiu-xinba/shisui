@@ -466,10 +466,14 @@ Add before `renderOverview`:
 
 ```js
 function overviewUnavailableHtml(status) {
-  const rows = state.rows.slice(0, 6).map((r) => `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
+  const rows = state.rows.slice(0, 6).map((r) => {
+    const costOk = Number.isFinite(Number(r.cost)) && Number(r.cost) > 0;
+    const sharesOk = Number.isFinite(Number(r.shares)) && Number(r.shares) > 0;
+    return `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
     <span class="ov-focus-name">${esc(r.name || r.code)}<span class="ov-signal-code">${esc(r.code)}</span></span>
-    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—"} · 份额 ${fmtShares(r.shares)}</span></span>
-  </button>`).join("");
+    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${costOk ? Number(r.cost).toFixed(3) : "—"} · 份额 ${sharesOk ? fmtShares(r.shares) : "—"}</span></span>
+  </button>`;
+  }).join("");
   return `${pageHead("总览", { context: true })}
     ${pageStatusHtml(status)}
     <section class="overview-ledger">
@@ -595,9 +599,21 @@ Replace `.overview-grid` rules with:
 .overview-work > .ov-card { min-width: 0; }
 .ov-market-brief .ov-kv { grid-template-columns: minmax(78px, .6fr) minmax(0, .9fr) minmax(0, 1.15fr); padding: 6px 0; }
 .ledger-metrics.is-unavailable .ledger-value { color: var(--label-3); }
+@media (max-width: 1100px) {
+  .overview-work { grid-template-columns: minmax(0, 1fr) 300px; }
+  .ov-market-brief .ov-kv {
+    grid-template-columns: minmax(64px, .5fr) minmax(0, 1fr);
+    row-gap: 1px;
+    padding: 4px 0;
+  }
+  .ov-market-brief .ov-kv-sub { grid-column: 1 / -1; text-align: start; font-size: 10.5px; }
+}
+@media (max-width: 860px) {
+  .overview-work { grid-template-columns: minmax(0, 1fr); }
+}
 ```
 
-At `max-width: 1100px`, set `.overview-work { grid-template-columns: minmax(0, 1fr); }`.
+This keeps focus and market key evidence side by side at the 980 minimum; the two-line market rows keep the market-evidence title within the 640px first screen. Do not stack at 980.
 
 - [ ] **Step 6: Verify and commit**
 
