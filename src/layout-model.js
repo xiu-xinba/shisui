@@ -56,8 +56,13 @@
   function metricKind(value, opts) {
     const o = opts || {};
     if (o.stale) return "stale";
-    if (o.missing || value == null || !Number.isFinite(Number(value))) return "missing";
-    return Number(value) === 0 ? "zero" : "value";
+    if (o.missing || value == null) return "missing";
+    // 布尔值与空串不是数值零：Number("")/Number(false) 都是 0，不能因此算“真实零值”。
+    if (typeof value === "boolean") return "missing";
+    if (typeof value === "string" && value.trim() === "") return "missing";
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "missing";
+    return n === 0 ? "zero" : "value";
   }
 
   function metricNote(kind, opts) {

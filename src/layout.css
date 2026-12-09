@@ -305,6 +305,17 @@
 .ov-signal-code { font-variant-numeric: tabular-nums; }
 .ov-risk { margin-top: 9px; padding-top: 6px; border-top: 1px dashed var(--hairline); color: var(--label-2); font-size: var(--font-aux); }
 .ov-risk.warn { color: var(--orange); }
+.ov-risk-line {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--hairline);
+  color: var(--label-2);
+  font-size: var(--font-aux);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-risk-line.warn { color: var(--orange); }
 .ov-verdict { margin: var(--space-3) 0; font-size: 14px; line-height: 1.7; text-wrap: pretty; }
 .ov-empty { padding: var(--space-3) 0; color: var(--label-3); font-size: 13px; }
 .ov-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
@@ -939,7 +950,8 @@
   .ov-market-brief .ov-kv {
     grid-template-columns: minmax(64px, .5fr) minmax(0, 1fr);
     row-gap: 0;
-    padding: 3px 0;
+    /* 980 下风险行必须放进同一张卡；压掉行内上下留白，靠分隔线保持可扫读。 */
+    padding: 0;
   }
   .ov-market-brief .ov-kv b { line-height: 1.3; }
   .ov-market-brief .ov-kv-sub { grid-column: 1 / -1; text-align: start; font-size: 10.5px; line-height: 1.3; }
@@ -979,7 +991,9 @@
   font-size: var(--font-aux);
 }
 .context-bar .ctx-date b { color: var(--label-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+.context-bar .ctx-loading { margin-left: 6px; color: var(--label-3); }
 .context-bar .ctx-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-bar .ctx-mode { flex: none; color: var(--label-3); }
 .page-status {
   display: flex;
   flex-wrap: wrap;

@@ -41,6 +41,17 @@ test("metricKind: true zero is not missing", () => {
   assert.equal(LM.metricKind(12.5), "value");
 });
 
+test("metricKind: empty, boolean and non-finite inputs are missing, not zero", () => {
+  assert.equal(LM.metricKind(""), "missing");
+  assert.equal(LM.metricKind("   "), "missing");
+  assert.equal(LM.metricKind(false), "missing");
+  assert.equal(LM.metricKind(true), "missing");
+  assert.equal(LM.metricKind(null), "missing");
+  assert.equal(LM.metricKind(NaN), "missing");
+  assert.equal(LM.metricKind(0), "zero");
+  assert.equal(LM.metricKind("0"), "zero");
+});
+
 test("metricKind: stale wins over a numeric value", () => {
   assert.equal(LM.metricKind(12.5, { stale: true }), "stale");
   assert.equal(LM.metricNote("stale", { staleAsOf: "2026-12-05" }), "旧缓存 · 截至 2026-12-05");

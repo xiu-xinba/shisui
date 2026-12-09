@@ -246,13 +246,44 @@ function pageHead(title, { badge = "", description = "", actions = "", context =
   </header>${context ? contextBarHtml() : ""}`;
 }
 
-function contextBarHtml() {
+/** 上下文栏来源：逐来源 source 去重；source_note 只作悬停注释，不冒充来源。 */
+function marketProvenanceText() {
   const m = state.market;
-  const date = m?.trade_date || "";
-  const src = m?.source_note || "";
-  return `<div class="context-bar" aria-label="数据上下文">
-    <span class="ctx-date">数据 <b>${esc(date || (state.marketLoading ? "加载中…" : "未获取"))}</b></span>
-    <span class="ctx-src" title="${esc(src)}">${esc(src || "来源未读取")}</span>
+  if (!m) return "未读取";
+  const sources = Array.isArray(m.sources) ? m.sources : [];
+  const names = [];
+  for (const s of sources) {
+    const name = String(s?.source ?? "").trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  if (!names.length) return "来源未标注";
+  return names.length > 3 ? `${names.slice(0, 3).join(" · ")} 等 ${names.length} 项` : names.join(" · ");
+}
+
+function marketProvenanceTitle(text) {
+  const note = String(state.market?.source_note ?? "").trim();
+  return note && note !== text ? `${text} · ${note}` : text;
+}
+
+/** 数据模式：offline/mixed 附带 Pack as_of；其他模式不冒充 Pack。 */
+function marketModeText() {
+  const m = state.market;
+  const mode = String(m?.data_mode ?? "").trim();
+  if (!mode) return "";
+  const label = RM.dataModeLabel(mode);
+  return (mode === "offline" || mode === "mixed") && m?.pack_as_of
+    ? `${label} · Pack as_of ${m.pack_as_of}`
+    : label;
+}
+
+function contextBarHtml() {
+  const date = state.market?.trade_date || "";
+  const provenance = marketProvenanceText();
+  const mode = marketModeText();
+  return `<div class="context-bar" role="group" aria-label="数据上下文">
+    <span class="ctx-date">数据 <b>${esc(date || (state.marketLoading ? "加载中…" : "未获取"))}</b>${state.marketLoading ? `<span class="ctx-loading">刷新中…</span>` : ""}</span>
+    <span class="ctx-src" title="${esc(marketProvenanceTitle(provenance))}">${esc(provenance)}</span>
+    <span class="ctx-mode"${mode ? "" : " hidden"}>${esc(mode)}</span>
     <span class="spacer"></span>
     <button type="button" class="btn btn-quiet btn-sm" data-retry-market${state.marketLoading ? " disabled" : ""}>${icon("refresh")}刷新</button>
   </div>`;
@@ -266,15 +297,21 @@ function marketStatusModel() {
   });
 }
 
+// 只有真实存在的入口才渲染按钮；未知 action（如 retry-pack）不映射成别的入口。
+const PAGE_STATUS_ACTION_ATTRS = {
+  "retry-market": "data-retry-market",
+  "open-data": "data-open-data",
+};
+
 function pageStatusHtml(status) {
   if (!status) return "";
   const actions = [status.primary, status.secondary].filter(Boolean).map((a) => {
-    const attr = a.action === "retry-market" ? "data-retry-market" : "data-open-data";
-    return `<button type="button" class="btn btn-quiet btn-sm" ${attr}>${esc(a.label)}</button>`;
+    const attr = PAGE_STATUS_ACTION_ATTRS[a.action];
+    return attr ? `<button type="button" class="btn btn-quiet btn-sm" ${attr}>${esc(a.label)}</button>` : "";
   }).join("");
-  return `<div class="page-status ${status.kind}" role="status">
-    <div class="page-status-main"><b>${esc(status.reason)}</b>${status.affected ? `<span>${esc(status.affected)}</span>` : ""}</div>
-    <div class="page-status-actions">${actions}</div>
+  return `<div class="page-status ${status.kind}">
+    <div class="page-status-main" role="status" aria-live="polite"><b>${esc(status.reason)}</b>${status.affected ? `<span>${esc(status.affected)}</span>` : ""}</div>
+    ${actions ? `<div class="page-status-actions">${actions}</div>` : ""}
     ${status.details ? `<details><summary>技术细节</summary><pre>${esc(status.details)}</pre><div class="setting-actions"><button type="button" class="btn btn-ghost btn-sm" data-copy-status>复制诊断</button><span class="settings-status" data-copy-status-msg role="status" aria-live="polite"></span></div></details>` : ""}
   </div>`;
 }
@@ -437,12 +474,21 @@ document.addEventListener("click", (e) => {
   }
 });
 
+/** 诊断复制脱敏：遮蔽盘符与 UNC 路径本身，保留同一行后面的错误说明。 */
+function redactDiagnosticText(raw) {
+  return String(raw ?? "").split(/\r?\n/).map((line) =>
+    line
+      .replace(/\\\\[^\r\n]*?(?=:\s|\s+\(|$)/g, "[本地路径]")
+      .replace(/[A-Za-z]:\\[^\r\n]*?(?=:\s|\s+\(|$)/g, "[本地路径]")
+  ).join("\n");
+}
+
 document.addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-copy-status]");
   if (!btn) return;
   const box = btn.closest(".page-status");
   const raw = box?.querySelector("pre")?.textContent || "";
-  const text = raw.split(/\r?\n/).map((line) => line.replace(/[A-Za-z]:\\.*$/, "[本地路径]")).join("\n");
+  const text = redactDiagnosticText(raw);
   const msg = box?.querySelector("[data-copy-status-msg]");
   try {
     await navigator.clipboard.writeText(text);
@@ -469,14 +515,22 @@ function setSideDate() {
 
 function setStatus() {
   setSideDate();
-  const dateText = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
-  const srcText = state.marketLoading
-    ? "正在获取行情…"
-    : state.marketError
-      ? (state.market ? "显示上次数据 · 点刷新重试" : "行情加载失败 · 点刷新重试")
-      : state.market?.source_note || "来源未读取";
+  const dateText = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>${state.marketLoading ? `<span class="ctx-loading">刷新中…</span>` : ""}`;
+  const provenance = marketProvenanceText();
+  const provenanceTitle = marketProvenanceTitle(provenance);
+  const mode = marketModeText();
   document.querySelectorAll(".context-bar .ctx-date").forEach((d) => { d.innerHTML = dateText; });
-  document.querySelectorAll(".context-bar .ctx-src").forEach((s) => { s.textContent = srcText; });
+  document.querySelectorAll(".context-bar .ctx-src").forEach((s) => {
+    s.textContent = provenance;
+    s.title = provenanceTitle;
+  });
+  document.querySelectorAll(".context-bar .ctx-mode").forEach((s) => {
+    s.textContent = mode;
+    s.hidden = !mode;
+  });
+  // 罗盘页只局部更新健康条；页级状态也要跟着行情状态走，否则失败/恢复后仍显示旧状态。
+  const compassStatus = $("#compass-page-status");
+  if (compassStatus && compassStatus.isConnected) compassStatus.innerHTML = pageStatusHtml(marketStatusModel());
 }
 
 function loadingPage(title, text) {
@@ -638,11 +692,15 @@ function overviewFocusHtml(focusShown, focusHidden, emptyText) {
 }
 
 function overviewUnavailableHtml(status) {
-  const rows = state.rows.slice(0, 6).map((r) => {
+  const focusShown = state.rows.slice(0, OVERVIEW_FOCUS_LIMIT);
+  const focusHidden = state.rows.length - focusShown.length;
+  const rows = focusShown.map((r) => {
     const costOk = Number.isFinite(Number(r.cost)) && Number(r.cost) > 0;
     const sharesOk = Number.isFinite(Number(r.shares)) && Number(r.shares) > 0;
-    return `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}">
-    <span class="ov-focus-name">${esc(r.name || r.code)}<span class="ov-signal-code">${esc(r.code)}</span></span>
+    const name = r.name || r.code;
+    return `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}"
+      aria-label="打开 ${esc(name)}（${esc(r.code)}）详情">
+    <span class="ov-focus-name">${esc(name)}<span class="ov-signal-code">${esc(r.code)}</span></span>
     <span class="ov-focus-right"><span class="ov-focus-note">成本 ${costOk ? Number(r.cost).toFixed(3) : "—"} · 份额 ${sharesOk ? fmtShares(r.shares) : "—"}</span></span>
   </button>`;
   }).join("");
@@ -659,7 +717,10 @@ function overviewUnavailableHtml(status) {
     <div class="overview-work">
       <section class="ov-card">
         <div class="section-head"><h2>持仓关注</h2><span class="section-meta">本地持仓</span></div>
-        <div class="ov-focus-list">${rows || `<div class="ov-empty">还没有持仓。行情恢复后可继续添加或导入。</div>`}</div>
+        <div class="ov-focus-list">
+          ${rows || `<div class="ov-empty">还没有持仓。行情恢复后可继续添加或导入。</div>`}
+          ${focusHidden > 0 ? `<button type="button" class="btn btn-quiet btn-sm" data-nav="holdings">在持仓查看其余 ${focusHidden} 项 ${icon("chevron")}</button>` : ""}
+        </div>
       </section>
       <section class="ov-card ov-market-empty">
         <div class="section-head"><h2>市场证据</h2></div>
@@ -740,6 +801,15 @@ function renderOverview() {
   const risks = m.risks || [];
   const marketDate = m.trade_date || "";
   const cov = stats.coverage;
+  // 风险规则恢复为市场关键证据卡内的一条紧凑行：最多 2 项、单行省略，完整内容进 title。
+  const riskShown = risks.slice(0, 2);
+  const riskRest = risks.length - riskShown.length;
+  const riskText = risks.length
+    ? `${riskShown.map((r) => `【${r.level || "风险"}】${r.text || ""}`).join(" ")}${riskRest > 0 ? ` · 其余 ${riskRest} 项` : ""}`
+    : "各风险规则均未触发，市场处于常规波动区间。";
+  const riskTitle = risks.length
+    ? risks.map((r) => `【${r.level || "风险"}】${r.text || ""}`).join("\n")
+    : riskText;
 
   // 关注列表：数据失败 > 行情过期 > 技术语气偏离（偏强/偏弱），封顶展示。
   const focusItems = [];
@@ -858,6 +928,7 @@ function renderOverview() {
         <div class="ov-kv"><span>两市成交额</span><b class="num">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountNote}${volumeNote}</span></div>
         <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
         <div class="ov-kv"><span>两融 / ETF</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
+        <div class="ov-risk-line${risks.length ? " warn" : ""}" title="${esc(riskTitle)}">${esc(riskText)}</div>
       </section>
     </div>
 
@@ -4901,10 +4972,9 @@ function compassHealthHtml() {
         : state.packStatusError
           ? "Pack 读取失败"
           : "Pack 未初始化";
-  const refresh = state.marketError ? ` · 行情刷新失败${state.market ? "（显示上次数据）" : ""}` : "";
+  // 行情失败原因只在页级状态条出现一次，健康条不重复。
   return `<span class="cp-health-item">模式 ${esc(mode)}</span>
     <span class="cp-health-item">${esc(packText)}${h?.pack_as_of ? ` · as_of ${esc(h.pack_as_of)}` : ""}</span>
-    <span class="cp-health-item">${esc(refresh.replace(/^ · /, ""))}</span>
     <button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存</button>`;
 }
 
@@ -5217,13 +5287,15 @@ function syncCompassSecondarySummary() {
   const wf = state.compass.walkforward;
   const wfChip = $("#cp-wf-summary-chip");
   if (wfChip) {
-    wfChip.textContent = !wf
-      ? "未运行"
-      : wf.status === "valid"
-        ? "valid"
-        : wf.status === "invalid"
-          ? "invalid"
-          : "未运行";
+    wfChip.textContent = state.compass.walkforwardLoading
+      ? "读取中…"
+      : !wf
+        ? "未运行"
+        : wf.status === "valid"
+          ? "valid"
+          : wf.status === "invalid"
+            ? "invalid"
+            : "未运行";
   }
   const logChip = $("#cp-log-summary-chip");
   if (logChip) logChip.textContent = compassLogStatusText();
@@ -5482,6 +5554,9 @@ async function loadCompassWalkforward(force = false) {
 function renderCompassHealth() {
   const box = $("#compass-health");
   if (box && box.isConnected) box.innerHTML = compassHealthHtml();
+  // 行情刷新/重试只局部更新罗盘；页级状态条必须一起刷新，否则错误或恢复后仍显示旧状态。
+  const status = $("#compass-page-status");
+  if (status && status.isConnected) status.innerHTML = pageStatusHtml(marketStatusModel());
 }
 
 /** 健康条局部更新：先重读 Pack 状态/健康再渲染；不重建页面，表单草稿与焦点不受影响。 */
@@ -5516,7 +5591,7 @@ function renderCompass() {
       badge: IS_DEMO ? "演示数据" : "",
       description: "ETF 决策罗盘：只读证据与四问状态。当前策略结论未认证，不展示策略结论、收益判断、目标价或买卖指令。",
     })}
-    ${pageStatusHtml(marketStatusModel())}
+    <div id="compass-page-status">${pageStatusHtml(marketStatusModel())}</div>
     <div class="cp-health-line" id="compass-health">${compassHealthHtml()}</div>
     <div class="cp-work">
       <section class="cp-index-panel" aria-label="指数就绪矩阵">

@@ -172,3 +172,40 @@ No Batch 1 target failures or other defects remain. Task 6 itself did not modify
 ## 10. Verdict
 
 Batch 1 acceptance targets pass at 980×640, 1280×820 and 1440×900 in dark and light: holdings table budget, wide detail coexistence, compass list/evidence coexistence, narrow compass title-after-pick, single status source, keyboard focus behavior, and no horizontal overflow. The one pre-existing narrow-window modal scroll defect (D1) is fixed by `25ed2bc` and `b7ed538`, and the 980 detail screenshots were recaptured at the top; add/edit forms still focus `#hf-code`.
+
+## 11. Final-review fix wave (2026-12-09)
+
+Scope: `src/app.js`, `src/layout-model.js`, `src/layout.css`, `tests/layout-model.test.js`, this note. No `src-tauri/`, installer, version, or other-page product semantics changed.
+
+### Fixes
+
+- Compass page status is now an addressable `#compass-page-status` container; `renderCompassHealth()` and `setStatus()` refresh it, so a stale/error status appears and then clears after a successful retry.
+- Context bar is factual in every state: date (+ `刷新中…` while loading), provenance built from unique non-empty `state.market.sources[].source` (first 3 + `等 N 项`), and `data_mode` (`offline`/`mixed` also shows Pack `as_of`). `source_note` is only a hover annotation. No “显示上次数据 · 点刷新重试” copy remains.
+- `compassHealthHtml()` no longer repeats the market-error sentence; only the page status carries the failure string.
+- Overview “市场关键证据” restored a compact risk line (first 2 rules + `其余 N 项`, full text in `title`; empty rules show “各风险规则均未触发，市场处于常规波动区间。” in one line).
+- `metricKind` treats `""`, booleans, `null`, `NaN` as `missing`; real `0`/`"0"` stays `zero`.
+- Walk-forward summary chip shows `读取中…` while `walkforwardLoading`.
+- `pageStatusHtml` puts `role="status"`/`aria-live` on the text line only; unknown action tokens (`retry-pack`) render no button.
+- Context bar uses `role="group"` with its `aria-label`.
+- Unavailable overview caps local holdings at 4, uses the same `打开 … 详情` aria-label, and adds `在持仓查看其余 N 项`.
+- Diagnostic copy redaction preserves suffix text after a drive-letter path and also redacts UNC `\\server\share` paths.
+
+### New checks (headless Edge, demo `file://`)
+
+| Check | Result |
+| --- | --- |
+| Demo context bar (980/1280) | `数据 2026-11-24` · `网页演示` · `在线`; `role=group` |
+| Provenance edge cases | 4 unique sources → `甲方 · 乙方 · 丙方 等 4 项`; no sources → `来源未标注`; no market → `未读取`; offline + Pack → `离线（本地数据） · Pack as_of 2026-11-01` |
+| Compass stale/error | exactly 1 `.page-status`; `行情刷新失败` appears exactly once in the active pane; context bar and health line contain no failure/retry copy |
+| Compass retry success | `#compass-page-status .page-status` count 0; context bar unchanged; failure string count 0 |
+| Overview risk line (980) | single line, height 23.59; 3 rules → first 2 + `其余 1 项`, full title; market evidence title 584.77–608.16 (pane bottom 610) |
+| Overview risk line (1280) | single line, height 23.59; market evidence title 622.02–645.41 (pane bottom 790) |
+| Unavailable overview | 4 focus buttons, first `aria-label="打开 沪深300ETF（510300）详情"`, `在持仓查看其余 1 项` |
+| Page status DOM | root has no role; `.page-status-main` has `role=status` + `aria-live=polite`; `retry-pack` primary yields no extra button |
+| Redaction | `…C:\Users\demo user\data\pack.json: 系统找不到…` → `…[本地路径]: 系统找不到…`; UNC → `[本地路径]: 拒绝访问` |
+| Walk-forward chip | loading `读取中…`, idle `未运行` |
+| Unchanged geometry | 980 holdings thead 281.72 / first row 317.72; 980 compass title after pick 177.50; 1280 compass columns `380px 598px`, title 380.80 |
+
+### Suite
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Users\31948\.dsh\tools\node-shim\node.cmd"` → exit 0, `TEST_OK`. Rust 419 passed / 0 failed / 1 ignored; 11 frontend syntax checks passed; Node model tests 125 passed (holdings 42, research 37, view-guard 9, ai-providers 11, web-import 19, layout 7). Log: `target/task6/wave-test.log` (git-ignored).
