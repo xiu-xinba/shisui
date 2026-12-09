@@ -256,7 +256,6 @@ function marketStatusModel() {
     market: state.market,
     marketError: state.marketError,
     marketLoading: state.marketLoading,
-    packStatusError: state.packStatusError,
     demo: IS_DEMO,
   });
 }
@@ -264,11 +263,7 @@ function marketStatusModel() {
 function pageStatusHtml(status) {
   if (!status) return "";
   const actions = [status.primary, status.secondary].filter(Boolean).map((a) => {
-    const attr = a.action === "retry-market"
-      ? "data-retry-market"
-      : a.action === "open-data"
-        ? "data-open-data"
-        : "data-retry-pack";
+    const attr = a.action === "retry-market" ? "data-retry-market" : "data-open-data";
     return `<button type="button" class="btn btn-quiet btn-sm" ${attr}>${esc(a.label)}</button>`;
   }).join("");
   return `<div class="page-status ${status.kind}" role="status">
@@ -302,10 +297,6 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("[data-open-data]")) {
     e.preventDefault();
     navigate("settings", { section: "data" });
-  }
-  if (e.target.closest("[data-retry-pack]")) {
-    e.preventDefault();
-    refreshCompassHealth();
   }
 });
 ```
