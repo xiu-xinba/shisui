@@ -460,6 +460,16 @@ function overviewFocusHtml(focusShown, focusHidden, emptyText) {
 }
 ```
 
+- [ ] **Step 1b: Cap the focus list at four items**
+
+The spec says “持仓关注：最多 4 条”. Change `const OVERVIEW_FOCUS_LIMIT = 6;` to:
+
+```js
+const OVERVIEW_FOCUS_LIMIT = 4;
+```
+
+The existing `focusHidden` count and “在持仓查看其余 N 项” button keep the remaining items reachable.
+
 - [ ] **Step 2: Add the unavailable overview**
 
 Add before `renderOverview`:
