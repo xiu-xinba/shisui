@@ -236,14 +236,47 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 }
 
-function pageHead(title, { badge = "", description = "", actions = "" } = {}) {
+function pageHead(title, { badge = "", description = "", actions = "", context = true } = {}) {
   return `<header class="page-head">
     <div class="page-heading">
       <div class="page-title-row"><h1>${esc(title)}</h1>${badge ? `<span class="page-badge">${esc(badge)}</span>` : ""}</div>
       ${description ? `<p class="sub">${esc(description)}</p>` : ""}
     </div>
     ${actions ? `<div class="page-actions">${actions}</div>` : ""}
-  </header>`;
+  </header>${context ? contextBarHtml() : ""}`;
+}
+
+function contextBarHtml() {
+  const m = state.market;
+  const date = m?.trade_date || "";
+  const src = m?.source_note || "";
+  return `<div class="context-bar" aria-label="数据上下文">
+    <span class="ctx-date">数据 <b>${esc(date || (state.marketLoading ? "加载中…" : "未获取"))}</b></span>
+    <span class="ctx-src" title="${esc(src)}">${esc(src || "来源未读取")}</span>
+    <span class="spacer"></span>
+    <button type="button" class="btn btn-quiet btn-sm" data-retry-market${state.marketLoading ? " disabled" : ""}>${icon("refresh")}刷新</button>
+  </div>`;
+}
+
+function marketStatusModel() {
+  return LM.pageStatus({
+    market: state.market,
+    marketError: state.marketError,
+    marketLoading: state.marketLoading,
+  });
+}
+
+function pageStatusHtml(status) {
+  if (!status) return "";
+  const actions = [status.primary, status.secondary].filter(Boolean).map((a) => {
+    const attr = a.action === "retry-market" ? "data-retry-market" : "data-open-data";
+    return `<button type="button" class="btn btn-quiet btn-sm" ${attr}>${esc(a.label)}</button>`;
+  }).join("");
+  return `<div class="page-status ${status.kind}" role="status">
+    <div class="page-status-main"><b>${esc(status.reason)}</b>${status.affected ? `<span>${esc(status.affected)}</span>` : ""}</div>
+    <div class="page-status-actions">${actions}</div>
+    ${status.details ? `<details><summary>技术细节</summary><pre>${esc(status.details)}</pre><div class="setting-actions"><button type="button" class="btn btn-ghost btn-sm" data-copy-status>复制诊断</button><span class="settings-status" data-copy-status-msg role="status" aria-live="polite"></span></div></details>` : ""}
+  </div>`;
 }
 
 function ledgerMetrics(label, entries) {
@@ -397,7 +430,28 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ---------- 顶栏 / 状态 ---------- */
-$("#btn-refresh").addEventListener("click", refreshMarket);
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-open-data]")) {
+    e.preventDefault();
+    navigate("settings", { section: "data" });
+  }
+});
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-copy-status]");
+  if (!btn) return;
+  const box = btn.closest(".page-status");
+  const raw = box?.querySelector("pre")?.textContent || "";
+  const text = raw.replace(/[A-Za-z]:\\[^\s]+/g, "[本地路径]");
+  const msg = box?.querySelector("[data-copy-status-msg]");
+  try {
+    await navigator.clipboard.writeText(text);
+    if (msg) { msg.textContent = "已复制。"; msg.className = "settings-status ok"; }
+  } catch (err) {
+    if (msg) { msg.textContent = "剪贴板不可用，请手动选择文本。"; msg.className = "settings-status"; }
+  }
+});
+
 $("#btn-update-badge")?.addEventListener("click", () => openUpdateSheet());
 
 function setSideDate() {
@@ -414,28 +468,15 @@ function setSideDate() {
 }
 
 function setStatus() {
-  const date = $("#status-date");
-  const src = $("#status-src");
-  if (!date || !src) return;
   setSideDate();
-  if (state.marketLoading) {
-    date.textContent = state.market ? `数据 ${state.market.trade_date} · 刷新中…` : "行情加载中…";
-    src.textContent = "正在获取行情…";
-    return;
-  }
-  if (state.marketError) {
-    date.textContent = state.market ? `数据 ${state.market.trade_date} · 刷新失败` : "行情加载失败";
-    src.textContent = state.market ? "显示上次数据 · 点刷新重试" : "点刷新重试";
-    return;
-  }
-  if (state.market) {
-    const m = state.market;
-    date.textContent = `数据 ${m.trade_date}`;
-    src.textContent = `数据源 ${m.source_note} · PE 分位为主，点位分位仅参考`;
-  } else {
-    date.textContent = "";
-    src.textContent = "数据加载中…";
-  }
+  const d = document.querySelector(".context-bar .ctx-date");
+  const s = document.querySelector(".context-bar .ctx-src");
+  if (d) d.innerHTML = `数据 <b>${esc(state.market?.trade_date || (state.marketLoading ? "加载中…" : "未获取"))}</b>`;
+  if (s) s.textContent = state.marketLoading
+    ? "正在获取行情…"
+    : state.marketError
+      ? (state.market ? "显示上次数据 · 点刷新重试" : "行情加载失败 · 点刷新重试")
+      : state.market?.source_note || "来源未读取";
 }
 
 function loadingPage(title, text) {
@@ -467,8 +508,7 @@ function marketFailurePage(title) {
 async function loadMarket(force = false) {
   if (state.marketLoading) return;
   state.marketLoading = true;
-  const btn = $("#btn-refresh");
-  if (btn) btn.disabled = true;
+  document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
   setStatus();
 
   // 无旧数据时先把 loading 页顶上去；有旧数据则保持原样，避免闪白。
@@ -496,7 +536,7 @@ async function loadMarket(force = false) {
     }
   } finally {
     state.marketLoading = false;
-    if (btn) btn.disabled = false;
+    document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = false; });
     setStatus();
     if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
@@ -509,14 +549,11 @@ async function loadMarket(force = false) {
 
 async function refreshMarket() {
   if (state.marketLoading) return;
-  const top = $("#btn-refresh");
-  if (top) top.disabled = true;
   document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
   state.refreshGen += 1;
   try {
     await Promise.all([loadMarket(true), computeSignals(), refreshCompassFromTopBar()]);
   } finally {
-    if (top && top.isConnected) top.disabled = false;
     document.querySelectorAll("[data-retry-market]").forEach((b) => {
       if (b.isConnected) b.disabled = false;
     });
@@ -6535,7 +6572,7 @@ function closeSheet(opts = {}) {
   // 延后到下一帧再归还焦点，元素已消失时自然回退到当前导航或刷新按钮。
   requestAnimationFrame(() => {
     if (overlayEl.classList.contains("open")) return;
-    const fallback = document.querySelector(".nav-item.active") || $("#btn-refresh");
+    const fallback = document.querySelector(".context-bar [data-retry-market]") || document.querySelector(".nav-item.active");
     (target && target.isConnected ? target : fallback)?.focus?.();
   });
 }
