@@ -1,6 +1,6 @@
 # Batch 1 acceptance record — 拾穗 evidence-ledger
 
-- Date: 2026-12-09
+- Date: 2026-12-09 (updated after fixes `25ed2bc` and `b7ed538`)
 - Branch: `ui/evidence-ledger`
 - Worktree: `D:\Desktop\code\just a demo\ashare-quant-tauri\.worktrees\evidence-ledger`
 - Scope: Task 1–5 product changes plus this Task 6 verification record. Batch 2–3 (import three-step, research/daily-report workbench, settings/sheets) is out of scope.
@@ -9,9 +9,10 @@
 ## 1. Commit range
 
 Base: `8cccc10` — `docs(plan): record the 1.4.0.7 release and S7-S9 order`
-Verified HEAD: `c053d6e` — `docs(plan): gate compass evidence focus on pick intent`
+Batch 1 HEAD at first record: `c053d6e` — `docs(plan): gate compass evidence focus on pick intent`
+Current HEAD for this updated record: `b7ed538` — `fix(ui): keep form first-field focus while detail opens at top`
 
-`8cccc10..c053d6e` contains 22 commits: 5 task commits, 7 fix commits, and 10 spec/plan commits.
+`8cccc10..c053d6e` contains 22 commits: 5 task commits, 7 fix commits, and 10 spec/plan commits. Two post-acceptance fix commits (`25ed2bc`, `b7ed538`) address the 980 detail-modal focus defect recorded in the first version of this report; both are re-verified below.
 
 ### Task commits (six, including this acceptance record)
 
@@ -22,7 +23,7 @@ Verified HEAD: `c053d6e` — `docs(plan): gate compass evidence focus on pick in
 | Task 3 | `0b277d1` | feat(ui): re-order overview around portfolio and evidence |
 | Task 4 | `7cdac81` | feat(ui): put the holdings ledger and selected detail first |
 | Task 5 | `af0998f` | feat(ui): put compass questions next to the index list |
-| Task 6 | this commit | test(ui): record evidence-ledger batch 1 acceptance |
+| Task 6 | `83f09fe` | test(ui): record evidence-ledger batch 1 acceptance |
 
 ### Fix rounds inside the range
 
@@ -36,11 +37,20 @@ Verified HEAD: `c053d6e` — `docs(plan): gate compass evidence focus on pick in
 | Task 4 | `2931b20` | fix(ui): keep holdings diagnostics expandable within table budget |
 | Task 5 | `498a41c` | fix(ui): keep compass focus on the intended control |
 
+### Post-acceptance fix commits
+
+| Commit | Subject | Re-verified behavior |
+| --- | --- | --- |
+| `25ed2bc` | fix(ui): open detail modal at the top with top-close focus | `focusFirstInSheet` resets `sheetEl.scrollTop = 0` and focuses `.sheet-close` for sheets without an input |
+| `b7ed538` | fix(ui): keep form first-field focus while detail opens at top | add/edit sheets still focus the first visible input (`#hf-code` for the holding form) while resetting the sheet to the top; details keep `.sheet-close` focus |
+
 ### Spec/plan commits in the range
 
 `9438b5a`, `02dc6a1`, `0b0df8a`, `0d5b4b4`, `1f5b0b2`, `cba7470`, `8aedf87`, `ca4cb0c`, `2b505ca`, `c053d6e`.
 
 ## 2. Test suite
+
+The full suite was run once for the original acceptance record and was not re-run for this post-fix documentation update; the two focus commits are UI focus/scroll changes verified with headless CDP (section 8).
 
 Command:
 
@@ -70,7 +80,7 @@ Core matrix (3 sizes × 2 themes):
 | --- | --- | --- | --- | --- |
 | Overview | `after-overview-{size}-{theme}.png` | dark / light | dark / light | dark / light |
 | Holdings | `after-holdings-{size}-{theme}.png` | dark / light | dark / light | dark / light |
-| Holdings + detail | `after-holdings-detail-{size}-{theme}.png` | dark / light (modal) | dark / light (side panel) | dark / light (side panel) |
+| Holdings + detail | `after-holdings-detail-{size}-{theme}.png` | dark / light (modal, top view) | dark / light (side panel) | dark / light (side panel) |
 | Compass before selection | `after-compass-before-{size}-{theme}.png` | dark / light | dark / light | dark / light |
 | Compass after selecting `000300` | `after-compass-after-{size}-{theme}.png` | dark / light | dark / light | dark / light |
 
@@ -79,7 +89,6 @@ Additional captures:
 | File | Purpose |
 | --- | --- |
 | `after-overview-market-error-1280-dark.png` | demo `fetch_market` rejected; one page-status, retry/data actions |
-| `after-holdings-detail-980-dark-top.png` | same 980 modal manually scrolled to `scrollTop=0` to show the title |
 | `after-overview-1280-dark-dpr125.png` | CDP `deviceScaleFactor=1.25` simulation |
 | `after-overview-1280-dark-dpr150.png` | CDP `deviceScaleFactor=1.5` simulation |
 | `after-holdings-980-dark-compact.png` | optional compact density |
@@ -129,7 +138,7 @@ Horizontal overflow: `document.documentElement.scrollWidth` equalled `innerWidth
 | Tab to a compass pick | PASS: 12 Tabs from the document body; sequence crossed 7 nav items, rail toggle, context refresh, `数据与缓存`, `重新读取`, landing on `#cp-pick-000300` (“查看四问”). |
 | Enter on the compass pick | PASS: pick became “已选” (`aria-pressed=true`); focus moved to `.cp-evidence-title` (“沪深300 · 四问证据”), top 177.5 (< 640). |
 | Back to index list | PASS: activating `返回指数列表` (`[data-compass-back]`) returned focus to `#cp-pick-000300` (“已选”) and scrolled the pane back (scrollTop 259). |
-| Holdings modal open | PASS: Enter on the first row button (`data-hold-code=510300`) opened `#overlay.open #sheet` with title “沪深300ETF”. |
+| Holdings modal open | PASS: Enter on the first row button (`data-hold-code=510300`) opened `#overlay.open #sheet` with title “沪深300ETF”; after the focus fix the sheet opens at `scrollTop=0`, the title top is 83, and focus is on the top-close button (`.sheet-close`). |
 | Holdings modal close | PASS: Escape closed the overlay (open count 0) and returned focus to the same `510300` row button. |
 
 ## 7. Windows scaling simulation
@@ -138,16 +147,18 @@ Horizontal overflow: `document.documentElement.scrollWidth` equalled `innerWidth
 - Same with `deviceScaleFactor=1.5`: DPR 1.5, CSS viewport 1280×820, scrollWidth 1280, no overflow; screenshot 1920×1230.
 - This only simulates DPI. Real WebView2 125%/150% OS scaling or browser zoom was not run (see NOT_RUN).
 
-## 8. Defects found (not fixed)
+## 8. Defects found and resolution
 
-### D1 — 980 detail modal opens scrolled to the bottom (pre-existing at base)
+### D1 — 980 detail modal opened scrolled to the bottom (fixed)
 
-- Symptom: at 980×640, opening a holding detail modal scrolls `#sheet` to `scrollTop=595`; `.sheet-title` top is −512, so the instrument name and top facts are off-screen. The screenshot `after-holdings-detail-980-dark.png` records this as-opened state; `after-holdings-detail-980-dark-top.png` shows the same modal after manually resetting `scrollTop=0` (title top 83).
-- Cause: `focusFirstInSheet` (`src/app.js:6672-6676`) focuses the first non-`.sheet-close` focusable element. In the detail sheet the only such element is the bottom `#hd-edit` button (`src/app.js:1940-1953`, `openHoldingDetailSheet`), so the browser scrolls the sheet to that button. Focus target is consequently `hd-edit`, not the title.
-- Regression status: present at base `8cccc10` (`focusFirstInSheet` and the `hd-edit` sheet markup are unchanged there), so it is not introduced by Batch 1. Not fixed in this task.
-- Possible follow-up (not applied): focus `#sheet` or a `tabindex="-1"` `.sheet-title` on open, or reset `sheetEl.scrollTop = 0` after focusing.
+- Original symptom (first record): at 980×640, opening a holding detail modal scrolled `#sheet` to `scrollTop=595`; `.sheet-title` top was −512, so the instrument name and top facts were off-screen. The original bottom-scrolled screenshots have been replaced by fresh top-view captures.
+- Cause: the old `focusFirstInSheet` focused the first non-`.sheet-close` focusable element. In the detail sheet the only such element was the bottom `#hd-edit` button, so the browser scrolled the sheet to that button.
+- Fix: `25ed2bc` resets `sheetEl.scrollTop = 0` and focuses the top `.sheet-close` button; `b7ed538` preserves form behavior by focusing the first visible input when one exists. Current implementation: `src/app.js:6672-6681` (`focusFirstInSheet`). Both commits were reviewed clean.
+- Re-verification after the fixes (980×640, dark and light): opening the first holding detail yields `#sheet.scrollTop=0`, `.sheet-title` top 83 (“沪深300ETF”), focus on `.sheet-close`, overlay open. `after-holdings-detail-980-dark.png` and `after-holdings-detail-980-light.png` are recaptured top views; the temporary `-top` duplicate was removed.
+- Form regression check: the add sheet opens at `scrollTop=0`, title “添加持仓” at top 99.28, and focus lands on `#hf-code`, so add/edit forms still focus their first field.
+- Regression status: D1 predates Batch 1 (present at base `8cccc10`) and is now fixed by the two post-acceptance commits above.
 
-No Batch 1 target failures or other defects were found. No product code was modified.
+No Batch 1 target failures or other defects remain. Task 6 itself did not modify `src/`; D1 was resolved by `25ed2bc` and `b7ed538`.
 
 ## 9. NOT_RUN
 
@@ -160,4 +171,4 @@ No Batch 1 target failures or other defects were found. No product code was modi
 
 ## 10. Verdict
 
-Batch 1 acceptance targets pass at 980×640, 1280×820 and 1440×900 in dark and light: holdings table budget, wide detail coexistence, compass list/evidence coexistence, narrow compass title-after-pick, single status source, keyboard focus behavior, and no horizontal overflow. One pre-existing narrow-window modal scroll defect (D1) is recorded for follow-up but is outside this branch's changes.
+Batch 1 acceptance targets pass at 980×640, 1280×820 and 1440×900 in dark and light: holdings table budget, wide detail coexistence, compass list/evidence coexistence, narrow compass title-after-pick, single status source, keyboard focus behavior, and no horizontal overflow. The one pre-existing narrow-window modal scroll defect (D1) is fixed by `25ed2bc` and `b7ed538`, and the 980 detail screenshots were recaptured at the top; add/edit forms still focus `#hf-code`.
