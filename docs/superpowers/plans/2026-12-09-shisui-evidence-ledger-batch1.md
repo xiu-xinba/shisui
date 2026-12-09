@@ -922,6 +922,9 @@ function focusCompassEvidence() {
   if (isWideEnough()) return;
   const target = $("#compass-assessment");
   if (!target) return;
+  const active = document.activeElement;
+  const pick = document.querySelector(`[data-compass-pick="${CSS.escape(state.compass.selected || "")}"]`);
+  if (active !== document.body && active !== pick) return;
   target.scrollIntoView({ block: "start", behavior: "auto" });
   const heading = target.querySelector(".cp-evidence-title");
   if (heading) {
@@ -939,7 +942,19 @@ function returnToCompassList() {
 }
 ```
 
-In `selectCompassIndex`, after `syncCompassCardSelection(); renderCompassAssessment();`, call `requestAnimationFrame(focusCompassEvidence)`. Add a back button to the assessment header rendered in `compassAssessmentHtml`:
+Change `selectCompassIndex` to accept an explicit focus intent:
+
+```js
+async function selectCompassIndex(code, force = false, focusEvidence = false) {
+```
+
+After `syncCompassCardSelection(); renderCompassAssessment();` add:
+
+```js
+if (focusEvidence) requestAnimationFrame(focusCompassEvidence);
+```
+
+In the cached-usable branch (`if (usable) return;`) schedule the same rAF before returning when `focusEvidence` is true. Update the `[data-compass-pick]` delegation to call `selectCompassIndex(pick.dataset.compassPick, false, true)`. Reload, retry, top-bar refresh, and auto-refresh paths keep the default `false`.
 
 ```html
 <button type="button" class="btn btn-quiet btn-sm cp-back-list" data-compass-back>返回指数列表</button>
