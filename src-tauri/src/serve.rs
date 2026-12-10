@@ -278,8 +278,10 @@ async fn handle(
         };
         let args = parsed.get("args").cloned().unwrap_or(serde_json::Value::Null);
         // P1a.1：serve 不操作真实计划任务；桌面端 dispatch 分支保持可用。
-        let result = if cmd == "set_daily_task" {
-            Err("--serve 模式暂不支持：set_daily_task".to_string())
+        // P1-01：serve 只接受带 revision 的保存；未受检的 save_holdings 会静默覆盖
+        // 另一个标签页刚写入的持仓。
+        let result = if cmd == "set_daily_task" || cmd == "save_holdings" {
+            Err(format!("--serve 模式暂不支持：{cmd}"))
         } else {
             crate::commands::dispatch(&cmd, args).await
         };
@@ -1029,12 +1031,40 @@ mod tests {
     }
 
     #[test]
+    fn unchecked_save_holdings_is_rejected_by_serve() {
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "save_holdings",
+            serde_json::json!({ "holdings": [] }),
+        );
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], false, "serve 不得接受不带 revision 的保存：{body}");
+        assert_eq!(
+            value["error"].as_str(),
+            Some("--serve 模式暂不支持：save_holdings")
+        );
+    }
+
+    #[test]
     fn save_and_load_use_override_data_dir() {
         let (cfg, addr) = start_server();
         let holdings = serde_json::json!([
             { "code": "510300", "name": "沪深300ETF", "cost": 4.0, "shares": 100.0 }
         ]);
-        let (status, body) = invoke(addr, &cfg, "save_holdings", serde_json::json!({ "holdings": holdings }));
+        let (status, body) = invoke(addr, &cfg, "load_holdings_state", serde_json::json!({}));
+        assert_eq!(status, 200);
+        let state: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let revision = state["data"]["revision"].as_str().expect("revision").to_string();
+
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "save_holdings_checked",
+            serde_json::json!({ "holdings": holdings, "expected_revision": revision }),
+        );
         assert_eq!(status, 200);
         let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
         assert_eq!(value["ok"], true, "{body}");
