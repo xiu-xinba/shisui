@@ -56,6 +56,8 @@ pub struct PackFileInput {
     pub source: String,
     pub provider: Option<String>,
     pub fallback_reason: Option<String>,
+    /// 构建时是否对该文件执行过同日冲突检测（如 Bond10）。
+    pub conflict_checked: bool,
     pub rows: Vec<PackRow>,
 }
 
@@ -87,6 +89,9 @@ pub struct PackFileMeta {
     pub provider: Option<String>,
     #[serde(default)]
     pub fallback_reason: Option<String>,
+    /// 构建时是否执行过同日冲突检测；旧 Pack 缺省为 None=未执行，读取端不得当作有效值。
+    #[serde(default)]
+    pub conflict_checked: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -346,6 +351,7 @@ struct BuildFile {
     source: String,
     provider: Option<String>,
     fallback_reason: Option<String>,
+    conflict_checked: bool,
     rows: BTreeMap<String, PackRow>,
 }
 
@@ -441,6 +447,8 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
                     source: meta.source.clone(),
                     provider: meta.provider.clone(),
                     fallback_reason: meta.fallback_reason.clone(),
+                    // 父包未标记时继承为“未检测”，不能因为增量重建就变成已检测。
+                    conflict_checked: meta.conflict_checked.unwrap_or(false),
                     rows: by_date,
                 },
             );
@@ -463,11 +471,13 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
                 source: input.source.clone(),
                 provider: None,
                 fallback_reason: None,
+                conflict_checked: false,
                 rows: BTreeMap::new(),
             });
         entry.source = input.source.clone();
         entry.provider = input.provider.clone();
         entry.fallback_reason = input.fallback_reason.clone();
+        entry.conflict_checked = input.conflict_checked;
 
         for row in &input.rows {
             validate_date(&row.date, "pack row.date")?;
@@ -546,6 +556,7 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
             license_url: source.license_url,
             provider: file.provider.clone(),
             fallback_reason: file.fallback_reason.clone(),
+            conflict_checked: Some(file.conflict_checked),
         });
     }
     file_metas.sort_by(|a, b| a.path.cmp(&b.path));
@@ -902,6 +913,7 @@ mod tests {
             source: source.into(),
             provider: provider.map(str::to_string),
             fallback_reason: fallback_reason.map(str::to_string),
+            conflict_checked: dataset == "Bond10",
             rows,
         }
     }

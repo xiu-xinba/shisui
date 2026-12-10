@@ -2205,7 +2205,17 @@ fn pack_breadth(pack: &crate::core::pack::LoadedPack) -> Option<Breadth> {
 }
 
 fn pack_bond(pack: &crate::core::pack::LoadedPack) -> Option<Cached<Vec<(String, f64)>>> {
-    let rows = pack_file_rows(pack, "Bond10", None)?;
+    let meta = pack
+        .manifest
+        .files
+        .iter()
+        .find(|f| f.dataset == "Bond10")?;
+    // P1-06：构建时未执行同日冲突检测的 Pack（旧包）会把冲突折叠成单值，
+    // 读出来也看不出冲突，因此整段不得当作有效国债序列。
+    if meta.conflict_checked != Some(true) {
+        return None;
+    }
+    let rows = pack.files.get(&meta.path)?;
     let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
     for row in rows {
         let value = pack_number(row, "yield").or_else(|| pack_number(row, "value"))?;
@@ -4404,6 +4414,8 @@ mod tests {
             source: source.into(),
             provider: Some(source.into()),
             fallback_reason: None,
+            // fixture 模拟真实构建路径：Bond10 写入前做过同日冲突检测。
+            conflict_checked: dataset == "Bond10",
             rows,
         };
         let mut files = Vec::new();
@@ -4488,6 +4500,38 @@ mod tests {
         assert!(
             pack_bond(&loaded).is_some(),
             "同日同值重复不应误报冲突"
+        );
+    }
+
+    #[test]
+    fn pack_bond_requires_the_conflict_check_marker() {
+        let data = p16_dir("bond-unverified-pack");
+        p16_build_pack(&data);
+        let mut loaded = crate::core::pack::load_current(&data).unwrap();
+        let index = loaded
+            .manifest
+            .files
+            .iter()
+            .position(|f| f.dataset == "Bond10")
+            .expect("Bond10 fixture");
+
+        // 旧 Pack：构建时没有同日冲突检测，折叠后的值不可信。
+        loaded.manifest.files[index].conflict_checked = None;
+        assert!(
+            pack_bond(&loaded).is_none(),
+            "未标记冲突检测的旧 Pack 不得当作有效国债序列"
+        );
+
+        loaded.manifest.files[index].conflict_checked = Some(false);
+        assert!(
+            pack_bond(&loaded).is_none(),
+            "显式标记为未检测的 Pack 同样不可用"
+        );
+
+        loaded.manifest.files[index].conflict_checked = Some(true);
+        assert!(
+            pack_bond(&loaded).is_some(),
+            "标记已检测的 Pack 应正常读取"
         );
     }
 

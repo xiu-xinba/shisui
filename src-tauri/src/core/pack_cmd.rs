@@ -167,6 +167,7 @@ fn index_file(
         source,
         provider: cached.value.last().and_then(|p| p.provider.clone()),
         fallback_reason: fallback_reason(&cached.value),
+        conflict_checked: false,
         rows: index_rows(dataset, symbol, cached, as_of),
     }
 }
@@ -292,6 +293,8 @@ pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpe
                     source: "eastmoney".into(),
                     provider: Some("eastmoney".into()),
                     fallback_reason: None,
+                    // 进入此分支的前提是 bond_series_by_date 无同日冲突。
+                    conflict_checked: true,
                     rows,
                 });
             }
@@ -325,6 +328,7 @@ pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpe
             source: breadth_source_id(source).into(),
             provider: Some(breadth_source_id(source).into()),
             fallback_reason: None,
+            conflict_checked: false,
             rows: vec![pack::PackRow {
                 dataset: "Breadth".into(),
                 symbol: "cn".into(),
@@ -361,6 +365,7 @@ pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpe
                 source: "eastmoney".into(),
                 provider: Some("eastmoney".into()),
                 fallback_reason: None,
+                conflict_checked: false,
                 rows: vec![pack::PackRow {
                     dataset: "Margin".into(),
                     symbol: "cn".into(),
