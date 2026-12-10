@@ -47,6 +47,25 @@ fn check_image_dims(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
+/// 从已读入的字节解码：尺寸检查与解码用同一份字节。
+///
+/// 旧实现先按路径读尺寸、再按路径重新打开解码，两次之间文件可被替换，
+/// 预检通过的 40MP 图片可以换成一个超限文件（TOCTOU）。
+fn decode_bounded(bytes: &[u8], image_path: &str) -> Result<RgbImage> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("无法识别图片格式：{image_path}"))?
+        .into_dimensions()
+        .with_context(|| format!("无法读取图片尺寸：{image_path}"))?;
+    check_image_dims(w, h)?;
+    Ok(image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("无法识别图片格式：{image_path}"))?
+        .decode()
+        .with_context(|| format!("无法读取图片：{image_path}"))?
+        .to_rgb8())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct OcrLine {
     pub text: String,
@@ -137,17 +156,17 @@ impl OcrEngine {
                 MAX_IMAGE_BYTES
             ));
         }
-        let reader = image::ImageReader::open(image_path)
-            .with_context(|| format!("无法打开图片：{image_path}"))?
-            .with_guessed_format()
-            .with_context(|| format!("无法识别图片格式：{image_path}"))?;
-        let (w, h) = reader
-            .into_dimensions()
-            .with_context(|| format!("无法读取图片尺寸：{image_path}"))?;
-        check_image_dims(w, h)?;
-        let img = image::open(image_path)
-            .with_context(|| format!("无法读取图片：{image_path}"))?
-            .to_rgb8();
+        // 一次读入内存：尺寸检查与解码用同一份字节，消除「检查后被换掉」的窗口。
+        let bytes = std::fs::read(image_path)
+            .with_context(|| format!("无法读取图片：{image_path}"))?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(anyhow!(
+                "图片文件过大（{} 字节），上限 {} 字节；请压缩或裁剪截图后重试",
+                bytes.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let img = decode_bounded(&bytes, image_path)?;
         self.recognize_image(&img)
     }
 
@@ -578,6 +597,43 @@ pub fn assets_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 手工拼一个 BMP 头：尺寸可任意声明，后面不带像素数据。
+    fn bmp_header(w: i32, h: i32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"BM");
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&54u32.to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn decode_bounded_rejects_oversized_dimensions_before_decoding() {
+        let bytes = bmp_header(30_000, 30_000);
+        let err = decode_bounded(&bytes, "fake.bmp").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("单边过长"), "必须在解码前按尺寸拒绝：{msg}");
+    }
+
+    #[test]
+    fn decode_bounded_decodes_a_small_image() {
+        let mut bytes = bmp_header(2, 2);
+        bytes.extend_from_slice(&[0u8; 16]);
+        let img = decode_bounded(&bytes, "small.bmp").expect("应可解码");
+        assert_eq!(img.dimensions(), (2, 2));
+    }
 
     const REQUIRED_ASSETS: [&str; 4] = [
         "onnxruntime.dll",
