@@ -42,8 +42,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// 与桌面端 tauri.conf.json 同口径的 CSP；serve 走同源 HTTP，不需要 ipc:/asset:。
+/// script-src 不放宽：任何注入的 HTML 都不能变成脚本执行。
+const SERVE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+fn with_security_headers(
+    builder: hyper::http::response::Builder,
+) -> hyper::http::response::Builder {
+    builder
+        .header("Content-Security-Policy", SERVE_CSP)
+        .header("X-Frame-Options", "DENY")
+}
+
 fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    Response::builder()
+    with_security_headers(Response::builder())
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
@@ -53,7 +65,7 @@ fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 }
 
 fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
-    Response::builder()
+    with_security_headers(Response::builder())
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
@@ -170,7 +182,7 @@ async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
         };
         body = html.into_bytes();
     }
-    Response::builder()
+    with_security_headers(Response::builder())
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime_for(&ext))
         .header(CACHE_CONTROL, "no-store")
@@ -955,6 +967,47 @@ mod tests {
             None,
         );
         assert_eq!(status, 403, "错误 Origin 必须 403");
+    }
+
+    fn raw_response_text(addr: SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("连接测试服务");
+        let host = format!("127.0.0.1:{}", addr.port());
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("写入请求");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("读取响应");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn every_response_carries_csp_and_frame_ancestors() {
+        let (_cfg, addr) = start_server();
+        let head = raw_response_text(addr, "/").to_ascii_lowercase();
+        assert!(
+            head.contains("content-security-policy:"),
+            "静态响应缺少 CSP：{head}"
+        );
+        assert!(head.contains("frame-ancestors 'none'"), "缺少 frame-ancestors");
+        assert!(head.contains("script-src 'self'"), "script-src 不得放宽");
+        assert!(head.contains("x-frame-options: deny"), "缺少 X-Frame-Options");
+
+        for resp in [
+            text(StatusCode::OK, "x"),
+            json_response(StatusCode::OK, "{}".into()),
+        ] {
+            let csp = resp
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("frame-ancestors 'none'"), "JSON/文本响应缺少 CSP：{csp}");
+            assert!(csp.contains("script-src 'self'"), "script-src 不得放宽：{csp}");
+            assert_eq!(
+                resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+        }
     }
 
     #[test]
