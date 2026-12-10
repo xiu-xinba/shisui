@@ -2889,6 +2889,13 @@ function researchWorkbenchHtml() {
         <input type="file" id="rw-import-file" accept=".json,application/json" hidden>
       </div>
     </div>
+    <ol class="workbench-steps" aria-label="研报步骤">
+      <li data-state="${snapshot ? "done" : "current"}">1 选范围</li>
+      <li data-state="${snapshot ? "done" : "next"}">2 证据快照</li>
+      <li data-state="${report ? "done" : snapshot ? "current" : "next"}">3 生成</li>
+      <li data-state="${report ? "current" : "next"}">4 核对引用</li>
+      <li data-state="next">5 保存/导出</li>
+    </ol>
     <div class="rs-note ai-outbound-note" id="rw-ai-outbound">${esc(RM.aiOutboundNote())}</div>
     <p class="rw-status${w.statusError ? " err" : ""}" id="rw-status" role="status" aria-live="polite">${esc(w.status || unavailable)}</p>
 
@@ -3158,21 +3165,22 @@ function renderResearch() {
    pane.innerHTML = frame(`
     ${marketErrorBanner()}
 
-    <div class="card conclusion-card">
-      <div class="conclusion-head">
+    <section class="research-summary rs-card" aria-label="研判摘要">
+      <div class="research-summary-head">
         ${chip(model.badge, badgeToneOf(model.badge))}
         <span class="conclusion-meta">评估日 ${esc(model.evalDate || "—")} · 观察 ${model.marketObs.length} 条${model.conflicts.length ? ` · 冲突 ${model.conflicts.length} 条` : ""}</span>
+        ${state.market.data_mode ? `<span class="chip chip-dim">${esc(RM.dataModeLabel(state.market.data_mode))}</span>` : ""}
         <span class="spacer"></span>
         <button class="btn btn-ghost btn-sm" id="rs-ai">${icon("sparkle")}AI 解读</button>
       </div>
-      ${dataModeHtml(model.m)}
-      <p class="conclusion-text">${esc(model.summary)}</p>
-      ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
-      ${risks.length
-        ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("")
-        : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
-      <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
-    </div>
+      <p class="research-summary-text">${esc(model.summary)}</p>
+      <details class="research-summary-details">
+        <summary>风险与口径（${risks.length} 项规则${model.conflicts.length ? ` · ${model.conflicts.length} 条冲突` : ""}）</summary>
+        ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
+        ${risks.length ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("") : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
+        <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
+      </details>
+    </section>
 
     <div class="research-tabs-wrap">
       <div class="research-tabs" role="tablist" aria-label="研判分区" aria-orientation="horizontal">
@@ -3366,7 +3374,13 @@ function rsSentiment(model) {
           ${[[62, "3月"], [124, "6月"], [245, "1年"]].map(([p, label]) => `<button data-p="${p}" class="${p === state.idxPeriod ? "active" : ""}">${label}</button>`).join("")}
         </div>
       </div>
-      <div id="idx-chart" style="height:250px"></div>
+      <div class="chart-meta">
+        <span>沪深300</span><span>日线 · 收盘点位（点）</span><span>未复权价格</span>
+        <span>来源 ${esc(marketProvenanceText())}</span><span>截至 ${esc(model.evalDate || "—")}</span>
+      </div>
+      ${!Array.isArray(m.idx_points) || m.idx_points.length < 2
+        ? `<div class="rs-empty">指数日线序列不可用；请刷新行情或在「数据与缓存」查看来源。</div>`
+        : `<div id="idx-chart" style="height:250px"></div>`}
     </section>
   </div>`;
 }
