@@ -364,6 +364,38 @@ for ($i = 0; $i -lt 4; $i++) {
 }
 "#;
 
+/// 独占写入更新助手脚本。
+///
+/// `std::fs::write` 会跟随符号链接并截断已存在的文件：同用户攻击者只要预判 PID，
+/// 先在 `update_<pid>.ps1` 放一个符号链接，就能让应用截断任意可写文件。
+/// 这里用 create_new 独占创建；只有目标确实是普通文件（PID 复用留下的旧脚本）时才
+/// 清掉重试，符号链接与目录一律拒绝。
+fn write_helper_exclusive(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut retried = false;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => return file.write_all(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !retried => {
+                let meta = std::fs::symlink_metadata(path)?;
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "更新脚本路径已存在且不是普通文件",
+                    ));
+                }
+                std::fs::remove_file(path)?;
+                retried = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn helper_script(
     installer: &str,
     exe: &str,
@@ -662,7 +694,7 @@ fn install_prepared(snapshot: &PreparedSnapshot) -> Result<String, String> {
         );
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(script.as_bytes());
-        if let Err(e) = std::fs::write(&helper, bytes) {
+        if let Err(e) = write_helper_exclusive(&helper, &bytes) {
             let _ = write_result(&UpdateResult {
                 status: "failed".into(),
                 version: plan.version.clone(),
@@ -733,6 +765,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create update test dir");
         dir
+    }
+
+    #[test]
+    fn helper_write_is_exclusive_and_refuses_non_regular_targets() {
+        let dir = test_dir("helper-exclusive");
+        let path = dir.join("update_1234.ps1");
+
+        write_helper_exclusive(&path, b"first").expect("首次创建应成功");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        // PID 复用留下的旧脚本：只有确实是普通文件时才清掉重写。
+        write_helper_exclusive(&path, b"second").expect("覆盖旧普通文件应成功");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+        // 目标不是普通文件（目录或符号链接）：必须拒绝，且不得删除它。
+        let blocked = dir.join("update_5678.ps1");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(
+            write_helper_exclusive(&blocked, b"x").is_err(),
+            "非普通文件目标必须拒绝"
+        );
+        assert!(blocked.is_dir(), "被拒绝时不得删除目标");
     }
 
     #[test]
