@@ -16,6 +16,17 @@
     }).join("");
   };
   const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名与 SHA-256 在安装前校验</div></div></details>" : "";
+  // app.js 的 renderUpdateSheet 在加载后被本文件的 renderSheet 覆盖；该函数是实际生效的
+  // 更新弹层，所以四步流程条也要在这里输出（与 app.js 同文案，只做视觉指引）。
+  const flowHtml = (info) => {
+    const phase = state.updatePhase;
+    // done 不是 brief 里的分支：安装完成后四步全部标为完成。
+    const step = phase === "installing" ? 4 : phase === "verifying" ? 3 : phase === "done" ? 5 : info?.available ? 2 : 1;
+    return '<ol class="update-flow" aria-label="更新步骤">' + ["检查", "确认版本", "校验", "安装"].map((label, i) => {
+      const st = i + 1 < step ? "done" : i + 1 === step ? "current" : "next";
+      return '<li data-state="' + st + '">' + (i + 1) + " " + label + "</li>";
+    }).join("") + "</ol>";
+  };
 
   // 展示中的 A 与 prepare 实际可装的 B 是否同一份更新：版本/文件/大小（有 SHA 时也比）。
   // check_update 的展示信息没有 sha256，prepare 才有；因此 SHA 只在一侧存在时不参与比较。
@@ -41,7 +52,7 @@
 
   function renderAvailable(body, info, token, errorHtml) {
     const size = fmtSize(info.size);
-    body.innerHTML = '<div class="update-hero">' +
+    body.innerHTML = flowHtml(info) + '<div class="update-hero">' +
       '<div class="update-mark" aria-hidden="true">↑</div>' +
       '<div class="update-hero-copy"><div class="update-kicker">软件更新</div><h2>拾穗 v' + escText(info.latest) + '</h2>' +
       '<p>当前 v' + escText(info.current) + ' · 本地更新包' + (size ? ' · ' + size : '') + '</p></div>' +
@@ -63,7 +74,7 @@
   function renderIdle(body, info, token, errorHtml) {
     const last = info && info.last_result;
     const failed = last && (last.status === "failed" || last.status === "running");
-    body.innerHTML = '<div class="update-hero small"><div class="update-mark ok" aria-hidden="true">✓</div>' +
+    body.innerHTML = flowHtml(info) + '<div class="update-hero small"><div class="update-mark ok" aria-hidden="true">✓</div>' +
       '<div class="update-hero-copy"><div class="update-kicker">软件更新</div><h2>' + (failed ? "上次更新未完成" : "已是最新版本") + '</h2>' +
       '<p>当前 v' + escText(info?.current || "—") + (failed && last?.message ? ' · ' + escText(last.message) : '') + '</p></div></div>' +
       errorHtml + sourceLine(info) +
@@ -91,7 +102,7 @@
       : ' aria-valuenow="' + percent + '"';
     const barClass = "update-bar" + (indeterminate ? " indeterminate" : "");
     const fillStyle = indeterminate ? "" : ' style="width:' + percent + '%"';
-    return '<div class="update-progress-card">' +
+    return flowHtml(info) + '<div class="update-progress-card">' +
       '<div class="update-progress-head"><span class="spinner on" aria-hidden="true"></span><b>' +
       (phase === "verifying" ? "正在校验安装包" : phase === "installing" ? "正在准备安装" : "安装程序已启动") +
       '</b>' + percentHtml + '</div>' +
