@@ -833,6 +833,7 @@
 .report-state-value { color: var(--label); font-size: 18px; font-weight: 650; }
 .report-state-meta { margin-top: 4px; color: var(--label-3); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .report-state-card .btn { margin-top: 8px; }
+.report-state-card .settings-status { overflow-wrap: anywhere; }
 @media (max-width: 860px) { .report-state-grid { grid-template-columns: minmax(0, 1fr); } }
 .about-line { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; padding: 10px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; }
 .about-line:last-child { border-bottom: 0; }
@@ -895,6 +896,9 @@
 .import-step[data-state="done"] { color: var(--label-2); }
 .import-step[data-state="current"] { color: var(--label); border-color: var(--accent-ink); background: var(--selection); }
 .import-confirm { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 0 4px; border-top: 1px solid var(--hairline); background: var(--surface); }
+.import-confirm:empty { display: none; }
+.import-notice, #import-notice { scroll-margin-bottom: 80px; }
+#import-notice:empty { display: none; }
 .import-confirm-summary { flex: 1; min-width: 220px; color: var(--label-2); font-size: 12px; line-height: 1.5; }
 .import-confirm-actions { display: flex; gap: 8px; }
 @media (max-width: 999px) {

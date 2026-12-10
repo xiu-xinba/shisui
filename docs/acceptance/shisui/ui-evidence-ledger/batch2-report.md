@@ -151,7 +151,7 @@ Stub note: research used the real demo market fixture; the chart is real. Import
 
 No blocking Batch 2 target failures were found. The import 980 sticky-bar tight spot is documented above: only the last row's transparent 4 px bottom padding is intersected (3.66 px); no input, text, or control is covered.
 
-Known deferred Task 9 review items (not fixed by Task 10, non-blocking):
+Known deferred Task 9 review items (fixed later in the final-review wave; see section 9):
 
 - `src/app.js:4814` comment still says `窄窗（<1100px）纵向堆叠`, while the actual breakpoint is `max-width: 860px` (`src/layout.css:836`, changed in `9fac5c0`).
 - `src/app.js:4842` uses `style="color:var(--hold)"` for the `latest_write_error` note; `--hold` is not defined in the CSS token set, so that note does not receive the intended color.
@@ -171,4 +171,33 @@ Known deferred Task 9 review items (not fixed by Task 10, non-blocking):
 
 ## 8. Verdict
 
-Batch 2 acceptance targets pass at 980×640, 1280×820, and 1440×900 in dark and light: import step/confirmation layout (including the 980 sticky-bar tight spot on content), research tabs plus first evidence row in the first screen with chart metadata verified after scroll, daily-report three-card grid and action row inside the pane, no horizontal overflow, and the requested clear/freeze/tab/period/theme/report toggle/reveal/busy behaviors. No product code was changed by this task; known Task 9 review nits remain deferred and are not acceptance blockers.
+Batch 2 acceptance targets pass at 980×640, 1280×820, and 1440×900 in dark and light: import step/confirmation layout (including the 980 sticky-bar tight spot on content), research tabs plus first evidence row in the first screen with chart metadata verified after scroll, daily-report three-card grid and action row inside the pane, no horizontal overflow, and the requested clear/freeze/tab/period/theme/report toggle/reveal/busy behaviors. Task 10 itself changed no product code; the known Task 9 review nits were fixed in the final-review wave (section 9).
+
+## 9. Final-review fix wave
+
+Scope: only `src/app.js`, `src/layout.css`, `src/research.css` were eligible; the wave changed `src/app.js` and `src/layout.css`.
+
+Fixes:
+
+- Import merge notices now render before the sticky confirmation bar (`#import-notice` before `#import-confirm`); `scroll-margin-bottom: 80px` plus `scrollImportNotice()` keeps validation/save/conflict/reload messages above the bar. 64 px was measured insufficient (2.8 px overlap) because the sheet's 22 px bottom padding sits below the bar; 80 px leaves 12 px.
+- Import step 3 becomes `current` while `importCommitPending`, with `syncImportSteps()` on merge start and finally.
+- Empty confirmation bar is hidden (`:empty`), removing the 15 px hairline strip.
+- Research sentiment hides `#idx-seg` when `idx_points` has fewer than 2 points; empty and single-point series show only the `.rs-empty` message and no live period controls.
+- Chart “截至” uses the last `idx_points` date when present, falling back to `evalDate`.
+- Workbench steps set `aria-current="step"` on exactly one current `<li>` in all three states (no snapshot / snapshot / report).
+- Report stale comment corrected to 860 px; `latest_write_error` now uses `var(--orange)`; latest-report card shows `历史报告 N 份`; `.report-state-card .settings-status` wraps long error tokens.
+
+Measurements (headless Edge, `file:///.../src/index.html` demo, 980×640, DPR 1):
+
+| Check | Result |
+| --- | --- |
+| Merge validation error with preview at `scrollTop 0` | PASS: sheet auto-scrolled `0 → 97`; notice `479.66–499.80`; sticky bar top `511.80`; 12.00 px gap; notice inside sheet viewport and above bar. |
+| Step 3 during stubbed pending save | PASS: steps 1–2 `done`, step 3 `current` + `aria-current="step"`; exactly one current; button `合并中…`; one `save_holdings_checked` call. |
+| Empty confirmation bar | PASS: `display:none`, height 0 both on empty open and after `清空`. |
+| Empty / single `idx_points` | PASS: no `#idx-seg` (0 buttons), no chart, `.rs-empty` message shown; metadata falls back to `evalDate`. |
+| Chart date | PASS: meta `截至 2026-11-20` when the last point was mutated to 2026-11-20 while `evalDate` stayed 2026-11-24. |
+| Workbench steps | PASS: exactly one `aria-current="step"` and one `data-state="current"` in no-snapshot, snapshot, and report states. |
+| Report cards at 980 | PASS: three cards same top (`213.33 px` each, grid `274.88–498.30` with populated status), all inside pane; action row inside pane; no horizontal overflow (`scrollWidth 980 = innerWidth`). |
+| Report meta/color/wrap | PASS: stubbed `report_count:4` shows `历史报告 4 份`; long `.settings-status` has `overflow-wrap:anywhere` (`scrollWidth 183 = clientWidth 183`); `latest_write_error` computed color `rgb(221,180,104)` equals `--orange`. |
+
+Verification commands: `node --check src/app.js`; `node --test tests/layout-model.test.js` (7/7); `scripts/test.ps1` exit 0 `TEST_OK` (Rust 419 passed, 0 failed, 1 ignored; Node 125 passed: holdings 42, research 37, view-guard 9, ai-providers 11, web-import 19, layout 7). No page exceptions during the headless pass. Temporary harness/results live under git-ignored `target/task11-verify/`.

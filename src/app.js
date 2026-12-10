@@ -1122,6 +1122,7 @@ function wireHoldingsConflictReload(root) {
     } else {
       root.innerHTML = `<div class="error">重新读取失败：${esc(state.holdingsError || "未知错误")}</div>`;
     }
+    if (root.id === "import-notice") scrollImportNotice();
   });
 }
 
@@ -2192,8 +2193,8 @@ function renderImportShell(root = "#import-root") {
         <div id="import-raw"></div>
       </div>
     </div>
-    <div id="import-confirm" class="import-confirm"></div>
-    <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>`;
+    <div id="import-notice" class="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="import-confirm" class="import-confirm"></div>`;
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
   // 关闭再打开时保留上一轮未提交的整批结果：预览/计数/来源/原图都从
@@ -2226,9 +2227,9 @@ function renderImportShell(root = "#import-root") {
   syncImportSteps();
 }
 
-/** 导入三步条：无批次停在第 1 步，有预览进入第 2 步；无批次时清空确认栏。 */
+/** 导入三步条：无批次停在第 1 步，有预览进入第 2 步，提交中进入第 3 步；无批次时清空确认栏。 */
 function syncImportSteps() {
-  const current = hasOcrBatch() ? 2 : 1;
+  const current = importCommitPending ? 3 : hasOcrBatch() ? 2 : 1;
   document.querySelectorAll("[data-import-step]").forEach((el) => {
     const n = Number(el.dataset.importStep);
     el.dataset.state = n < current ? "done" : n === current ? "current" : "next";
@@ -2512,6 +2513,12 @@ function showImportError(msg) {
   box.innerHTML = `<div class="error">${esc(msg)}</div>`;
 }
 
+/** 合并提示在粘性确认栏上方：滚到最近可见位置，scroll-margin-bottom 预留栏高。 */
+function scrollImportNotice() {
+  const notice = $("#import-notice");
+  if (notice && notice.isConnected) notice.scrollIntoView({ block: "nearest" });
+}
+
 function showPreviewFailure(img, detail = "") {
   if (!img || !img.isConnected) return;
   const disabled = importCommitPending ? " disabled" : "";
@@ -2747,6 +2754,7 @@ async function mergePreview() {
   const unreviewed = frozenPreview.filter((r) => r.requires_manual_review && r.reviewed !== true);
   if (unreviewed.length) {
     if (notice) notice.innerHTML = `<div class="error">还有 ${unreviewed.length} 行 OCR 结果未逐行核对。请核对代码/成本/份额并勾选「已核对」后再合并；不会自动保存识别结果。</div>`;
+    scrollImportNotice();
     return;
   }
   const probe = HM.mergeOcr(state.rows, frozenPreview);
@@ -2754,10 +2762,12 @@ async function mergePreview() {
     if (notice) {
       notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${probe.skipped ? `；已跳过 ${probe.skipped} 行` : ""}。</div>`;
     }
+    scrollImportNotice();
     return;
   }
   if (notice) notice.innerHTML = "";
   importCommitPending = true;
+  syncImportSteps();
   invalidateOcrRun();
   const btnHtml = btn ? btn.innerHTML : "";
   setImportControlsDisabled(true);
@@ -2784,9 +2794,11 @@ async function mergePreview() {
       } else {
         notice.innerHTML = `<div class="error">保存失败：${esc(e)}（已填内容保留，可重试）</div>`;
       }
+      scrollImportNotice();
     }
   } finally {
     importCommitPending = false;
+    syncImportSteps();
     if (btn && btn.isConnected) {
       btn.disabled = false;
       btn.innerHTML = btnHtml || btn.textContent;
@@ -2890,11 +2902,13 @@ function researchWorkbenchHtml() {
       </div>
     </div>
     <ol class="workbench-steps" aria-label="研报步骤">
-      <li data-state="${snapshot ? "done" : "current"}">1 选范围</li>
-      <li data-state="${snapshot ? "done" : "next"}">2 证据快照</li>
-      <li data-state="${report ? "done" : snapshot ? "current" : "next"}">3 生成</li>
-      <li data-state="${report ? "current" : "next"}">4 核对引用</li>
-      <li data-state="next">5 保存/导出</li>
+      ${[
+        ["1 选范围", snapshot ? "done" : "current"],
+        ["2 证据快照", snapshot ? "done" : "next"],
+        ["3 生成", report ? "done" : snapshot ? "current" : "next"],
+        ["4 核对引用", report ? "current" : "next"],
+        ["5 保存/导出", "next"],
+      ].map(([label, step]) => `<li data-state="${step}"${step === "current" ? ' aria-current="step"' : ""}>${label}</li>`).join("")}
     </ol>
     <div class="rs-note ai-outbound-note" id="rw-ai-outbound">${esc(RM.aiOutboundNote())}</div>
     <p class="rw-status${w.statusError ? " err" : ""}" id="rw-status" role="status" aria-live="polite">${esc(w.status || unavailable)}</p>
@@ -3341,6 +3355,10 @@ function rsValuation(model) {
 function rsSentiment(model) {
   const m = model.m;
   const sentimentObs = (model.marketObs || []).filter((o) => o.key.startsWith("sentiment:"));
+  // 周期切换只在有足够点位时才有意义；空/单点序列不保留可点击的无操作控件。
+  const idxPoints = Array.isArray(m.idx_points) ? m.idx_points : [];
+  const hasIdxSeries = idxPoints.length >= 2;
+  const idxLastDate = idxPoints.length ? idxPoints[idxPoints.length - 1].date : "";
   // H3：温度缺失或关键输入过期都不画环、不出 0 值；原因码直接来自后端。
   const ev = RM.marketEvidence(m);
   const tempUnavailable = ev.temperature.unavailable;
@@ -3370,15 +3388,15 @@ function rsSentiment(model) {
         <span class="rs-card-title">沪深300</span>
         <span class="rs-card-sub">趋势仅作辅助</span>
         <span class="spacer"></span>
-        <div class="mini-seg" id="idx-seg">
+        ${hasIdxSeries ? `<div class="mini-seg" id="idx-seg">
           ${[[62, "3月"], [124, "6月"], [245, "1年"]].map(([p, label]) => `<button data-p="${p}" class="${p === state.idxPeriod ? "active" : ""}">${label}</button>`).join("")}
-        </div>
+        </div>` : ""}
       </div>
       <div class="chart-meta">
         <span>沪深300</span><span>日线 · 收盘点位（点）</span><span>未复权价格</span>
-        <span>来源 ${esc(marketProvenanceText())}</span><span>截至 ${esc(model.evalDate || "—")}</span>
+        <span>来源 ${esc(marketProvenanceText())}</span><span>截至 ${esc(idxLastDate || model.evalDate || "—")}</span>
       </div>
-      ${!Array.isArray(m.idx_points) || m.idx_points.length < 2
+      ${!hasIdxSeries
         ? `<div class="rs-empty">指数日线序列不可用；请刷新行情或在「数据与缓存」查看来源。</div>`
         : `<div id="idx-chart" style="height:250px"></div>`}
     </section>
@@ -4811,7 +4829,7 @@ function fmtBytes(n) {
 }
 
 function reportStatusHtml(st) {
-  // 任务 / 最近运行 / 最近报告三卡并排；窄窗（<1100px）纵向堆叠。
+  // 任务 / 最近运行 / 最近报告三卡并排；窄窗（≤860px）纵向堆叠。
   const dateText = st.latest_report_date
     ? `${st.latest_report_date.slice(0, 4)}-${st.latest_report_date.slice(4, 6)}-${st.latest_report_date.slice(6, 8)}`
     : "";
@@ -4836,10 +4854,11 @@ function reportStatusHtml(st) {
       <h3>最近成功报告</h3>
       <p class="report-state-value">${fileName ? esc(dateText || "日期未知") : "还没有报告"}</p>
       <p class="report-state-meta">${fileName ? `<span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "首次生成后会出现在这里。"}</p>
+      <p class="report-state-meta">历史报告 ${st.report_count ?? 0} 份</p>
       ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest" data-report-path="${esc(st.latest_report)}" title="在资源管理器中显示该报告">在文件夹中显示</button>` : ""}
     </article>
   </div>
-  ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
+  ${st.latest_write_error ? `<div class="rs-note" style="color:var(--orange)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
 }
 
 function reportPanelHtml() {
