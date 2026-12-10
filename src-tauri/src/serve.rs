@@ -22,6 +22,10 @@ pub struct ServeConfig {
     pub web_dir: PathBuf,
     pub token: String,
     pub port: u16,
+    /// 同时存活的连接上限；超出直接关闭，避免本机进程用空闲连接占满任务与 fd。
+    pub max_connections: usize,
+    /// 读取请求头的超时；hyper 只有在设置了 timer 时才启用任何超时。
+    pub header_read_timeout: std::time::Duration,
 }
 
 pub fn random_token() -> Result<String, String> {
@@ -297,7 +301,17 @@ async fn handle(
     Ok(static_file(&cfg, &path).await)
 }
 
+/// 连接计数守卫：连接结束（正常、报错或 panic）时归还名额。
+struct ConnectionGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -306,12 +320,25 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
                 continue;
             }
         };
-        let same_user = match stream.local_addr() {
-            Ok(local) => peer_is_current_user(local, peer),
-            Err(_) => false,
-        };
+        // 连接上限：超出直接关闭，避免本机进程靠空闲连接长期占用任务与 fd。
+        if active.load(std::sync::atomic::Ordering::Relaxed) >= cfg.max_connections {
+            drop(stream);
+            continue;
+        }
+        active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cfg = cfg.clone();
+        let active = active.clone();
         tokio::spawn(async move {
+            let _guard = ConnectionGuard(active);
+            // 同用户/会话校验移出 accept 循环并放进阻塞池：GetExtendedTcpTable 是
+            // 全系统表转储，放在监听循环里会让单个连接卡住整个 accept 任务。
+            let same_user = match stream.local_addr() {
+                Ok(local) => tokio::task::spawn_blocking(move || peer_is_current_user(local, peer))
+                    .await
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            let header_read_timeout = cfg.header_read_timeout;
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| {
                 let cfg = cfg.clone();
@@ -324,10 +351,11 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
                     handle(req, cfg).await
                 }
             });
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .await
-            {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::default())
+                .header_read_timeout(header_read_timeout);
+            if let Err(e) = builder.serve_connection(io, svc).await {
                 eprintln!("[serve] connection error: {e}");
             }
         });
@@ -730,7 +758,13 @@ pub fn run_from_args(raw: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("绑定 127.0.0.1:{} 失败：{e}", args.port))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let cfg = Arc::new(ServeConfig { web_dir, token, port });
+        let cfg = Arc::new(ServeConfig {
+            web_dir,
+            token,
+            port,
+            max_connections: 64,
+            header_read_timeout: std::time::Duration::from_secs(10),
+        });
         let url = format!("http://127.0.0.1:{port}/");
         println!("SHISUI_SERVE_READY {url}");
         if args.open {
@@ -819,6 +853,13 @@ mod tests {
     }
 
     fn start_server() -> (Arc<ServeConfig>, SocketAddr) {
+        start_server_with(8, std::time::Duration::from_secs(5))
+    }
+
+    fn start_server_with(
+        max_connections: usize,
+        header_read_timeout: std::time::Duration,
+    ) -> (Arc<ServeConfig>, SocketAddr) {
         init_data_dir();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -831,6 +872,8 @@ mod tests {
             web_dir,
             token: random_token().expect("测试 token"),
             port: addr.port(),
+            max_connections,
+            header_read_timeout,
         });
         let cfg2 = cfg.clone();
         std::thread::spawn(move || {
@@ -980,6 +1023,45 @@ mod tests {
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).expect("读取响应");
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn connections_beyond_the_cap_are_closed() {
+        let (_cfg, addr) = start_server_with(1, std::time::Duration::from_secs(5));
+        let _held = TcpStream::connect(addr).expect("占满唯一名额");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+
+        let mut second = TcpStream::connect(addr).expect("第二条连接");
+        second
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .ok();
+        let mut buf = [0u8; 16];
+        match second.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("超出上限的连接不应返回数据：{n}"),
+            Err(e) => panic!("超出上限的连接应被直接关闭，实际 {e}"),
+        }
+    }
+
+    #[test]
+    fn idle_connection_is_closed_after_the_header_timeout() {
+        let (_cfg, addr) = start_server_with(8, std::time::Duration::from_millis(300));
+        let mut stream = TcpStream::connect(addr).expect("连接");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .ok();
+        // 只发半个请求头，永不完成。
+        stream
+            .write_all(b"GET / HTTP/1.1
+Host: 127.0.0.1
+")
+            .expect("写入半个请求头");
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("未完成的请求头不应返回数据：{n}"),
+            Err(e) => panic!("应在请求头超时后被关闭，实际 {e}"),
+        }
     }
 
     #[test]
