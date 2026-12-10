@@ -367,10 +367,21 @@ fn target_trading_day(
     }
 }
 
+/// A 股交易日语义统一按北京时间（UTC+8），与本机时区无关。
+/// 非 UTC+8 机器上，本机日期会让当日缓存键、收盘切分与评估日整体错位。
+pub fn cst_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 固定偏移")
+}
+
+/// 北京时间当前时刻。
+pub fn now_cst() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::Utc::now().with_timezone(&cst_offset())
+}
+
 /// 当前应作为“最新完整交易日”的目标日（收盘前为上一交易日）。
 pub fn current_kline_target() -> chrono::NaiveDate {
     use chrono::Timelike;
-    let now = chrono::Local::now();
+    let now = now_cst();
     let calendar = crate::core::trading_calendar::TradingCalendar::load(
         &crate::core::trading_calendar::calendar_dir(),
         chrono::Datelike::year(&now),
@@ -1024,8 +1035,8 @@ pub(crate) fn breadth_current() -> BreadthOutcome {
 
 // ---------- 指标计算 ----------
 fn today_yyyymmdd() -> String {
-    // 本地日期；与旧 UTC 版本相比，当日缓存改在北京时间零点翻新。
-    chrono::Local::now().format("%Y%m%d").to_string()
+    // 北京时间日期：当日缓存按北京时间零点翻新，与本机时区无关。
+    now_cst().format("%Y%m%d").to_string()
 }
 
 fn cache_dir() -> std::path::PathBuf {
@@ -2927,7 +2938,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let bond_series = bond_c.map(|c| c.value);
     // 原始展示也只取“最新日唯一且有效”的值；最新日冲突/缺失时显示未知，
     // 不能把较早值或冲突中的最后一条当作当前收益率。
-    let eval_now = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let eval_now = now_cst().date_naive().format("%Y-%m-%d").to_string();
     let bond_latest = bond_series.as_ref().and_then(|s| bond_display(s, &eval_now));
     let bond10 = bond_latest.as_ref().map(|(_, v)| *v);
     let bond_as_of = bond_latest.as_ref().map(|(d, _)| d.clone());
@@ -3042,8 +3053,8 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let risks = build_risks(&closes);
 
     // 7) 价值研判模块（1.2.13）：同一份 MarketReview 供桌面 UI / --report / AI 摘要共用，
-    //    前端不复算市场结论。评估日=本地今天；序列只用 ≤ 评估日的历史。
-    let eval_date = chrono::Local::now().date_naive();
+    //    前端不复算市场结论。评估日=北京时间今天；序列只用 ≤ 评估日的历史。
+    let eval_date = now_cst().date_naive();
     let empty_rows: Vec<(String, f64)> = Vec::new();
     let dividend_review_rows: Vec<(String, f64)> = dividend_rows_all
         .iter()
@@ -3325,6 +3336,13 @@ pub fn csindex_indicator_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trading_date_semantics_are_fixed_to_beijing_time() {
+        let now = now_cst();
+        assert_eq!(now.offset().local_minus_utc(), 8 * 3600, "必须是 UTC+8");
+        assert_eq!(today_yyyymmdd(), now.format("%Y%m%d").to_string());
+    }
     use std::path::PathBuf;
 
     fn quote(name: &str, amount_wan: f64) -> SinaQuote {
