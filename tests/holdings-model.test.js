@@ -788,3 +788,37 @@ test("demo save still works when navigator.locks is unavailable", async () => {
     globalThis.window.navigator = previousNavigator;
   }
 });
+
+test("commitQueue rejects a non-function recompute instead of failing silently after resolve", async () => {
+  const { invoke } = fakeInvoke();
+  let rows = [];
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  await assert.rejects(
+    () => q.commit((rowsNow) => ({ rows: rowsNow }), { recompute: true }),
+    (e) => /recompute/.test(String((e && e.message) || e)),
+  );
+  // 队列未被污染：后续操作仍可执行。
+  const out = await q.commit((rowsNow) => ({ rows: rowsNow }));
+  assert.deepEqual(out, []);
+});
+
+test("commitQueue runs a recompute callback after a successful save", async () => {
+  const { invoke } = fakeInvoke();
+  let rows = [];
+  let called = 0;
+  const q = HM.createCommitQueue({
+    invoke,
+    getRows: () => rows,
+    setRows: (next) => { rows = next; },
+  });
+
+  await q.commit((rowsNow) => ({ rows: rowsNow }), {
+    recompute: () => { called += 1; },
+  });
+  assert.equal(called, 1, "保存成功后必须调用 recompute 回调");
+});

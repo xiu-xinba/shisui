@@ -216,9 +216,14 @@
     return {
       /**
        * op(rowsNow) 返回 { rows, error?, field? }（同步或 Promise）；
-       * opts: { save=true, recompute（保存成功后回调标志）, onChanged }。
+       * opts: { save=true, recompute（保存成功后的回调函数，可省略）, onChanged }。
+       * recompute 必须是函数：布尔值会在 resolve 之后抛 TypeError 并被吞掉，
+       * 因此这里在入队前就明确拒绝，避免每次提交都静默走一次异常路径。
        */
       commit(op, opts = {}) {
+        if (opts.recompute !== undefined && typeof opts.recompute !== "function") {
+          return Promise.reject(new TypeError("recompute 必须是保存成功后调用的函数"));
+        }
         return new Promise((resolve, reject) => {
           queue.push({
             op,

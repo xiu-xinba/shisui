@@ -48,5 +48,23 @@
     );
   }
 
-  return { createRevisionGate, aiResultAllowed };
+  /**
+   * 只允许绝对 http/https 外链。esc() 只转义字符、不过滤协议，javascript: 仍会执行；
+   * 不安全时返回空串，由调用方降级为纯文本。
+   */
+  function safeHref(url) {
+    const raw = String(url ?? "").trim();
+    return /^https?:\/\//i.test(raw) ? raw : "";
+  }
+
+  /**
+   * 只接受 base64 图片 data URL（OCR 原图预览）。其余一律拒绝，
+   * 避免把后端返回的字符串直接拼进 src 属性。
+   */
+  function safeImageSrc(url) {
+    const raw = String(url ?? "").trim();
+    return /^data:image\/(png|jpeg|jpg|bmp|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw) ? raw : "";
+  }
+
+  return { createRevisionGate, aiResultAllowed, safeHref, safeImageSrc };
 });

@@ -124,3 +124,31 @@ test("updateIdentityDiffers detects version/file/size/sha changes and tolerates 
   assert.equal(UU.updateIdentityDiffers(shown, { version: "" }), true, "prepare 返回空版本视为不同");
   assert.deepEqual(UU.updateIdentityOf({ latest: "1.4.0.8", file: "a.exe", size: 100 }), { version: "1.4.0.8", file: "a.exe", size: 100, sha: "" });
 });
+
+test("safeHref only allows absolute http and https links", () => {
+  assert.equal(
+    VG.safeHref("https://fundf10.eastmoney.com/jbgk_510300.html"),
+    "https://fundf10.eastmoney.com/jbgk_510300.html",
+  );
+  assert.equal(VG.safeHref("http://example.com/a?b=1"), "http://example.com/a?b=1");
+  assert.equal(VG.safeHref("javascript:alert(1)"), "", "javascript: 必须被拒绝");
+  assert.equal(VG.safeHref("JavaScript:alert(1)"), "", "协议大小写不得绕过");
+  assert.equal(VG.safeHref("  javascript:alert(1)  "), "", "前后空白不得绕过");
+  assert.equal(VG.safeHref("data:text/html,<script>"), "", "data: 必须被拒绝");
+  assert.equal(VG.safeHref("/relative/path"), "", "相对路径不是可外链地址");
+  assert.equal(VG.safeHref(""), "");
+  assert.equal(VG.safeHref(null), "");
+  assert.equal(VG.safeHref(undefined), "");
+});
+
+test("safeImageSrc only allows base64 image data URLs", () => {
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  assert.equal(VG.safeImageSrc(png), png);
+  assert.equal(VG.safeImageSrc("data:image/jpeg;base64,/9j/4AAQ"), "data:image/jpeg;base64,/9j/4AAQ");
+  assert.equal(VG.safeImageSrc('data:image/png;base64,x" onerror="alert(1)'), "", "属性注入必须被拒绝");
+  assert.equal(VG.safeImageSrc("javascript:alert(1)"), "");
+  assert.equal(VG.safeImageSrc("https://example.com/a.png"), "", "只接受 data: 图片");
+  assert.equal(VG.safeImageSrc("data:text/html;base64,PHNjcmlwdD4="), "");
+  assert.equal(VG.safeImageSrc(""), "");
+  assert.equal(VG.safeImageSrc(null), "");
+});

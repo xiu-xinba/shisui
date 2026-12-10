@@ -1095,9 +1095,9 @@ function bumpHoldingsRev() {
  * 返回 Promise，resolve 为落盘后的持仓数组；失败时 reject（错误消息可展示给用户）。
  */
 function commitHoldings(op, { save = true, recompute = true } = {}) {
+  // recompute 是本函数的开关，不是队列的回调：队列的 recompute 必须是函数。
   return commitQueue.commit(op, {
     save,
-    recompute,
     onChanged: () => {
       if (recompute) computeSignals();
     },
@@ -1976,7 +1976,12 @@ async function loadEtfVerify(code, container) {
     rows.push(srcRow("跟踪指数行情", m.metrics.index_source));
     if (b.status === "verified") {
       rows.push(`<div class="rs-kv"><span class="k">绑定指数</span><span class="v">${esc(b.index_name)}（${esc(b.index_code)}）</span></div>`);
-      rows.push(`<div class="rs-kv"><span class="k">核验来源</span><span class="v"><a href="${esc(b.source_url)}" target="_blank" rel="noreferrer">基金档案·基本概况</a> · 复核于 ${esc(b.verified_at)}</span></div>`);
+      // esc() 不过滤协议：只渲染 http/https 外链，其余降级为纯文本。
+      const verifyHref = VM.safeHref(b.source_url);
+      const verifyLink = verifyHref
+        ? `<a href="${esc(verifyHref)}" target="_blank" rel="noreferrer">基金档案·基本概况</a>`
+        : `<span>基金档案·基本概况</span>`;
+      rows.push(`<div class="rs-kv"><span class="k">核验来源</span><span class="v">${verifyLink} · 复核于 ${esc(b.verified_at)}</span></div>`);
       rows.push(`<div class="rs-kv"><span class="k">管理费 / 托管费（每年）</span><span class="v">${esc(b.management_fee)} / ${esc(b.custody_fee)}</span></div>`);
       rows.push(`<div class="rs-kv"><span class="k">成立来分红</span><span class="v">${esc(b.dividend_note)}</span></div>`);
       const p = m.metrics.premium;
@@ -2691,7 +2696,13 @@ function renderImportResult({ keepPreview = false } = {}) {
         const dataUrl = await inv("read_ocr_preview", { path: previewPath });
         // 批次已整批替换/清空，或弹层已关闭：旧图不得回填到新批次。
         if (!img.isConnected || state.ocr.batchId !== batchId) return;
-        img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${dataUrl}" alt="持仓截图预览"></div>`;
+        // 后端返回值不得直接拼进 src：只接受 base64 图片 data URL，并转义属性。
+        const previewSrc = VM.safeImageSrc(dataUrl);
+        if (!previewSrc) {
+          showPreviewFailure(img, "预览数据不是受支持的图片");
+          return;
+        }
+        img.innerHTML = `<div class="rs-card"><div class="card-head" style="margin-bottom:6px"><span class="card-title">原图</span><span class="card-sub">识别输入</span></div><img class="preview-img" style="margin-top:0" src="${esc(previewSrc)}" alt="持仓截图预览"></div>`;
         const previewImg = img.querySelector("img.preview-img");
         previewImg?.addEventListener("error", () => showPreviewFailure(img));
       } catch (e) {
@@ -4833,7 +4844,7 @@ function renderQuotaCards(cards) {
           <span class="q-name">${esc(c.name)}</span>
           <span class="q-plan">${esc(c.plan || "")}${account}</span>
         </div>
-        <span class="q-chip ${status}">${esc(c.status_text || "")}</span>
+        <span class="q-chip ${esc(status)}">${esc(c.status_text || "")}</span>
       </div>
       ${body}
       <div class="q-source">${esc(c.source || "")}</div>
