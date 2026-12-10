@@ -109,44 +109,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 - 非 UTC+8 机器上的日期语义
 - 1.4.0.8 的安装版/桌面壳冒烟
 
-## 7. 真实入口验证发现的缺陷：演示端跨标签页保存仍会静默覆盖
+## 7. 真实入口验证发现的缺陷：演示端跨标签页保存会丢写入（未修复）
 
-**状态：S7b 的 `navigator.locks` 修复未生效，P1-01 的演示端一半仍未关闭。**
+**状态：S7b 的 `navigator.locks` 修复未生效，P1-01 的演示端一半仍未关闭。原因未定位。**
 
 验证方式：`src/` 以普通静态 HTTP 提供（无 serve token → `runtime=demo`），用 Edge headless
-（`--headless=new` + CDP）开两个标签页，读取同一 revision 后并发调用
-`ShisuiWebAdapter.invoke("save_holdings_checked", ...)`。
+（`--headless=new` + CDP）开两个标签页。先清空 `localStorage` 让适配器重新播种，
+读取同一 revision 后并发调用 `ShisuiWebAdapter.invoke("save_holdings_checked", ...)`，
+两个载荷各带唯一名称，确保初始 revision 与两者都不同（否则 CAS 可能合法通过）。
 
-结果（4 次运行）：
+结果：**10 次运行全部失败**——两个保存都返回成功，最终存储只保留其中一个标签页的数据，
+另一个标签页的写入丢失。这正是 P1-01 的症状。
 
-| 运行 | tab1 | tab2 | 最终存储 |
-| --- | --- | --- | --- |
-| 1 | ok | ok | 只有 tab1 的数据（**tab2 写入被静默覆盖**） |
-| 2 | `HOLDINGS_CONFLICT` | ok | tab2 的数据（正确） |
-| 3 | ok | ok | 只有 tab1 的数据（**tab2 写入被静默覆盖**） |
-| 4 | `HOLDINGS_CONFLICT` | ok | tab2 的数据（正确） |
+已排除的因素（均实测通过）：
 
-即 2/4 次出现「两个保存都报成功，但其中一方写入丢失」——正是 P1-01 的症状。
+- 两个标签页同源、共享 `localStorage`、共享锁管理器（tab2 的 `navigator.locks.query()` 能看到 tab1 持有的锁）。
+- Web Locks 本身可靠：600ms 与 3ms 两个对照探针严格串行；**不经过应用**直接用
+  `navigator.locks.request` + `localStorage` 做「读-改-写」，两个标签页的写入都完整保留
+  （最终值 `|T2|T1`），说明平台组合没有问题。
+- 应用的回调形态（返回 Promise 的非 async 箭头函数）同样可靠。
+- 应用确实走了锁路径：打桩记录到两个标签页都调用了
+  `navigator.locks.request('shisui.web.holdings', cb)`。
+- 跨标签页 `localStorage` 读不陈旧：标签页 1 写入后，标签页 2 隔 3ms 读取即拿到新值，
+  `storage` 事件也正常送达。
+- 打桩（给 `navigator.locks.request` 加包装）后 5 轮全部正确且临界区明显串行；
+  不打桩则失败。**打桩本身改变了时序**，因此不能作为「应用正确」的证据。
 
-已排除的因素：
+未定位：应用的保存路径与上述可靠的原始组合之间仍有未找出的差异。
 
-- 两个标签页同源、共享 `localStorage`、共享锁管理器：tab2 的 `navigator.locks.query()` 能看到 tab1 持有的锁。
-- Web Locks 本身工作正常：600ms 与 3ms 两个对照探针都严格串行（后一个的获取时间等于前一个的释放时间）。
-- 应用确实走了锁路径：打桩记录到两个标签页都调用了 `navigator.locks.request('shisui.web.holdings', cb)`。
-
-未定位的部分：打桩数据显示临界区有时是错开的（串行），但第二个标签页在临界区内读到的仍是旧值，
-于是 revision 校验通过并覆盖了前一个写入。推测是跨渲染进程的 `localStorage` 读缓存
-（另一个标签页写入后，本标签页的读取可能仍返回本地缓存），Web Locks 无法覆盖这一点——
-锁只保证临界区互斥，不保证临界区内的读能看到别的标签页刚写入的值。
+**未做**：没有保留任何推测性修复（曾按「读缓存陈旧」假设加过锁内让出事件循环的读取，
+实测无效且已撤回）。修复方向需要先找出应用路径与原始组合的差异，属于下一批工作。
 
 **影响范围**：仅演示运行时（普通 http / `file://` 网页预览）。桌面端与 `--serve`
 走的是后端 `save_holdings_checked`（内容 revision + 文件级 CAS），不受影响。
 
-**未做**：没有做推测性修复。修复方向需要先确认读缓存假设（例如在锁内读取前等待
-`storage` 事件，或改用 IndexedDB 事务），属于下一批工作。
-
 ## 6. 结论
 
-**IMPLEMENTED_WITH_VALIDATION_GAPS（含一处实测失败）**
+**IMPLEMENTED_WITH_VALIDATION_GAPS（含一处实测失败且未修复）**
 
 P1-01/02/05/06/07/09 的代码与反例测试已全部完成并通过全量门禁；`docs/PLAN.md` §11.3 要求的「真实入口验证」**尚未执行**，因此本记录不宣称这些缺口已关闭，只记录代码状态与未验证范围。发布决策应以此为准。
