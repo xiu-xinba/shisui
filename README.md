@@ -27,6 +27,7 @@ A股 ETF 本地量化研判桌面软件，使用 **Rust + Tauri 2 + WebView2** �
     （基线合成图 510300 被识别成 510388），界面始终要求逐行人工核对代码与金额。
   - 持仓表支持搜索、排序、来源与数据日期展示。
   - 新增、编辑、删除、导入共用串行提交队列，保存失败不丢已填内容。
+- **罗盘**：六指数（沪深300/上证50/中证500/创业板/科创50/红利低波）就绪矩阵与四问评估；回测门槛未通过前只展示证据，`conclusion_allowed=false`，不出阶段结论。
 - **研判**：李大霄框架六维分栏——估值锚、情绪量能、结构分化、杠杆资金、历史顶底、条件清单。
 - **AI 解读**：可配置 OpenAI 兼容 API；Key 只保存在本机。
 - **每日研判**：无界面 CLI 报告模式，可注册工作日 16:10 计划任务。
@@ -131,8 +132,9 @@ powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 `
 
 | 按键 | 行为 |
 | --- | --- |
-| `Enter` | 普通窗口且焦点不在输入/交互控件时进入全屏 |
+| `F11` | 切换全屏（弹层打开时不响应） |
 | `Esc` | 关闭弹层；无弹层时退出全屏；不会进入全屏 |
+| `Enter` | 不再触发全屏 |
 | 点 X | 首次询问「退出程序 / 最小化到托盘」，之后可修改 |
 
 关闭行为可在「设置 → 启动与托盘」修改为（同区还有「启动时最小化到托盘」，下次启动生效）：
@@ -149,12 +151,24 @@ powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 `
 ashare-quant-tauri/
 ├─ src-tauri/
 │  ├─ src/main.rs               # Tauri 命令与窗口/托盘/更新启动逻辑
+│  ├─ src/commands.rs           # 桌面与 --serve 共用的命令分发层
+│  ├─ src/serve.rs              # --serve 本机 HTTP、token、Host/Origin 与同用户会话校验
 │  ├─ src/core/
-│  │  ├─ data.rs                # 行情、估值、两融、股息等数据链路
-│  │  ├─ signals.rs             # ETF 信号规则引擎
+│  │  ├─ data.rs                # 行情、估值、两融、股息等数据链路与当日缓存
+│  │  ├─ valuation.rs           # 市场证据规则（PE 分位/股息/股债差）
+│  │  ├─ signals.rs             # 技术观察（未复权收盘价口径）
+│  │  ├─ compass.rs + compass/  # ETF 决策罗盘、就绪矩阵与 walk-forward
+│  │  ├─ research.rs + research_cmd.rs  # 研报工作台与证据包
+│  │  ├─ pack.rs + pack_cmd.rs  # 离线数据包（manifest/JSONL/回滚）
+│  │  ├─ trading_calendar.rs    # 交易日历
+│  │  ├─ raw_archive.rs         # 原始响应归档
+│  │  ├─ source_registry.rs     # 数据源注册表
+│  │  ├─ etf_registry.rs / etf_metrics.rs  # ETF→指数映射与折溢价/跟踪
+│  │  ├─ portfolio.rs           # 组合审阅
 │  │  ├─ report.rs              # 每日研判报告
 │  │  ├─ quota.rs               # AI 套餐额度聚合
-│  │  ├─ store.rs               # 持仓存取
+│  │  ├─ ai_endpoint.rs / ai_providers.rs / ai_models.rs  # AI 连接校验与档案
+│  │  ├─ store.rs               # 持仓存取与 serve 数据目录锁
 │  │  ├─ holdings_import.rs     # 券商持仓文件导入
 │  │  ├─ ocr.rs                 # PP-OCRv4 OCR 管线
 │  │  ├─ update.rs              # 更新清单验签与安装
@@ -163,10 +177,11 @@ ashare-quant-tauri/
 │  ├─ icons/
 │  └─ tauri.conf.json
 ├─ src/                         # 前端：无构建步骤，原生 HTML/CSS/JS + 本地 ECharts
-├─ tests/                       # Node.js 持仓模型测试
+├─ tests/                       # Node.js 模型与演示适配器测试
 ├─ assets/ocr/                  # OCR 模型与 onnxruntime.dll
-├─ installer/                   # NSIS、构建、发布、签名脚本
+├─ installer/                   # NSIS、构建、发布、签名脚本与自检
 ├─ scripts/test.ps1             # 本地一键测试
+├─ scripts/smoke_release.ps1    # 运行入口冒烟
 └─ .github/workflows/ci.yml     # GitHub Actions 检查
 ```
 
@@ -190,6 +205,18 @@ powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
 3. 构建 release。
 4. 组装 payload、校验 OCR 资产哈希。
 5. 调用 NSIS 生成 `dist/Shisui-Setup-<version>.exe`。
+
+### 网页模式（`--serve`）
+
+同一份 `src/` 可由本机 HTTP 提供，供浏览器访问（127.0.0.1 随机端口 + 每次运行生成的 token）：
+
+```powershell
+Shisui.exe --serve --data-dir <隔离目录> [--web-dir src] [--open]
+```
+
+- `--data-dir` 必须显式指定且不得指向真实 `%APPDATA%share-quant`；同一目录同时只允许一个实例。
+- 网页模式不含：截图 OCR、文件选择、研报工作台与财报、更新安装、计划任务；这些命令在 serve 下直接返回不支持。
+- AI Key 由服务端按档案解析，不写入浏览器存储。
 
 ### CLI 自检
 
@@ -225,7 +252,7 @@ GitHub Actions 在 push / PR / 手动触发时执行同类检查；当前只做�
 
 ## 数据源说明
 
-- K 线主源：新浪。
+- 指数日线主源：中证指数（000001/000016/000300/000905）→ 新浪 → 腾讯；其余指数与 ETF 为 新浪 → 腾讯。
 - 涨跌家数：东方财富 push2ex；不可达时切乐咕 HTML。
 - PE 分位：中证指数官网日频序列，约 10 年分位。
 - 股息率：中证估值文件，近期约 20 个交易日口径。
@@ -237,6 +264,8 @@ GitHub Actions 在 push / PR / 手动触发时执行同类检查；当前只做�
 
 每个版本的变化见 [CHANGELOG.md](CHANGELOG.md)。近期版本：
 
+- **v1.4.0.x**：ETF 决策罗盘（四问/情景/决策日志/回测门槛）、数据层 Pack/交易日历/原始归档、serve 按客户端连接绑定当前 Windows 用户与登录会话、更新目标二次确认、研报校验单一门槛。
+- **v1.3.x**：研报工作台（证据快照/生成/校验/保存/导出导入）、个股财报首版、券商持仓文件导入、OCR 导入、一键更新分阶段安装。
 - **v1.2.14**：ETF→指数映射注册表（待核验门控，不猜指数）、组合审阅（同指数暴露/覆盖分母/研究优先矩阵）、资金纪律四项本地确认、持仓页组合审阅卡与日报覆盖小节。
 - **v1.2.13**：价值研判模块（规则版本/状态/原因码）、PE 分位按指数各算各（5 年窗口/500 样本/并列 0.5 计）、股债差同日交集、技术指标迁移为「技术观察」（移除加减仓与固定百分比）、规则登记文档。
 - **v1.2.12**：信号竞态守卫抽共享模块并补生产模块测试、宽屏详情右侧非模态面板、导入大工作面（预览/原图并排）。
