@@ -742,7 +742,27 @@ fn preview_sort_key(path: &Path) -> Option<(u128, u64)> {
     Some((nanos.parse().ok()?, seq.parse().ok()?))
 }
 
-fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, String> {
+/// 只接受预览目录内、由本程序生成的预览作为保留引用；其余一律忽略。
+fn validated_preview_keep(preview_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canonical_dir = std::fs::canonicalize(preview_dir).ok()?;
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !canonical.is_file() || !canonical.starts_with(&canonical_dir) {
+        return None;
+    }
+    if !is_generated_preview(&canonical) {
+        return None;
+    }
+    // 用 read_dir 会产生的同一种拼法，避免与目录项路径比较时大小写/前缀不一致。
+    Some(preview_dir.join(canonical.file_name()?))
+}
+
+/// `keep` 是界面仍在引用的预览（例如当前 OCR 批次）：它不参与「最近 N 个」淘汰，
+/// 否则连续几次失败的新批次会把仍在展示的原图挤掉（P1-02）。
+fn copy_preview_image(
+    source: &Path,
+    preview_dir: &Path,
+    keep: Option<&Path>,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(preview_dir)
         .map_err(|e| format!("创建 OCR 预览目录失败：{e}"))?;
     let ext = preview_extension(source)?;
@@ -754,17 +774,18 @@ fn copy_preview_image(source: &Path, preview_dir: &Path) -> Result<PathBuf, Stri
     let dest = preview_dir.join(format!("{PREVIEW_PREFIX}{nanos}_{seq}.{ext}"));
 
     std::fs::copy(source, &dest).map_err(|e| format!("复制 OCR 预览图失败：{e}"))?;
-    // 复制成功后才清理；保留最近 N 个（当前+上一批），失败路径不调用本清理。
-    cleanup_old_previews(
-        preview_dir,
-        &[dest.as_path(), source],
-        PREVIEW_RETAIN,
-    );
+    let keep_ref = keep.and_then(|path| validated_preview_keep(preview_dir, path));
+    let mut protected: Vec<&Path> = vec![dest.as_path(), source];
+    if let Some(path) = keep_ref.as_deref() {
+        protected.push(path);
+    }
+    // 复制成功后才清理；保留最近 N 个（当前+上一批）与被引用的预览，失败路径不调用本清理。
+    cleanup_old_previews(preview_dir, &protected, PREVIEW_RETAIN);
     Ok(dest)
 }
 
 #[tauri::command]
-async fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn pick_image(app: tauri::AppHandle, keep: Option<String>) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     tokio::task::spawn_blocking(move || {
         let Some(picked) = app
@@ -780,7 +801,7 @@ async fn pick_image(app: tauri::AppHandle) -> Result<Option<String>, String> {
             .into_path()
             .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
         let preview_dir = core::store::data_dir().join("ocr_preview");
-        let dest = copy_preview_image(&source, &preview_dir)?;
+        let dest = copy_preview_image(&source, &preview_dir, keep.as_deref().map(Path::new))?;
         dest.to_str()
             .map(|path| Some(path.to_string()))
             .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
@@ -1978,7 +1999,7 @@ mod ocr_preview_tests {
         let lookalike = preview_dir.join("preview_manual.png");
         write(&lookalike, b"not-generated");
 
-        let first = copy_preview_image(&source, &preview_dir).expect("第一次复制预览图");
+        let first = copy_preview_image(&source, &preview_dir, None).expect("第一次复制预览图");
         assert!(first.starts_with(&preview_dir));
         assert!(first
             .file_name()
@@ -1994,14 +2015,14 @@ mod ocr_preview_tests {
         assert!(unrelated.exists(), "非本程序生成的文件不能删除");
         assert!(lookalike.exists(), "仅前缀相同但非本程序命名的文件不能删除");
 
-        let second = copy_preview_image(&source, &preview_dir).expect("第二次复制预览图");
+        let second = copy_preview_image(&source, &preview_dir, None).expect("第二次复制预览图");
         assert_ne!(first, second, "每次预览图文件名必须唯一");
         assert!(first.exists(), "复制 B 后 A（上一批次）必须仍可读");
         assert!(!old_preview.exists(), "更旧的第三份预览才允许清理");
         assert!(second.exists());
         assert!(source.exists(), "连续复制不能删除用户原图");
 
-        let third = copy_preview_image(&source, &preview_dir).expect("第三次复制预览图");
+        let third = copy_preview_image(&source, &preview_dir, None).expect("第三次复制预览图");
         assert!(second.exists(), "复制 C 后 B 仍应保留");
         assert!(third.exists());
         assert!(!first.exists(), "连续 3 批后只保留最近 N=2");
@@ -2015,10 +2036,10 @@ mod ocr_preview_tests {
         let source = dir.join("source.png");
         write(&source, b"good-image");
         let preview_dir = dir.join("ocr_preview");
-        let first = copy_preview_image(&source, &preview_dir).expect("第一次复制");
+        let first = copy_preview_image(&source, &preview_dir, None).expect("第一次复制");
         let bad = dir.join("bad.gif");
         write(&bad, b"not-supported");
-        assert!(copy_preview_image(&bad, &preview_dir).is_err());
+        assert!(copy_preview_image(&bad, &preview_dir, None).is_err());
         assert!(first.exists(), "失败的 B 不能影响 A 的可读性");
         assert_eq!(std::fs::read(&first).unwrap(), b"good-image");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2053,7 +2074,7 @@ mod ocr_preview_tests {
         write(&source, b"not-supported");
         let preview_dir = dir.join("ocr_preview");
 
-        let error = copy_preview_image(&source, &preview_dir).expect_err("未知扩展名必须报错");
+        let error = copy_preview_image(&source, &preview_dir, None).expect_err("未知扩展名必须报错");
         assert!(error.contains("不支持"), "错误应明确说明格式不支持：{error}");
         assert!(source.exists(), "报错时也不能删除用户原图");
         assert!(
@@ -2063,6 +2084,47 @@ mod ocr_preview_tests {
             "报错时不应生成预览文件"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_reference_survives_newer_batches() {
+        let dir = scratch("keep-ref");
+        let source = dir.join("source.png");
+        write(&source, b"img");
+        let preview_dir = dir.join("ocr_preview");
+
+        // 当前批次预览：后续批次连续失败时它仍必须可读。
+        let current = copy_preview_image(&source, &preview_dir, None).expect("当前批次预览");
+        for _ in 0..3 {
+            copy_preview_image(&source, &preview_dir, Some(&current)).expect("后续批次预览");
+        }
+
+        assert!(
+            current.exists(),
+            "被引用的当前批次预览不得被后续批次淘汰"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_reference_outside_preview_dir_is_ignored() {
+        let dir = scratch("keep-outside");
+        let source = dir.join("source.png");
+        write(&source, b"img");
+        let preview_dir = dir.join("ocr_preview");
+        let outside = dir.join("preview_1_1.png");
+        write(&outside, b"outside");
+
+        let first = copy_preview_image(&source, &preview_dir, None).expect("第一批");
+        copy_preview_image(&source, &preview_dir, Some(&outside)).expect("第二批");
+        copy_preview_image(&source, &preview_dir, Some(&outside)).expect("第三批");
+
+        assert!(outside.exists(), "目录外的文件本身不能被删除");
+        assert!(
+            !first.exists(),
+            "目录外的 keep 引用不得阻止正常清理"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
