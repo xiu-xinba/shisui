@@ -328,8 +328,10 @@ Keep the existing `run_report_now`/`refresh` flow.
 .report-state-value { color: var(--label); font-size: 18px; font-weight: 650; }
 .report-state-meta { margin-top: 4px; color: var(--label-3); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .report-state-card .btn { margin-top: 8px; }
-@media (max-width: 1100px) { .report-state-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 860px) { .report-state-grid { grid-template-columns: minmax(0, 1fr); } }
 ```
+
+Keep three columns at 980 so the task time, latest report date, and action row stay in the first screen; stack only below 860.
 
 - [ ] **Step 4: Verify**
 
