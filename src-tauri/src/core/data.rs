@@ -1039,8 +1039,57 @@ fn today_yyyymmdd() -> String {
     now_cst().format("%Y%m%d").to_string()
 }
 
+/// 行情缓存保留天数；超过的按文件名里的日期删除。
+const CACHE_KEEP_DAYS: i64 = 30;
+
+/// 删除超过保留期的当日缓存文件；不匹配 `key_YYYYMMDD.json` 的文件一律不动。
+fn prune_cache_in(dir: &std::path::Path, today: chrono::NaiveDate, keep_days: i64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let cutoff = today - chrono::Duration::days(keep_days);
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Some(date_text) = stem.rsplit('_').next() else {
+            continue;
+        };
+        if date_text.len() != 8 || !date_text.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(date) = chrono::NaiveDate::parse_from_str(date_text, "%Y%m%d") else {
+            continue;
+        };
+        if date < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 每个进程每天只清一次，避免每次缓存读写都遍历目录。
+fn maybe_prune_cache(dir: &std::path::Path) {
+    static PRUNED_FOR: std::sync::OnceLock<std::sync::Mutex<String>> =
+        std::sync::OnceLock::new();
+    let today = now_cst().date_naive();
+    let today_text = today.format("%Y%m%d").to_string();
+    let state = PRUNED_FOR.get_or_init(|| std::sync::Mutex::new(String::new()));
+    let mut last = state.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == today_text {
+        return;
+    }
+    *last = today_text;
+    drop(last);
+    let _ = prune_cache_in(dir, today, CACHE_KEEP_DAYS);
+}
+
 fn cache_dir() -> std::path::PathBuf {
-    cache_dir_from(&crate::core::store::data_dir())
+    let dir = cache_dir_from(&crate::core::store::data_dir());
+    maybe_prune_cache(&dir);
+    dir
 }
 
 /// P0.1：缓存根统一跟随 store 数据目录（含 --serve --data-dir 覆盖）。
@@ -3336,6 +3385,34 @@ pub fn csindex_indicator_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_prune_drops_files_older_than_the_retention_window() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        for (name, date) in [
+            ("kline_a_20261211.json", today),
+            ("kline_a_20261201.json", today - chrono::Duration::days(10)),
+            ("kline_a_20261101.json", today - chrono::Duration::days(40)),
+        ] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            let _ = date;
+        }
+        // 非缓存命名的文件不得被清理。
+        std::fs::write(dir.join("notes.txt"), "keep").unwrap();
+
+        let removed = prune_cache_in(&dir, today, 30);
+        assert_eq!(removed, 1, "只应清理超过保留期的文件");
+        assert!(dir.join("kline_a_20261211.json").exists());
+        assert!(dir.join("kline_a_20261201.json").exists());
+        assert!(!dir.join("kline_a_20261101.json").exists());
+        assert!(dir.join("notes.txt").exists(), "非缓存文件不得删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn trading_date_semantics_are_fixed_to_beijing_time() {
