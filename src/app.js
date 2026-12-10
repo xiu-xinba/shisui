@@ -2173,6 +2173,11 @@ function renderImportShell(root = "#import-root") {
     <div class="page-head">
       <div class="sub">优先导入券商导出的持仓文件（制表符文本 / CSV）；没有文件时再用持仓截图 OCR。结果会先进入预览，确认后再入库。</div>
     </div>
+    <ol class="import-steps" aria-label="导入步骤">
+      <li class="import-step" data-import-step="1"><b>1</b><span>选择来源</span></li>
+      <li class="import-step" data-import-step="2"><b>2</b><span>核对预览</span></li>
+      <li class="import-step" data-import-step="3"><b>3</b><span>确认合并</span></li>
+    </ol>
     <div class="toolbar">
       <button id="btn-pick-file" class="btn btn-primary btn-sm">${icon("database")}选择持仓文件</button>
       <button id="btn-pick" class="btn btn-ghost btn-sm">${icon("photo")}选择持仓截图</button>
@@ -2187,6 +2192,7 @@ function renderImportShell(root = "#import-root") {
         <div id="import-raw"></div>
       </div>
     </div>
+    <div id="import-confirm" class="import-confirm"></div>
     <div id="import-notice" role="status" aria-live="polite" aria-atomic="true"></div>`;
   $("#btn-pick-file").addEventListener("click", pickAndParseHoldingsFile);
   $("#btn-pick").addEventListener("click", pickAndRecognize);
@@ -2217,6 +2223,20 @@ function renderImportShell(root = "#import-root") {
     setOcrStatus(state.ocr.pendingKind === "file" ? "正在解析持仓文件…" : "识别中（PP-OCRv4）…");
   }
   if (!IS_TAURI) applyWebImportMode();
+  syncImportSteps();
+}
+
+/** 导入三步条：无批次停在第 1 步，有预览进入第 2 步；无批次时清空确认栏。 */
+function syncImportSteps() {
+  const current = hasOcrBatch() ? 2 : 1;
+  document.querySelectorAll("[data-import-step]").forEach((el) => {
+    const n = Number(el.dataset.importStep);
+    el.dataset.state = n < current ? "done" : n === current ? "current" : "next";
+    if (n === current) el.setAttribute("aria-current", "step");
+    else el.removeAttribute("aria-current");
+  });
+  const bar = $("#import-confirm");
+  if (bar && !hasOcrBatch()) bar.innerHTML = "";
 }
 
 /** 非桌面端：文件导入可用，截图 OCR 置灰并按运行态说明原因。 */
@@ -2504,6 +2524,7 @@ function renderImportResult({ keepPreview = false } = {}) {
   if (!prev) return;
   if (!hasOcrBatch()) {
     prev.innerHTML = emptyImportHtml();
+    syncImportSteps();
     return;
   }
   const isFile = state.ocr.kind === "file";
@@ -2561,15 +2582,24 @@ function renderImportResult({ keepPreview = false } = {}) {
       <div class="card-head">
         <span class="card-title">${isFile ? "文件导入结果" : "识别结果"}</span>
         <span class="card-sub">${metaText || "可直接修改再入库"}</span>
-        <span class="spacer"></span>
-        <button id="btn-merge" class="btn btn-primary btn-sm">${icon("check")}合并到持仓</button>
-        <button id="btn-clear-ocr" class="btn btn-ghost btn-sm">清空</button>
       </div>
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>核对</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
       ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
       <div id="ocr-pending-hint" class="hint" style="margin-top:8px"${pendingCount ? "" : " hidden"}>${pendingCount ? `有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。` : ""}</div>
     </div>`;
+
+  // 确认栏：合并/清空只在这里渲染一次，避免与旧卡头按钮产生重复 ID。
+  const confirm = $("#import-confirm");
+  if (confirm) {
+    confirm.innerHTML = `<div class="import-confirm-summary" id="import-confirm-summary">${esc(metaText || "可直接修改再入库")}</div>
+      <div class="import-confirm-actions">
+        <button id="btn-clear-ocr" class="btn btn-ghost btn-sm">清空</button>
+        <button id="btn-merge" class="btn btn-primary btn-sm">${icon("check")}合并到持仓</button>
+      </div>`;
+    $("#btn-merge")?.addEventListener("click", mergePreview);
+    $("#btn-clear-ocr")?.addEventListener("click", clearImportBatch);
+  }
 
   // B3：就地更新计数/提示，不重建行 DOM（焦点留在当前复选框）。
   const updateCounts = () => {
@@ -2583,6 +2613,8 @@ function renderImportResult({ keepPreview = false } = {}) {
         ? `有 ${counts.pending} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。`
         : "";
     }
+    const confirmSub = $("#import-confirm-summary");
+    if (confirmSub) confirmSub.textContent = counts.text || "可直接修改再入库";
   };
 
   prev.querySelectorAll("input[data-i]").forEach((inp) => {
@@ -2629,26 +2661,6 @@ function renderImportResult({ keepPreview = false } = {}) {
       renderImportResult();
     });
   });
-  $("#btn-merge")?.addEventListener("click", mergePreview);
-  $("#btn-clear-ocr")?.addEventListener("click", () => {
-    // 清空即作废已启动的选择/解析/OCR；迟到的成功或失败不得回填。
-    state.ocr.runId = ++ocrRunSeq;
-    state.ocr.busy = false;
-    state.ocr.pendingKind = null;
-    setPickDisabled(false);
-    setOcrSpin(false);
-    setOcrBatch(emptyOcrBatch());
-    clearImportError();
-    const pv = $("#import-preview");
-    if (pv) pv.innerHTML = emptyImportHtml();
-    const imgBox = $("#import-image");
-    if (imgBox) imgBox.innerHTML = "";
-    const notice = $("#import-notice");
-    if (notice) notice.innerHTML = "";
-    const raw = $("#import-raw");
-    if (raw) raw.innerHTML = "";
-    setOcrStatus("文件导入优先 · OCR 备用");
-  });
 
   const img = $("#import-image");
   const raw = $("#import-raw");
@@ -2677,6 +2689,28 @@ function renderImportResult({ keepPreview = false } = {}) {
     img.innerHTML = "";
     raw.innerHTML = "";
   }
+  syncImportSteps();
+}
+
+/** 清空即作废已启动的选择/解析/OCR；迟到的成功或失败不得回填。 */
+function clearImportBatch() {
+  state.ocr.runId = ++ocrRunSeq;
+  state.ocr.busy = false;
+  state.ocr.pendingKind = null;
+  setPickDisabled(false);
+  setOcrSpin(false);
+  setOcrBatch(emptyOcrBatch());
+  clearImportError();
+  const pv = $("#import-preview");
+  if (pv) pv.innerHTML = emptyImportHtml();
+  const imgBox = $("#import-image");
+  if (imgBox) imgBox.innerHTML = "";
+  const notice = $("#import-notice");
+  if (notice) notice.innerHTML = "";
+  const raw = $("#import-raw");
+  if (raw) raw.innerHTML = "";
+  setOcrStatus("文件导入优先 · OCR 备用");
+  syncImportSteps();
 }
 
 let importCommitPending = false;
