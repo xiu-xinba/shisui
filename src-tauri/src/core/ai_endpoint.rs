@@ -33,6 +33,20 @@ pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
                 return blocked_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            // IPv4 兼容地址（::a.b.c.d）与 NAT64（64:ff9b::/96）把 IPv4 藏在末 32 位，
+            // 不解出来就会绕过整套 IPv4 规则。
+            let v4_compatible = seg[..6].iter().all(|s| *s == 0);
+            let nat64 =
+                seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0);
+            if v4_compatible || nat64 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return blocked_ip(IpAddr::V4(embedded));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -293,6 +307,18 @@ mod tests {
         denied("http://[2001:db8::1]/v1");
         denied("http://[::ffff:127.0.0.1]/v1");
         denied("http://[::ffff:10.0.0.7]/v1");
+    }
+
+    #[test]
+    fn rejects_v4_compatible_and_nat64_embedded_addresses() {
+        // IPv4 兼容地址 ::a.b.c.d
+        denied("http://[::7f00:1]/v1");
+        denied("http://[::a00:1]/v1");
+        // NAT64 64:ff9b::/96
+        denied("http://[64:ff9b::7f00:1]/v1");
+        denied("http://[64:ff9b::0a00:0001]/v1");
+        // 公网地址不得被误杀
+        ok("http://[64:ff9b::808:808]/v1");
     }
 
     #[test]
