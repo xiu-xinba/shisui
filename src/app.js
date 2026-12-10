@@ -4811,35 +4811,35 @@ function fmtBytes(n) {
 }
 
 function reportStatusHtml(st) {
-  // 1.3.12.3 布局重排：状态带（chip + 计数 + 任务开关）→ 最近报告行（文件名 + 打开）→ 异常提示。
+  // 任务 / 最近运行 / 最近报告三卡并排；窄窗（<1100px）纵向堆叠。
   const dateText = st.latest_report_date
     ? `${st.latest_report_date.slice(0, 4)}-${st.latest_report_date.slice(4, 6)}-${st.latest_report_date.slice(6, 8)}`
     : "";
-  const fileName = st.latest_report
-    ? st.latest_report.split(/[\\/]/).pop()
-    : "";
-  const taskChip = st.task_enabled
-    ? `<span class="chip chip-teal">已开启 · 每个交易日 16:10</span>`
-    : `<span class="chip chip-dim">未开启</span>`;
+  const fileName = st.latest_report ? st.latest_report.split(/[\\/]/).pop() : "";
   const taskDisabled = IS_SERVE
     ? ' disabled title="计划任务请在桌面版设置" aria-label="计划任务请在桌面版设置"'
     : "";
-  return `<div class="report-band">
-      ${taskChip}
-      <span class="rb-dot" aria-hidden="true">·</span>
-      <span class="rb-meta">最近运行 ${st.last_run ? "成功" : "—"}</span>
-      <span class="rb-dot" aria-hidden="true">·</span>
-      <span class="rb-meta">历史报告 ${st.report_count} 份</span>
-      <span class="spacer"></span>
+  return `<div class="report-state-grid">
+    <article class="report-state-card">
+      <h3>自动任务</h3>
+      <p class="report-state-value">${st.task_enabled ? "已开启" : "未开启"}</p>
+      <p class="report-state-meta">每个交易日 16:10（工作日触发；非交易日自动跳过）</p>
       <button class="btn btn-ghost btn-sm" id="btn-toggle-task"${taskDisabled}>${st.task_enabled ? "关闭每日任务" : "开启每日任务"}</button>
-    </div>
-    <div class="report-latest">
-      <span class="rl-k">最近报告</span>
-      <span class="rl-v">${fileName ? `${dateText} · <span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "还没有报告。"}</span>
+    </article>
+    <article class="report-state-card">
+      <h3>最近一次运行</h3>
+      <p class="report-state-value">${st.last_run ? "成功" : "暂无成功记录"}</p>
+      ${st.last_error ? `<p class="settings-status err">${esc(st.last_error)}</p>` : `<p class="report-state-meta">没有新的失败记录。</p>`}
+      <p class="report-state-meta">生成失败可直接重试；不会覆盖已生成的报告。</p>
+    </article>
+    <article class="report-state-card">
+      <h3>最近成功报告</h3>
+      <p class="report-state-value">${fileName ? esc(dateText || "日期未知") : "还没有报告"}</p>
+      <p class="report-state-meta">${fileName ? `<span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "首次生成后会出现在这里。"}</p>
       ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest" data-report-path="${esc(st.latest_report)}" title="在资源管理器中显示该报告">在文件夹中显示</button>` : ""}
-    </div>
-    ${st.last_error ? `<div class="settings-status err">${esc(st.last_error)}</div>` : ""}
-    ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
+    </article>
+  </div>
+  ${st.latest_write_error ? `<div class="rs-note" style="color:var(--hold)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
 }
 
 function reportPanelHtml() {
@@ -4903,16 +4903,27 @@ function wireReportPanel() {
   $("#btn-run-report")?.addEventListener("click", async () => {
     const btn = $("#btn-run-report");
     if (!msg || !msg.isConnected) return;
-    if (btn) btn.disabled = true;
-    setMsg("正在生成报告（约 5-15 秒）…");
+    const originalLabel = btn ? btn.innerHTML : "";
+    const hadFocus = !!btn && document.activeElement === btn;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      btn.textContent = "正在生成…";
+    }
+    setMsg("正在生成报告（约 5–15 秒）；完成后会刷新最近报告。", "settings-status");
     try {
       const path = await inv("run_report_now");
       setMsg(`已生成：${path}`, "settings-status ok");
       await refresh();
     } catch (e) {
-      setMsg("生成失败：" + e, "settings-status err");
+      setMsg(`生成失败：${e}。可直接再次点击「立即生成」重试；已生成的报告不受影响。`, "settings-status err");
     } finally {
-      if (btn && btn.isConnected) btn.disabled = false;
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.removeAttribute("aria-busy");
+        btn.innerHTML = originalLabel;
+        if (hadFocus && document.activeElement === document.body) btn.focus();
+      }
     }
   });
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
