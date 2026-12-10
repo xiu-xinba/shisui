@@ -1041,15 +1041,9 @@ async function loadHoldings() {
 }
 
 function normHolding(x) {
-  return {
-    ...x,
-    code: String(x.code ?? "").trim(),
-    name: String(x.name ?? "").trim(),
-    cost: Number(x.cost ?? 0),
-    shares: Number(x.shares ?? 0),
-    source: x.source ?? null,
-    as_of: x.as_of ?? null,
-  };
+  // 未填写 ≠ 0：与 HM.normalizeRow 同语义（空白归 NaN，由校验拦截）。
+  // 旧实现用 `?? 0`，会把缺失成本伪造成 0 并一路显示成 0.000。
+  return { ...HM.normalizeRow(x), source: x.source ?? null, as_of: x.as_of ?? null };
 }
 
 /* ---------- 持仓提交队列（A2/A5：防止导入与编辑/删除互相覆盖） ----------
