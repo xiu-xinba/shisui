@@ -39,7 +39,7 @@
 - Produces: `pub fn acquire_serve_data_dir_lock(dir: &Path) -> Result<(), String>`；失败错误前缀 `SERVE_DATA_DIR_IN_USE`。
 - 锁名：`Local\ShisuiServe-<sha256(canonical dir) 前 32 hex>`，用 `CreateMutexW` + `WaitForSingleObject(0)`；句柄存入 `static SERVE_LOCK: OnceLock<MutexHandle>`，进程存活期间不关闭（崩溃由 OS 释放，无陈旧锁）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 ```rust
 #[test]
 fn serve_data_dir_lock_rejects_second_holder() {
@@ -54,10 +54,10 @@ fn serve_data_dir_lock_rejects_second_holder() {
 #[test]
 fn serve_data_dir_lock_allows_distinct_dirs() { /* 两个不同目录各自加锁成功 */ }
 ```
-- [ ] **Step 2: 运行确认失败**（`cargo test --offline serve_data_dir_lock` → 编译错误/未定义）
-- [ ] **Step 3: 最小实现**（`CreateMutexW`/`WaitForSingleObject`/`ReleaseMutex`，非 Windows 用 `#[cfg(not(windows))]` 返回 Ok）
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 接入 `serve.rs` 并提交** `fix(serve): hold a single-instance lock on the serve data dir`
+- [x] **Step 2: 运行确认失败**（`cargo test --offline serve_data_dir_lock` → 编译错误/未定义）
+- [x] **Step 3: 最小实现**（`CreateMutexW`/`WaitForSingleObject`/`ReleaseMutex`，非 Windows 用 `#[cfg(not(windows))]` 返回 Ok）
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 接入 `serve.rs` 并提交** `fix(serve): hold a single-instance lock on the serve data dir`
 
 ---
 
@@ -72,7 +72,7 @@ fn serve_data_dir_lock_allows_distinct_dirs() { /* 两个不同目录各自加�
 - Produces: `pick_image(app, keep: Option<String>)`；`copy_preview_image(source, preview_dir, keep: Option<&Path>)`。
 - 语义：`keep` 指向的预览图在 `cleanup_old_previews` 中始终受保护，不被后续批次淘汰；`keep` 必须是 `preview_dir` 内本程序生成的预览（`is_generated_preview`），否则忽略。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 ```rust
 #[test]
 fn keep_reference_survives_newer_batches() {
@@ -83,10 +83,10 @@ fn keep_reference_survives_newer_batches() {
 #[test]
 fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径 */ }
 ```
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**（把 `keep` 并入 `protected` 列表，先 canonicalize + `starts_with(preview_dir)` + `is_generated_preview`）
-- [ ] **Step 4: 运行确认通过**（含既有 preview 测试不回归）
-- [ ] **Step 5: 提交** `fix(ocr): keep the current preview batch when cleaning old previews`
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**（把 `keep` 并入 `protected` 列表，先 canonicalize + `starts_with(preview_dir)` + `is_generated_preview`）
+- [x] **Step 4: 运行确认通过**（含既有 preview 测试不回归）
+- [x] **Step 5: 提交** `fix(ocr): keep the current preview batch when cleaning old previews`
 
 ---
 
@@ -100,11 +100,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 **Interfaces:**
 - Produces: `saveHoldingsChecked` 在 `navigator.locks` 可用时以 `navigator.locks.request("shisui.web.holdings", …)` 包裹「读 raw → 校验 revision → 重读 → 写」整段；不可用时保持现有行为（不引入新失败）。
 
-- [ ] **Step 1: 写失败测试**（注入 fake `navigator.locks`，断言两个并发 save 被串行化：后者读到前者写入后的 revision 并报 `HOLDINGS_CONFLICT`，而不是双双成功）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**（锁内不再有跨 await 的校验窗口；`navigator.locks` 缺失时直通）
-- [ ] **Step 4: 运行确认通过**（既有 web-adapter 测试不回归）
-- [ ] **Step 5: 提交** `fix(web): serialize demo holdings saves across tabs`
+- [x] **Step 1: 写失败测试**（注入 fake `navigator.locks`，断言两个并发 save 被串行化：后者读到前者写入后的 revision 并报 `HOLDINGS_CONFLICT`，而不是双双成功）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**（锁内不再有跨 await 的校验窗口；`navigator.locks` 缺失时直通）
+- [x] **Step 4: 运行确认通过**（既有 web-adapter 测试不回归）
+- [x] **Step 5: 提交** `fix(web): serialize demo holdings saves across tabs`
 
 ---
 
@@ -129,11 +129,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
   - 当日缓存命中但（截断后）不完整 → 重新抓取；抓取失败才回退缓存并标 stale（关闭「盘中不完整序列留一整天」）。
 - 已知残余：主源 ≥200 行但 < datalen 时仍可能挡住更长备源；记为 `NOT_FULLY_CLOSED`。
 
-- [ ] **Step 1: 写失败测试**（4 条：盘中截断不判 lagging；ETF 走完整性判定；短序列不挡备源；不完整缓存命中触发重抓）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**（既有 419 Rust 测试不回归；重点看 `kline_*` 与 `fetch_market` 相关用例）
-- [ ] **Step 5: 提交** `fix(data): validate cached klines against the target day`
+- [x] **Step 1: 写失败测试**（4 条：盘中截断不判 lagging；ETF 走完整性判定；短序列不挡备源；不完整缓存命中触发重抓）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**（既有 419 Rust 测试不回归；重点看 `kline_*` 与 `fetch_market` 相关用例）
+- [x] **Step 5: 提交** `fix(data): validate cached klines against the target day`
 
 ---
 
@@ -150,11 +150,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 - Produces: `PackFileMeta.conflict_checked: Option<bool>`（`#[serde(default)]`）。旧 Pack 缺省为 `None` → 视为「未执行冲突检测」。
 - 语义：`pack_bond` 读取 `Bond10` 文件时，若 `conflict_checked != Some(true)`，不产出有效国债值，改写 gap（原因码 `PACK_BOND_CONFLICT_UNVERIFIED`），不静默当有效值。
 
-- [ ] **Step 1: 写失败测试**（旧 manifest（无标记）→ pack_bond 返回 None/gap；新 manifest（true）→ 正常返回；缺省不得被当作 true）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `fix(pack): reject unverified bond rows from pre-conflict-check packs`
+- [x] **Step 1: 写失败测试**（旧 manifest（无标记）→ pack_bond 返回 None/gap；新 manifest（true）→ 正常返回；缺省不得被当作 true）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `fix(pack): reject unverified bond rows from pre-conflict-check packs`
 
 ---
 
@@ -171,11 +171,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 - Produces: ERP 共同日与 `date` 相差 > `ERP_MAX_LAG_DAYS = 7` 时返回 `missing`（原因码 `R_ERP_STALE`）；PE/股息/国债统一使用 `valuation::PE_MAX` / `valuation::YIELD_MAX` 拒绝域外值。
 - 语义：与既有 `snapshot_feature` 的 7 日对齐守卫保持一致口径。
 
-- [ ] **Step 1: 写失败测试**（ERP 共同日滞后 8 天 → missing；PE=20000 → R_PE_LATEST_INVALID；股息 60% → 拒绝；国债 60 → 拒绝）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `fix(compass): bound ERP staleness and reject out-of-range inputs`
+- [x] **Step 1: 写失败测试**（ERP 共同日滞后 8 天 → missing；PE=20000 → R_PE_LATEST_INVALID；股息 60% → 拒绝；国债 60 → 拒绝）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `fix(compass): bound ERP staleness and reject out-of-range inputs`
 
 ---
 
@@ -190,11 +190,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 - Produces: `eval_date` 为**独立评估截止**（当前交易日，非供应商末行）；`as_of` 仍为数据实际末行；两者不一致时写 gap 并加入 blocker `HISTORICAL_SERIES_INCOMPLETE`。
 - 语义：不再用供应商末行冒充评估日；历史可得性仍保持 `unverified`（不做伪回放）。
 
-- [ ] **Step 1: 写失败测试**（末行早于评估日 → `eval_date` 仍为评估日 + blocker 含 `HISTORICAL_SERIES_INCOMPLETE`；序列完整 → 无该 blocker）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `fix(compass): separate evaluation cutoff from vendor last row`
+- [x] **Step 1: 写失败测试**（末行早于评估日 → `eval_date` 仍为评估日 + blocker 含 `HISTORICAL_SERIES_INCOMPLETE`；序列完整 → 无该 blocker）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `fix(compass): separate evaluation cutoff from vendor last row`
 
 ---
 
@@ -207,10 +207,10 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 **Interfaces:**
 - Produces: `-Payload1216 <path>` 参数或 `SHISUI_SELFTEST_1216_PAYLOAD` 环境变量；未提供且默认路径不存在时，用例 9/15/17 全部跳过并打印 SKIP（与用例 9 现状一致）。
 
-- [ ] **Step 1: 先复现**（把默认路径指向不存在位置跑脚本，确认当前会失败）
-- [ ] **Step 2: 最小实现**（统一守卫）
-- [ ] **Step 3: 验证**（脚本在缺载荷时 exit 0 且输出 SKIP；有载荷时全用例仍执行）
-- [ ] **Step 4: 提交** `fix(ci): skip legacy 1.2.16 cases when the payload fixture is absent`
+- [x] **Step 1: 先复现**（把默认路径指向不存在位置跑脚本，确认当前会失败）
+- [x] **Step 2: 最小实现**（统一守卫）
+- [x] **Step 3: 验证**（脚本在缺载荷时 exit 0 且输出 SKIP；有载荷时全用例仍执行）
+- [x] **Step 4: 提交** `fix(ci): skip legacy 1.2.16 cases when the payload fixture is absent`
 
 ---
 
@@ -224,11 +224,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 - Produces: 所有 serve 响应（含静态与 JSON）带 `Content-Security-Policy`（与 `tauri.conf.json` 同策略）与 `X-Frame-Options: DENY`。
 - 注意：`index.html` 内联 `style=` 属性需要 `style-src 'unsafe-inline'`；不得放宽 `script-src`。
 
-- [ ] **Step 1: 写失败测试**（断言静态响应与 JSON 响应均含 CSP 头且含 `frame-ancestors 'none'`）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `fix(serve): send CSP and frame-ancestors on every response`
+- [x] **Step 1: 写失败测试**（断言静态响应与 JSON 响应均含 CSP 头且含 `frame-ancestors 'none'`）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `fix(serve): send CSP and frame-ancestors on every response`
 
 ---
 
@@ -246,11 +246,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 **Interfaces:**
 - 语义：`recompute` 统一为「保存成功后回调」，队列不再把布尔当函数调用；`normHolding` 保持 null（不伪造 0）。
 
-- [ ] **Step 1: 写失败测试**（队列在 `recompute` 为布尔时不得抛；`normHolding(null cost)` 不返回 0）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `fix(web): align commit queue contract and escape injected attributes`
+- [x] **Step 1: 写失败测试**（队列在 `recompute` 为布尔时不得抛；`normHolding(null cost)` 不返回 0）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `fix(web): align commit queue contract and escape injected attributes`
 
 ---
 
@@ -265,11 +265,11 @@ fn keep_reference_outside_preview_dir_is_ignored() { /* 不接受目录外路径
 **Interfaces:**
 - 语义：技术观察显式标注「未复权、不含分红」；注册表 `DisplayVersion` 使用 `PRODUCT_VERSION4`。
 
-- [ ] **Step 1: 写失败测试**（Rust：TechObs 序列化含口径字段；installer 自检断言 DisplayVersion 用四段）
-- [ ] **Step 2: 运行确认失败**
-- [ ] **Step 3: 最小实现**
-- [ ] **Step 4: 运行确认通过**
-- [ ] **Step 5: 提交** `docs(release): label price basis and write four-part DisplayVersion`
+- [x] **Step 1: 写失败测试**（Rust：TechObs 序列化含口径字段；installer 自检断言 DisplayVersion 用四段）
+- [x] **Step 2: 运行确认失败**
+- [x] **Step 3: 最小实现**
+- [x] **Step 4: 运行确认通过**
+- [x] **Step 5: 提交** `docs(release): label price basis and write four-part DisplayVersion`
 
 ---
 
@@ -291,3 +291,21 @@ NOT_RUN：<list>
 - 不改 evidence-ledger Batch 1–3 的 UI 语义。
 - 不做 Authenticode 签名、不做跨平台、不做 `app.js`/`data.rs` 大拆分。
 - 不重写「未复权」口径本身（只做标注；换复权源需另立数据契约）。
+
+---
+
+## 完成状态（2026-12-11 回填）
+
+本计划 11 个 Task 的「写失败测试 → 确认失败 → 最小实现 → 确认通过 → 提交」全部执行完毕；
+提交见 `docs/acceptance/shisui/s7-s9-remediation/report.md` 第 1 节。
+
+**与计划的两处偏离：**
+
+- Task 4（S8-1）新增了一条计划外的测试 `rejected_cache_within_retry_window_is_served_stale_without_refetch`：
+  缓存命中被拒后每次读取都会重抓，对长期不完整的标的是网络风暴，因此加了 5 分钟重试窗口。
+- Task 8（H1）需要先加 `-Payload1216` 覆盖参数才能复现失败（该参数本身是测试脚手架），
+  复现确认失败后才加守卫。
+
+**未完成的门禁：** `docs/PLAN.md` §11.3 要求每批做真实入口验证，这部分**全部 NOT_RUN**；
+逐项清单见验收报告第 3、5 节。因此 P1-01/02/05/06/07/09 只能声明「代码与反例测试完成」，
+不能声明缺口已关闭。
