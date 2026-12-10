@@ -1942,6 +1942,7 @@ function holdingDetailBody(index) {
       <div class="detail-code" style="margin-top:10px">技术观察行情截至 ${esc(lastDate || "—")}</div>
       ${staleSignal ? `<div class="error" style="margin-top:6px">技术观察行情早于市场数据日期 ${esc(marketDate)}，可能来自缓存或停牌数据。</div>` : ""}
       <ul class="reasons">${s.observations.map((o) => `<li>${esc(o.label)}<span class="hold-meta">（${esc(o.basis)}）</span></li>`).join("")}</ul>
+      <div class="detail-code" style="margin-top:6px">价格口径：未复权收盘价、不含分红；除权日会在序列里留下跳空，均线与回撤可能因此失真。</div>
       <div class="chart" id="holding-chart" style="height:240px"></div>
     ` : `<div class="error">${esc(techError || "行情暂不可用，无法生成技术观察。")}</div>`}
     <section class="detail-evidence" id="etf-verify" aria-label="ETF 核验">

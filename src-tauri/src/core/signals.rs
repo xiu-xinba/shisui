@@ -40,11 +40,18 @@ pub struct SignalMetrics {
     pub last_close: f64,
 }
 
+/// 技术观察的价格口径：未复权收盘价、不含分红。
+/// 与罗盘 `compass::analysis::PRICE_BASIS` 同值；除权日会在序列里留下跳空，
+/// 均线/回撤可能因此失真，界面必须如实标注。
+pub const PRICE_BASIS: &str = "unadjusted_price_only_no_dividends";
+
 /// 单只标的技术观察结果。
 #[derive(Clone, Debug, Serialize)]
 pub struct TechView {
     pub code: String,
     pub name: String,
+    /// 价格口径标识；前端据此展示「未复权、不含分红」。
+    pub price_basis: &'static str,
     /// 汇总语气（偏多/偏空计数聚合，实验参数）：仅描述用，不作为交易指令。
     pub tone: TechTone,
     pub metrics: SignalMetrics,
@@ -253,6 +260,7 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
     Ok(TechView {
         code: code.to_string(),
         name: name.to_string(),
+        price_basis: PRICE_BASIS,
         tone,
         metrics: SignalMetrics {
             ma20,
@@ -270,6 +278,14 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tech_view_states_the_unadjusted_price_basis() {
+        let view = technical_observations("510300", "沪深300ETF", &uptrend(200)).unwrap();
+        assert_eq!(view.price_basis, PRICE_BASIS);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["price_basis"], PRICE_BASIS);
+    }
 
     fn uptrend(n: usize) -> Vec<f64> {
         (0..n).map(|i| 1.0 * 1.01_f64.powi(i as i32)).collect()

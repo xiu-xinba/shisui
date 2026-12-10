@@ -916,6 +916,7 @@ mod tests {
         TechView {
             code: "510300".to_string(),
             name: "沪深300ETF".to_string(),
+            price_basis: signals::PRICE_BASIS,
             tone,
             metrics: signals::SignalMetrics {
                 last_close: price,
