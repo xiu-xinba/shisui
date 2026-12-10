@@ -5896,21 +5896,15 @@ function packHealthHtml(health, error = "") {
     </div>`;
   }
   const view = RM.packHealthView(health);
-  const packRow = view.packId || view.packAsOf
-    ? `<div class="rs-kv"><span class="k">本地 Pack</span><span class="v">${esc(view.packId || "—")}${view.packAsOf ? `（as_of ${esc(view.packAsOf)}）` : ""}</span></div>`
-    : "";
-  const rows = [
-    `<div class="rs-kv"><span class="k">数据模式</span><span class="v">${esc(view.modeLabel)}</span></div>`,
-    packRow,
-    ...view.sources.map((s) => `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${esc(RM.statusLabel(s.status) || "未知")} · ${esc(s.originLabel)} · 数据日期 ${esc(s.dataDate || "—")} · ${esc(s.reason || "—")}</span></div>`),
-  ];
-  if (view.gaps.length) {
-    rows.push(`<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>`);
-  }
-  if (error) {
-    rows.push(`<div class="settings-status err">${esc(error)}</div>`);
-  }
-  return `<div class="report-status">${rows.join("")}</div>`;
+  const available = view.sources.filter((s) => s.status === "available").length;
+  const summary = `${view.modeLabel} · 来源 ${view.sources.length} 项（可用 ${available}）${view.gaps.length ? ` · 缺口 ${view.gaps.length} 项` : ""}${view.packId ? ` · Pack ${view.packId}${view.packAsOf ? `（as_of ${view.packAsOf}）` : ""}` : ""}`;
+  return `<div class="health-summary" role="status">${esc(summary)}</div>
+  ${error ? `<div class="settings-status err">${esc(error)}</div>` : ""}
+  <details class="health-details"><summary>逐来源明细（${view.sources.length} 项）</summary>
+    <div class="report-status">${view.sources.map((s) => `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${esc(RM.statusLabel(s.status) || "未知")} · ${esc(s.originLabel)} · 数据日期 ${esc(s.dataDate || "—")} · ${esc(s.reason || "—")}</span></div>`).join("")}
+    ${view.gaps.length ? `<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>` : ""}
+    </div>
+  </details>`;
 }
 
 async function refreshPackStatus() {
@@ -5999,10 +5993,18 @@ function renderDataPanel(panel) {
       const st = await loadAppStatus(true);
       if (!statusBox || !statusBox.isConnected) return;
       statusBox.innerHTML = `<div class="report-status">
-        <div class="rs-kv"><span class="k">数据目录</span><span class="v" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">${esc(st.data_dir)}</span></div>
+        <div class="rs-kv data-path-row"><span class="k">数据目录</span><span class="v"><code class="data-path">${esc(st.data_dir)}</code><button type="button" class="btn btn-ghost btn-sm data-copy" id="copy-data-dir" aria-label="复制数据目录路径">复制路径</button></span></div>
         <div class="rs-kv"><span class="k">行情缓存</span><span class="v">${fmtBytes(st.cache_size)}</span></div>
         <div class="rs-kv"><span class="k">研判报告</span><span class="v">${st.report_count} 份</span></div>
       </div>`;
+      $("#copy-data-dir")?.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(st.data_dir);
+          setMsg("数据目录已复制。", "settings-status ok");
+        } catch (e) {
+          setMsg("剪贴板不可用，请手动选择路径。", "settings-status");
+        }
+      });
     } catch (e) {
       if (statusBox && statusBox.isConnected) {
         statusBox.innerHTML = `<div class="settings-status err">读取失败：${esc(e)}</div>`;
@@ -6259,8 +6261,11 @@ function renderUpdateSheet(info, token, checkError = "") {
     : "";
   const error = checkError || info?.error || "";
   const errorHtml = error ? `<div class="update-result err" role="alert">${esc(error)}</div>` : "";
+  const step = state.updatePhase === "installing" ? 4 : state.updatePhase === "verifying" ? 3 : info?.available ? 2 : 1;
+  const flow = `<ol class="update-flow" aria-label="更新步骤">${["检查", "确认版本", "校验", "安装"].map((label, i) => `<li data-state="${i + 1 < step ? "done" : i + 1 === step ? "current" : "next"}">${i + 1} ${label}</li>`).join("")}</ol>`;
   if (info?.available) {
     body.innerHTML = `
+      ${flow}
       <div class="update-version-row">
         <span class="from">当前 v${esc(current)}</span>
         <span class="arrow">→</span>
@@ -6282,6 +6287,7 @@ function renderUpdateSheet(info, token, checkError = "") {
     return;
   }
   body.innerHTML = `
+    ${flow}
     <div class="update-result ${error ? "err" : ""}" ${error ? 'role="alert"' : ""}>${esc(error || info?.notes || `当前已是最新版本 v${current}`)}</div>
     ${warning}
     ${source}
