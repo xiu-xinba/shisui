@@ -729,3 +729,62 @@ test("demo save_holdings_checked: fresh revision still saves; stale revision nev
   assert.equal(state.holdings[0].code, "510500", "旧 revision 不得覆盖");
 });
 
+
+test("demo save runs inside navigator.locks so cross-tab saves are serialized", async () => {
+  const demo = makeDemoAdapter();
+  const calls = [];
+  let chain = Promise.resolve();
+  let inCritical = 0;
+  let maxConcurrent = 0;
+  const previousNavigator = globalThis.window.navigator;
+  globalThis.window.navigator = {
+    locks: {
+      request: (name, callback) => {
+        calls.push(name);
+        const run = chain.then(async () => {
+          inCritical += 1;
+          maxConcurrent = Math.max(maxConcurrent, inCritical);
+          try {
+            return await callback();
+          } finally {
+            inCritical -= 1;
+          }
+        });
+        chain = run.then(() => {}, () => {});
+        return run;
+      },
+    },
+  };
+  try {
+    const base = (await demo.invoke("load_holdings_state")).revision;
+    const rowsA = [{ code: "510300", name: "甲", cost: 1, shares: 100 }];
+    const rowsB = [{ code: "159915", name: "乙", cost: 2, shares: 200 }];
+    const results = await Promise.allSettled([
+      demo.invoke("save_holdings_checked", { holdings: rowsA, expected_revision: base }),
+      demo.invoke("save_holdings_checked", { holdings: rowsB, expected_revision: base }),
+    ]);
+    assert.equal(calls.length, 2, "两次保存都必须经过 navigator.locks");
+    assert.equal(new Set(calls).size, 1, "两次保存必须使用同一把锁名");
+    assert.equal(maxConcurrent, 1, "临界区不得并发");
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "恰好一个成功");
+    assert.equal(results.filter((r) => r.status === "rejected").length, 1, "恰好一个冲突");
+  } finally {
+    globalThis.window.navigator = previousNavigator;
+  }
+});
+
+test("demo save still works when navigator.locks is unavailable", async () => {
+  const demo = makeDemoAdapter();
+  const previousNavigator = globalThis.window.navigator;
+  globalThis.window.navigator = undefined;
+  try {
+    const base = (await demo.invoke("load_holdings_state")).revision;
+    const saved = await demo.invoke("save_holdings_checked", {
+      holdings: [{ code: "510300", name: "甲", cost: 1, shares: 100 }],
+      expected_revision: base,
+    });
+    assert.ok(saved.revision && saved.revision !== base, "无锁环境仍应可保存");
+  } finally {
+    globalThis.window.navigator = previousNavigator;
+  }
+});

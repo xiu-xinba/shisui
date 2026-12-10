@@ -158,6 +158,14 @@
     };
   }
 
+  const HOLDINGS_LOCK_NAME = "shisui.web.holdings";
+
+  /** Web Locks 在 file:// 等非安全上下文可能不可用；缺失时退回原有行为。 */
+  function locksApi() {
+    const nav = typeof window !== "undefined" ? window.navigator : undefined;
+    return nav && nav.locks && typeof nav.locks.request === "function" ? nav.locks : null;
+  }
+
   /** 与后端 save_holdings_checked 对齐：revision 不匹配时拒绝写入且不返回新数据。 */
   async function saveHoldingsChecked(args) {
     const rows = args && Array.isArray(args.holdings) ? args.holdings : null;
@@ -165,6 +173,14 @@
     const expected = args && typeof args.expected_revision === "string"
       ? args.expected_revision
       : "";
+    const locks = locksApi();
+    // 跨标签页串行化：标签页之间是真正并行的，单靠标签页内的同步重读挡不住
+    // “A 已重读、B 整段完成”的交错；整段读-校验-写必须落在同一把锁里。
+    if (!locks) return saveHoldingsCheckedUnlocked(rows, expected);
+    return locks.request(HOLDINGS_LOCK_NAME, () => saveHoldingsCheckedUnlocked(rows, expected));
+  }
+
+  async function saveHoldingsCheckedUnlocked(rows, expected) {
     const raw = readRaw(KEYS.holdings);
     const current = raw == null ? ABSENT_REVISION : await holdingsRevision(raw);
     if (!expected || expected !== current) throw HOLDINGS_CONFLICT;

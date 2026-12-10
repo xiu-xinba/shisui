@@ -2380,7 +2380,8 @@ async function pickAndRecognize() {
   state.ocr.runId = runId;
   let path = null;
   try {
-    path = await inv("pick_image");
+    // keep：界面仍在引用的当前批次预览，清理旧预览时不得被本次新图挤掉（P1-02）。
+    path = await inv("pick_image", { keep: state.ocr.path });
   } catch (e) {
     if (!importCommitPending && isCurrentOcrRun(runId)) {
       state.ocr.error = "选择/准备预览图失败：" + e;
