@@ -855,3 +855,12 @@ test("aiOutboundNote states the full outbound scope and the local-only report", 
   assert.ok(!/买入|卖出|加仓|减仓|目标价|仓位比例/.test(note), "外发说明不夹带指令或仓位表述");
   assert.equal(RM.aiOutboundNote(), note, "同一文案供研报工作台与 AI 解读共用");
 });
+
+test("compassReasonLabel covers the historical series blocker", () => {
+  assert.equal(
+    RM.compassReasonLabel("HISTORICAL_SERIES_INCOMPLETE"),
+    "历史序列未覆盖评估日",
+  );
+  // 未知码仍原样透出，不自造语义。
+  assert.equal(RM.compassReasonLabel("SOME_UNKNOWN_CODE"), "SOME_UNKNOWN_CODE");
+});

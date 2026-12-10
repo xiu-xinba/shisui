@@ -467,6 +467,7 @@
     NO_COMMON_DATE: "无共同日期",
     FEATURE_BAR_INCOMPLETE: "未完成 bar（周期未收满）",
     HISTORICAL_AVAILABILITY_UNVERIFIED: "历史可得性未核验",
+    HISTORICAL_SERIES_INCOMPLETE: "历史序列未覆盖评估日",
     INDEX_PRICE_NO_ADJUSTMENT: "指数点位无复权（不适用）",
     NOT_PROVIDED: "未提供",
     INVALID_VALUE: "数值无效",
