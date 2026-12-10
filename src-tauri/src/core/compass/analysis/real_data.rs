@@ -47,6 +47,10 @@ const R_NO_COMMON_DATE: &str = "NO_COMMON_DATE";
 const R_HISTORICAL_PRODUCT: &str = "HISTORICAL_PRODUCT_EVIDENCE_MISSING";
 const R_NO_ETF_SCALE: &str = "NO_ETF_SCALE_EVIDENCE";
 const R_HISTORICAL_SNAPSHOT: &str = "HISTORICAL_SNAPSHOT_ONLY";
+/// ERP 与评估日之间允许的最大滞后（与 snapshot_feature 的 7 日对齐同口径）。
+const ERP_MAX_LAG_DAYS: i64 = 7;
+/// 历史序列未覆盖独立评估截止时的阻断项。
+pub const R_HISTORICAL_SERIES_INCOMPLETE: &str = "HISTORICAL_SERIES_INCOMPLETE";
 const R_SNAPSHOT_UNAVAILABLE: &str = "SNAPSHOT_UNAVAILABLE";
 const R_ETF_PREMIUM_NOT_ASSEMBLED: &str = "ETF_PREMIUM_NOT_ASSEMBLED";
 const R_ETF_TRACKING_NOT_ASSEMBLED: &str = "ETF_TRACKING_NOT_ASSEMBLED";
@@ -237,7 +241,12 @@ fn latest_non_negative(series: &[(String, f64)], date: &str) -> Option<(String, 
     series
         .iter()
         .rev()
-        .find(|(d, v)| d.as_str() <= date && v.is_finite() && *v >= 0.0)
+        .find(|(d, v)| {
+            d.as_str() <= date
+                && v.is_finite()
+                && *v >= 0.0
+                && *v <= crate::core::valuation::YIELD_MAX
+        })
         .map(|(d, v)| (d.clone(), *v))
 }
 
@@ -325,10 +334,9 @@ fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
             reason: Some(R_PE_DATE_CONFLICT),
         };
     }
-    if latest_values
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
+    if latest_values.iter().any(|value| {
+        !value.is_finite() || *value <= 0.0 || *value > crate::core::valuation::PE_MAX
+    }) {
         return PeSeriesOutcome {
             latest: None,
             as_of: Some(latest_date),
@@ -595,8 +603,23 @@ fn erp_feature(
     else {
         return Feature::missing("index_erp", R_NO_COMMON_DATE, "—");
     };
+    // P1-07：共同日落后评估日超过 ERP_MAX_LAG_DAYS 时不出值，与 snapshot_feature 同口径。
+    let aligned = match (parse_date(common), parse_date(date)) {
+        (Ok(common_day), Ok(eval_day)) => {
+            (eval_day - common_day).num_days().abs() <= ERP_MAX_LAG_DAYS
+        }
+        _ => false,
+    };
+    if !aligned {
+        return Feature::missing("index_erp", R_HISTORICAL_SNAPSHOT, "csindex + 国债");
+    }
     let pe_value = pe_map[common];
     let bond_value = bond_map[common];
+    if !(pe_value > 0.0 && pe_value <= crate::core::valuation::PE_MAX)
+        || !(bond_value > 0.0 && bond_value <= crate::core::valuation::YIELD_MAX)
+    {
+        return Feature::missing("index_erp", R_INVALID_VALUE, "csindex + 国债");
+    }
     let value = 100.0 / pe_value - bond_value;
     if !value.is_finite() {
         return Feature::missing("index_erp", R_INVALID_VALUE, "—");
@@ -923,7 +946,9 @@ fn fetch_context() -> ContextFetch {
                 cached
                     .value
                     .into_iter()
-                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .filter(|(_, v)| {
+                        v.is_finite() && *v > 0.0 && *v <= crate::core::valuation::YIELD_MAX
+                    })
                     .collect(),
             )
         }
@@ -1322,37 +1347,48 @@ pub fn walkforward_report_summary() -> CompassWalkforwardReportSummary {
 }
 
 /// 用 parts 生成当前四问响应；纯函数，测试不联网。
-pub fn assess_from_parts(parts: &IndexParts) -> Result<CompassAssessmentResponse, String> {
-    let input = latest_input(parts)?;
+///
+/// `eval_date` 是独立评估截止（当前交易日），不再取供应商末行；数据末行早于它时
+/// 历史不完整，必须进入 blockers，而不是只写一条 gap。
+pub fn assess_from_parts(
+    parts: &IndexParts,
+    eval_date: &str,
+) -> Result<CompassAssessmentResponse, String> {
+    if parts.points.is_empty() {
+        return Err("FEATURE_NO_INDEX_DATA：没有指数日线".to_string());
+    }
+    let input = build_input(parts, eval_date)
+        .map_err(|e| format!("FEATURE_INPUT_ASSEMBLY_FAILED：{e}"))?;
     let assessment =
         super::assess(&input).map_err(|e| format!("FEATURE_ASSESSMENT_FAILED：{e}"))?;
-    let gaps = index_gaps(parts, Some(&input));
+    let mut gaps = index_gaps(parts, Some(&input));
+    let data_as_of = parts
+        .points
+        .last()
+        .map(|p| normalize_date(&p.date).unwrap_or_else(|| p.date.clone()))
+        .unwrap_or_default();
+    let mut blockers = BacktestAssumptions::default().blockers();
+    blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED);
+    if data_as_of.as_str() < eval_date {
+        blockers.push(R_HISTORICAL_SERIES_INCOMPLETE);
+        gaps.push(format!(
+            "{R_HISTORICAL_SERIES_INCOMPLETE}: data_as_of={data_as_of} eval_date={eval_date}"
+        ));
+    }
     Ok(CompassAssessmentResponse {
         rule_version: ANALYSIS_RULE_VERSION,
         index_code: parts.index_code.to_string(),
         index_name: parts.index_name,
-        eval_date: input.as_of.clone(),
-        as_of: input.as_of.clone(),
+        eval_date: eval_date.to_string(),
+        as_of: data_as_of,
         representative_etf: parts.etf.as_ref().map(|e| e.fund_code.clone()),
         price_basis: PRICE_BASIS,
-        blockers: {
-            let mut blockers = BacktestAssumptions::default().blockers();
-            blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED);
-            blockers
-        },
+        blockers,
         conclusion_allowed: false,
         stage_conclusion: None,
         gaps,
         assessment,
     })
-}
-
-fn latest_input(parts: &IndexParts) -> Result<CompassInput, String> {
-    let point = parts
-        .points
-        .last()
-        .ok_or_else(|| "FEATURE_NO_INDEX_DATA：没有指数日线".to_string())?;
-    build_input(parts, &point.date).map_err(|e| format!("FEATURE_INPUT_ASSEMBLY_FAILED：{e}"))
 }
 
 /// 当前可用日期的真实评估；网络抓取，仅由显式 API/诊断调用触发。
@@ -1364,7 +1400,9 @@ pub fn assess_current(index_code: &str) -> Result<CompassAssessmentResponse, Str
     let (bond, margin, breadth, context_gaps) = fetch_context();
     let parts = fetch_parts(spec, &bond, &margin, &breadth)
         .map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
-    let mut response = assess_from_parts(&parts)?;
+    // 独立评估截止：当前交易日，而不是供应商末行。
+    let eval_date = data::current_kline_target().format("%Y-%m-%d").to_string();
+    let mut response = assess_from_parts(&parts, &eval_date)?;
     response.gaps.extend(context_gaps);
     response.gaps.sort();
     response.gaps.dedup();
@@ -1657,9 +1695,77 @@ mod tests {
     }
 
     #[test]
+    fn erp_requires_a_recent_common_date() {
+        let mut parts = synthetic_parts("000300", 800);
+        let eval = parts.points.last().unwrap().date.clone();
+        // 国债序列整体少 20 天：与 PE 的共同最新日落后评估日 20 天。
+        let keep = parts.bond.len() - 20;
+        parts.bond.truncate(keep);
+        let input = build_input(&parts, &eval).unwrap();
+        assert!(
+            input.erp.value.is_none(),
+            "共同日落后评估日 20 天时不得产出 ERP"
+        );
+        assert_eq!(input.erp.missing_reason, Some(R_HISTORICAL_SNAPSHOT));
+    }
+
+    #[test]
+    fn out_of_range_pe_and_dividend_are_rejected() {
+        let mut parts = synthetic_parts("000300", 800);
+        let eval = parts.points.last().unwrap().date.clone();
+
+        let last = parts.pe.len() - 1;
+        parts.pe[last].1 = 20_000.0;
+        let outcome = pe_series_outcome(&parts.pe, &eval);
+        assert!(outcome.latest.is_none(), "PE 超上限必须判无效");
+        assert_eq!(outcome.reason, Some(R_PE_LATEST_INVALID));
+
+        assert!(
+            latest_non_negative(&[(eval.clone(), 60.0)], &eval).is_none(),
+            "股息率超上限必须被拒绝"
+        );
+        assert!(
+            latest_non_negative(&[(eval.clone(), 3.0)], &eval).is_some(),
+            "正常股息率仍应通过"
+        );
+    }
+
+    #[test]
+    fn assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history() {
+        let parts = synthetic_parts("000300", 800);
+        let data_as_of = parts.points.last().unwrap().date.clone();
+        let eval = (NaiveDate::parse_from_str(&data_as_of, "%Y-%m-%d").unwrap()
+            + chrono::Duration::days(3))
+        .format("%Y-%m-%d")
+        .to_string();
+        let response = assess_from_parts(&parts, &eval).unwrap();
+        assert_eq!(response.eval_date, eval, "评估截止必须独立于供应商末行");
+        assert_eq!(response.as_of, data_as_of);
+        assert!(
+            response.blockers.contains(&R_HISTORICAL_SERIES_INCOMPLETE),
+            "历史未覆盖评估截止时必须进入 blockers：{:?}",
+            response.blockers
+        );
+        assert!(response
+            .gaps
+            .iter()
+            .any(|g| g.contains("HISTORICAL_SERIES_INCOMPLETE")));
+    }
+
+    #[test]
+    fn complete_history_has_no_incomplete_blocker() {
+        let parts = synthetic_parts("000300", 800);
+        let data_as_of = parts.points.last().unwrap().date.clone();
+        let response = assess_from_parts(&parts, &data_as_of).unwrap();
+        assert_eq!(response.eval_date, data_as_of);
+        assert!(!response.blockers.contains(&R_HISTORICAL_SERIES_INCOMPLETE));
+    }
+
+    #[test]
     fn assess_from_parts_exposes_contract_without_conclusion() {
         let parts = synthetic_parts("000300", 2600);
-        let response = assess_from_parts(&parts).unwrap();
+        let eval = parts.points.last().unwrap().date.clone();
+        let response = assess_from_parts(&parts, &eval).unwrap();
         assert_eq!(response.rule_version, ANALYSIS_RULE_VERSION);
         assert_eq!(response.eval_date, response.as_of);
         assert!(response
@@ -1689,7 +1795,8 @@ mod tests {
         let mut chinext = synthetic_parts("399006", 800);
         chinext.pe.clear();
         chinext.dividend.clear();
-        let response = assess_from_parts(&chinext).unwrap();
+        let eval = chinext.points.last().unwrap().date.clone();
+        let response = assess_from_parts(&chinext, &eval).unwrap();
         assert_eq!(
             response.assessment.valuation.state,
             ValuationState::InsufficientEvidence
@@ -1701,7 +1808,8 @@ mod tests {
         assert!(response.assessment.valuation.pe.is_none());
 
         let star = synthetic_parts("000688", 1500);
-        let response = assess_from_parts(&star).unwrap();
+        let eval = star.points.last().unwrap().date.clone();
+        let response = assess_from_parts(&star, &eval).unwrap();
         assert!(response.assessment.valuation.price_percentile.is_none());
         assert!(response
             .gaps

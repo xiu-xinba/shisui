@@ -367,7 +367,8 @@ fn target_trading_day(
     }
 }
 
-fn current_kline_target() -> chrono::NaiveDate {
+/// 当前应作为“最新完整交易日”的目标日（收盘前为上一交易日）。
+pub fn current_kline_target() -> chrono::NaiveDate {
     use chrono::Timelike;
     let now = chrono::Local::now();
     let calendar = crate::core::trading_calendar::TradingCalendar::load(
