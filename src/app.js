@@ -236,10 +236,18 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 }
 
+/** 演示态页头 badge：每个内容页都显示，罗盘传入同名 badge 时去重。 */
+function demoBadgeHtml() {
+  return IS_DEMO ? `<span class="page-badge">演示数据</span>` : "";
+}
+
 function pageHead(title, { badge = "", description = "", actions = "", context = true } = {}) {
+  const badges = [];
+  if (IS_DEMO) badges.push("演示数据");
+  if (badge && badge !== "演示数据") badges.push(badge);
   return `<header class="page-head">
     <div class="page-heading">
-      <div class="page-title-row"><h1>${esc(title)}</h1>${badge ? `<span class="page-badge">${esc(badge)}</span>` : ""}</div>
+      <div class="page-title-row"><h1>${esc(title)}</h1>${badges.map((b) => `<span class="page-badge">${esc(b)}</span>`).join("")}</div>
       ${description ? `<p class="sub">${esc(description)}</p>` : ""}
     </div>
     ${actions ? `<div class="page-actions">${actions}</div>` : ""}
@@ -534,7 +542,7 @@ function setStatus() {
 }
 
 function loadingPage(title, text) {
-  return `<div class="page-head"><h1>${esc(title)}</h1><div class="sub">${esc(text)}</div></div>
+  return `<div class="page-head"><div class="page-title-row"><h1>${esc(title)}</h1>${demoBadgeHtml()}</div><div class="sub">${esc(text)}</div></div>
     <div class="rs-card" style="display:flex;align-items:center;gap:12px;color:var(--label-2)">
       <span class="spinner on"></span><span>${esc(text)}</span>
     </div>`;
@@ -554,7 +562,7 @@ function marketErrorBanner() {
 }
 
 function marketFailurePage(title) {
-  return `<div class="page-head"><h1>${esc(title)}</h1><div class="sub" style="color:var(--red)">行情加载失败</div></div>
+  return `<div class="page-head"><div class="page-title-row"><h1>${esc(title)}</h1>${demoBadgeHtml()}</div><div class="sub" style="color:var(--red)">行情加载失败</div></div>
     <div class="rs-card">${marketErrorBanner()}${packFailureNoteHtml()}</div>`;
 }
 
@@ -738,7 +746,7 @@ function renderOverview() {
   if (!pane) return;
   if (state.holdingsLoadState === "loading" && !state.rows.length) {
     pane.innerHTML = `
-      <div class="page-head"><h1>总览</h1></div>
+      <div class="page-head"><div class="page-title-row"><h1>总览</h1>${demoBadgeHtml()}</div></div>
       <div class="rs-card"><span class="spinner on"></span> 正在读取持仓…</div>
       <div class="rs-note">持仓读取完成前不显示空仓结论，也不允许保存。</div>`;
     return;
@@ -748,7 +756,7 @@ function renderOverview() {
       ? `<div class="rs-note err">行情也读取失败：${esc(state.marketError)}</div>`
       : "";
     pane.innerHTML = `
-      <div class="page-head"><h1>总览</h1></div>
+      <div class="page-head"><div class="page-title-row"><h1>总览</h1>${demoBadgeHtml()}</div></div>
       <div class="rs-card error" style="white-space:pre-wrap">${esc(state.holdingsError || "持仓读取失败")}</div>
       ${marketNote}
       <div class="rs-note">读取成功前不会允许添加、导入或保存，避免覆盖磁盘。</div>
@@ -1336,7 +1344,7 @@ function renderHoldings() {
   const scrollLeft = tableScroll?.scrollLeft ?? 0;
   if (state.holdingsLoadState === "loading" && !state.rows.length) {
     pane.innerHTML = `
-      <div class="page-head"><h1>持仓</h1></div>
+      <div class="page-head"><div class="page-title-row"><h1>持仓</h1>${demoBadgeHtml()}</div></div>
       <div class="rs-card"><span class="spinner on"></span> 正在读取持仓…</div>
       <div class="rs-note">读取完成前不会允许添加、导入或保存，避免用未确认的空表覆盖磁盘。</div>`;
     return;
@@ -1344,7 +1352,7 @@ function renderHoldings() {
   if (state.holdingsError) {
     pane.innerHTML = `
       <div class="page-head">
-        <h1>持仓</h1>
+        <div class="page-title-row"><h1>持仓</h1>${demoBadgeHtml()}</div>
         <div class="sub" style="color:var(--red)">持仓文件读取失败</div>
       </div>
       <div class="rs-card error" style="white-space:pre-wrap">${esc(state.holdingsError)}</div>
@@ -2724,7 +2732,14 @@ let importCommitPending = false;
 
 /** A2：提交期间禁用导入工作面内可能导致数据歧义的控件。 */
 function setImportControlsDisabled(disabled) {
-  ["#btn-merge", "#btn-clear-ocr", "#btn-pick-file", "#btn-pick"].forEach((sel) => {
+  // 合并按钮只标记 aria-disabled：保持可聚焦，Enter 后不把焦点丢给 body；
+  // 实际双击/重复提交由 mergePreview 的 importCommitPending/aria-disabled 守卫拦截。
+  const merge = $("#btn-merge");
+  if (merge && merge.isConnected) {
+    if (disabled) merge.setAttribute("aria-disabled", "true");
+    else merge.removeAttribute("aria-disabled");
+  }
+  ["#btn-clear-ocr", "#btn-pick-file", "#btn-pick"].forEach((sel) => {
     const el = $(sel);
     if (el && el.isConnected) el.disabled = disabled;
   });
@@ -2741,7 +2756,7 @@ function setImportControlsDisabled(disabled) {
 async function mergePreview() {
   const notice = $("#import-notice");
   const btn = $("#btn-merge");
-  if (btn && btn.disabled) return;
+  if (importCommitPending || (btn && (btn.disabled || btn.getAttribute("aria-disabled") === "true"))) return;
   // A2：点击合并即冻结当次预览与来源/日期——队列执行期间改预览不影响本次提交。
   const frozenPreview = state.ocr.preview.map((r) => ({ ...r }));
   const frozen = {
@@ -2770,9 +2785,10 @@ async function mergePreview() {
   syncImportSteps();
   invalidateOcrRun();
   const btnHtml = btn ? btn.innerHTML : "";
+  const hadFocus = !!btn && document.activeElement === btn;
   setImportControlsDisabled(true);
   if (btn) {
-    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
     btn.textContent = "合并中…";
   }
   try {
@@ -2800,12 +2816,17 @@ async function mergePreview() {
     importCommitPending = false;
     syncImportSteps();
     if (btn && btn.isConnected) {
-      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.removeAttribute("aria-disabled");
       btn.innerHTML = btnHtml || btn.textContent;
     }
     setImportControlsDisabled(false);
     // 重新仿真计数（冻结期被禁用的控件恢复后显示最新状态）
     if (notice && notice.isConnected && $("#import-preview")) renderImportResult();
+    // 失败后预览重渲染会替换按钮；把焦点还给新的合并按钮，不让它落到 body。
+    if (hadFocus && $("#overlay.open") && document.activeElement === document.body) {
+      $("#btn-merge")?.focus();
+    }
   }
 }
 
@@ -3164,9 +3185,10 @@ function renderResearch() {
     return;
   }
   if (!state.market) {
-    pane.innerHTML = frame(state.marketError && !state.marketLoading
-      ? marketErrorBanner()
-      : '<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 行情数据加载中…</div>');
+    // 失败/加载统一走页面状态；工作区页签仍保留，研报工作台可继续使用。
+    const status = pageStatusHtml(marketStatusModel());
+    const fallback = status ? "" : '<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 行情数据加载中…</div>';
+    pane.innerHTML = frame(`${status}${fallback}`);
     wireMode();
     return;
   }
@@ -3177,7 +3199,7 @@ function renderResearch() {
 
   try {
    pane.innerHTML = frame(`
-    ${marketErrorBanner()}
+    ${pageStatusHtml(marketStatusModel())}
 
     <section class="research-summary rs-card" aria-label="研判摘要">
       <div class="research-summary-head">
@@ -3207,7 +3229,7 @@ function renderResearch() {
   } catch (err) {
     // A6：正文只给可行动的短句；堆栈默认折叠，需要时展开复制。
     const detail = String(err && err.stack || err);
-    pane.innerHTML = `<div class="page-head"><h1>研判</h1><div class="sub" style="color:var(--red)">研判页暂时无法正常显示，请刷新或稍后重试。</div></div>
+    pane.innerHTML = `<div class="page-head"><div class="page-title-row"><h1>研判</h1>${demoBadgeHtml()}</div><div class="sub" style="color:var(--red)">研判页暂时无法正常显示，请刷新或稍后重试。</div></div>
       <details class="rs-card research-error">
         <summary>查看技术细节</summary>
         <pre class="err-detail">${esc(detail)}</pre>
@@ -3736,7 +3758,13 @@ function renderSettings(section) {
   pane.innerHTML = `
     <div class="settings-surface">
       <nav class="settings-nav" aria-label="设置分区">
-        <h1 class="settings-nav-title">设置</h1>
+        <div class="settings-nav-head">
+          <div class="settings-nav-title-row">
+            <h1 class="settings-nav-title">设置</h1>
+            ${IS_DEMO ? `<span class="page-badge">演示数据</span>` : ""}
+          </div>
+          <button type="button" class="settings-return" data-nav="overview" aria-label="返回工作台">${icon("chevron")}返回工作台</button>
+        </div>
         ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${label}</button>`).join("")}
       </nav>
       <div class="settings-panel" id="settings-panel"></div>
@@ -4922,10 +4950,12 @@ function wireReportPanel() {
   $("#btn-run-report")?.addEventListener("click", async () => {
     const btn = $("#btn-run-report");
     if (!msg || !msg.isConnected) return;
+    if (btn && (btn.disabled || btn.getAttribute("aria-disabled") === "true")) return;
     const originalLabel = btn ? btn.innerHTML : "";
     const hadFocus = !!btn && document.activeElement === btn;
     if (btn) {
-      btn.disabled = true;
+      // 保持按钮可聚焦：aria-disabled + 守卫拦截重复提交，避免焦点掉到 body。
+      btn.setAttribute("aria-disabled", "true");
       btn.setAttribute("aria-busy", "true");
       btn.textContent = "正在生成…";
     }
@@ -4938,10 +4968,10 @@ function wireReportPanel() {
       setMsg(`生成失败：${e}。可直接再次点击「立即生成」重试；已生成的报告不受影响。`, "settings-status err");
     } finally {
       if (btn && btn.isConnected) {
-        btn.disabled = false;
+        btn.removeAttribute("aria-disabled");
         btn.removeAttribute("aria-busy");
         btn.innerHTML = originalLabel;
-        if (hadFocus && document.activeElement === document.body) btn.focus();
+        if (hadFocus && document.activeElement !== btn) btn.focus();
       }
     }
   });

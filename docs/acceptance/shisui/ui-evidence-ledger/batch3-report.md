@@ -3,7 +3,7 @@
 - Date: 2026-12-10
 - Branch: `ui/evidence-ledger`
 - Worktree: `D:\Desktop\code\just a demo\ashare-quant-tauri\.worktrees\evidence-ledger`
-- Scope: Task 11 settings/data health/update sheet delivery; Task 12 UX documents and final acceptance. No `src/`, `src-tauri/`, installer, version, or release artifact changes in this acceptance pass.
+- Scope: Task 11 settings/data health/update sheet delivery; Task 12 UX documents and final acceptance; follow-up D1–D5 fixes in `src/app.js` / `src/layout.css` and this report. No `src-tauri/`, installer, version, or release artifact changes.
 - Evidence runtime: headless Microsoft Edge (`--headless=new`) over `file:///.../src/index.html`. Batch 1/2 screenshot reuse is called out explicitly below. Menu/settings/update evidence used a Tauri IPC shim (details in section 3). Node ran through `C:\Users\31948\.dsh\tools\node-shim\node.cmd`.
 
 ## 1. Commit range
@@ -16,6 +16,8 @@ Batch 3 implementation:
 | `6375844` | `feat(ui): summarize data health and clarify update steps` |
 
 The implementation range is `43d7f97..6375844` (Batch 2 acceptance base through Task 11). Task 12 adds this report, the Batch 3 screenshots, and the `UX-CONTRACT.md` / `DESIGN.md` corrections in the commit `docs(ui): align UX docs and record batch 3 acceptance` on top of `6375844`.
+
+Follow-up fix commit (on top of `34602de`): `fix(ui): restore busy focus and align page status`. It changes `src/app.js` and `src/layout.css` for D1–D5 and updates this report. `UX-CONTRACT.md` / `DESIGN.md` were outside this fix pass's file scope and are not modified here.
 
 ## 2. Test suite
 
@@ -35,11 +37,15 @@ Result: exit 0, `TEST_OK`.
 | Node syntax checks | 11 frontend files passed |
 | Node model tests | 125 passed, 0 failed: holdings 42, research 37, view-guard 9, ai-providers 11, web-import 19, layout 7 |
 
-Log: `target/task12-test.log` (git-ignored; not committed).
+Log: `target/task12-test.log` for the original acceptance run; `target/task12/fix-test.log` for the D1–D5 follow-up (both git-ignored; not committed).
+
+Follow-up D1–D5 run: exit 0, `TEST_OK`, Rust 419 passed / 0 failed / 1 ignored (`finished in 69.30s`), 11 frontend syntax checks, Node 125 passed (same per-suite split). Focused checks before that run: `node --check src/app.js`, `node --check src/update-ui.js`, `node --test tests/layout-model.test.js` (7/7).
 
 ## 3. Screenshot evidence
 
 All new captures are under `screens/`. Every capture injected `*{transition:none!important;animation:none!important}`, used a fresh temporary Edge profile under `target/task12/`, and was taken at DPR 1. PNG dimensions were verified from the PNG headers; all 29 Batch 3 PNGs match their scenario size.
+
+Note: the Batch 3 PNGs were captured before the D1–D5 follow-up. They show the pre-fix research spacing, settings header, and demo badges; the current post-fix measurements are in sections 4.5 and 5.3. No new screenshots were added in the fix commit (scope limited to source + this report).
 
 ### 3.1 Runtime shim for settings and update states
 
@@ -132,6 +138,16 @@ At 980 the edit form opens at `scrollTop=0`, title top 93.78, and the last input
 
 These are CDP emulation only. Real WebView2 125%/150% is `NOT_RUN` (section 7).
 
+### 4.5 Follow-up D1–D5 geometry
+
+| Check | 980×640 | 1280×820 |
+| --- | --- | --- |
+| Settings return button | visible, text `返回工作台`, `data-nav=overview`, nav 204 px, six sections | same |
+| Research tabs top | 327.05 (target ≤330; was 341.05) | 331.69 |
+| Research first evidence row | top 454.89, inside pane bottom 610 | top 459.53, inside pane bottom 790 |
+| Research summary height | 95.25 | 95.25 |
+| Page-head demo badge | exactly 1 `演示数据` per active content page and settings | same |
+
 ## 5. Behavior results
 
 ### 5.1 Keyboard (980×640, dark)
@@ -141,8 +157,8 @@ These are CDP emulation only. Real WebView2 125%/150% is `NOT_RUN` (section 7).
 | Compass pick | PASS: 13 Tabs from the document body reached `#cp-pick-000300` (`查看四问`); Enter set `aria-pressed=true`, moved focus to `.cp-evidence-title` (`沪深300 · 四问证据`, top 177.50), inside the first screen. |
 | Compass back | PASS: `返回指数列表` was visible after pick; focusing it and pressing Enter returned focus to `#cp-pick-000300` (`已选`) and scrolled the pane (scrollTop 259). |
 | Holdings modal open/close | PASS: Enter on the first row button opened `#overlay.open #sheet` (title `沪深300ETF`, top 83, scrollTop 0, focus `.sheet-close`); Escape closed it and returned focus to the same `510300` row button. |
-| Import confirm | PASS activation: Enter on `#btn-merge` started the merge, steps became 1–2 done / 3 current (`aria-current="step"`), text `合并中…`, merge/clear/file inputs disabled, one `save_holdings_checked` call. FAIL focus: active element became `BODY` while busy (see D1). |
-| Daily report busy/failure | PASS activation and recovery: Enter on `立即生成` produced `正在生成…`, disabled, `aria-busy=true`, and the busy message; a rejected `run_report_now` produced the `.err` message and restored the button. FAIL focus: active element became `BODY` while busy; on failure the button was refocused (D1). |
+| Import confirm | PASS after follow-up: Enter on `#btn-merge` started the merge, steps became 1–2 done / 3 current (`aria-current="step"`), text `合并中…`, merge stayed focusable (`aria-disabled=true`, no `disabled` attribute), one `save_holdings_checked` call; a second Enter did not submit again. On a rejected save, the button label returned to `合并到持仓`, attributes cleared, and focus returned to the new `#btn-merge` (preview re-render does not lose focus). |
+| Daily report busy/failure | PASS after follow-up: Enter on `立即生成` produced `正在生成…`, `aria-disabled=true`, `aria-busy=true`, no `disabled` attribute, and the busy message; focus stayed on `#btn-run-report`; a second Enter did not call `run_report_now` again. A rejected `run_report_now` produced the `.err` message, restored the label, cleared both ARIA attributes, and kept focus on the button. |
 | Update sheet | PASS: Enter on `#btn-update-badge` opened the sheet (focus `.sheet-close`), the four-step flow was present with actions inside the sheet; Tab reached `稍后` and `安装并重启` in 3 stops; Escape closed the sheet and returned focus to the badge. |
 
 ### 5.2 Settings and update states
@@ -153,29 +169,46 @@ These are CDP emulation only. Real WebView2 125%/150% is `NOT_RUN` (section 7).
 - Up-to-date: flow 1 current / 2–4 next; `打开更新目录` / `重新检查` / `关闭`.
 - No page exceptions were recorded (`Runtime.exceptionThrown` empty).
 
-## 6. Defects and deviations (not fixed; Task 12 is docs/acceptance only)
+### 5.3 Follow-up D1–D5 results
 
-### D1 — Busy buttons lose keyboard focus to the document body
+| Item | Result |
+| --- | --- |
+| D1 import focus | PASS: 980 merge busy kept `activeElement=#btn-merge`, `disabled=false`, `aria-disabled=true`, `aria-busy=true`; second Enter kept `save_holdings_checked` calls at 1; after rejection the new button had focus and `合并到持仓` label. |
+| D1 report focus | PASS at 980 and 1280: busy kept `activeElement=#btn-run-report`, `disabled=false`, `aria-disabled=true`, `aria-busy=true`; second Enter kept `run_report_now` calls at 1; after rejection focus stayed on the restored `立即生成`. |
+| D2 settings return | PASS at 980/1280: visible `返回工作台`, `data-nav=overview`, 204 px nav, six sections intact; Enter returned `#app[data-page]` to `overview`. |
+| D3 research failure | PASS at 980/1280: stale-refresh path had exactly 1 `.page-status`, 0 `.market-banner`, 1 occurrence of `行情刷新失败`; no-market path had exactly 1 `.page-status`, 0 `.market-banner`, 1 occurrence of `行情读取失败`; both kept 2 workbench tabs and `#research-workbench` reachable. |
+| D4 research first screen | PASS at 980: `.research-tabs` top 327.05 (≤330), first valuation evidence row top 454.89 and visible above pane bottom 610. 1280: tabs 331.69, first evidence 459.53. |
+| D5 demo badges | PASS at 980/1280: each active content page shows exactly one `演示数据` page-head badge (overview also shows its market badge; holdings also shows `5 只`); compass does not duplicate it; settings header shows one. |
 
-- Import merge: when `#btn-merge` is activated by Enter, the merge path sets `btn.disabled = true` (`src/app.js:2775`) and the active element falls to `BODY`; the user must Tab from the start of the document while the merge is pending. The freeze state itself is correct.
-- Daily report: the generate handler disables `#btn-run-report` (`src/app.js:4928`) and sets `aria-busy=true`; while busy the active element is `BODY`. On failure the handler correctly restores focus to the button.
-- This conflicts with the spec's “加载中按钮不失焦” accessibility expectation. No product change was made in this task.
+## 6. Defects fixed in the follow-up
 
-### D2 — Settings has no in-page “返回工作台” button
+All five acceptance defects are fixed by `fix(ui): restore busy focus and align page status`; measurements are in 4.5 and 5.3. No data, import, update, signature, scheduling, or report semantics changed.
 
-Spec §11 asks for the current section plus `返回工作台` at the top of settings. The delivered settings surface has the six-section left nav and breadcrumb but no return button; leaving settings relies on the rail or global navigation. Not fixed.
+### D1 — Busy buttons no longer lose keyboard focus (fixed)
 
-### D3 — Research uses the legacy `.market-banner` for its page-level failure
+- Import merge now keeps `#btn-merge` focusable during commit: `setImportControlsDisabled` uses `aria-disabled="true"` for the merge button, `mergePreview` guards on `importCommitPending` / `aria-disabled`, and the button keeps `aria-busy="true"` plus the `合并中…` label. The other import controls stay natively disabled. The finally path restores the label/attributes and refocuses the newly rendered merge button after a failed save.
+- Daily report now uses `aria-disabled="true"` + `aria-busy="true"` on `#btn-run-report` instead of `disabled`; the click handler guards against re-entry, and the finally path restores label/attributes and refocuses the button when it had focus.
+- `src/layout.css` adds a muted `aria-disabled` button style; `:focus-visible` remains a 2px ring. Double-submit prevention is preserved by the guards (measured call count stays 1 after a second Enter).
 
-Overview/holdings/compass use the shared `.page-status`; research still renders `.market-banner` (`src/app.js:544-554`) when `marketError` exists. The one-failure-per-page behavior is preserved, but the shared primitive is not used. Not fixed in this pass.
+### D2 — Settings “返回工作台” added (fixed)
 
-### D4 — 980 research tab target is not met
+- The settings nav now has a title row (with the demo badge in demo mode) and a visible `返回工作台` button with `data-nav="overview"`.
+- Keyboard Enter navigates to overview; the six-section list and 204 px left column are unchanged.
 
-Batch 2 measured the research tabs at top 341.05 at 980×640; the spec target was ≤330. The first valuation evidence row starts at 468.89 and is still inside the 610 px pane, so the page remains usable. No Batch 3 source change affected this geometry.
+### D3 — Research uses one page status (fixed)
 
-### D5 — Demo page-head badge is only on compass
+- Both research failure paths now render `pageStatusHtml(marketStatusModel())`: with stale market data (“行情刷新失败，当前显示 …”) and with no market (“行情读取失败”).
+- The legacy `.market-banner` is no longer emitted on research; each measured active page has exactly 1 `.page-status`, 0 `.market-banner`, and 1 failure sentence. The market/project mode tabs remain, and the research workbench is reachable in both failure paths.
 
-The spec's demo presentation describes a page-head `演示数据` chip. The delivered app shows the `演示数据` badge on the compass page head and the persistent footer chip `网页预览 · 演示数据` on every non-desktop page; other page heads rely on the footer chip. Not treated as blocking, recorded for completeness.
+### D4 — 980 research tabs now meet the 330 target (fixed)
+
+- A scoped `layout.css` override reduces the research summary padding and internal margins by 14 px: `.research-tabs` top is 327.05 at 980×640 (was 341.05), with the first valuation evidence row still visible at 454.89 (pane bottom 610).
+- At 1280 the tabs are 331.69 and the first evidence row is 459.53; no evidence row was hidden.
+
+### D5 — Demo badge on every content page (fixed)
+
+- `pageHead` now appends `演示数据` in demo mode and deduplicates a caller-supplied `演示数据` badge (compass); raw loading/error page heads were updated too.
+- Settings shows one `演示数据` badge in its header. At 980/1280 each active content page and settings report exactly one demo badge; overview keeps its market badge and holdings keeps `5 只`, without duplicate demo chips.
 
 ## 7. NOT_RUN
 
@@ -193,4 +226,4 @@ The spec's demo presentation describes a page-head `演示数据` chip. The deli
 
 ## 8. Verdict
 
-Task 12 documents now match the delivered five-page shell, settings surface, page reading orders, primitives, and 980/1280 breakpoints. The final acceptance passes for the Batch 3 surfaces: settings data health at 980/1280/1440 in dark and light, folded details and long-path wrapping, update flow and sticky actions, holdings detail at 980 modal and ≥1280 side panel, and simulated DPR 125/150. The full suite is green (`TEST_OK`, Rust 419/1 ignored, Node 125). The remaining issues are recorded above: keyboard focus loss during import/report busy states (D1), missing settings return button (D2), research's legacy failure banner (D3), the 980 research tab budget miss (D4), and the compass-only demo badge (D5). No product code was modified by this acceptance task.
+Task 12 documents now match the delivered five-page shell, settings surface, page reading orders, primitives, and 980/1280 breakpoints. The final acceptance passes for the Batch 3 surfaces: settings data health at 980/1280/1440 in dark and light, folded details and long-path wrapping, update flow and sticky actions, holdings detail at 980 modal and ≥1280 side panel, and simulated DPR 125/150. The full suite is green (`TEST_OK`, Rust 419/1 ignored, Node 125). The follow-up fixes resolve all five acceptance defects: busy import/report buttons keep focus and prevent double submit (D1), settings has a keyboard-reachable `返回工作台` (D2), research failures use exactly one `.page-status` and keep the workbench reachable (D3), the 980 research tabs now sit at 327.05 (D4), and every content page plus settings shows one demo badge (D5). No `src-tauri/`, installer, version, or release artifact changed.

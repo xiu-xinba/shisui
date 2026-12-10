@@ -4,6 +4,9 @@
   --content-max: 1400px;
   --workspace-gutter: 32px;
 }
+/* 忙态按钮保留焦点与可访问性，只做视觉弱化；重复提交由事件守卫拦截。 */
+.btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.btn[aria-disabled="true"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 #app {
   display: grid;
@@ -553,6 +556,35 @@
   font: 600 20px/1.3 var(--serif);
   letter-spacing: -.01em;
 }
+.settings-nav-head {
+  padding: 0 0 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+.settings-nav-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 8px;
+}
+.settings-nav-head .settings-nav-title { padding: 0; }
+.settings-nav .settings-return {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--label-2);
+  font-size: 11.5px;
+  text-align: left;
+}
+.settings-nav .settings-return:hover { background: var(--surface-2); color: var(--label); }
+.settings-nav .settings-return .ic { width: 12px; height: 12px; transform: rotate(180deg); }
 .settings-nav button {
   border: 0;
   border-radius: var(--radius-control);
@@ -927,6 +959,12 @@ ol.update-flow li[data-state="done"] { color: var(--label-2); }
 @media (max-width: 999px) {
   .import-work.two-col { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 研判首屏：摘要压缩 14px，把 980 的证据页签抬到 330 以内；不隐藏任何证据行。 */
+#tab-research .research-mode { margin-bottom: 8px; }
+#tab-research .research-summary { padding: 8px 14px; }
+#tab-research .research-summary-text { margin-top: 4px; }
+#tab-research .research-summary-details { margin-top: 4px; }
 
 
 /* 显示密度与断点 */
