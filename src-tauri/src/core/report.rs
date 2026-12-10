@@ -713,7 +713,7 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
         // 指数逐个评估（不只三大指数），未知代码保持缺口。
         // 与桌面快照共用同一评估日，不另取“现在”造成跨日结论。
         let eval = chrono::NaiveDate::parse_from_str(&review.eval_date, "%Y-%m-%d")
-            .unwrap_or_else(|_| chrono::Local::now().date_naive());
+            .unwrap_or_else(|_| crate::core::data::now_cst().date_naive());
         let review_index_codes: Vec<String> = review.pe.iter().map(|p| p.index_code.clone()).collect();
         let mut bound_indexes: Vec<String> = Vec::new();
         for h in results.iter().map(|r| &r.holding) {

@@ -375,7 +375,7 @@ async fn get_portfolio_review(
                 }
             }
         }
-        let eval = chrono::Local::now().date_naive();
+        let eval = core::data::now_cst().date_naive();
         let mut available_valuation_indexes: Vec<String> = Vec::new();
         for idx in &bound_indexes {
             if let Ok(c) = core::data::csindex_pe_series(idx) {
@@ -428,7 +428,7 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
         let Some(fund_symbol) = core::store::sina_symbol(&code) else {
             return Ok(not_available("基金代码无效（需 6 位数字）。".to_string()));
         };
-        let eval = chrono::Local::now().date_naive();
+        let eval = core::data::now_cst().date_naive();
 
         // 净值：先校验（基金身份/日期/重复冲突/有限正值/结构）再写缓存；
         // HTTP 200 的错误正文或坏内容不会覆盖已有好缓存。
