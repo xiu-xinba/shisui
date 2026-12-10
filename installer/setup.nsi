@@ -500,7 +500,7 @@ Section "主程序（必需）" SecMain
 
   WriteRegStr HKCU "Software\${PRODUCT_DIR}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${PRODUCT_NAME}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION4}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${PRODUCT_EXE}"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -528,7 +528,7 @@ Section "主程序（必需）" SecMain
     Goto install_commit_failed
   ${EndIf}
   ReadRegStr $0 HKCU "${UNINST_KEY}" "DisplayVersion"
-  ${If} $0 != "${PRODUCT_VERSION}"
+  ${If} $0 != "${PRODUCT_VERSION4}"
     Goto install_commit_failed
   ${EndIf}
 

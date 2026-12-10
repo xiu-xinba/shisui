@@ -20,6 +20,8 @@ if (-not $nsi.Contains("SetErrorLevel 6")) { Fail "撤销失败未设置 exit 6"
 if (-not $nsi.Contains("SetErrorLevel 7")) { Fail "阶段记录失败未设置 exit 7" }
 if (-not $nsi.Contains("SetErrorLevel 8")) { Fail "提交核验失败未设置 exit 8" }
 if (-not $nsi.Contains("install_commit_failed")) { Fail "缺少提交核验失败分支" }
+if (-not $nsi.Contains('WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION4}"')) { Fail "卸载项 DisplayVersion 未写四段版本" }
+if (-not $nsi.Contains('${If} $0 != "${PRODUCT_VERSION4}"')) { Fail "提交核验未按四段版本比对 DisplayVersion" }
 if (-not $nsi.Contains("-Stage payload_done") -or -not $nsi.Contains("-Stage retired") -or -not $nsi.Contains("-Stage task_done")) { Fail "pending 阶段更新不完整" }
 $ownedStart = $nsi.IndexOf('StrCpy $1 0')
 $ownedBlock = $nsi.Substring($ownedStart, 500)
