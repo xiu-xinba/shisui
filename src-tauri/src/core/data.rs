@@ -377,10 +377,38 @@ fn current_kline_target() -> chrono::NaiveDate {
     target_trading_day(&calendar, now.date_naive(), now.hour() >= 15)
 }
 
-/// 最新行必须覆盖目标日且 close/volume 为正；否则说明该源不完整。
+/// 缓存命中未通过完整性校验时，两次重抓之间的最短间隔。
+const KLINE_REFETCH_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// 历史序列才套目标日与截断；1 根日线的报价快照要的是最新价（含盘中），不适用。
+fn kline_target_for(datalen: u32) -> Option<chrono::NaiveDate> {
+    (datalen > 1).then(current_kline_target)
+}
+
+/// 丢弃目标日之后的行（盘中未完成的当日 K 线），使序列末行恒为完整收盘价。
+fn truncate_to_target(points: &mut Vec<IndexPoint>, target: chrono::NaiveDate) {
+    let target_text = target.format("%Y-%m-%d").to_string();
+    points.retain(|p| normalize_date(&p.date) <= target_text);
+}
+
+/// 只统计目标日及之前的行：比目标日更新的盘中行既不算最新日，也不算不完整。
+fn kline_latest_date_upto(
+    points: &[IndexPoint],
+    target_text: &str,
+) -> Option<chrono::NaiveDate> {
+    points
+        .iter()
+        .filter(|p| normalize_date(&p.date).as_str() <= target_text)
+        .filter_map(|p| {
+            chrono::NaiveDate::parse_from_str(normalize_date(&p.date).as_str(), "%Y-%m-%d").ok()
+        })
+        .max()
+}
+
+/// 目标日及之前的最新行必须覆盖目标日且 close/volume 为正；否则说明该源不完整。
 fn kline_incomplete_reason(points: &[IndexPoint], target: chrono::NaiveDate) -> Option<String> {
     let target_text = target.format("%Y-%m-%d").to_string();
-    let latest = kline_latest_date(points);
+    let latest = kline_latest_date_upto(points, &target_text);
     let latest_text = latest
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "none".into());
@@ -421,21 +449,32 @@ fn mark_kline_last(points: &mut [IndexPoint], provider: &str, fallback_reason: O
 /// 按顺序尝试 K 线源；成功时把真实 provider 与之前失败原因写到点上。
 #[cfg(test)]
 fn run_kline_chain(attempts: Vec<KlineAttempt<'_>>) -> Result<Vec<IndexPoint>> {
-    run_kline_chain_at(attempts, None)
+    run_kline_chain_at(attempts, None, 1)
 }
 
-/// P1-05：有目标交易日时，只有“最新行完整且覆盖目标日”才采用；
+/// P1-05：有目标交易日时，只有“目标日及之前的最新行完整且覆盖目标日”才采用；
+/// 目标日之后的盘中行先截断，不算不完整。
+/// 完整但短于 `want_len` 的源不会立刻返回：主源短序列不得挡住更长历史的备源。
 /// 全部不完整时采用最接近目标的可用序列，并把缺口写到 last.fallback_reason。
 fn run_kline_chain_at(
     attempts: Vec<KlineAttempt<'_>>,
     target: Option<chrono::NaiveDate>,
+    want_len: usize,
 ) -> Result<Vec<IndexPoint>> {
     let mut errors: Vec<String> = Vec::new();
     let mut incomplete: Vec<(usize, &'static str, Vec<IndexPoint>, String, chrono::NaiveDate)> =
         Vec::new();
+    let mut short_complete: Option<(usize, usize, &'static str, Vec<IndexPoint>)> = None;
     for (order, (provider, fetch)) in attempts.into_iter().enumerate() {
         match fetch() {
             Ok(mut points) if !points.is_empty() => {
+                if let Some(target) = target {
+                    truncate_to_target(&mut points, target);
+                }
+                if points.is_empty() {
+                    errors.push(format!("{provider}: 截断到目标日后无数据"));
+                    continue;
+                }
                 if let Some(target) = target {
                     if let Some(reason) = kline_incomplete_reason(&points, target) {
                         errors.push(format!("{provider}: {reason}"));
@@ -445,17 +484,35 @@ fn run_kline_chain_at(
                         continue;
                     }
                 }
-                let fallback = if errors.is_empty() {
-                    None
-                } else {
-                    Some(errors.join("；"))
-                };
-                mark_kline_last(&mut points, provider, fallback);
-                return Ok(points);
+                if points.len() >= want_len {
+                    let fallback = if errors.is_empty() {
+                        None
+                    } else {
+                        Some(errors.join("；"))
+                    };
+                    mark_kline_last(&mut points, provider, fallback);
+                    return Ok(points);
+                }
+                let longer = short_complete
+                    .as_ref()
+                    .is_none_or(|(_, len, _, _)| points.len() > *len);
+                if longer {
+                    short_complete = Some((order, points.len(), provider, points));
+                }
             }
             Ok(_) => errors.push(format!("{provider}: 空数据")),
             Err(e) => errors.push(format!("{provider}: {e:#}")),
         }
+    }
+    if let Some((order, _, provider, mut points)) = short_complete {
+        // 首个源就完整时不算回退；否则保留前面源的失败原因。
+        let fallback = if order == 0 || errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        };
+        mark_kline_last(&mut points, provider, fallback);
+        return Ok(points);
     }
     if let Some(target) = target {
         let mut best: Option<IncompleteKline> = None;
@@ -513,6 +570,7 @@ fn routed_kline_uncached(
             ),
         ],
         target,
+        datalen as usize,
     )
 }
 
@@ -575,6 +633,7 @@ fn sina_kline_uncached(
             ),
         ],
         target,
+        datalen as usize,
     )
 }
 
@@ -1045,16 +1104,49 @@ fn cached_json_in<T: Serialize + serde::de::DeserializeOwned>(
     fetch: impl FnOnce() -> Result<T>,
     bypass_today: bool,
 ) -> Result<Cached<T>> {
+    cached_json_in_validated(dir, key, fetch, bypass_today, &|_| true, None)
+}
+
+/// P1-05：当日缓存命中还要通过 `accept`；不通过就重新抓取。
+/// 盘前/盘中写下的不完整序列不能靠自然日缓存整天有效。
+///
+/// `retry_after` 限制重抓频率：缓存文件在窗口内刚抓过仍然不完整时，
+/// 直接返回它并标 stale，避免长期不完整的标的在每次读取时都打一次网络。
+fn cached_json_in_validated<T: Serialize + serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    key: &str,
+    fetch: impl FnOnce() -> Result<T>,
+    bypass_today: bool,
+    accept: &dyn Fn(&T) -> bool,
+    retry_after: Option<std::time::Duration>,
+) -> Result<Cached<T>> {
     let today = today_yyyymmdd();
     let file = dir.join(format!("{}_{}.json", sanitize_key(key), today));
     if !bypass_today {
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
-                return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
+                if accept(&v) {
+                    return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
+                }
+                if let Some(window) = retry_after {
+                    let fresh = std::fs::metadata(&file)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age < window);
+                    if fresh {
+                        return Ok(Cached {
+                            value: v,
+                            stale: true,
+                            cache_date: Some(today),
+                            origin: DataOrigin::Cache,
+                        });
+                    }
+                }
             }
         }
     }
-    // 当日缓存缺失/损坏（或强刷绕过）：重新抓取。写入失败不影响本次返回值，
+    // 当日缓存缺失/损坏/未通过校验（或强刷绕过）：重新抓取。写入失败不影响本次返回值，
     // 旧文件原样保留。
     let value = fetch()?;
     if let Ok(text) = serde_json::to_string(&value) {
@@ -1120,6 +1212,21 @@ pub fn cached_json_with<T: Serialize + serde::de::DeserializeOwned>(
 ) -> Result<Cached<T>> {
     let dir = cache_dir();
     match cached_json_in(&dir, key, fetch, bypass_today) {
+        Ok(v) => Ok(v),
+        Err(e) => fallback_cache_in(&dir, key, e),
+    }
+}
+
+/// P1-05：当日缓存命中必须通过 `accept`，否则重新抓取；抓取失败仍按日期回退旧缓存。
+pub fn cached_json_with_validated<T: Serialize + serde::de::DeserializeOwned>(
+    key: &str,
+    bypass_today: bool,
+    accept: &dyn Fn(&T) -> bool,
+    retry_after: Option<std::time::Duration>,
+    fetch: impl FnOnce() -> Result<T>,
+) -> Result<Cached<T>> {
+    let dir = cache_dir();
+    match cached_json_in_validated(&dir, key, fetch, bypass_today, accept, retry_after) {
         Ok(v) => Ok(v),
         Err(e) => fallback_cache_in(&dir, key, e),
     }
@@ -3083,12 +3190,20 @@ pub fn sina_kline_with(
     datalen: u32,
     force: bool,
 ) -> Result<Cached<Vec<IndexPoint>>> {
-    let is_index = kline_dataset(symbol) == crate::core::source_registry::DatasetId::IndexDaily;
-    let target = is_index.then(current_kline_target);
-    let mut cached = cached_json_with(&format!("kline_{symbol}_{datalen}"), force, || {
-        routed_kline_uncached(symbol, datalen, target)
-    })?;
+    // 历史序列（指数与 ETF）都套目标日；1 根日线的报价快照保留最新价。
+    let target = kline_target_for(datalen);
+    let mut cached = cached_json_with_validated(
+        &format!("kline_{symbol}_{datalen}"),
+        force,
+        &|points: &Vec<IndexPoint>| match target {
+            Some(target) => kline_incomplete_reason(points, target).is_none(),
+            None => true,
+        },
+        Some(KLINE_REFETCH_TTL),
+        || routed_kline_uncached(symbol, datalen, target),
+    )?;
     if let Some(target) = target {
+        truncate_to_target(&mut cached.value, target);
         if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
             cached.stale = true;
             if let Some(last) = cached.value.last_mut() {
@@ -3120,11 +3235,19 @@ pub fn csindex_kline_with(
     if !valid_csindex_code(code) {
         return Err(anyhow!("CSIndex 代码不合法：{code}"));
     }
-    let target = Some(current_kline_target());
-    let mut cached = cached_json_with(&format!("kline_csindex_{code}_{datalen}"), force, || {
-        csindex_kline_uncached(code, datalen)
-    })?;
+    let target = kline_target_for(datalen);
+    let mut cached = cached_json_with_validated(
+        &format!("kline_csindex_{code}_{datalen}"),
+        force,
+        &|points: &Vec<IndexPoint>| match target {
+            Some(target) => kline_incomplete_reason(points, target).is_none(),
+            None => true,
+        },
+        Some(KLINE_REFETCH_TTL),
+        || csindex_kline_uncached(code, datalen),
+    )?;
     if let Some(target) = target {
+        truncate_to_target(&mut cached.value, target);
         if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
             cached.stale = true;
             if let Some(last) = cached.value.last_mut() {
@@ -3191,6 +3314,7 @@ pub fn csindex_indicator_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn quote(name: &str, amount_wan: f64) -> SinaQuote {
         SinaQuote {
@@ -3599,6 +3723,7 @@ mod tests {
                 ),
             ],
             Some(target),
+            1,
         )
         .unwrap();
         assert_eq!(missing_volume[0].provider.as_deref(), Some("sina"));
@@ -3620,6 +3745,7 @@ mod tests {
                 ),
             ],
             Some(target),
+            1,
         )
         .unwrap();
         assert_eq!(lagging[0].provider.as_deref(), Some("sina"));
@@ -3636,6 +3762,7 @@ mod tests {
                 ),
             ],
             Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap()),
+            1,
         )
         .unwrap();
         assert_eq!(closest[0].provider.as_deref(), Some("sina"));
@@ -3644,6 +3771,130 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .starts_with("KLINE_INCOMPLETE:"));
+    }
+
+    #[test]
+    fn kline_chain_truncates_rows_after_target_and_is_not_lagging() {
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let points = run_kline_chain_at(
+            vec![(
+                "sina",
+                Box::new(|| {
+                    Ok(vec![
+                        kline_point("2026-12-01", 1.0, 10.0),
+                        kline_point("2026-12-02", 2.0, 10.0),
+                        // 盘中未完成的当日 K 线：不得当作末行，也不得判 lagging。
+                        kline_point("2026-12-03", 3.0, 5.0),
+                    ])
+                }),
+            )],
+            Some(target),
+            1,
+        )
+        .unwrap();
+        assert_eq!(points.len(), 2, "目标日之后的行必须被截断");
+        assert_eq!(points.last().unwrap().date, "2026-12-02");
+        assert!(
+            points.last().unwrap().fallback_reason.is_none(),
+            "盘中行不算不完整：{:?}",
+            points.last().unwrap().fallback_reason
+        );
+    }
+
+    #[test]
+    fn short_primary_does_not_block_longer_fallback() {
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let points = run_kline_chain_at(
+            vec![
+                (
+                    "sina",
+                    Box::new(|| Ok(vec![kline_point("2026-12-02", 1.0, 10.0)])),
+                ),
+                (
+                    "tencent",
+                    Box::new(|| {
+                        Ok(vec![
+                            kline_point("2026-11-30", 1.0, 10.0),
+                            kline_point("2026-12-01", 1.5, 10.0),
+                            kline_point("2026-12-02", 2.0, 10.0),
+                        ])
+                    }),
+                ),
+            ],
+            Some(target),
+            3,
+        )
+        .unwrap();
+        assert_eq!(points.len(), 3, "更长的备源必须胜出");
+        assert_eq!(points.last().unwrap().provider.as_deref(), Some("tencent"));
+    }
+
+    #[test]
+    fn history_gets_target_but_quote_snapshot_does_not() {
+        assert!(
+            kline_target_for(1).is_none(),
+            "1 根日线的报价快照要最新价（含盘中），不能套目标日"
+        );
+        assert!(kline_target_for(250).is_some(), "历史序列必须套目标日");
+    }
+
+    #[test]
+    fn validated_cache_refetches_when_cached_value_is_rejected() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("cache-validated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "kline_validated_probe";
+        let file = dir.join(format!("{}_{}.json", sanitize_key(key), today_yyyymmdd()));
+        std::fs::write(&file, "[1]").unwrap();
+
+        let mut fetched = false;
+        let out: Cached<Vec<i32>> = cached_json_in_validated(
+            &dir,
+            key,
+            || {
+                fetched = true;
+                Ok(vec![1, 2])
+            },
+            false,
+            &|v: &Vec<i32>| v.len() > 1,
+            None,
+        )
+        .unwrap();
+        assert!(fetched, "被拒绝的缓存命中必须触发重新抓取");
+        assert_eq!(out.value, vec![1, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_cache_within_retry_window_is_served_stale_without_refetch() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("cache-ttl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "kline_ttl_probe";
+        let file = dir.join(format!("{}_{}.json", sanitize_key(key), today_yyyymmdd()));
+        std::fs::write(&file, "[1]").unwrap();
+
+        let mut fetched = false;
+        let out: Cached<Vec<i32>> = cached_json_in_validated(
+            &dir,
+            key,
+            || {
+                fetched = true;
+                Ok(vec![1, 2])
+            },
+            false,
+            &|v: &Vec<i32>| v.len() > 1,
+            Some(std::time::Duration::from_secs(3600)),
+        )
+        .unwrap();
+        assert!(!fetched, "重试窗口内不得重复抓取");
+        assert!(out.stale, "未通过校验的缓存必须标 stale");
+        assert_eq!(out.value, vec![1]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
