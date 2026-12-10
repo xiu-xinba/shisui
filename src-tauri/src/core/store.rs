@@ -373,6 +373,81 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `--serve` 数据目录的跨进程单实例锁。
+///
+/// 用 Windows 命名互斥体：进程退出或崩溃时由 OS 自动释放，不会留下需要人工清理的陈旧锁。
+#[derive(Debug)]
+pub struct ServeDataDirLock {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+// SAFETY：句柄只在持有线程使用，跨线程转移所有权不共享可变状态。
+#[cfg(windows)]
+unsafe impl Send for ServeDataDirLock {}
+
+impl Drop for ServeDataDirLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.handle);
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// 锁名取数据目录 canonical 路径的 SHA-256 前 16 字节。
+/// `Global\` 命名空间使不同登录会话的 serve 也不能共用同一数据目录。
+pub fn serve_lock_name(canonical_dir: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_dir.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("Global\\ShisuiServe-{hex}")
+}
+
+/// 占用数据目录锁；已被另一个 `--serve` 实例占用时返回 `SERVE_DATA_DIR_IN_USE`。
+pub fn acquire_serve_data_dir_lock(dir: &Path) -> Result<ServeDataDirLock, String> {
+    let canonical = std::fs::canonicalize(dir)
+        .map_err(|e| format!("canonicalize 数据目录失败：{e}"))?;
+    acquire_named_mutex(&serve_lock_name(&canonical))
+}
+
+#[cfg(windows)]
+fn acquire_named_mutex(name: &str) -> Result<ServeDataDirLock, String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{
+        CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+    let wide = HSTRING::from(name);
+    // SAFETY：name 以 NUL 结尾由 HSTRING 保证；句柄在本函数内要么转交给返回值，要么关闭。
+    let handle = unsafe { CreateMutexW(None, false, &wide) }
+        .map_err(|e| format!("创建数据目录锁失败：{e}"))?;
+    // SAFETY：handle 刚由 CreateMutexW 返回且有效。
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        return Ok(ServeDataDirLock { handle });
+    }
+    // SAFETY：未取得所有权，句柄只在此处关闭一次。
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if wait == WAIT_TIMEOUT {
+        Err(format!(
+            "SERVE_DATA_DIR_IN_USE：数据目录已被另一个 --serve 实例占用（{name}）"
+        ))
+    } else {
+        Err(format!("获取数据目录锁失败：等待结果 {wait:?}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_named_mutex(_name: &str) -> Result<ServeDataDirLock, String> {
+    Ok(ServeDataDirLock {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,5 +802,83 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("拒绝覆盖"), "错误应说明拒绝覆盖：{msg}");
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod serve_lock_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn lock_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "serve-lock-{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&path).expect("创建测试临时目录失败");
+        path
+    }
+
+    #[test]
+    fn second_holder_on_the_same_dir_is_rejected() {
+        let dir = lock_dir("same");
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_dir = dir.clone();
+        let holder = std::thread::spawn(move || {
+            let lock = acquire_serve_data_dir_lock(&holder_dir).expect("首个持有者应加锁成功");
+            held_tx.send(()).expect("通知主线程");
+            release_rx.recv().expect("等待释放信号");
+            drop(lock);
+        });
+
+        held_rx.recv().expect("等待持有者就绪");
+        let second = acquire_serve_data_dir_lock(&dir);
+        let msg = match second {
+            Err(msg) => msg,
+            Ok(_) => panic!("同一目录的第二个持有者必须被拒绝"),
+        };
+        assert!(msg.starts_with("SERVE_DATA_DIR_IN_USE"), "错误前缀不符：{msg}");
+
+        release_tx.send(()).expect("通知持有者释放");
+        holder.join().expect("持有者线程不应 panic");
+
+        let again = acquire_serve_data_dir_lock(&dir);
+        assert!(again.is_ok(), "释放后应可重新加锁：{:?}", again.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_dirs_can_be_locked_at_the_same_time() {
+        let a = lock_dir("a");
+        let b = lock_dir("b");
+        let first = acquire_serve_data_dir_lock(&a).expect("目录 A 应可加锁");
+        let second = acquire_serve_data_dir_lock(&b).expect("目录 B 应可同时加锁");
+        drop(first);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn lock_name_is_stable_for_the_same_dir_and_differs_across_dirs() {
+        let a = lock_dir("name-a");
+        let b = lock_dir("name-b");
+        let name_a = serve_lock_name(&std::fs::canonicalize(&a).expect("canonicalize a"));
+        let name_a_again = serve_lock_name(&std::fs::canonicalize(&a).expect("canonicalize a2"));
+        let name_b = serve_lock_name(&std::fs::canonicalize(&b).expect("canonicalize b"));
+        assert_eq!(name_a, name_a_again, "同一目录的锁名必须稳定");
+        assert_ne!(name_a, name_b, "不同目录的锁名必须不同");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

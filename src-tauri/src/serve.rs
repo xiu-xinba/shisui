@@ -663,8 +663,12 @@ fn open_browser(url: &str) {
     }
 }
 
-/// P1-01：serve 必须使用隔离数据目录，禁止省略或指向真实桌面 APPDATA。
-fn resolve_data_dir(selected: Option<&Path>, real_app: &Path) -> Result<PathBuf, String> {
+/// P1-01：serve 必须使用隔离数据目录，禁止省略或指向真实桌面 APPDATA；
+/// 并对数据目录加跨进程单实例锁，拒绝与另一个 `--serve` 实例并发写同一份数据。
+fn resolve_data_dir(
+    selected: Option<&Path>,
+    real_app: &Path,
+) -> Result<(PathBuf, crate::core::store::ServeDataDirLock), String> {
     let Some(selected) = selected else {
         return Err(
             "--serve 必须显式指定 --data-dir；拒绝使用真实 %APPDATA%\\ashare-quant（桌面端与 serve 会并发写同一份数据）"
@@ -682,7 +686,8 @@ fn resolve_data_dir(selected: Option<&Path>, real_app: &Path) -> Result<PathBuf,
                 .to_string(),
         );
     }
-    Ok(dir)
+    let lock = crate::core::store::acquire_serve_data_dir_lock(&dir)?;
+    Ok((dir, lock))
 }
 
 /// 命令行入口：解析参数、设置数据目录、绑定 127.0.0.1、进入服务循环。
@@ -693,7 +698,8 @@ pub fn run_from_args(raw: &[String]) -> Result<(), String> {
     }
     let web_dir = std::fs::canonicalize(&args.web_dir)
         .map_err(|e| format!("canonicalize --web-dir 失败：{e}"))?;
-    let data_dir = resolve_data_dir(
+    // 锁必须持有到 serve 退出；用具名绑定而不是 `_`，否则会立即释放。
+    let (data_dir, _data_dir_lock) = resolve_data_dir(
         args.data_dir.as_deref(),
         &crate::core::store::default_app_data_dir(),
     )?;
@@ -759,8 +765,42 @@ mod tests {
         let err = resolve_data_dir(Some(&real), &real).unwrap_err();
         assert!(err.contains("SERVE_DATA_DIR_IS_REAL_APPDATA"), "{err}");
 
-        let resolved = resolve_data_dir(Some(&isolated), &real).unwrap();
+        let (resolved, _lock) = resolve_data_dir(Some(&isolated), &real).unwrap();
         assert_eq!(resolved, isolated.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_refuses_a_data_dir_locked_by_another_instance() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("serve-instance-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real-appdata");
+        let isolated = root.join("isolated");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_dir = isolated.clone();
+        let holder = std::thread::spawn(move || {
+            let lock = crate::core::store::acquire_serve_data_dir_lock(&holder_dir)
+                .expect("持有者应加锁成功");
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(lock);
+        });
+        held_rx.recv().unwrap();
+
+        let err = match resolve_data_dir(Some(&isolated), &real) {
+            Err(err) => err,
+            Ok(_) => panic!("已被另一个实例占用的数据目录必须被拒绝"),
+        };
+        assert!(err.starts_with("SERVE_DATA_DIR_IN_USE"), "{err}");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
