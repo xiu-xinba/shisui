@@ -363,7 +363,18 @@ fn target_trading_day(
         DayStatus::Trading | DayStatus::Closed => {
             calendar.previous_trading_day(as_of).unwrap_or(as_of)
         }
-        DayStatus::Unknown => as_of,
+        DayStatus::Unknown => {
+            // 日历未覆盖该年份（如 2027+）：至少排除周末，否则周末会被当成目标交易日，
+            // 整条序列因缺该日行而被判不完整。节假日仍无法识别，属已知缺口。
+            let mut day = as_of;
+            while crate::core::trading_calendar::is_weekend(day) {
+                match day.pred_opt() {
+                    Some(prev) => day = prev,
+                    None => break,
+                }
+            }
+            day
+        }
     }
 }
 
@@ -3768,14 +3779,25 @@ mod tests {
     }
 
     #[test]
+    fn target_day_skips_weekends_when_the_calendar_does_not_cover_the_year() {
+        use crate::core::trading_calendar::{is_weekend, TradingCalendar};
+        let empty = TradingCalendar::default();
+        // 2027-01-02 是周六；日历未覆盖该年份时不得把周末当成目标交易日。
+        let saturday = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let target = target_trading_day(&empty, saturday, true);
+        assert!(!is_weekend(target), "未知日历不得把周末当成目标日：{target}");
+        assert_eq!(target, chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+    }
+
+    #[test]
     fn target_trading_day_uses_calendar_and_falls_back_to_as_of() {
         use crate::core::trading_calendar::TradingCalendar;
         let empty = TradingCalendar::default();
         let as_of = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
         assert_eq!(
             target_trading_day(&empty, as_of, true),
-            as_of,
-            "无日历时用请求 as_of 兜底"
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+            "无日历时回退到最近工作日（2026-12-05 是周六）"
         );
 
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
