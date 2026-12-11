@@ -98,7 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 | target / payload exe SHA-256 | 一致 `c312e2d785ef12f621635c208c94dafdc031b44074f65f07c14aa6b6c7b6046f` |
 | `archive_check` | `OK` |
 | release smoke（对构建出的二进制） | `VERSION_INFO_OK 1.4.0.8`、`SERVE_NO_DATA_DIR_REJECTED`、`SERVE_REAL_APPDATA_REJECTED`、`COMPASS_NOT_RUN/INVALID/VALID_OK`、`SMOKE_OK` |
-| 发布 | `latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push `141d7a6..f31e6f5`（四段无 tag） |
+| 发布 | `latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push `141d7a6..b0575b2`（四段无 tag） |
 
 ## 5. NOT_RUN
 
