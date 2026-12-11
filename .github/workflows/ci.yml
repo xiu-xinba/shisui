@@ -41,7 +41,42 @@ jobs:
 
       - name: Version consistency
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer/check_versions.ps1
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File installer/check_versions.ps1
+
+      - name: License completeness check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path -LiteralPath "THIRD_PARTY_NOTICES.md" -PathType Leaf)) {
+            throw "Missing THIRD_PARTY_NOTICES.md"
+          }
+          $notices = Get-Content -LiteralPath "THIRD_PARTY_NOTICES.md" -Raw -Encoding UTF8
+          $required = @(
+            "ONNX-Runtime-ThirdPartyNotices.txt",
+            "MPL-2.0.txt",
+            "Zlib.txt",
+            "MIT.txt",
+            "BSD-3-Clause.txt",
+            "APACHE-2.0.txt",
+            "ECharts-LICENSE-5.5.1.txt",
+            "ECharts-NOTICE.txt",
+            "ECharts-LICENSE-d3.txt",
+            "zrender-LICENSE-5.6.0.txt",
+            "ONNX-Runtime-LICENSE.txt"
+          )
+          foreach ($name in $required) {
+            $path = Join-Path "licenses" $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing license file: $path"
+            }
+            if ((Get-Item -LiteralPath $path).Length -le 0) {
+              throw "Empty license file: $path"
+            }
+            if (-not $notices.Contains($name)) {
+              throw "THIRD_PARTY_NOTICES.md does not reference: $name"
+            }
+          }
+          Write-Output "LICENSE_COMPLETENESS_OK"
 
       - name: Installer self-tests
         shell: powershell
@@ -56,7 +91,7 @@ jobs:
             "installer/release_chain_selftest.ps1"
           )
           foreach ($test in $tests) {
-            powershell -NoProfile -ExecutionPolicy Bypass -File $test
+            powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
             if ($LASTEXITCODE -ne 0) { throw "$test failed (exit $LASTEXITCODE)" }
           }
 
@@ -74,7 +109,7 @@ jobs:
 
       - name: Runtime smoke (version, serve isolation, compass states)
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_release.ps1
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1
 
       - name: Frontend syntax (app.js)
         shell: pwsh
@@ -106,8 +141,10 @@ jobs:
           node --check src/update-ui.js
 
       - name: Syntax check layout-model.js
+        shell: pwsh
         run: node --check src/layout-model.js
       - name: Test layout-model.js
+        shell: pwsh
         run: node --test tests/layout-model.test.js
 
       - name: Holdings model tests
@@ -129,3 +166,11 @@ jobs:
       - name: Web import model tests
         shell: pwsh
         run: node --test tests/web-import-model.test.js
+
+      - name: Bridge tests
+        shell: pwsh
+        run: node --test tests/bridge.test.js
+
+      - name: Update UI tests
+        shell: pwsh
+        run: node --test tests/update-ui.test.js

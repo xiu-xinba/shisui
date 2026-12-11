@@ -1,10 +1,11 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    本地完整测试：版本一致性 + Rust 单测 + 前端语法 + 持仓模型测试。
+    本地完整测试：版本一致性 + 安装器自检 + Rust 单测 + 前端语法 + 模型/桥接/更新单测。
 
 .DESCRIPTION
-    不启动 GUI、不读取真实持仓/AI Key/报告、不写 dist、不调用打包或发布脚本。
+    默认不启动 GUI、不读取真实持仓/AI Key/报告、不写 dist、不调用打包或发布脚本。
+    传入 -Smoke 时会构建当前提交的 debug 产物并运行 scripts/smoke_release.ps1。
     任一步失败立即 exit 1，全部通过后输出 TEST_OK。
 
 .EXAMPLE
@@ -12,10 +13,14 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Users\you\.dsh\tools\node-shim\node.cmd"
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 #>
 [CmdletBinding()]
 param(
-    [string]$NodePath = ""
+    [string]$NodePath = "",
+    [switch]$Smoke
 )
 
 Set-StrictMode -Version Latest
@@ -23,13 +28,28 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoDir = Join-Path $repoRoot "src-tauri"
+$nodeCheckFiles = @(
+    "src\app.js",
+    "src\holdings-model.js",
+    "src\research-model.js",
+    "src\view-guard.js",
+    "src\ai-providers-model.js",
+    "src\bridge.js",
+    "src\web-adapter.js",
+    "src\web-fixtures.js",
+    "src\web-import-model.js",
+    "src\update-ui.js",
+    "src\layout-model.js"
+)
 $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
     (Join-Path $repoRoot "tests\research-model.test.js"),
     (Join-Path $repoRoot "tests\view-guard.test.js"),
     (Join-Path $repoRoot "tests\ai-providers-model.test.js"),
     (Join-Path $repoRoot "tests\web-import-model.test.js"),
-    (Join-Path $repoRoot "tests\layout-model.test.js")
+    (Join-Path $repoRoot "tests\layout-model.test.js"),
+    (Join-Path $repoRoot "tests\bridge.test.js"),
+    (Join-Path $repoRoot "tests\update-ui.test.js")
 )
 
 function Stop-WithError([string]$Message) {
@@ -106,104 +126,75 @@ try {
     # 该脚本失败时直接 throw，由 $ErrorActionPreference = "Stop" 终止。
     & (Join-Path $repoRoot "installer\check_versions.ps1")
 
-    Write-Step "安装器任务迁移自检（合成 XML，不访问真实计划任务）"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\task_migrate_selftest.ps1")
-    Assert-LastExit "task_migrate_selftest.ps1"
-
-    Write-Step "安装器 /UPDATEVIEW 任务策略自检（合成 XML，不访问真实计划任务）"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\updateview_task_selftest.ps1")
-    Assert-LastExit "updateview_task_selftest.ps1"
-
-    Write-Step "卸载清单/归属无副作用检查（合成目录）"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\uninstall_manifest_selftest.ps1")
-    Assert-LastExit "uninstall_manifest_selftest.ps1"
-
-    Write-Step "跨目录升级旧卸载入口退役模拟（合成目录 + 1.2.16 包哈希）"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\retire_old_selftest.ps1")
-    Assert-LastExit "retire_old_selftest.ps1"
-
-    Write-Step "安装目录逐路径冲突/归属自检"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\conflict_selftest.ps1")
-    Assert-LastExit "conflict_selftest.ps1"
-
-    Write-Step "安装器阶段/exit 5 防误报自检"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\setup_flow_selftest.ps1")
-    Assert-LastExit "setup_flow_selftest.ps1"
-
-    Write-Step "整组发布回滚/备份失败/路径边界自检"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "installer\release_chain_selftest.ps1")
-    Assert-LastExit "release_chain_selftest.ps1"
+    $selftests = @(
+        @{ Label = "安装器任务迁移自检（合成 XML，不访问真实计划任务）"; File = "installer\task_migrate_selftest.ps1" },
+        @{ Label = "安装器 /UPDATEVIEW 任务策略自检（合成 XML，不访问真实计划任务）"; File = "installer\updateview_task_selftest.ps1" },
+        @{ Label = "卸载清单/归属无副作用检查（合成目录）"; File = "installer\uninstall_manifest_selftest.ps1" },
+        @{ Label = "跨目录升级旧卸载入口退役模拟（合成目录 + 1.2.16 包哈希）"; File = "installer\retire_old_selftest.ps1" },
+        @{ Label = "安装目录逐路径冲突/归属自检"; File = "installer\conflict_selftest.ps1" },
+        @{ Label = "安装器阶段/exit 5 防误报自检"; File = "installer\setup_flow_selftest.ps1" },
+        @{ Label = "整组发布回滚/备份失败/路径边界自检"; File = "installer\release_chain_selftest.ps1" }
+    )
+    foreach ($selftest in $selftests) {
+        Write-Step $selftest.Label
+        & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot $selftest.File)
+        Assert-LastExit ($selftest.File | Split-Path -Leaf)
+    }
 
     Write-Step "发布路径边界自检（含空格/相对/同前缀兄弟路径）"
-    & powershell -NoProfile -ExecutionPolicy Bypass -Command ". '$((Join-Path $repoRoot 'installer\release_common.ps1') -replace "'", "''")'; Test-ReleasePathGuard"
+    & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '$((Join-Path $repoRoot 'installer\release_common.ps1') -replace "'", "''")'; Test-ReleasePathGuard"
     Assert-LastExit "Test-ReleasePathGuard"
 
-    Write-Step "Rust lint（cargo clippy --offline --all-targets -- -D warnings）"
+    Write-Step "Rust lint（cargo clippy --offline --locked --all-targets -- -D warnings）"
     Push-Location $cargoDir
     try {
-        & $cargoCmd.Source clippy --offline --all-targets -- -D warnings
+        & $cargoCmd.Source clippy --offline --locked --all-targets -- -D warnings
         Assert-LastExit "cargo clippy" "如果错误与 MSVC/link.exe 相关，请在 Developer PowerShell 中运行，或先执行 vcvars64.bat。"
     } finally {
         Pop-Location
     }
 
-    Write-Step "Rust 单测（cargo test --offline）"
+    Write-Step "Rust 单测（cargo test --offline --locked）"
     Push-Location $cargoDir
     try {
-        & $cargoCmd.Source test --offline
+        & $cargoCmd.Source test --offline --locked
         Assert-LastExit "cargo test" "如果错误与 MSVC/link.exe 相关，请在 Developer PowerShell 中运行，或先执行 vcvars64.bat。"
     } finally {
         Pop-Location
     }
 
-    Write-Step "前端语法检查（node --check src/app.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\app.js")
-    Assert-LastExit "node --check src/app.js"
-
-    Write-Step "前端语法检查（node --check src/holdings-model.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\holdings-model.js")
-    Assert-LastExit "node --check src/holdings-model.js"
-
-    Write-Step "前端语法检查（node --check src/research-model.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\research-model.js")
-    Assert-LastExit "node --check src/research-model.js"
-
-    Write-Step "前端语法检查（node --check src/view-guard.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\view-guard.js")
-    Assert-LastExit "node --check src/view-guard.js"
-
-    Write-Step "前端语法检查（node --check src/ai-providers-model.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\ai-providers-model.js")
-    Assert-LastExit "node --check src/ai-providers-model.js"
-
-    Write-Step "前端语法检查（node --check src/bridge.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\bridge.js")
-    Assert-LastExit "node --check src/bridge.js"
-
-    Write-Step "前端语法检查（node --check src/web-adapter.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\web-adapter.js")
-    Assert-LastExit "node --check src/web-adapter.js"
-
-    Write-Step "前端语法检查（node --check src/web-fixtures.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\web-fixtures.js")
-    Assert-LastExit "node --check src/web-fixtures.js"
-
-    Write-Step "前端语法检查（node --check src/web-import-model.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\web-import-model.js")
-    Assert-LastExit "node --check src/web-import-model.js"
-
-    Write-Step "前端语法检查（node --check src/update-ui.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\update-ui.js")
-    Assert-LastExit "node --check src/update-ui.js"
-
-    Write-Step "前端语法检查（node --check src/layout-model.js）"
-    & $nodeExe --check (Join-Path $repoRoot "src\layout-model.js")
-    Assert-LastExit "node --check src/layout-model.js"
+    foreach ($relPath in $nodeCheckFiles) {
+        $displayPath = $relPath.Replace('\', '/')
+        Write-Step "前端语法检查（node --check $displayPath）"
+        & $nodeExe --check (Join-Path $repoRoot $relPath)
+        Assert-LastExit "node --check $displayPath"
+    }
 
     foreach ($testFile in $nodeTestFiles) {
         Write-Step "前端模型测试（node --test $($testFile | Split-Path -Leaf))"
         & $nodeExe --test $testFile
         Assert-LastExit "node --test $($testFile | Split-Path -Leaf)"
+    }
+
+    if ($Smoke) {
+        Write-Step "构建当前提交产物（cargo build --offline --locked）"
+        Push-Location $cargoDir
+        try {
+            & $cargoCmd.Source build --offline --locked
+            Assert-LastExit "cargo build"
+        } finally {
+            Pop-Location
+        }
+
+        $smokeTargetRoot = if ($env:CARGO_TARGET_DIR) {
+            if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $cargoDir $env:CARGO_TARGET_DIR }
+        } else {
+            Join-Path $cargoDir "target"
+        }
+        $smokeExe = Join-Path $smokeTargetRoot "debug\shisui.exe"
+        Write-Step "运行入口冒烟（scripts/smoke_release.ps1）"
+        & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\smoke_release.ps1") -ExePath $smokeExe
+        Assert-LastExit "smoke_release.ps1"
     }
 
     Write-Host ""

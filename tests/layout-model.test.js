@@ -57,3 +57,35 @@ test("metricKind: stale wins over a numeric value", () => {
   assert.equal(LM.metricNote("stale", { staleAsOf: "2026-12-05" }), "旧缓存 · 截至 2026-12-05");
   assert.equal(LM.metricNote("zero", { zeroNote: "真实零值" }), "真实零值");
 });
+
+test("pageStatus: demo, loading-with-cache, missing trade_date fallback, and packStatusError", () => {
+  const demo = LM.pageStatus({ demo: true, marketError: "ignored" });
+  assert.equal(demo.kind, "demo");
+  assert.match(demo.reason, /演示数据/);
+  assert.equal(demo.primary, null);
+
+  assert.equal(LM.pageStatus({ marketLoading: true, market: { trade_date: "2026-12-08" } }), null);
+
+  const staleNoDate = LM.pageStatus({ market: {}, marketError: "503" });
+  assert.equal(staleNoDate.kind, "stale");
+  assert.match(staleNoDate.reason, /上次/);
+
+  const packErr = LM.pageStatus({ packStatusError: "corrupt" });
+  assert.equal(packErr.kind, "partial");
+  assert.deepEqual(packErr.primary, { label: "重试", action: "retry-pack" });
+  assert.deepEqual(packErr.secondary, { label: "数据与缓存", action: "open-data" });
+  assert.equal(packErr.details, "corrupt");
+});
+
+test("metricKind and metricNote: non-finite edge cases and default notes", () => {
+  assert.equal(LM.metricKind(Infinity), "missing");
+  assert.equal(LM.metricKind(-Infinity), "missing");
+  assert.equal(LM.metricKind(undefined), "missing");
+  assert.equal(LM.metricKind("-0"), "zero");
+
+  assert.equal(LM.metricNote("stale"), "旧缓存");
+  assert.equal(LM.metricNote("missing"), "缺少输入");
+  assert.equal(LM.metricNote("missing", { reason: "无财报" }), "无财报");
+  assert.equal(LM.metricNote("zero"), "真实零值");
+  assert.equal(LM.metricNote("value"), "");
+});

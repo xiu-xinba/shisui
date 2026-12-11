@@ -1,8 +1,8 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    发布前运行入口冒烟：验证当前提交产物（默认 debug exe）的版本回读、
-    serve 隔离拒绝、令牌 API 与罗盘 walk-forward 三态。
+    发布前运行入口冒烟：验证当前提交产物（release 或 debug exe）的版本回读、
+    serve 隔离拒绝、同目录双实例锁、安全响应头、令牌/Origin 鉴权、持仓 CAS 与罗盘 walk-forward 三态。
 .DESCRIPTION
     只使用隔离 target/smoke-* 数据目录与 127.0.0.1 回环，不访问外网，
     不写真实用户数据（真实 APPDATA 仅在存在性检查时创建空目录）。
@@ -30,8 +30,69 @@ function Quote-Arg([string]$Value) {
     return '"' + $Value + '"'
 }
 
+function Get-HeaderValue($Headers, [string]$Name) {
+    if (-not $Headers) { return "" }
+    foreach ($key in $Headers.Keys) {
+        if ([string]::Equals([string]$key, $Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [string]($Headers[$key] -join ", ")
+        }
+    }
+    return ""
+}
+
+function Invoke-ServeRawPost {
+    param(
+        [string]$Uri,
+        [hashtable]$Headers,
+        [string]$Body
+    )
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $Uri -Method Post -ContentType "application/json" -Headers $Headers -Body $bytes -TimeoutSec 15
+        return @{
+            StatusCode = [int]$resp.StatusCode
+            Content    = [string]$resp.Content
+        }
+    } catch {
+        $ex = $_.Exception
+        if ($ex.Response) {
+            $code = [int]$ex.Response.StatusCode
+            $content = ""
+            if ($ex.Response.PSObject.Methods["GetResponseStream"]) {
+                try {
+                    $stream = $ex.Response.GetResponseStream()
+                    if ($stream) {
+                        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                        $content = $reader.ReadToEnd()
+                        $reader.Dispose()
+                    }
+                } catch {}
+            }
+            return @{
+                StatusCode = $code
+                Content    = $content
+            }
+        }
+        throw
+    }
+}
+
 if (-not $ExePath) {
-    $ExePath = Join-Path $RepoRoot "src-tauri\target\debug\shisui.exe"
+    $targetRoot = $env:CARGO_TARGET_DIR
+    if ($targetRoot) {
+        if (-not [System.IO.Path]::IsPathRooted($targetRoot)) {
+            $targetRoot = Join-Path $RepoRoot $targetRoot
+        }
+    } else {
+        $targetRoot = Join-Path $RepoRoot "src-tauri\target"
+    }
+    $releaseExe = Join-Path $targetRoot "release\shisui.exe"
+    $debugExe = Join-Path $targetRoot "debug\shisui.exe"
+    if (Test-Path -LiteralPath $releaseExe -PathType Leaf) {
+        $ExePath = $releaseExe
+    } else {
+        $ExePath = $debugExe
+    }
 }
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     Fail "找不到可执行文件：$ExePath"
@@ -44,6 +105,7 @@ if (-not (Test-Path -LiteralPath $webDir -PathType Container)) {
 $tempRoot = Join-Path $RepoRoot ("target\smoke-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $serve = $null
+$dupServe = $null
 
 try {
     # 1) 版本回读：与 Cargo 三段 + installer/version.4th 一致。
@@ -120,44 +182,135 @@ try {
         Fail "serve 未就绪：$stderr"
     }
 
-    $index = (Invoke-WebRequest -UseBasicParsing -Uri $baseUrl -TimeoutSec 10).Content
+    # 4a) 同 --data-dir 二次启动必须触发 SERVE_DATA_DIR_IN_USE。
+    $dupOut = Join-Path $tempRoot "serve-dup.out"
+    $dupErr = Join-Path $tempRoot "serve-dup.err"
+    $dupServe = Start-Process -FilePath $ExePath -ArgumentList @("--serve", "--data-dir", (Quote-Arg $dataDir), "--web-dir", (Quote-Arg $webDir), "--port", "0") -PassThru -RedirectStandardOutput $dupOut -RedirectStandardError $dupErr -NoNewWindow
+    if (-not $dupServe.WaitForExit(10000)) {
+        Fail "同 --data-dir 二次启动 serve 未在 10 秒内退出"
+    }
+    if ($dupServe.ExitCode -eq 0) {
+        Fail "同 --data-dir 二次启动 serve 仍然成功"
+    }
+    $dupErrText = if (Test-Path -LiteralPath $dupErr) { Get-Content -LiteralPath $dupErr -Raw -Encoding UTF8 } else { "" }
+    if ($dupErrText -notmatch "SERVE_DATA_DIR_IN_USE") {
+        Fail "同 --data-dir 二次启动拒绝原因不符合预期：$dupErrText"
+    }
+    Write-Output "SERVE_DATA_DIR_IN_USE_OK"
+
+    # 4b) GET / 必须带 CSP 与 X-Frame-Options 安全响应头，并注入 token。
+    $indexResp = Invoke-WebRequest -UseBasicParsing -Uri $baseUrl -TimeoutSec 10
+    $csp = Get-HeaderValue $indexResp.Headers "Content-Security-Policy"
+    if (-not $csp -or $csp -notmatch "frame-ancestors 'none'" -or $csp -notmatch "script-src 'self'") {
+        Fail "GET / 缺少或弱化了 Content-Security-Policy：$csp"
+    }
+    $xfo = Get-HeaderValue $indexResp.Headers "X-Frame-Options"
+    if ($xfo.Trim().ToUpperInvariant() -ne "DENY") {
+        Fail "GET / 缺少 X-Frame-Options: DENY，实际：$xfo"
+    }
+    Write-Output "SERVE_SECURITY_HEADERS_OK"
+
+    $index = [string]$indexResp.Content
     if ($index -notmatch 'name="shisui-serve-token" content="([0-9a-f]+)"') {
         Fail "页面未注入 serve token"
     }
     $token = $Matches[1]
     $origin = $baseUrl.TrimEnd('/')
+    $apiUrl = $origin + "/api/invoke"
 
-    function Invoke-CompassApi {
-        param([string]$Command)
+    # 4c) 负向鉴权：无 token / 错误 token 返回 401；错误 Origin 返回 403。
+    $probeBody = '{"cmd":"load_holdings","args":{}}'
+    $noTokenResp = Invoke-ServeRawPost -Uri $apiUrl -Headers @{ "Origin" = $origin } -Body $probeBody
+    if ($noTokenResp.StatusCode -ne 401) {
+        Fail "无 token 调用 /api/invoke 应返回 401，实际 $($noTokenResp.StatusCode)"
+    }
+    $badTokenResp = Invoke-ServeRawPost -Uri $apiUrl -Headers @{ "x-shisui-token" = "invalid-token"; "Origin" = $origin } -Body $probeBody
+    if ($badTokenResp.StatusCode -ne 401) {
+        Fail "错误 token 调用 /api/invoke 应返回 401，实际 $($badTokenResp.StatusCode)"
+    }
+    Write-Output "SERVE_UNAUTHORIZED_401_OK"
+
+    $badOriginResp = Invoke-ServeRawPost -Uri $apiUrl -Headers @{ "x-shisui-token" = $token; "Origin" = "http://evil.example" } -Body $probeBody
+    if ($badOriginResp.StatusCode -ne 403) {
+        Fail "错误 Origin 调用 /api/invoke 应返回 403，实际 $($badOriginResp.StatusCode)"
+    }
+    Write-Output "SERVE_FORBIDDEN_ORIGIN_403_OK"
+
+    function Invoke-ServeApi {
+        param(
+            [string]$Command,
+            [hashtable]$CommandArgs = @{},
+            [switch]$AllowError
+        )
         $headers = @{ "x-shisui-token" = $token; "Origin" = $origin }
-        $body = @{ cmd = $Command; args = @{} } | ConvertTo-Json -Compress -Depth 5
-        $resp = Invoke-RestMethod -Uri ($origin + "/api/invoke") -Method Post -ContentType "application/json" -Headers $headers -Body $body -TimeoutSec 15
-        if (-not $resp.ok) {
+        $body = @{ cmd = $Command; args = $CommandArgs } | ConvertTo-Json -Compress -Depth 6
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+        $resp = Invoke-RestMethod -Uri $apiUrl -Method Post -ContentType "application/json" -Headers $headers -Body $bytes -TimeoutSec 15
+        if (-not $AllowError -and -not $resp.ok) {
             Fail "API $Command 失败：$($resp.error)"
+        }
+        if ($AllowError) {
+            return $resp
         }
         return $resp.data
     }
 
-    $state = (Invoke-CompassApi "get_compass_walkforward_report").status
+    # 4d) 拒绝未受检 save_holdings；验证 load_holdings_state + save_holdings_checked CAS 往返与冲突返回。
+    $unchecked = Invoke-ServeApi -Command "save_holdings" -CommandArgs @{ holdings = @() } -AllowError
+    if ($unchecked.ok) {
+        Fail "serve 不得接受未受检的 save_holdings"
+    }
+    if ([string]$unchecked.error -notmatch "save_holdings") {
+        Fail "未受检 save_holdings 拒绝原因不符合预期：$($unchecked.error)"
+    }
+    Write-Output "SERVE_UNCHECKED_SAVE_REJECTED"
+
+    $hState = Invoke-ServeApi -Command "load_holdings_state"
+    $rev1 = [string]$hState.revision
+    if (-not $rev1) {
+        Fail "load_holdings_state 未返回 revision"
+    }
+    $sampleHoldings = @(@{ code = "510300"; name = "沪深300ETF"; cost = 4.0; shares = 100.0 })
+    $saved = Invoke-ServeApi -Command "save_holdings_checked" -CommandArgs @{ holdings = $sampleHoldings; expected_revision = $rev1 }
+    $rev2 = [string]$saved.revision
+    if (-not $rev2 -or $rev2 -eq $rev1) {
+        Fail "save_holdings_checked 未返回新 revision（before=$rev1 after=$rev2）"
+    }
+    $hState2 = Invoke-ServeApi -Command "load_holdings_state"
+    if (@($hState2.holdings).Count -ne 1 -or $hState2.holdings[0].code -ne "510300" -or $hState2.revision -ne $rev2) {
+        Fail "持仓 CAS 往返读回不匹配"
+    }
+    $conflict = Invoke-ServeApi -Command "save_holdings_checked" -CommandArgs @{ holdings = $sampleHoldings; expected_revision = $rev1 } -AllowError
+    if ($conflict.ok) {
+        Fail "过期 revision 提交 save_holdings_checked 必须返回冲突"
+    }
+    if ([string]$conflict.error -notmatch "HOLDINGS_CONFLICT") {
+        Fail "持仓 CAS 冲突错误信息不符合预期：$($conflict.error)"
+    }
+    Write-Output "SERVE_HOLDINGS_CAS_OK"
+
+    $state = (Invoke-ServeApi "get_compass_walkforward_report").status
     if ($state -ne "not_run") { Fail "罗盘报告初始态应为 not_run，实际 $state" }
     Write-Output "COMPASS_NOT_RUN_OK"
 
     $reportPath = Join-Path $dataDir "compass_walkforward_report.json"
     [IO.File]::WriteAllText($reportPath, '{"rule_version":"bad","price_basis":"bad","indices":[]}', (New-Object Text.UTF8Encoding($false)))
-    $state = (Invoke-CompassApi "get_compass_walkforward_report").status
+    $state = (Invoke-ServeApi "get_compass_walkforward_report").status
     if ($state -ne "invalid") { Fail "罗盘报告错误态应为 invalid，实际 $state" }
     Write-Output "COMPASS_INVALID_OK"
 
     [IO.File]::WriteAllText($reportPath, '{"rule_version":"shisui-compass-analysis/1","price_basis":"unadjusted_price_only_no_dividends","indices":[]}', (New-Object Text.UTF8Encoding($false)))
-    $state = (Invoke-CompassApi "get_compass_walkforward_report").status
+    $state = (Invoke-ServeApi "get_compass_walkforward_report").status
     if ($state -ne "valid") { Fail "罗盘报告有效态应为 valid，实际 $state" }
     Write-Output "COMPASS_VALID_OK"
 
     Write-Output "SMOKE_OK"
 } finally {
-    if ($serve -and -not $serve.HasExited) {
-        Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue
-        $null = $serve.WaitForExit(5000)
+    foreach ($proc in @($dupServe, $serve)) {
+        if ($proc -and -not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $null = $proc.WaitForExit(5000)
+        }
     }
     Start-Sleep -Milliseconds 200
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
