@@ -14,7 +14,7 @@
 - `licenses\ECharts-NOTICE.txt` —— Apache ECharts 5.5.1 的 NOTICE（Copyright 2017-2024 The Apache Software Foundation）
 - `licenses\ECharts-LICENSE-d3.txt` —— ECharts 内 d3 派生部分的 BSD-3-Clause 许可（Copyright 2010-2016 Mike Bostock）
 - `licenses\zrender-LICENSE-5.6.0.txt` —— 内嵌 zrender 5.6.0 的 BSD-3-Clause 许可（Copyright (c) 2017, Baidu Inc.）
-- `licenses\crates\<crate>-<version>\` —— 随包进入产物的每个 Rust crate 的 LICENSE / COPYRIGHT / NOTICE 原文副本（构建时从 crates.io registry checkout 复制，与本机实际构建所用版本一一对应）
+- `licenses\crates\<crate>-<version>\` —— 随包进入产物的每个 Rust crate 的 LICENSE / COPYRIGHT / NOTICE 原文副本（构建时从 crates.io registry checkout 复制，与本机实际构建所用版本一一对应；除 `Apache-2.0` / `MIT` / `BSD-3-Clause` / `MPL-2.0` / `Zlib` 外，当前锁定依赖图还包含 `Unicode-3.0`、`BSD-2-Clause`、`ISC`、`CDLA-Permissive-2.0` 许可证的 crate，均按实际版本随目录一并收集）
 - `licenses\crates\CARGO-DEPENDENCIES.txt` —— 上述 crate 的完整清单（名称、版本、许可证声明）；registry checkout 里没有 LICENSE 文件的少数 crate 也列在其中并注明。
 
 ## 1. PaddleOCR / PP-OCRv4 模型
@@ -56,7 +56,7 @@
 
 ## 4. Rust / Cargo 依赖
 
-本软件由 Rust 构建，实际随包分发的 crate 由 `src-tauri/Cargo.lock` 锁定。构建时脚本会：
+本软件由 Rust 构建，实际随包分发的 crate 由 `src-tauri/Cargo.lock` 锁定。除根 `licenses\` 目录中集中收录的共享正文（`Apache-2.0`、`MIT`、`BSD-3-Clause`、`MPL-2.0`、`Zlib`）外，随包分发的 Rust crate 还会涉及 **`Unicode-3.0`**（如 `icu_*`、`unicode-ident`、`zerovec`、`zerofrom`、`yoke` 等）、**`BSD-2-Clause`**（如 `rav1e`、`av1-grain`、`v_frame`、`zerocopy`）、**`ISC`**（如 `ring`、`rustls-webpki`、`libloading`、`untrusted`、`rustls`）以及 **`CDLA-Permissive-2.0`**（`webpki-roots`）等许可证；这些 crate 的逐包许可证与声明原文会在发布构建时一并收集到 `licenses\crates\<crate>-<version>\`，并完整登记在 `licenses\crates\CARGO-DEPENDENCIES.txt`。构建时脚本会：
 
 1. 用 `cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc` 枚举**实际 Windows 目标**依赖图；
 2. **区分「随包」与「仅构建」**：从本包（shisui）出发，沿 **normal 依赖边**做闭包遍历——可达的 crate 视为随包分发；只出现在 dev/build 依赖边的 crate 归为「仅构建」，两者在 `licenses\crates\CARGO-DEPENDENCIES.txt` 中分开列出；

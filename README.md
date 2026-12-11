@@ -201,7 +201,7 @@ powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
 脚本会：
 
 1. 读取 `src-tauri/Cargo.toml` 版本。
-2. 检查 `Cargo.toml` / `tauri.conf.json` / `setup.nsi` 版本一致。
+2. 检查 `Cargo.toml` / `tauri.conf.json` / `version.4th` / `setup.nsi` 版本一致。
 3. 构建 release。
 4. 组装 payload、校验 OCR 资产哈希。
 5. 调用 NSIS 生成 `dist/Shisui-Setup-<version>.exe`。
@@ -240,15 +240,24 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -NodePath "C:\Program Files\nodejs\node.exe"
 ```
 
-检查内容包括：
+如需同时构建 debug 产物并执行运行入口冒烟（`scripts/smoke_release.ps1`）：
 
-- 版本一致性检查。
-- Rust 单元测试。
-- `node --check src/app.js`。
-- `node --check src/holdings-model.js`。
-- 持仓模型 Node 测试。
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
+```
 
-GitHub Actions 在 push / PR / 手动触发时执行同类检查；当前只做验证，不打包、不安装、不上传产物。
+`scripts/test.ps1` 检查内容包括：
+
+- 版本一致性检查（`installer/check_versions.ps1`）。
+- 7 个安装器自检：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`。
+- 发布路径边界自检：`Test-ReleasePathGuard`（`installer/release_common.ps1`）。
+- Rust lint：`cargo clippy --offline --locked --all-targets -- -D warnings`。
+- Rust 单元测试：`cargo test --offline --locked`。
+- 11 个前端 JS 语法检查（`node --check`）：`src/app.js`、`src/holdings-model.js`、`src/research-model.js`、`src/view-guard.js`、`src/ai-providers-model.js`、`src/bridge.js`、`src/web-adapter.js`、`src/web-fixtures.js`、`src/web-import-model.js`、`src/update-ui.js`、`src/layout-model.js`。
+- 8 个前端 Node 测试套件（`node --test`）：`tests/holdings-model.test.js`、`tests/research-model.test.js`、`tests/view-guard.test.js`、`tests/ai-providers-model.test.js`、`tests/web-import-model.test.js`、`tests/layout-model.test.js`、`tests/bridge.test.js`、`tests/update-ui.test.js`。
+- 传入 `-Smoke` 时额外执行：`cargo build --offline --locked` 与 `scripts/smoke_release.ps1`（校验版本信息、`--serve` 隔离/拒绝/令牌 API、罗盘三态）。
+
+GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执行版本检查、许可证完整性检查（`THIRD_PARTY_NOTICES.md` 与 `licenses/`）、上述 7 个安装器自检、`cargo clippy --locked`、`cargo test --locked`、`cargo build --locked`、`scripts/smoke_release.ps1` 以及 11 个前端语法检查与 8 个 Node 测试套件；当前只做验证，不打包、不安装、不上传产物。
 
 ## 数据源说明
 
