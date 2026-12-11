@@ -87,23 +87,23 @@ fn base_info(current: &str, source: String) -> UpdateInfo {
     }
 }
 
-fn version_parts(v: &str) -> Vec<u64> {
+fn version_parts(v: &str) -> Option<Vec<u32>> {
     v.trim()
         .trim_start_matches('v')
         .split('.')
         .map(|p| {
-            p.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0)
+            if p.is_empty() || p.len() > 10 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u32>().ok()
         })
         .collect()
 }
 
 fn version_gt(a: &str, b: &str) -> bool {
-    let pa = version_parts(a);
-    let pb = version_parts(b);
+    let (Some(pa), Some(pb)) = (version_parts(a), version_parts(b)) else {
+        return false;
+    };
     let n = pa.len().max(pb.len());
     for i in 0..n {
         let x = *pa.get(i).unwrap_or(&0);
@@ -148,7 +148,12 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 /// 仍拒绝：五段以上、预发布后缀、空段、非数字、带前导零的第四段。
 fn valid_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let digits = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 10
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u32>().is_ok()
+    };
     let canonical_fourth = |p: &str| p == "0" || (!p.starts_with('0') && digits(p));
     match parts.len() {
         3 => parts.iter().all(|p| digits(p)),
@@ -474,15 +479,28 @@ try {
         $fs.Dispose()
     }
 
-    # 重新以只读方式打开暂存副本并保持到安装结束：共享模式拒绝写入，
-    # Windows 加载器仍可读取执行。删除/改名窗口对同用户攻击者仍存在，见上。
-    $guard = [IO.File]::Open($staging, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    # 重新以只读共享方式打开暂存副本并保持到安装结束：禁止写入与删除/改名，
+    # Windows 加载器仍可读取执行。
+    $guard = [IO.File]::Open($staging, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
         # 1.3.9：/UPDATEVIEW = 可视安装——安装器跳过向导页直接显示进度条与
         # 文件展开日志（同 NSIS 安装窗），完成后自动退出；无需任何点击，
         # 中途取消按失败处理（恢复链路已有 pending 重试）。
+        # 附带当前 exe 所在目录作为 NSIS /D=<dir> 兜底（末尾无引号、非盘符根去掉尾斜杠）。
+        $installDir = Split-Path -Parent $exe
+        $installArgs = @("/UPDATEVIEW")
+        if ($installDir) {
+            if ($installDir -match '^[A-Za-z]:\\+$') {
+                $installDir = $installDir.Substring(0, 3)
+            } else {
+                $installDir = $installDir.TrimEnd('\')
+            }
+            if ($installDir) {
+                $installArgs += "/D=$installDir"
+            }
+        }
         Write-Log "launching installer (staged, update view)"
-        $p = Start-Process -FilePath $staging -ArgumentList "/UPDATEVIEW" -Wait -PassThru
+        $p = Start-Process -FilePath $staging -ArgumentList $installArgs -Wait -PassThru
     } finally {
         $guard.Dispose()
     }
@@ -825,6 +843,18 @@ mod tests {
     }
 
     #[test]
+    fn valid_version_rejects_u32_overflow() {
+        assert!(valid_version("4294967295.4294967295.4294967295.4294967295"));
+        assert!(!valid_version("4294967296.0.0"));
+        assert!(!valid_version("1.4294967296.0"));
+        assert!(!valid_version("1.2.4294967296"));
+        assert!(!valid_version("1.2.3.4294967296"));
+        assert!(!valid_version("1.2.3.99999999999"));
+        assert!(!version_gt("4294967296.0.0", "1.0.0"));
+        assert!(!version_gt("1.2.3.4294967296", "1.2.3"));
+    }
+
+    #[test]
     fn version_gt_handles_fourth_segment() {
         assert!(version_gt("1.3.10.1", "1.3.10"));
         assert!(version_gt("1.3.10.2", "1.3.10.1"));
@@ -960,9 +990,12 @@ mod tests {
         assert!(script.contains("Shisui-Setup-"));
         assert!(script.contains("[System.Security.Cryptography.SHA256]::Create()"));
         assert!(script.contains("暂存副本 SHA-256 与更新清单不一致"));
-        assert!(script.contains("[IO.FileShare]::Read -bor [IO.FileShare]::Delete"));
+        assert!(script.contains("[IO.FileShare]::Read)"));
+        assert!(!script.contains("[IO.FileShare]::Delete"));
         // 1.3.9：更新走可视安装模式（跳过向导页的进度/日志窗口），不再是 /S。
-        assert!(script.contains(r#"Start-Process -FilePath $staging -ArgumentList "/UPDATEVIEW" -Wait -PassThru"#));
+        assert!(script.contains(r#""/UPDATEVIEW""#));
+        assert!(script.contains(r#""/D=$installDir""#));
+        assert!(script.contains("Start-Process -FilePath $staging -ArgumentList $installArgs -Wait -PassThru"));
         assert!(!script.contains("ArgumentList \"/S\""));
         // C5：禁止字符串前缀比较。
         assert!(script.contains("function ConvertTo-VersionParts"));
@@ -991,6 +1024,41 @@ mod tests {
         assert!(exit_check < runtime_at, "运行版本回读必须在安装器成功后");
         assert!(runtime_at < success, "运行版本不一致必须先于 success 判定");
         assert!(script.contains("throw \"安装程序退出码"));
+    }
+
+    #[test]
+    fn helper_script_uses_read_only_share_and_passes_install_dir() {
+        let script = helper_script(
+            r"C:\updates\Shisui-Setup-1.4.0.10.exe",
+            r"E:\Program Files\Shisui\Shisui.exe",
+            4321,
+            "1.4.0.10",
+            "ab32hash",
+            r"C:\updates\update_result.json",
+            r"C:\updates\update.log",
+        );
+        assert!(
+            script.contains("[IO.FileShare]::Read)"),
+            "锁定暂存副本应使用只读共享（不允许 Delete）"
+        );
+        assert!(
+            !script.contains("[IO.FileShare]::Delete"),
+            "锁定暂存副本不得允许 FileShare::Delete"
+        );
+        assert!(
+            script.contains(r#""/UPDATEVIEW""#),
+            "更新助手必须传入 /UPDATEVIEW"
+        );
+        assert!(
+            script.contains(r#""/D=$installDir""#),
+            "更新助手必须以无额外引号形式将 /D=$installDir 传给 NSIS"
+        );
+        let updateview_pos = script.find(r#""/UPDATEVIEW""#).unwrap();
+        let dir_arg_pos = script.find(r#""/D=$installDir""#).unwrap();
+        assert!(
+            updateview_pos < dir_arg_pos,
+            "/UPDATEVIEW 必须先于 /D=$installDir（NSIS 要求 /D= 为最后一个参数）"
+        );
     }
 
     #[cfg(windows)]

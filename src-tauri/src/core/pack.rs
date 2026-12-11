@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::cell::Cell;
 
-use chrono::{Local, NaiveDate};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -600,7 +600,7 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
         version: PACK_VERSION,
         pack_id,
         as_of: spec.as_of.clone(),
-        created_at: Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        created_at: crate::core::data::now_cst().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
         scope: spec.scope.clone(),
         parent: spec.parent.clone(),
         files: file_metas,
@@ -634,7 +634,7 @@ fn switch_current(root: &Path, manifest: &PackManifest) -> Result<(), String> {
         pack_id: manifest.pack_id.clone(),
         manifest_path: current_manifest_path(&manifest.pack_id),
         manifest_sha256: sha256_hex(&manifest_bytes),
-        switched_at: Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        switched_at: crate::core::data::now_cst().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
     };
     let bytes = serde_json::to_vec_pretty(&pointer)
         .map_err(|e| format!("current 序列化失败：{e}"))?;

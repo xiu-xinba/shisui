@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, NaiveDate, TimeZone};
 use sha2::{Digest, Sha256};
 
 pub const KEEP_DAYS: i64 = 30;
@@ -149,21 +149,32 @@ pub fn archive_bytes_best_effort(
     content_type: &str,
     bytes: &[u8],
 ) {
-    let _ = archive_bytes_at(&raw_root(), Local::now(), source, dataset, url, content_type, bytes);
+    let _ = archive_bytes_at(
+        &raw_root(),
+        crate::core::data::now_cst(),
+        source,
+        dataset,
+        url,
+        content_type,
+        bytes,
+    );
 }
 
 /// 可注入 now/root 的归档入口（测试用）。
 /// 返回新建/修复后的 .bin 路径；bin+meta 已完整且内容一致时返回 None。
 /// 归档写入使用同目录临时文件 + sync + rename：bin 存在但 meta 缺失或不匹配时会重写修复。
-pub fn archive_bytes_at(
+pub fn archive_bytes_at<Tz: TimeZone>(
     root: &Path,
-    now: DateTime<Local>,
+    now: DateTime<Tz>,
     source: &str,
     dataset: &str,
     url: &str,
     content_type: &str,
     bytes: &[u8],
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, String>
+where
+    Tz::Offset: std::fmt::Display,
+{
     let sha = sha256_hex(bytes);
     let date = now.format("%Y-%m-%d").to_string();
     let dir = root
@@ -264,7 +275,7 @@ fn cleanup_with(root: &Path, today: NaiveDate, keep_days: i64, max_bytes: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::Local;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

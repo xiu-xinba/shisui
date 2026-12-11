@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Local, NaiveDate, Weekday};
+use chrono::{Datelike, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
 /// 内置官方日历年。
@@ -609,8 +609,12 @@ pub fn calendar_dir() -> PathBuf {
     crate::core::store::data_dir().join("calendar")
 }
 
+pub fn today_report_decision_in(root: &Path) -> ReportDecision {
+    report_decision(root, crate::core::data::now_cst().date_naive())
+}
+
 pub fn today_report_decision() -> ReportDecision {
-    report_decision(&calendar_dir(), Local::now().date_naive())
+    today_report_decision_in(&calendar_dir())
 }
 
 /// 读取某年日历；缺失且为内置年份时，原子写入内置 2026 日历后再返回。
@@ -1001,5 +1005,34 @@ mod tests {
             .expect("不可靠日历应带说明")
             .contains("日历不可靠"));
         let _ = std::fs::remove_dir_all(&unreliable_root);
+    }
+
+    fn report_decision_at_utc(root: &Path, now_utc: chrono::DateTime<chrono::Utc>) -> ReportDecision {
+        let cst_date = now_utc
+            .with_timezone(&crate::core::data::cst_offset())
+            .date_naive();
+        report_decision(root, cst_date)
+    }
+
+    #[test]
+    fn today_report_decision_uses_cst_date() {
+        let root = scratch("cst-date");
+        let decision = today_report_decision_in(&root);
+        assert_eq!(decision.date, crate::core::data::now_cst().date_naive());
+
+        let before_cst_midnight = chrono::DateTime::parse_from_rfc3339("2026-09-30T15:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let after_cst_midnight = chrono::DateTime::parse_from_rfc3339("2026-09-30T16:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let sep30 = report_decision_at_utc(&root, before_cst_midnight);
+        assert_eq!(sep30.date, date("2026-09-30"));
+        assert_eq!(sep30.day.status, DayStatus::Trading);
+
+        let oct01 = report_decision_at_utc(&root, after_cst_midnight);
+        assert_eq!(oct01.date, date("2026-10-01"));
+        assert_eq!(oct01.day.status, DayStatus::Closed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

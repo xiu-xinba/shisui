@@ -76,8 +76,13 @@ async fn get_quote_snapshot(holdings: Vec<Holding>) -> Result<QuoteSnapshot, Str
     tokio::task::spawn_blocking(move || {
         let codes: Vec<String> = holdings.iter().map(|h| h.code.trim().to_string()).collect();
         let quotes = core::data::holding_quotes(&codes, false);
-        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f").to_string();
-        Ok(QuoteSnapshot { id: format!("q-{stamp}"), created_at: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(), quotes })
+        let now = core::data::now_cst();
+        let stamp = now.format("%Y%m%d%H%M%S%3f").to_string();
+        Ok(QuoteSnapshot {
+            id: format!("q-{stamp}"),
+            created_at: now.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+            quotes,
+        })
     }).await.map_err(|e| e.to_string())?
 }
 
