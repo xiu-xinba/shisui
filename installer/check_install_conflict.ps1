@@ -3,7 +3,10 @@
     [int]$Owned = 0,
     [int]$LegacyOwned = 0,
     [string]$PayloadList = "",
-    [string]$PendingVersion = ""
+    [string]$PendingVersion = "",
+    [switch]$SelfTest,
+    [string]$SelfTest1216Hash = "",
+    [string]$SelfTest1215Hash = ""
 )
 $ErrorActionPreference = "Stop"
 function Norm([string]$p) { return [IO.Path]::GetFullPath($p).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) }
@@ -46,6 +49,10 @@ if ((Test-Path -LiteralPath $pending -PathType Leaf) -and $PendingVersion -ne ""
 }
 $expected1216Hash = "3e1f0184bccad1ef45a11da237c91f8282b667b05c63336b548cda91c50d3e31"
 $expected1215Hash = "02c433d102f42f312bab6dee6f9e22579320ba9402f50cbdf48936f49ef3b3eb"
+if ($SelfTest) {
+    if ($SelfTest1216Hash -match '^[0-9a-fA-F]{64}$') { $expected1216Hash = $SelfTest1216Hash.ToLowerInvariant() }
+    if ($SelfTest1215Hash -match '^[0-9a-fA-F]{64}$') { $expected1215Hash = $SelfTest1215Hash.ToLowerInvariant() }
+}
 $trustedLegacy = $false
 $legacyListName = ""
 $shisuiExe = Join-Path $root "Shisui.exe"

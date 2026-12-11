@@ -2,32 +2,18 @@
     [Parameter(Mandatory = $true)][string]$NewDir,
     [string]$PreviousDir = "",
     [string]$RegistryInstallDir = "",
-    [string]$Version = "1.2.23",
+    [string]$Version = "",
     [switch]$Apply,
     [switch]$Undo
 )
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($Version)) { Write-Output "RETIRE_FAIL=NO_VERSION"; exit 12 }
 function Normalize-Dir([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return "" }
     return [IO.Path]::GetFullPath($p).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
 }
 $new = Normalize-Dir $NewDir
 $prev = Normalize-Dir $PreviousDir
-if ($Undo) {
-    if ($prev -eq "") { Write-Output "RETIRE_UNDO_SKIP=NO_PREVIOUS"; exit 10 }
-    $retired = Join-Path $prev "Uninstall.exe.retired-$Version"
-    $original = Join-Path $prev "Uninstall.exe"
-    if (-not (Test-Path -LiteralPath $retired -PathType Leaf)) { Write-Output "RETIRE_UNDO_SKIP=NO_RETIRED"; exit 13 }
-    if (Test-Path -LiteralPath $original) { Write-Output "RETIRE_UNDO_SKIP=ORIGINAL_EXISTS"; exit 14 }
-    try {
-        Rename-Item -LiteralPath $retired -NewName "Uninstall.exe" -ErrorAction Stop
-        Write-Output "RETIRE_UNDO_OK=$original"
-        exit 0
-    } catch {
-        Write-Output ("RETIRE_UNDO_FAIL=" + $_.Exception.Message)
-        exit 2
-    }
-}
 if ($Undo) {
     if ($prev -eq "") { Write-Output "RETIRE_UNDO_SKIP=NO_PREVIOUS"; exit 10 }
     $retired = Join-Path $prev "Uninstall.exe.retired-$Version"

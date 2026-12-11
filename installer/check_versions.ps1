@@ -38,6 +38,7 @@ if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
     $fourth = $fourthRaw
 }
 $expected4 = "$($partsMatch.Groups[1].Value).$($partsMatch.Groups[2].Value).$($partsMatch.Groups[3].Value).$fourth"
+$expectedFull = if ($fourth -eq "0") { $cargoVersion } else { $expected4 }
 
 $tauriText = Get-Content -LiteralPath $tauriConf -Raw -Encoding UTF8
 try {
@@ -50,16 +51,23 @@ $tauriVersion = [string]$tauri.version
 $setupText = Get-Content -LiteralPath $setupNsi -Raw -Encoding UTF8
 $setupVersionMatch = [regex]::Match($setupText, '(?m)^\s*!define\s+PRODUCT_VERSION\s+"([^"]+)"\s*$')
 $setupVersion4Match = [regex]::Match($setupText, '(?m)^\s*!define\s+PRODUCT_VERSION4\s+"([^"]+)"\s*$')
+$setupVersionFullMatch = [regex]::Match($setupText, '(?m)^\s*!define\s+PRODUCT_VERSION_FULL\s+"([^"]+)"\s*$')
 
 $setupVersion = if ($setupVersionMatch.Success) { $setupVersionMatch.Groups[1].Value } else { "<缺失>" }
 $setupVersion4 = if ($setupVersion4Match.Success) { $setupVersion4Match.Groups[1].Value } else { "<缺失>" }
+$setupVersionFull = if ($setupVersionFullMatch.Success) { $setupVersionFullMatch.Groups[1].Value } else { "<缺失>" }
+
+$buildReleasePath = Join-Path $installerDir "build_release.ps1"
+$buildReleaseText = if (Test-Path -LiteralPath $buildReleasePath -PathType Leaf) { Get-Content -LiteralPath $buildReleasePath -Raw -Encoding UTF8 } else { "" }
 
 $indexText = Get-Content -LiteralPath $indexHtml -Raw -Encoding UTF8
 
 Write-Output "Cargo.toml:              $cargoVersion"
 Write-Output "tauri.conf.json:         $tauriVersion"
+Write-Output "version.4th:             $fourth"
 Write-Output "setup.nsi fallback:      $setupVersion"
 Write-Output "setup.nsi 4-part:        $setupVersion4"
+Write-Output "setup.nsi full:          $setupVersionFull"
 Write-Output "src/index.html 侧栏:     动态（id=side-version）"
 
 $errors = @()
@@ -74,15 +82,39 @@ if (-not $setupVersionMatch.Success) {
 if (-not $setupVersion4Match.Success) {
     $errors += "setup.nsi 缺少 !define PRODUCT_VERSION4 回退定义"
 } elseif ($setupVersion4 -ne $expected4) {
-    # 回退定义允许 .0 或与 version.4th 一致的四段（实际构建用 /DPRODUCT_VERSION4 覆盖），
-    # 但必须与 Cargo 在同一条版本线上（前三段一致、第四段 0-65535）。
-    $fallbackBase = $setupVersion4 -replace '\.\d+$', ''
-    if ("$fallbackBase.$fourth" -ne $setupVersion4 -and $fallbackBase -ne $cargoVersion) {
-        $errors += "setup.nsi 的 PRODUCT_VERSION4 回退值 '$setupVersion4' 与期望 '$expected4' 不一致"
-    }
+    $errors += "setup.nsi 的 PRODUCT_VERSION4 回退值 '$setupVersion4' 与期望 '$expected4' 不一致"
+}
+if (-not $setupVersionFullMatch.Success) {
+    $errors += "setup.nsi 缺少 !define PRODUCT_VERSION_FULL 回退定义"
+} elseif ($setupVersionFull -ne $expectedFull) {
+    $errors += "setup.nsi 的 PRODUCT_VERSION_FULL 回退值 '$setupVersionFull' 与期望 '$expectedFull' 不一致"
 }
 if ($setupText -notmatch 'VIProductVersion\s+"\$\{PRODUCT_VERSION4\}"') {
     $errors += "setup.nsi 的 VIProductVersion 必须使用 PRODUCT_VERSION4 宏"
+}
+if ($setupText -notmatch 'BrandingText\s+"\$\{PRODUCT_NAME\}\s+v\$\{PRODUCT_VERSION_FULL\}"') {
+    $errors += "setup.nsi 的 BrandingText 必须使用 PRODUCT_VERSION_FULL 宏"
+}
+if ($setupText -notmatch 'MUI_WELCOMEPAGE_TEXT\s+"[^"]*\$\{PRODUCT_VERSION_FULL\}') {
+    $errors += "setup.nsi 的欢迎页文本必须使用 PRODUCT_VERSION_FULL 宏"
+}
+if ($setupText -notmatch 'installed by \$\{PRODUCT_NAME\} Setup \$\{PRODUCT_VERSION_FULL\}') {
+    $errors += "setup.nsi 的 .shisui-owned 标记必须使用 PRODUCT_VERSION_FULL 宏"
+}
+if ($setupText -notmatch 'PRODUCT_OUTFILE\s+"\.\.\\dist\\Shisui-Setup-\$\{PRODUCT_VERSION_FULL\}\.exe"') {
+    $errors += "setup.nsi 的 PRODUCT_OUTFILE 必须使用 PRODUCT_VERSION_FULL 宏"
+}
+if ($setupText -notmatch 'check_install_conflict\.ps1"[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'check_install_conflict\.ps1"[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用 check_install_conflict.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+}
+if ($setupText -notmatch 'write_pending\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'write_pending\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用 write_pending.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+}
+if ($setupText -notmatch 'retire_old_uninstaller\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'retire_old_uninstaller\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用 retire_old_uninstaller.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+}
+if ($buildReleaseText -notmatch '/DPRODUCT_VERSION_FULL=\$versionFull') {
+    $errors += "build_release.ps1 未向 makensis 传入 /DPRODUCT_VERSION_FULL=`$versionFull"
 }
 if ($indexText -notmatch 'id="side-version"') {
     $errors += "src/index.html 的侧栏版本缺少 id=side-version，无法动态填充"

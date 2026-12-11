@@ -154,7 +154,7 @@ try {
     Write-Output "ECHARTS_SHA256=$echartsSha"
 
     Copy-Item -Path (Join-Path $licensesSource "*") -Destination (Join-Path $stageDir "licenses") -Recurse -Force
-    $requiredLicenses = @("APACHE-2.0.txt", "MIT.txt", "ONNX-Runtime-LICENSE.txt", "ECharts-LICENSE-$echartsVersion.txt", "ECharts-NOTICE.txt", "ECharts-LICENSE-d3.txt", "zrender-LICENSE-$zrenderVersion.txt", "BSD-3-Clause.txt")
+    $requiredLicenses = @("APACHE-2.0.txt", "MIT.txt", "BSD-3-Clause.txt", "MPL-2.0.txt", "Zlib.txt", "ONNX-Runtime-LICENSE.txt", "ONNX-Runtime-ThirdPartyNotices.txt", "ECharts-LICENSE-$echartsVersion.txt", "ECharts-NOTICE.txt", "ECharts-LICENSE-d3.txt", "zrender-LICENSE-$zrenderVersion.txt")
     foreach ($requiredLicense in $requiredLicenses) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageDir "licenses\$requiredLicense") -PathType Leaf)) { throw "缺少随包许可证正文：licenses\$requiredLicense" }
     }
@@ -307,10 +307,12 @@ try {
     # 正式 payload 在整组校验完成前不动；NSIS 直接使用隔离暂存目录。
     Assert-PathInside $distDir $stageDir "payload(staging)"
     & icacls.exe $stageDir /setintegritylevel Medium /T /C | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "设置 staging 完整性标签失败：$stageDir" }
     & icacls.exe $distDir /setintegritylevel Medium | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "设置 dist 完整性标签失败：$distDir" }
 
     Write-Output "== NSIS =="
-    $nsisArgs = @("/DPRODUCT_VERSION=$version", "/DPRODUCT_VERSION4=$version4", "/DPRODUCT_OUTFILE=$tempSetupPath", "/DPRODUCT_PAYLOAD_DIR=$stageDir", "setup.nsi")
+    $nsisArgs = @("/DPRODUCT_VERSION=$version", "/DPRODUCT_VERSION4=$version4", "/DPRODUCT_VERSION_FULL=$versionFull", "/DPRODUCT_OUTFILE=$tempSetupPath", "/DPRODUCT_PAYLOAD_DIR=$stageDir", "setup.nsi")
     Push-Location $installerDir
     try { & $makensis @nsisArgs; $nsisExit = $LASTEXITCODE } finally { Pop-Location }
     if ($nsisExit -ne 0) { throw "makensis 失败（exit $nsisExit）" }
@@ -349,10 +351,28 @@ try {
     if (-not (Test-Path -LiteralPath $archiveDirsManifest -PathType Leaf)) { throw "归档缺少 .shisui-dirs" }
     $filesRaw = [IO.File]::ReadAllText($archiveFilesManifest, [Text.Encoding]::UTF8)
     $dirsRaw = [IO.File]::ReadAllText($archiveDirsManifest, [Text.Encoding]::UTF8)
-    $lastFile = ($filesRaw.TrimEnd([char]13, [char]10) -split "`r?`n")[-1]
-    $lastDir = ($dirsRaw.TrimEnd([char]13, [char]10) -split "`r?`n")[-1]
-    if ($lastFile -ne "THIRD_PARTY_NOTICES.md") { throw "归档 .shisui-files 最后一项异常：$lastFile" }
-    if ($lastDir -ne "licenses") { throw "归档 .shisui-dirs 最后一项异常：$lastDir" }
+    $archiveFiles = @($filesRaw.TrimEnd([char]13, [char]10) -split "`r?`n" | Where-Object { $_ -ne "" })
+    $archiveDirs = @($dirsRaw.TrimEnd([char]13, [char]10) -split "`r?`n" | Where-Object { $_ -ne "" })
+    if ($archiveFiles.Count -eq 0) { throw "归档 .shisui-files 为空" }
+    if ($archiveDirs.Count -eq 0) { throw "归档 .shisui-dirs 为空" }
+    $archiveFileSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $archiveFiles) { [void]$archiveFileSet.Add($item) }
+    $archiveDirSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $archiveDirs) { [void]$archiveDirSet.Add($item) }
+    if ($archiveFiles.Count -ne $installedFiles.Count -or -not $archiveFileSet.SetEquals($installedFiles)) {
+        throw "归档 .shisui-files 与 payload install-files.txt 集合不一致（archive=$($archiveFiles.Count) expected=$($installedFiles.Count)）"
+    }
+    if ($archiveDirs.Count -ne $sortedDirs.Count -or -not $archiveDirSet.SetEquals([string[]]$sortedDirs)) {
+        throw "归档 .shisui-dirs 与 payload install-dirs.txt 集合不一致（archive=$($archiveDirs.Count) expected=$($sortedDirs.Count)）"
+    }
+    foreach ($reqFile in @("Shisui.exe", "THIRD_PARTY_NOTICES.md")) {
+        if (-not $archiveFileSet.Contains($reqFile)) { throw "归档 .shisui-files 缺少必需项：$reqFile" }
+    }
+    foreach ($reqDir in @("assets", "licenses")) {
+        if (-not $archiveDirSet.Contains($reqDir)) { throw "归档 .shisui-dirs 缺少必需项：$reqDir" }
+    }
+    $lastFile = $archiveFiles[-1]
+    $lastDir = $archiveDirs[-1]
     Write-Output "ARCHIVE_MANIFEST_LAST=$lastFile|$lastDir"
     if ($filesRaw.EndsWith([char]10) -or $dirsRaw.EndsWith([char]10)) { Write-Output "ARCHIVE_MANIFEST_EOF=TRAILING_NEWLINE" } else { Write-Output "ARCHIVE_MANIFEST_EOF=NO_TRAILING_NEWLINE" }
     Write-Output "ARCHIVE_CHECK=OK"

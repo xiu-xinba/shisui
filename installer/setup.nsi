@@ -10,7 +10,10 @@ Unicode true
   !define PRODUCT_VERSION "1.4.0"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.4.0.0"
+  !define PRODUCT_VERSION4 "1.4.0.10"
+!endif
+!ifndef PRODUCT_VERSION_FULL
+  !define PRODUCT_VERSION_FULL "1.4.0.10"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -36,7 +39,7 @@ Var UpdateView
 
 ; 发布脚本可传入临时输出名，先写 .building.exe，成功后再改名为正式包
 !ifndef PRODUCT_OUTFILE
-  !define PRODUCT_OUTFILE "..\dist\Shisui-Setup-${PRODUCT_VERSION}.exe"
+  !define PRODUCT_OUTFILE "..\dist\Shisui-Setup-${PRODUCT_VERSION_FULL}.exe"
 !endif
 ; 发布脚本可传入 payload 目录（支持 -DistDir 隔离构建）；默认与历史行为一致
 !ifndef PRODUCT_PAYLOAD_DIR
@@ -45,7 +48,7 @@ Var UpdateView
 
 Name "${PRODUCT_NAME}"
 Caption "${PRODUCT_NAME} 安装"
-BrandingText "${PRODUCT_NAME} v${PRODUCT_VERSION}"
+BrandingText "${PRODUCT_NAME} v${PRODUCT_VERSION_FULL}"
 OutFile "${PRODUCT_OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\${PRODUCT_DIR}"
 RequestExecutionLevel user
@@ -65,7 +68,7 @@ VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION4}"
 !define MUI_UNICON "..\src-tauri\icons\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${PRODUCT_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "将安装 ${PRODUCT_NAME} v${PRODUCT_VERSION} —— 面向 A 股 ETF 的本地量化研判工具。$\r$\n$\r$\n· 持仓、AI Key、研判报告与界面偏好都只保存在本机$\r$\n· 只有你主动点击「AI 解读」等操作时，才会把对应内容发送到你配置的接口$\r$\n· 支持原位升级，自动读取旧版安装位置，并保留计划任务的启用/禁用与时间设置$\r$\n· 按《李大霄投资战略（第三版）》框架推演，不构成投资建议"
+!define MUI_WELCOMEPAGE_TEXT "将安装 ${PRODUCT_NAME} v${PRODUCT_VERSION_FULL} —— 面向 A 股 ETF 的本地量化研判工具。$\r$\n$\r$\n· 持仓、AI Key、研判报告与界面偏好都只保存在本机$\r$\n· 只有你主动点击「AI 解读」等操作时，才会把对应内容发送到你配置的接口$\r$\n· 支持原位升级，自动读取旧版安装位置，并保留计划任务的启用/禁用与时间设置$\r$\n· 按《李大霄投资战略（第三版）》框架推演，不构成投资建议"
 !define MUI_DIRECTORYPAGE_TEXT_TOP "若检测到旧版，安装程序会沿用原安装位置；也可在此修改。持仓、设置与研判报告不会被删除。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${PRODUCT_NAME}"
@@ -111,6 +114,56 @@ FunctionEnd
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+; 剥离目录路径末尾多余的 "\"（保留盘符根目录如 "C:\" 不被削成 "C:"），防止传递给 PowerShell 时触发 \" 引号转义。
+!macro _STRIP_TRAILING_SLASH_BODY LABEL_PREFIX
+  Exch $R0
+  Push $R1
+  Push $R2
+  ${LABEL_PREFIX}_loop:
+    StrLen $R1 $R0
+    ${If} $R1 == 0
+      Goto ${LABEL_PREFIX}_done
+    ${EndIf}
+    ${If} $R1 == 3
+      StrCpy $R2 $R0 1 1
+      ${If} $R2 == ":"
+        StrCpy $R2 $R0 1 2
+        ${If} $R2 == "\"
+          Goto ${LABEL_PREFIX}_done
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    StrCpy $R2 $R0 1 -1
+    ${If} $R2 == "\"
+      StrCpy $R0 $R0 -1
+      Goto ${LABEL_PREFIX}_loop
+    ${EndIf}
+  ${LABEL_PREFIX}_done:
+  Pop $R2
+  Pop $R1
+  Exch $R0
+!macroend
+
+Function StripTrailingSlash
+  !insertmacro _STRIP_TRAILING_SLASH_BODY strip
+FunctionEnd
+
+Function un.StripTrailingSlash
+  !insertmacro _STRIP_TRAILING_SLASH_BODY un_strip
+FunctionEnd
+
+!macro STRIP_TRAILING_SLASH VAR
+  Push ${VAR}
+  Call StripTrailingSlash
+  Pop ${VAR}
+!macroend
+
+!macro UN_STRIP_TRAILING_SLASH VAR
+  Push ${VAR}
+  Call un.StripTrailingSlash
+  Pop ${VAR}
+!macroend
+
 Function .onInit
   ; $UpgradeInstall=1 表示检测到旧安装（升级）；$TaskExists=1 表示当前已存在拾穗计划任务
   StrCpy $UpgradeInstall 0
@@ -119,6 +172,7 @@ Function .onInit
   StrCpy $LegacyDir ""
   StrCpy $PreviousShisuiDir ""
   StrCpy $UpdateView 0
+  !insertmacro STRIP_TRAILING_SLASH $INSTDIR
 
   ; 1.3.9：/UPDATEVIEW（更新助手传入）→ 可视安装模式：跳过向导页，
   ; 直接显示 InstFiles 进度条与文件展开日志；仍可取消，取消按失败处理。
@@ -154,10 +208,7 @@ Function .onInit
   ${EndIf}
   ; 规范化旧安装目录的末尾分隔符，供跨目录判断与退役使用。
   ${If} $0 != ""
-    StrCpy $1 $0 1 -1
-    ${If} $1 == "\"
-      StrCpy $0 $0 -1
-    ${EndIf}
+    !insertmacro STRIP_TRAILING_SLASH $0
   ${EndIf}
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\*.*"
@@ -171,11 +222,14 @@ Function .onInit
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\${PRODUCT_EXE}"
     StrCpy $PreviousShisuiDir $0
+    !insertmacro STRIP_TRAILING_SLASH $PreviousShisuiDir
   ${EndIf}
 
   ; 记录旧品牌遗留目录：必须有旧品牌注册路径，不能仅凭同名 CangMou.exe 认定。
   ReadRegStr $2 HKCU "Software\${LEGACY_DIR}" "InstallDir"
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
+  !insertmacro STRIP_TRAILING_SLASH $2
+  !insertmacro STRIP_TRAILING_SLASH $3
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\${LEGACY_EXE}"
   ${AndIfNot} ${FileExists} "$0\.shisui-owned"
@@ -317,6 +371,25 @@ FunctionEnd
 ; - 否则若目标目录已有本产品的顶层同名文件或 assets/licenses，则中止，避免覆盖外来文件。
 Function CheckInstallDirConflict
   StrCpy $CheckName ""
+  !insertmacro STRIP_TRAILING_SLASH $INSTDIR
+  ${If} $INSTDIR == ""
+    IfSilent conflict_empty_silent
+    MessageBox MB_OK|MB_ICONSTOP "安装目录不能为空。请选择有效的安装目录后重试。" /SD IDABORT
+    Abort
+    conflict_empty_silent:
+      SetErrorLevel 2
+      Abort
+  ${EndIf}
+  StrCpy $0 $INSTDIR 1 -1
+  ${If} $0 == "\"
+    StrCpy $CheckName "$INSTDIR"
+    IfSilent conflict_root_silent
+    MessageBox MB_OK|MB_ICONSTOP "不允许直接安装到磁盘根目录（$CheckName）。请选择子目录后重试。" /SD IDABORT
+    Abort
+    conflict_root_silent:
+      SetErrorLevel 2
+      Abort
+  ${EndIf}
   StrCpy $OwnedInstall 0
   ${If} ${FileExists} "$INSTDIR\.shisui-owned"
   ${AndIf} ${FileExists} "$INSTDIR\.shisui-files"
@@ -324,10 +397,12 @@ Function CheckInstallDirConflict
     StrCpy $OwnedInstall 1
   ${EndIf}
   ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  !insertmacro STRIP_TRAILING_SLASH $0
   ${If} $0 == "$INSTDIR"
     StrCpy $OwnedInstall 1
   ${EndIf}
   ReadRegStr $0 HKCU "Software\${PRODUCT_DIR}" "InstallDir"
+  !insertmacro STRIP_TRAILING_SLASH $0
   ${If} $0 == "$INSTDIR"
     StrCpy $OwnedInstall 1
   ${EndIf}
@@ -349,7 +424,7 @@ Function CheckInstallDirConflict
   ${IfNot} ${FileExists} "$PLUGINSDIR\payload-files.txt"
     File "/oname=$PLUGINSDIR\payload-files.txt" "${PRODUCT_PAYLOAD_DIR}\install-files.txt"
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1 -PayloadList "$PLUGINSDIR\payload-files.txt" -PendingVersion "${PRODUCT_VERSION}"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1 -PayloadList "$PLUGINSDIR\payload-files.txt" -PendingVersion "${PRODUCT_VERSION_FULL}"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -364,6 +439,14 @@ Function CheckInstallDirConflict
 FunctionEnd
 
 Function .onVerifyInstDir
+  !insertmacro STRIP_TRAILING_SLASH $INSTDIR
+  ${If} $INSTDIR == ""
+    Abort
+  ${EndIf}
+  StrCpy $0 $INSTDIR 1 -1
+  ${If} $0 == "\"
+    Abort
+  ${EndIf}
   Call CheckInstallDirConflict
 FunctionEnd
 
@@ -374,12 +457,19 @@ Section "主程序（必需）" SecMain
   SetShellVarContext current
   ; 静默安装也要做冲突预检（GUI 已在目录页做过）。
   Call CheckInstallDirConflict
+  ${If} $PreviousShisuiDir != ""
+    !insertmacro STRIP_TRAILING_SLASH $PreviousShisuiDir
+    StrCpy $0 $PreviousShisuiDir 1 -1
+    ${If} $0 == "\"
+      StrCpy $PreviousShisuiDir ""
+    ${EndIf}
+  ${EndIf}
   SetOutPath "$INSTDIR"
   ; C2.2：受控待完成状态。记录目标目录、候选版本、前代身份与阶段。
   InitPluginsDir
   File "/oname=$PLUGINSDIR\write_pending.ps1" "write_pending.ps1"
   ClearErrors
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage pre_payload'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage pre_payload'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -416,7 +506,7 @@ Section "主程序（必需）" SecMain
   ${IfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
     Goto install_write_failed
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage payload_done'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage payload_done'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -427,7 +517,7 @@ Section "主程序（必需）" SecMain
   ${AndIf} $PreviousShisuiDir != "$INSTDIR"
     InitPluginsDir
     File "/oname=$PLUGINSDIR\retire_old_uninstaller.ps1" "retire_old_uninstaller.ps1"
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Apply'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Apply'
     Pop $0
     Pop $1
     ${If} $0 == 0
@@ -444,7 +534,7 @@ Section "主程序（必需）" SecMain
       retire_abort_done:
       Quit
     ${EndIf}
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage retired'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage retired'
     Pop $0
     Pop $1
     ${If} $0 != 0
@@ -458,15 +548,15 @@ Section "主程序（必需）" SecMain
     ${If} $TaskMigrateFailed == 1
       ${If} $PreviousShisuiDir != ""
       ${AndIf} $PreviousShisuiDir != "$INSTDIR"
-        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION}" -Undo'
+        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Undo'
         Pop $2
         Pop $3
         ${If} $2 != 0
         ${AndIf} $2 != 13
           SetErrorLevel 6
-          DetailPrint "任务迁移失败且旧卸载入口撤销失败（exit $2）：$3；恢复件保留在 $PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}。"
+          DetailPrint "任务迁移失败且旧卸载入口撤销失败（exit $2）：$3；恢复件保留在 $PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION_FULL}。"
           IfSilent undo_abort_done
-          MessageBox MB_OK|MB_ICONSTOP "任务迁移失败，且旧卸载入口撤销失败（exit $2）。恢复件保留在：$PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION}。请手动恢复后再试。" /SD IDOK
+          MessageBox MB_OK|MB_ICONSTOP "任务迁移失败，且旧卸载入口撤销失败（exit $2）。恢复件保留在：$PreviousShisuiDir\Uninstall.exe.retired-${PRODUCT_VERSION_FULL}。请手动恢复后再试。" /SD IDOK
           undo_abort_done:
           Quit
         ${EndIf}
@@ -482,7 +572,7 @@ Section "主程序（必需）" SecMain
   ${ElseIf} $TaskExists == 2
     DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION}" -PreviousDir "$PreviousShisuiDir" -Stage task_done'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage task_done'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -513,7 +603,7 @@ Section "主程序（必需）" SecMain
 
   ; C2：目录归属标记（仅用于识别“本安装写过这个目录”，不授权整目录递归删除）。
   FileOpen $2 "$INSTDIR\.shisui-owned" w
-  FileWrite $2 "installed by ${PRODUCT_NAME} Setup ${PRODUCT_VERSION}"
+  FileWrite $2 "installed by ${PRODUCT_NAME} Setup ${PRODUCT_VERSION_FULL}"
   FileClose $2
   SetFileAttributes "$INSTDIR\.shisui-owned" HIDDEN
 
@@ -708,12 +798,20 @@ SectionEnd
 Section "Uninstall"
   Call un.CloseRunningApps
   SetShellVarContext current
+  !insertmacro UN_STRIP_TRAILING_SLASH $INSTDIR
+  StrCpy $0 $INSTDIR 1 -1
+  ${If} $INSTDIR == ""
+  ${OrIf} $0 == "\"
+    MessageBox MB_OK|MB_ICONSTOP "安装根目录无效（$INSTDIR），已停止卸载以避免误删。" /SD IDOK
+    Abort
+  ${EndIf}
 
   ; 归属判定：注册表 InstallLocation 指向本目录才算“当前安装”。
   ; 若注册表指向另一个目录（旧目录/迁移后遗留），只删除本目录内的自有文件，
   ; 不动快捷方式、计划任务、注册表与运行数据，避免破坏当前安装。
   StrCpy $OwnedInstall 0
   ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  !insertmacro UN_STRIP_TRAILING_SLASH $0
   ${If} $0 == "$INSTDIR"
     StrCpy $OwnedInstall 1
   ${ElseIf} $0 == ""

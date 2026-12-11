@@ -12,11 +12,38 @@ $failed = 0
 function Fail([string]$m) { Write-Output "C2_CONFLICT_FAIL: $m"; $script:failed++ }
 $helper = Join-Path $PSScriptRoot "check_install_conflict.ps1"
 function Run([string]$r, [int]$owned, [int]$legacy = 0) {
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $r -Owned $owned -LegacyOwned $legacy 2>&1
-    return @{ Code = $LASTEXITCODE; Out = ($out -join [Environment]::NewLine) }
+    return Run-WithLegacySelfTest $r $owned $legacy
 }
-function HashOf([string]$p) { if (Test-Path -LiteralPath $p -PathType Leaf) { return (Get-FileHash $p -Algorithm SHA256).Hash } return "" }
+function HashOf([string]$p) { if (Test-Path -LiteralPath $p -PathType Leaf) { return (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() } return "" }
 function WriteLines([string]$p, [string[]]$lines) { [IO.File]::WriteAllText($p, ($lines -join [Environment]::NewLine), (New-Object Text.UTF8Encoding($false))) }
+function New-SyntheticExe([string]$path, [string]$version) {
+    $parent = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    Add-Type -TypeDefinition @"
+using System.Reflection;
+[assembly: AssemblyFileVersion("$version")]
+public class ShisuiSyntheticStub { public static void Main() {} }
+"@ -OutputAssembly $path -OutputType ConsoleApplication
+}
+function Run-WithLegacySelfTest([string]$r, [int]$owned, [int]$legacy = 0, [string]$payloadList = "", [string]$pendingVer = "", [string]$h1216 = "", [string]$h1215 = "") {
+    $argsList = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $helper, "-Root", $r, "-Owned", $owned, "-LegacyOwned", $legacy)
+    if ($payloadList -ne "") { $argsList += @("-PayloadList", $payloadList) }
+    if ($pendingVer -ne "") { $argsList += @("-PendingVersion", $pendingVer) }
+    if ($h1216 -ne "" -or $h1215 -ne "") {
+        $argsList += "-SelfTest"
+        if ($h1216 -ne "") { $argsList += @("-SelfTest1216Hash", $h1216) }
+        if ($h1215 -ne "") { $argsList += @("-SelfTest1215Hash", $h1215) }
+    }
+    $oldPref = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $out = & powershell @argsList 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $oldPref
+    }
+    return @{ Code = $code; Out = ($out -join [Environment]::NewLine) }
+}
 
 $empty = Join-Path $dir "empty"
 New-Item -ItemType Directory -Force -Path $empty | Out-Null
@@ -91,41 +118,54 @@ $r = Run $old 1 1
 if ($r.Code -ne 2) { Fail "无标记/非可信旧版应拒绝，实际 $($r.Code)" }
 if (-not (Test-Path -LiteralPath (Join-Path $old "Shisui.exe"))) { Fail "非可信旧版预检删除了文件" }
 
-# 9) 可信 1.2.16：标记 + 实际二进制哈希 + 归档清单 → 原位升级允许。
-$oldSrc = if ($Payload1216) {
-    $Payload1216
-} elseif ($env:SHISUI_SELFTEST_1216_PAYLOAD) {
-    $env:SHISUI_SELFTEST_1216_PAYLOAD
+# 9) 可信 1.2.16：标记 + 实际二进制哈希 + 归档清单 → 原位升级允许（无外部路径时使用合成夹具）。
+$useReal1216 = $false
+$oldSrc = ""
+if ($Payload1216 -and (Test-Path -LiteralPath (Join-Path $Payload1216 "Shisui.exe") -PathType Leaf)) {
+    $oldSrc = $Payload1216
+    $useReal1216 = $true
+} elseif ($env:SHISUI_SELFTEST_1216_PAYLOAD -and (Test-Path -LiteralPath (Join-Path $env:SHISUI_SELFTEST_1216_PAYLOAD "Shisui.exe") -PathType Leaf)) {
+    $oldSrc = $env:SHISUI_SELFTEST_1216_PAYLOAD
+    $useReal1216 = $true
 } else {
-    "C:\Users\31948\AppData\Local\Temp\shisui-1216-payload"
+    $oldSrc = Join-Path $dir "synth-1216-payload"
+    New-Item -ItemType Directory -Force -Path (Join-Path $oldSrc "assets\ocr") | Out-Null
+    New-SyntheticExe (Join-Path $oldSrc "Shisui.exe") "1.2.16"
+    [IO.File]::WriteAllText((Join-Path $oldSrc "README.txt"), "README-1.2.16", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $oldSrc "Uninstall.exe"), "UNINST-1.2.16", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $oldSrc "assets\ocr\ppocr_keys_v1.txt"), "KEYS-1.2.16", (New-Object Text.UTF8Encoding($false)))
 }
-$has1216 = Test-Path -LiteralPath (Join-Path $oldSrc "Shisui.exe")
-if ($has1216) {
-    $old1216 = Join-Path $dir "old-1216"
-    New-Item -ItemType Directory -Force -Path (Join-Path $old1216 "assets\ocr") | Out-Null
-    Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $old1216 "Shisui.exe") -Force
-    Copy-Item (Join-Path $oldSrc "README.txt") (Join-Path $old1216 "README.txt") -Force
-    Copy-Item (Join-Path $oldSrc "Uninstall.exe") (Join-Path $old1216 "Uninstall.exe") -Force
-    Copy-Item (Join-Path $oldSrc "assets\ocr\ppocr_keys_v1.txt") (Join-Path $old1216 "assets\ocr\ppocr_keys_v1.txt") -Force
-    [IO.File]::WriteAllText((Join-Path $old1216 ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
-    $r = Run $old1216 1 1
-    if ($r.Code -ne 0) { Fail "可信 1.2.16 原位升级应允许，实际 $($r.Code)：$($r.Out)" }
-    # 同名 CangMou.exe 不在 1.2.16 清单内：必须冲突且保留。
-    [IO.File]::WriteAllText((Join-Path $old1216 "CangMou.exe"), "USER-CANGMOU", (New-Object Text.UTF8Encoding($false)))
-    $before = HashOf (Join-Path $old1216 "CangMou.exe")
-    $r = Run $old1216 1 1
-    if ($r.Code -ne 2) { Fail "1.2.16 目录中的同名 CangMou.exe 应冲突，实际 $($r.Code)" }
-    if ((HashOf (Join-Path $old1216 "CangMou.exe")) -ne $before) { Fail "CangMou.exe 冲突时被改写" }
-} else {
-    Write-Output "C2_CONFLICT_1216_SKIP=payload missing"
-}
+$hash1216 = if ($useReal1216) { "" } else { HashOf (Join-Path $oldSrc "Shisui.exe") }
+
+$synth1215 = Join-Path $dir "synth-1215-payload"
+New-Item -ItemType Directory -Force -Path $synth1215 | Out-Null
+New-SyntheticExe (Join-Path $synth1215 "Shisui.exe") "1.2.15"
+[IO.File]::WriteAllText((Join-Path $synth1215 "README.txt"), "README-1.2.15", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $synth1215 "Uninstall.exe"), "UNINST-1.2.15", (New-Object Text.UTF8Encoding($false)))
+$hash1215 = HashOf (Join-Path $synth1215 "Shisui.exe")
+
+$old1216 = Join-Path $dir "old-1216"
+New-Item -ItemType Directory -Force -Path (Join-Path $old1216 "assets\ocr") | Out-Null
+Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $old1216 "Shisui.exe") -Force
+Copy-Item (Join-Path $oldSrc "README.txt") (Join-Path $old1216 "README.txt") -Force
+Copy-Item (Join-Path $oldSrc "Uninstall.exe") (Join-Path $old1216 "Uninstall.exe") -Force
+Copy-Item (Join-Path $oldSrc "assets\ocr\ppocr_keys_v1.txt") (Join-Path $old1216 "assets\ocr\ppocr_keys_v1.txt") -Force
+[IO.File]::WriteAllText((Join-Path $old1216 ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
+$r = Run-WithLegacySelfTest $old1216 1 1 "" "" $hash1216 $hash1215
+if ($r.Code -ne 0) { Fail "可信 1.2.16 原位升级应允许，实际 $($r.Code)：$($r.Out)" }
+# 同名 CangMou.exe 不在 1.2.16 清单内：必须冲突且保留。
+[IO.File]::WriteAllText((Join-Path $old1216 "CangMou.exe"), "USER-CANGMOU", (New-Object Text.UTF8Encoding($false)))
+$before = HashOf (Join-Path $old1216 "CangMou.exe")
+$r = Run-WithLegacySelfTest $old1216 1 1 "" "" $hash1216 $hash1215
+if ($r.Code -ne 2) { Fail "1.2.16 目录中的同名 CangMou.exe 应冲突，实际 $($r.Code)" }
+if ((HashOf (Join-Path $old1216 "CangMou.exe")) -ne $before) { Fail "CangMou.exe 冲突时被改写" }
 
 # 10) 只有标记、伪装成 1.2.16 的未知目录：拒绝。
 $fake = Join-Path $dir "fake-1216"
 New-Item -ItemType Directory -Force -Path $fake | Out-Null
 [IO.File]::WriteAllText((Join-Path $fake ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $fake "Shisui.exe"), "FAKE", (New-Object Text.UTF8Encoding($false)))
-$r = Run $fake 1 1
+$r = Run-WithLegacySelfTest $fake 1 1 "" "" $hash1216 $hash1215
 if ($r.Code -ne 2) { Fail "伪造 1.2.16 应拒绝，实际 $($r.Code)" }
 
 # 11) 现代注册目录 + LegacyOwned=1，但 assets 清单外文件：拒绝。
@@ -146,14 +186,14 @@ $payloadList = Join-Path $dir "current-payload-install-files.txt"
 WriteLines $payloadList @("Shisui.exe")
 $pendingDir = Join-Path $dir "pending-retry"
 New-Item -ItemType Directory -Force -Path $pendingDir | Out-Null
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "write_pending.ps1") -Root $pendingDir -Version "1.2.29" -Stage pre_payload | Out-Null
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "write_pending.ps1") -Root $pendingDir -Version "1.4.0.10" -Stage pre_payload | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "写 pending-retry 失败" }
 [IO.File]::WriteAllText((Join-Path $pendingDir "Shisui.exe"), "PARTIAL", (New-Object Text.UTF8Encoding($false)))
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.2.29" 2>&1
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "待完成状态载荷清单应允许重试，实际 $LASTEXITCODE：$out" }
 [IO.File]::WriteAllText((Join-Path $pendingDir "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
 $before = HashOf (Join-Path $pendingDir "user-extra.txt")
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.2.29" 2>&1
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
 if ($LASTEXITCODE -ne 2) { Fail "待完成状态中的未知用户文件应拒绝，实际 $LASTEXITCODE" }
 if ((HashOf (Join-Path $pendingDir "user-extra.txt")) -ne $before) { Fail "待完成状态冲突改写了用户文件" }
 
@@ -180,67 +220,57 @@ $r = Run $staleUn 1
 if ($r.Code -ne 2) { Fail "陈旧注册路径同名 Uninstall.exe 应拒绝，实际 $($r.Code)" }
 if ((HashOf (Join-Path $staleUn "Uninstall.exe")) -ne $before) { Fail "同名 Uninstall.exe 被改写" }
 
-if ($has1216) {
-    # 15) 1.2.16 原位中断：记录 pending 后主程序已替换，原址重试仍允许。
-    $interrupt = Join-Path $dir "interrupted-1216"
-    New-Item -ItemType Directory -Force -Path $interrupt | Out-Null
-    Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $interrupt "Shisui.exe") -Force
-    [IO.File]::WriteAllText((Join-Path $interrupt ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
-    $pendingScript = Join-Path $PSScriptRoot "write_pending.ps1"
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $interrupt -Version "1.2.30" -Stage pre_payload | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "写 pending 失败" }
-    [IO.File]::WriteAllText((Join-Path $interrupt "Shisui.exe"), "NEW-PARTIAL", (New-Object Text.UTF8Encoding($false)))
-    New-Item -ItemType Directory -Force -Path (Join-Path $interrupt "assets\ocr") | Out-Null
-    [IO.File]::WriteAllText((Join-Path $interrupt "assets\ocr\ch_ppocr_mobile_v2.0_cls_infer.onnx"), "OLD", (New-Object Text.UTF8Encoding($false)))
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
-    if ($LASTEXITCODE -ne 0) { Fail "1.2.16 原位中断重试应允许，实际 $LASTEXITCODE：$out" }
-    [IO.File]::WriteAllText((Join-Path $interrupt "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $interrupt -Owned 1 -PayloadList $payloadList -PendingVersion "1.2.30" 2>&1
-    if ($LASTEXITCODE -ne 2) { Fail "中断后新增用户文件应拒绝，实际 $LASTEXITCODE" }
+# 15) 1.2.16 原位中断：记录 pending 后主程序已替换，原址重试仍允许。
+$interrupt = Join-Path $dir "interrupted-1216"
+New-Item -ItemType Directory -Force -Path $interrupt | Out-Null
+Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $interrupt "Shisui.exe") -Force
+[IO.File]::WriteAllText((Join-Path $interrupt ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
+$pendingScript = Join-Path $PSScriptRoot "write_pending.ps1"
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $interrupt -Version "1.4.0.10" -Stage pre_payload | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "写 pending 失败" }
+[IO.File]::WriteAllText((Join-Path $interrupt "Shisui.exe"), "NEW-PARTIAL", (New-Object Text.UTF8Encoding($false)))
+New-Item -ItemType Directory -Force -Path (Join-Path $interrupt "assets\ocr") | Out-Null
+[IO.File]::WriteAllText((Join-Path $interrupt "assets\ocr\ch_ppocr_mobile_v2.0_cls_infer.onnx"), "OLD", (New-Object Text.UTF8Encoding($false)))
+$r = Run-WithLegacySelfTest $interrupt 1 0 $payloadList "1.4.0.10" $hash1216 $hash1215
+if ($r.Code -ne 0) { Fail "1.2.16 原位中断重试应允许，实际 $($r.Code)：$($r.Out)" }
+[IO.File]::WriteAllText((Join-Path $interrupt "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
+$r = Run-WithLegacySelfTest $interrupt 1 0 $payloadList "1.4.0.10" $hash1216 $hash1215
+if ($r.Code -ne 2) { Fail "中断后新增用户文件应拒绝，实际 $($r.Code)" }
 
-} else {
-    Write-Output "C2_CONFLICT_1216_SKIP=case15 payload missing"
-}
-# 16) 本机实际 1.2.15（无标记/清单）：注册路径 + 唯一二进制身份允许，未知文件仍拒绝。
-$real1215 = "E:\Shisui.backup-1.2.15-20261121-1655\Shisui.exe"
-if (-not (Test-Path -LiteralPath $real1215 -PathType Leaf)) { $real1215 = "E:\Shisui\Shisui.exe" }
-if ((Test-Path -LiteralPath $real1215 -PathType Leaf) -and ((Get-Item -LiteralPath $real1215).VersionInfo.FileVersion -eq "1.2.15")) {
-    $v1215 = Join-Path $dir "installed-1215"
-    New-Item -ItemType Directory -Force -Path $v1215 | Out-Null
-    Copy-Item $real1215 (Join-Path $v1215 "Shisui.exe") -Force
-    Copy-Item "E:\Shisui\README.txt" (Join-Path $v1215 "README.txt") -Force
-    Copy-Item "E:\Shisui\Uninstall.exe" (Join-Path $v1215 "Uninstall.exe") -Force
-    $r = Run $v1215 1
-    if ($r.Code -ne 0) { Fail "1.2.15 注册安装应允许，实际 $($r.Code)：$($r.Out)" }
-    [IO.File]::WriteAllText((Join-Path $v1215 "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
-    $r = Run $v1215 1
-    if ($r.Code -ne 2) { Fail "1.2.15 目录新增用户文件应拒绝，实际 $($r.Code)" }
-}
+# 16) 1.2.15（无标记/清单）：注册路径 + 唯一二进制身份允许，未知文件仍拒绝（合成夹具）。
+$v1215 = Join-Path $dir "installed-1215"
+New-Item -ItemType Directory -Force -Path $v1215 | Out-Null
+Copy-Item (Join-Path $synth1215 "Shisui.exe") (Join-Path $v1215 "Shisui.exe") -Force
+Copy-Item (Join-Path $synth1215 "README.txt") (Join-Path $v1215 "README.txt") -Force
+Copy-Item (Join-Path $synth1215 "Uninstall.exe") (Join-Path $v1215 "Uninstall.exe") -Force
+$r = Run-WithLegacySelfTest $v1215 1 0 "" "" $hash1216 $hash1215
+if ($r.Code -ne 0) { Fail "1.2.15 注册安装应允许，实际 $($r.Code)：$($r.Out)" }
+[IO.File]::WriteAllText((Join-Path $v1215 "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
+$r = Run-WithLegacySelfTest $v1215 1 0 "" "" $hash1216 $hash1215
+if ($r.Code -ne 2) { Fail "1.2.15 目录新增用户文件应拒绝，实际 $($r.Code)" }
 
-if ($has1216) {
-    # 17) 重试不得用新主程序覆盖首次前代身份；跨目录从实际前代目录取哈希。
-    $identity = Join-Path $dir "pending-identity"
-    New-Item -ItemType Directory -Force -Path $identity | Out-Null
-    Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $identity "Shisui.exe") -Force
-    $oldHash = (Get-FileHash (Join-Path $identity "Shisui.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.2.31" -Stage pre_payload | Out-Null
-    [IO.File]::WriteAllText((Join-Path $identity "Shisui.exe"), "NEW", (New-Object Text.UTF8Encoding($false)))
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.2.31" -Stage payload_done | Out-Null
-    $pendingText = Get-Content (Join-Path $identity ".shisui-pending") -Raw
-    if ($pendingText -notmatch ("previous_exe_sha256=" + [regex]::Escape($oldHash))) { Fail "重试覆盖了首次前代哈希" }
-    $cross = Join-Path $dir "pending-cross"
-    New-Item -ItemType Directory -Force -Path $cross | Out-Null
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $cross -Version "1.2.31" -PreviousDir $identity -Stage pre_payload | Out-Null
-    $crossText = Get-Content (Join-Path $cross ".shisui-pending") -Raw
-    if ($crossText -notmatch ("previous_dir=" + [regex]::Escape($identity))) { Fail "跨目录 pending 未记录前代目录" }
+# 17) 重试不得用新主程序覆盖首次前代身份；跨目录从实际前代目录取哈希。
+$identity = Join-Path $dir "pending-identity"
+New-Item -ItemType Directory -Force -Path $identity | Out-Null
+Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $identity "Shisui.exe") -Force
+$oldHash = HashOf (Join-Path $identity "Shisui.exe")
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.4.0.10" -Stage pre_payload | Out-Null
+[IO.File]::WriteAllText((Join-Path $identity "Shisui.exe"), "NEW", (New-Object Text.UTF8Encoding($false)))
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.4.0.10" -Stage payload_done | Out-Null
+$pendingText = Get-Content (Join-Path $identity ".shisui-pending") -Raw
+if ($pendingText -notmatch ("previous_exe_sha256=" + [regex]::Escape($oldHash))) { Fail "重试覆盖了首次前代哈希" }
+$cross = Join-Path $dir "pending-cross"
+New-Item -ItemType Directory -Force -Path $cross | Out-Null
+& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $cross -Version "1.4.0.10" -PreviousDir $identity -Stage pre_payload | Out-Null
+$crossText = Get-Content (Join-Path $cross ".shisui-pending") -Raw
+if ($crossText -notmatch ("previous_dir=" + [regex]::Escape($identity))) { Fail "跨目录 pending 未记录前代目录" }
 
-} else {
-    Write-Output "C2_CONFLICT_1216_SKIP=case17 payload missing"
-}
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 if (-not $nsi.Contains("check_install_conflict.ps1")) { Fail "setup.nsi 未调用生产冲突助手" }
 $fn = $nsi.Substring($nsi.IndexOf("Function CheckInstallDirConflict"))
 $fn = $fn.Substring(0, $fn.IndexOf("FunctionEnd"))
 if ($fn.Contains("Goto conflict_done")) { Fail "CheckInstallDirConflict 仍凭归属直接跳过整目录" }
+if (-not $fn.Contains("STRIP_TRAILING_SLASH")) { Fail "CheckInstallDirConflict 未剥离 INSTDIR 尾斜杠" }
+if (-not $fn.Contains('-PendingVersion "${PRODUCT_VERSION_FULL}"')) { Fail "CheckInstallDirConflict 未使用 PRODUCT_VERSION_FULL" }
 if ($failed -gt 0) { Write-Output "C2_CONFLICT_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_CONFLICT_SELFTEST_OK"
