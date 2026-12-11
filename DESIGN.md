@@ -27,7 +27,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
 ## Shell and page order
 
 - The shell is one rail + workspace: rail expanded 216px / collapsed 56px; workspace = topbar (breadcrumb + update badge), scrollable pane, footer (disclaimer, F11/Esc, runtime chip; version sits at the rail bottom). The footer carries no market-source text.
-- Each content page reads top-to-bottom as: `.page-head` (title, badge, object count/description, page actions) → `.context-bar` (data date, provenance, mode, refresh) → one page-level status (if any) → page content. In demo mode every content page head carries a `演示数据` badge (deduped with other badges); settings shows one in its header. Settings is the exception: full-width `.settings-surface` with topbar/footer hidden and a visible `返回工作台` in the 204px header.
+- Each content page reads top-to-bottom as: `.page-head` (title, badge, object count/description, page actions) → `.context-bar` (data date, provenance, mode, refresh) → one page-level status (if any) → page content. In demo mode every content page head carries a `演示数据` badge (deduped with other badges); settings shows one in its header. Settings is the exception: full-width `.settings-surface` with topbar/footer hidden, grouped section navigation, a page header, and a card-based work area; a visible `返回工作台` remains in the 224px header.
 - Content page order in the rail: 总览 → 持仓 → 研判 → 罗盘 → 每日研判; settings is the final utility entry. The order is intentional: portfolio first, then per-instrument work, then market research, then index evidence, then the daily artifact.
 - Reading order per page:
   1. 总览: ledger (market value / computable P&L / technical coverage) → focus list + market key evidence side by side → full market evidence → sources details.
@@ -35,7 +35,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
   3. 研判: single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid. The workbench stays reachable during a market failure.
   4. 罗盘: page status/health line → index list + four-question evidence (`cp-work`) → walk-forward/decision log disclosures.
   5. 每日研判: three state cards → action row/status message.
-  6. 设置: 204px header with `返回工作台` + demo badge, six-section nav, right panel uses the shared `--content-max` and centers on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow + sticky actions.
+  6. 设置: 224px grouped header with `返回工作台` + demo badge, six-section nav, page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow + sticky actions.
 
 ## Primitives
 
@@ -50,7 +50,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
 | `.import-steps` / `.import-confirm` | Three import steps; sticky bottom confirmation bar with source/date/counts and actions; hidden when empty |
 | `.report-state-grid` | Three equal state cards (task / last run / latest report); 3 columns down to 860px, then stacked |
 | `.health-summary` / `.health-details` | One readable data-health sentence; per-source rows folded by default; long paths wrap |
-| `.settings-surface` | Full-width settings: 204px section nav (header has `返回工作台` + demo badge) + content centered at the shared `--content-max`, both scroll independently |
+| `.settings-surface` | Full-width settings: 224px grouped section nav (header has `返回工作台` + demo badge) + page header and card work area centered at 1680px, both scroll independently |
 | `.sheet` (`.sheet-head`/`.sheet-title` + body), `.sheet .sheet-actions` | Sheet head/body/sticky action row; Esc/guard/focus return unchanged |
 
 The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS it is realized by `.hold-layout.with-panel` and `.cp-work` rather than a single generic class. `.ledger` similarly ships as `.overview-ledger` + `.ledger-metrics`/`.ledger-metric`.
@@ -59,7 +59,8 @@ The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS
 
 - **≥1280px (`window.innerWidth`)**: holdings detail docks to the right of the table; compass becomes list + sticky evidence panel; index list is 340–380px.
 - **<1280px**: holdings detail falls back to a modal sheet; compass stacks and picking an index scrolls/focuses the four-question title with a visible `返回指数列表`.
-- **≤980px**: page title 30px; report/research grids keep their defined columns unless a narrower rule applies; acceptance sizes include 980×640.
+- **≤1100px**: settings cards and shortcut grid collapse to one column; report/research grids keep their defined columns unless a narrower rule applies; acceptance sizes include 980×640.
+- **≤860px**: settings navigation becomes a single scrollable row above the panel; theme previews remain three-up until ≤680px.
 - **≤999px**: import preview/OCR side-by-side becomes one column.
 - **≤860px**: overview work area, report cards, and compass list stack to one column; research grids collapse.
 - **≤680px**: page title 28px, gutter 12px, ledger becomes a 2×2 grid, footer shortcut hint hides.

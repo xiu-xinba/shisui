@@ -3748,14 +3748,19 @@ function ringSvg(value, band) {
 }
 
 /* ---------- 设置 ---------- */
-const SETTINGS_SECTIONS = [
-  ["appearance", "外观"],
-  ["tray", "启动与托盘"],
-  ["keys", "快捷键与帮助"],
-  ["ai", "模型设置"],
-  ["data", "数据与缓存"],
-  ["about", "关于"],
+const SETTINGS_GROUPS = [
+  ["通用", ["appearance", "tray", "keys"]],
+  ["AI", ["ai"]],
+  ["数据", ["data"]],
+  ["关于", ["about"]],
 ];
+
+function settingsPageHead(title, desc, meta = "") {
+  return `<header class="settings-page-head">
+    <div><h2>${title}</h2><p class="desc">${desc}</p></div>
+    ${meta ? `<span class="settings-page-meta">${meta}</span>` : ""}
+  </header>`;
+}
 
 function renderSettings(section) {
   const pane = $("#tab-settings");
@@ -3772,7 +3777,10 @@ function renderSettings(section) {
           </div>
           <button type="button" class="settings-return" data-nav="overview" aria-label="返回工作台">${icon("chevron")}返回工作台</button>
         </div>
-        ${SETTINGS_SECTIONS.map(([k, label]) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${label}</button>`).join("")}
+        ${SETTINGS_GROUPS.map(([group, sections]) => `<div class="settings-nav-group">
+          <div class="settings-nav-label">${group}</div>
+          ${sections.map((k) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${SETTINGS_LABELS[k]}</button>`).join("")}
+        </div>`).join("")}
       </nav>
       <div class="settings-panel" id="settings-panel"></div>
     </div>`;
@@ -3813,33 +3821,48 @@ function renderSettingsPanel(section) {
 
 function renderAppearancePanel(panel) {
   panel.innerHTML = `
-    <h2>外观</h2>
-    <div class="desc">深色适合看盘，浅色适合白天阅读；选择会保存在本机。</div>
-    <div class="settings-section">
-      <div class="setting-row">
-        <div class="label"><b>主题</b><span>跟随系统会随系统深浅即时切换；左侧日期栏图标只快速切换深色/浅色</span></div>
-        <div class="theme-choice" role="group" aria-label="主题">
-          <button data-theme-choice="dark" class="${state.themeMode === "dark" ? "active" : ""}" aria-pressed="${state.themeMode === "dark"}">${icon("moon")}深色</button>
-          <button data-theme-choice="light" class="${state.themeMode === "light" ? "active" : ""}" aria-pressed="${state.themeMode === "light"}">${icon("sun")}浅色</button>
-          <button data-theme-choice="system" class="${state.themeMode === "system" ? "active" : ""}" aria-pressed="${state.themeMode === "system"}">${icon("monitor")}跟随系统</button>
+    ${settingsPageHead("外观", "深色适合看盘，浅色适合白天阅读；选择会保存在本机。", "本机设置")}
+    <div class="settings-stack">
+      <section class="settings-card settings-card-theme">
+        <div class="settings-card-head">
+          <div><h3>主题</h3><p class="desc">跟随系统会随系统深浅即时切换；左侧日期栏图标只快速切换深色/浅色。</p></div>
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="label"><b>界面密度</b><span>紧凑模式减少留白，适合小屏或信息密集时使用</span></div>
-        <div class="theme-choice" role="group" aria-label="界面密度">
-          <button data-density-choice="comfortable" class="${densityName === "comfortable" ? "active" : ""}" aria-pressed="${densityName === "comfortable"}">舒适</button>
-          <button data-density-choice="compact" class="${densityName === "compact" ? "active" : ""}" aria-pressed="${densityName === "compact"}">紧凑</button>
+        <div class="theme-choice theme-grid" role="group" aria-label="主题">
+          <button data-theme-choice="dark" class="theme-option ${state.themeMode === "dark" ? "active" : ""}" aria-pressed="${state.themeMode === "dark"}">
+            <span class="theme-preview preview-dark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="theme-option-label">${icon("moon")}<b>深色</b></span>
+            <span class="theme-option-state" aria-hidden="true">${icon("check")}</span>
+          </button>
+          <button data-theme-choice="light" class="theme-option ${state.themeMode === "light" ? "active" : ""}" aria-pressed="${state.themeMode === "light"}">
+            <span class="theme-preview preview-light" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="theme-option-label">${icon("sun")}<b>浅色</b></span>
+            <span class="theme-option-state" aria-hidden="true">${icon("check")}</span>
+          </button>
+          <button data-theme-choice="system" class="theme-option ${state.themeMode === "system" ? "active" : ""}" aria-pressed="${state.themeMode === "system"}">
+            <span class="theme-preview preview-system" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="theme-option-label">${icon("monitor")}<b>跟随系统</b></span>
+            <span class="theme-option-state" aria-hidden="true">${icon("check")}</span>
+          </button>
         </div>
+      </section>
+      <div class="settings-grid">
+        <section class="settings-card">
+          <div class="settings-card-head"><div><h3>界面密度</h3><p class="desc">紧凑模式减少留白，适合小屏或信息密集时使用。</p></div></div>
+          <div class="theme-choice segmented" role="group" aria-label="界面密度">
+            <button data-density-choice="comfortable" class="${densityName === "comfortable" ? "active" : ""}" aria-pressed="${densityName === "comfortable"}">舒适</button>
+            <button data-density-choice="compact" class="${densityName === "compact" ? "active" : ""}" aria-pressed="${densityName === "compact"}">紧凑</button>
+          </div>
+        </section>
+        <section class="settings-card">
+          <div class="settings-card-head"><div><h3>动效</h3><p class="desc">减少页面与图表动效（入场、悬停、图表动画）。</p></div></div>
+          <div class="theme-choice segmented" role="group" aria-label="动效">
+            <button data-motion-choice="full" class="${motionName === "full" ? "active" : ""}" aria-pressed="${motionName === "full"}">完整</button>
+            <button data-motion-choice="reduced" class="${motionName === "reduced" ? "active" : ""}" aria-pressed="${motionName === "reduced"}">减少</button>
+          </div>
+        </section>
       </div>
-      <div class="setting-row">
-        <div class="label"><b>动效</b><span>减少页面与图表动效（入场、悬停、图表动画）</span></div>
-        <div class="theme-choice" role="group" aria-label="动效">
-          <button data-motion-choice="full" class="${motionName === "full" ? "active" : ""}" aria-pressed="${motionName === "full"}">完整</button>
-          <button data-motion-choice="reduced" class="${motionName === "reduced" ? "active" : ""}" aria-pressed="${motionName === "reduced"}">减少</button>
-        </div>
-      </div>
-    </div>
-    <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机；AI 解读只向当前档案的接口发送市场快照与持仓信号摘要。</div>`;
+      <aside class="settings-note">${icon("info")}<span>持仓、AI Key、研判报告与界面偏好都只保存在本机；AI 解读只向当前档案的接口发送市场快照与持仓信号摘要。</span></aside>
+    </div>`;
   panel.querySelectorAll("[data-theme-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
       applyTheme(btn.dataset.themeChoice, false);
@@ -3867,25 +3890,26 @@ function renderAppearancePanel(panel) {
 /* ---------- B1 启动与托盘 ---------- */
 function renderTrayPanel(panel) {
   panel.innerHTML = `
-    <h2>启动与托盘</h2>
-    <div class="desc">关闭与启动行为都保存在本机 app_prefs.json。</div>
-    <div class="setting-row">
-      <div class="label"><b>关闭行为</b><span>点 X 后退出程序或最小化到托盘；选择会被记住</span></div>
-      <div class="setting-actions">
-        <button class="btn btn-ghost btn-sm" data-close-pref="ask" aria-pressed="false">每次询问</button>
-        <button class="btn btn-ghost btn-sm" data-close-pref="exit" aria-pressed="false">退出程序</button>
-        <button class="btn btn-ghost btn-sm" data-close-pref="tray" aria-pressed="false">最小化到托盘</button>
-      </div>
-    </div>
-    <div class="settings-status" id="close-pref-status" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div class="setting-row" style="margin-top:18px">
-      <div class="label"><b>启动时最小化到托盘</b><span>开启后启动不弹主窗口，从托盘左键或再次启动唤起；下次启动生效</span></div>
-      <div class="theme-choice" role="group" aria-label="启动时最小化到托盘">
-        <button data-start-hidden="off" class="btn btn-ghost btn-sm" aria-pressed="false">否</button>
-        <button data-start-hidden="on" class="btn btn-ghost btn-sm" aria-pressed="false">是</button>
-      </div>
-    </div>
-    <div class="settings-status" id="start-hidden-status" role="status" aria-live="polite" aria-atomic="true"></div>`;
+    ${settingsPageHead("启动与托盘", "关闭与启动行为都保存在本机 app_prefs.json。", "系统行为")}
+    <div class="settings-grid">
+      <section class="settings-card">
+        <div class="settings-card-head"><div><h3>关闭行为</h3><p class="desc">点 X 后退出程序或最小化到托盘；选择会被记住。</p></div></div>
+        <div class="setting-actions">
+          <button class="btn btn-ghost btn-sm" data-close-pref="ask" aria-pressed="false">每次询问</button>
+          <button class="btn btn-ghost btn-sm" data-close-pref="exit" aria-pressed="false">退出程序</button>
+          <button class="btn btn-ghost btn-sm" data-close-pref="tray" aria-pressed="false">最小化到托盘</button>
+        </div>
+        <div class="settings-status" id="close-pref-status" role="status" aria-live="polite" aria-atomic="true"></div>
+      </section>
+      <section class="settings-card">
+        <div class="settings-card-head"><div><h3>启动时最小化到托盘</h3><p class="desc">开启后启动不弹主窗口，从托盘左键或再次启动唤起；下次启动生效。</p></div></div>
+        <div class="theme-choice segmented" role="group" aria-label="启动时最小化到托盘">
+          <button data-start-hidden="off" class="btn btn-ghost btn-sm" aria-pressed="false">否</button>
+          <button data-start-hidden="on" class="btn btn-ghost btn-sm" aria-pressed="false">是</button>
+        </div>
+        <div class="settings-status" id="start-hidden-status" role="status" aria-live="polite" aria-atomic="true"></div>
+      </section>
+    </div>`;
   panel.querySelectorAll("[data-close-pref]").forEach((btn) => {
     btn.addEventListener("click", () => saveClosePref(btn.dataset.closePref));
   });
@@ -3927,18 +3951,19 @@ function renderTrayPanel(panel) {
 /* ---------- B2 快捷键与帮助 ---------- */
 function renderKeysPanel(panel) {
   panel.innerHTML = `
-    <h2>快捷键与帮助</h2>
-    <div class="desc">与实际行为一致的速查；不新增快捷键。</div>
-    <div class="settings-section">
-      <div class="rs-kv"><span class="k">F11</span><span class="v">切换全屏（弹层打开时不响应）</span></div>
-      <div class="rs-kv"><span class="k">Esc</span><span class="v">退出最上层：弹层优先，其次详情面板，最后退出全屏</span></div>
-      <div class="rs-kv"><span class="k">刷新按钮 / 顶部⟳</span><span class="v">重新抓取当日行情（历史缓存保留作回退）</span></div>
-      <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
-      <div class="rs-kv"><span class="k">托盘右键</span><span class="v">菜单：打开拾穗 / 退出程序</span></div>
-      <div class="rs-kv"><span class="k">导入入口</span><span class="v">持仓页「导入」：券商持仓文件 / 截图 OCR</span></div>
-      <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓右上角「AI 解读」，或研判页底部的「AI 解读」卡</span></div>
-    </div>
-    <div class="about-note">持仓、AI Key、研判报告与界面偏好都只保存在本机。</div>`;
+    ${settingsPageHead("快捷键与帮助", "与实际行为一致的速查；不新增快捷键。", "操作速查")}
+    <section class="settings-card">
+      <div class="settings-shortcut-grid">
+        <div class="rs-kv"><span class="k">F11</span><span class="v">切换全屏（弹层打开时不响应）</span></div>
+        <div class="rs-kv"><span class="k">Esc</span><span class="v">退出最上层：弹层优先，其次详情面板，最后退出全屏</span></div>
+        <div class="rs-kv"><span class="k">刷新按钮 / 顶部⟳</span><span class="v">重新抓取当日行情（历史缓存保留作回退）</span></div>
+        <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
+        <div class="rs-kv"><span class="k">托盘右键</span><span class="v">菜单：打开拾穗 / 退出程序</span></div>
+        <div class="rs-kv"><span class="k">导入入口</span><span class="v">持仓页「导入」：券商持仓文件 / 截图 OCR</span></div>
+        <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓右上角「AI 解读」，或研判页底部的「AI 解读」卡</span></div>
+      </div>
+    </section>
+    <aside class="settings-note">${icon("info")}<span>持仓、AI Key、研判报告与界面偏好都只保存在本机。</span></aside>`;
 }
 
 /* ---------- 模型设置（多档案，CC Switch 式主从；1.3.13） ---------- */
@@ -4233,20 +4258,21 @@ function renderAiPackagePanel(panel) {
       ? "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机数据目录 ai_config.json，界面与错误信息不会回显。"
       : "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。";
   panel.innerHTML = `
-    <h2>模型设置</h2>
-    <div class="desc">${aiPanelDesc}</div>
-    <div class="ai-provider-layout">
-      <aside class="ai-provider-side" aria-label="接口档案">
-        <div class="ai-side-head">
-          <span>接口档案</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="ai-provider-add">${icon("plus")}新增</button>
-        </div>
-        <div class="ai-provider-list" id="ai-provider-list" role="group" aria-label="接口档案列表"><div class="ai-side-empty">读取档案…</div></div>
-        <div class="ai-side-foot" id="ai-provider-count"></div>
-      </aside>
-      <section class="ai-provider-main" id="ai-provider-editor"></section>
-    </div>
-    ${aiQuotaSectionHtml()}`;
+    ${settingsPageHead("模型设置", aiPanelDesc, "AI 接口")}
+    <section class="settings-card settings-card-ai">
+      <div class="ai-provider-layout">
+        <aside class="ai-provider-side" aria-label="接口档案">
+          <div class="ai-side-head">
+            <span>接口档案</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="ai-provider-add">${icon("plus")}新增</button>
+          </div>
+          <div class="ai-provider-list" id="ai-provider-list" role="group" aria-label="接口档案列表"><div class="ai-side-empty">读取档案…</div></div>
+          <div class="ai-side-foot" id="ai-provider-count"></div>
+        </aside>
+        <section class="ai-provider-main" id="ai-provider-editor"></section>
+      </div>
+    </section>
+    <section class="settings-card settings-card-quota">${aiQuotaSectionHtml()}</section>`;
   $("#ai-provider-add")?.addEventListener("click", async () => {
     if (state.aiDirty && !(await confirm("当前档案有未保存修改，新增将丢弃这些修改。继续？"))) return;
     openAiPresetSheet();
@@ -5981,31 +6007,35 @@ async function refreshPackState() {
 
 function renderDataPanel(panel) {
   panel.innerHTML = `
-    <h2>数据与缓存</h2>
-    <div class="desc">持仓、AI Key、报告与行情缓存都保存在本机；升级和卸载不会删除持仓与设置。</div>
-    <div class="settings-section" id="data-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
-    <div class="setting-actions" style="margin-top:16px">
-      <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
-      <button class="btn btn-ghost btn-sm" id="btn-open-reports-dir">${icon("external")}打开报告目录</button>
-      <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
-      ${IS_DEMO ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
-    </div>
-    <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div class="settings-section" aria-labelledby="pack-status-title">
-      <div class="setting-row">
-        <div class="label"><b id="pack-status-title">本地 Pack</b><span>当前 Pack 与刷新来源；更新/回滚只会改本地 Pack，不会写入持仓。</span></div>
+    ${settingsPageHead("数据与缓存", "持仓、AI Key、报告与行情缓存都保存在本机；升级和卸载不会删除持仓与设置。", "本地数据")}
+    <div class="settings-stack">
+      <section class="settings-card settings-card-summary">
+        <div class="settings-card-head"><div><h3>存储概览</h3><p class="desc">查看数据目录、缓存占用与报告份数；清理缓存不会影响持仓和报告。</p></div></div>
+        <div class="settings-section" id="data-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+        <div class="setting-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
+          <button class="btn btn-ghost btn-sm" id="btn-open-reports-dir">${icon("external")}打开报告目录</button>
+          <button class="btn btn-ghost btn-sm" id="btn-open-data">${icon("external")}打开数据目录</button>
+          ${IS_DEMO ? `<button class="btn btn-ghost btn-sm" id="btn-reset-demo">重置演示数据</button>` : ""}
+        </div>
+        <div class="settings-status" id="data-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+      </section>
+      <div class="settings-grid settings-grid-data">
+        <section class="settings-card" aria-labelledby="pack-status-title">
+          <div class="settings-card-head"><div><h3 id="pack-status-title">本地 Pack</h3><p class="desc">当前 Pack 与刷新来源；更新/回滚只会改本地 Pack，不会写入持仓。</p></div></div>
+          <div id="pack-status-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+          <div class="setting-actions">
+            ${IS_DEMO ? "" : `
+              <button class="btn btn-primary btn-sm" id="btn-update-pack">更新 Pack</button>
+              <button class="btn btn-ghost btn-sm" id="btn-rollback-pack">回滚 Pack</button>`}
+          </div>
+          <div class="settings-status" id="pack-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+        </section>
+        <section class="settings-card" aria-labelledby="health-title">
+          <div class="settings-card-head"><div><h3 id="health-title">数据健康</h3><p class="desc">当前 data_mode、逐来源 origin 与缺口；仅展示，不把本地 Pack 当刷新来源。</p></div></div>
+          <div id="pack-health-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+        </section>
       </div>
-      <div id="pack-status-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
-      <div class="setting-actions" style="margin-top:10px">
-        ${IS_DEMO ? "" : `
-          <button class="btn btn-primary btn-sm" id="btn-update-pack">更新 Pack</button>
-          <button class="btn btn-ghost btn-sm" id="btn-rollback-pack">回滚 Pack</button>`}
-      </div>
-      <div class="settings-status" id="pack-msg" role="status" aria-live="polite" aria-atomic="true"></div>
-      <div class="setting-row" style="margin-top:16px">
-        <div class="label"><b>数据健康</b><span>当前 data_mode、逐来源 origin 与缺口；仅展示，不把本地 Pack 当刷新来源。</span></div>
-      </div>
-      <div id="pack-health-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
     </div>`;
   const statusBox = $("#data-status");
   const msg = $("#data-msg");
@@ -6533,30 +6563,34 @@ async function chooseCloseBehavior(value) {
 
 function renderAboutPanel(panel) {
   panel.innerHTML = `
-    <h2>关于拾穗</h2>
-    <div class="desc">A股 ETF 持仓研判工具。完全本地运行，行情来自公开接口。</div>
-    <div class="settings-section" id="about-status">
-      <div class="about-line"><span>版本</span><span id="about-version">—</span></div>
-      <div class="about-line"><span>研判框架</span><span>《李大霄投资战略（第三版）》</span></div>
-      <div class="about-line"><span>数据目录</span><span id="about-dir">—</span></div>
-    </div>
-    <div class="setting-row" style="margin-top:18px">
-      <div class="label"><b>诊断</b><span>复制版本 / 数据目录 / 缓存 / 最近运行摘要，便于反馈问题</span></div>
-      <div class="setting-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-copy-diagnostics">${icon("check")}复制诊断信息</button>
-        <button class="btn btn-ghost btn-sm" id="btn-about-open-data">${icon("external")}打开数据目录</button>
+    ${settingsPageHead("关于拾穗", "A股 ETF 持仓研判工具。完全本地运行，行情来自公开接口。", "版本与支持")}
+    <div class="settings-stack">
+      <div class="settings-grid">
+        <section class="settings-card">
+          <div class="settings-card-head"><div><h3>版本信息</h3><p class="desc">当前运行版本、研判框架与数据目录。</p></div></div>
+          <div class="about-line"><span>版本</span><span id="about-version">—</span></div>
+          <div class="about-line"><span>研判框架</span><span>《李大霄投资战略（第三版）》</span></div>
+          <div class="about-line"><span>数据目录</span><span id="about-dir">—</span></div>
+        </section>
+        <section class="settings-card">
+          <div class="settings-card-head"><div><h3>软件更新</h3><p class="desc">检查本机 updates 目录（清单需 Ed25519 签名）；安装时自动关闭并重启。</p></div></div>
+          <div class="setting-actions">
+            <button class="btn btn-ghost btn-sm" id="btn-open-updates">打开更新目录</button>
+            <button class="btn btn-primary btn-sm" id="btn-check-update">检查更新</button>
+          </div>
+          <div class="settings-status" id="update-status" role="status" aria-live="polite" aria-atomic="true"></div>
+        </section>
       </div>
-    </div>
-    <div class="settings-status" id="diagnostics-status" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div class="setting-row" style="margin-top:18px">
-      <div class="label"><b>软件更新</b><span>检查本机 updates 目录（清单需 Ed25519 签名）；安装时自动关闭并重启</span></div>
-      <div class="setting-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-open-updates">打开更新目录</button>
-        <button class="btn btn-ghost btn-sm" id="btn-check-update">检查更新</button>
-      </div>
-    </div>
-    <div class="settings-status" id="update-status" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div class="about-note">关闭行为与启动选项在「启动与托盘」。框架推演不代表李大霄本人观点；分析仅供参考，不构成投资建议。PE 分位来自中证指数官网，股息率来自中证估值文件，两融/国债来自东方财富；汇金、社保、ETF 份额、北向资金无公开实时口径，界面会明确标注“需人工跟踪”，不做臆测。</div>`;
+      <section class="settings-card">
+        <div class="settings-card-head"><div><h3>诊断</h3><p class="desc">复制版本 / 数据目录 / 缓存 / 最近运行摘要，便于反馈问题。</p></div></div>
+        <div class="setting-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-copy-diagnostics">${icon("check")}复制诊断信息</button>
+          <button class="btn btn-ghost btn-sm" id="btn-about-open-data">${icon("external")}打开数据目录</button>
+        </div>
+        <div class="settings-status" id="diagnostics-status" role="status" aria-live="polite" aria-atomic="true"></div>
+      </section>
+      <aside class="settings-note">${icon("info")}<span>关闭行为与启动选项在「启动与托盘」。框架推演不代表李大霄本人观点；分析仅供参考，不构成投资建议。PE 分位来自中证指数官网，股息率来自中证估值文件，两融/国债来自东方财富；汇金、社保、ETF 份额、北向资金无公开实时口径，界面会明确标注“需人工跟踪”，不做臆测。</span></aside>
+    </div>`;
   (async () => {
     try {
       const st = await loadAppStatus(true);
