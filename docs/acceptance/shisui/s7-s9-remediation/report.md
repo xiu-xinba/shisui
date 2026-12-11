@@ -57,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 | ID | 修复 | 代码 | 反例测试 | 真实入口 |
 | --- | --- | --- | --- | --- |
-| P1-01 | serve 数据目录单实例锁 + serve 拒绝未受检 `save_holdings` + 演示端 `navigator.locks` + 跨渲染进程存储屏障 | ✅ | ✅ | serve 部分**已实测通过**；演示端 **5/5 通过（第 8 节）** |
+| P1-01 | serve 数据目录单实例锁 + serve 拒绝未受检 `save_holdings` + 演示端 `navigator.locks` + 跨渲染进程存储屏障 | ✅ | ✅ | serve 部分**已实测通过**；演示端 **`file://` 与静态 HTTP 各 5/5（第 8 节）** |
 | P1-02 | `pick_image` 引用保留契约（软件）+ 传当前路径（网页） | ✅ | ✅ | **NOT_RUN** |
 | P1-05 | 缓存命中按目标日校验并重抓（带重试窗口）；ETF 也套目标日；短序列不挡更长备源；盘中行截断 | ✅ | ✅ | **NOT_RUN** |
 | P1-06 | manifest 记录冲突检测标记，未标记旧包国债整段不可用 | ✅ | ✅ | **NOT_RUN** |
@@ -147,7 +147,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 ## 8. 2026-12-11 追加：跨标签页丢写入的根因与修复（`4ac306b`）
 
-**状态：已修复，真实双标签页复测 5/5 轮通过。**
+**状态：已修复，真实双标签页复测通过（`file://` 与普通静态 HTTP 各 5/5 轮）。**
 
 ### 8.1 根因
 
@@ -182,11 +182,12 @@ return locks.request(HOLDINGS_LOCK_NAME, async () => {
 ### 8.3 复测
 
 - 环境：Edge headless（`--headless=new` + CDP，独立 profile，端口 9335），
-  两个 `file://` 标签页共享同一份 `localStorage`，直接调用真实
+  两个标签页共享同一份 `localStorage`，直接调用真实
   `window.ShisuiWebAdapter.invoke("save_holdings_checked", ...)`。
 - 每轮两个标签页读取同一 revision，再并发提交不同载荷。
-- 结果：**5/5 轮均为一笔成功、一笔 `HOLDINGS_CONFLICT`，最终存储只保留成功那一笔**；
-  通过轮次中赢家会在两个标签页之间交换，说明不是固定某一侧先写。
+- 结果：`file://` 与普通静态 HTTP（`127.0.0.1:8765`，无 serve token → demo）**各 5/5 轮**
+  均为一笔成功、一笔 `HOLDINGS_CONFLICT`，最终存储只保留成功那一笔；通过轮次中赢家会在
+  两个标签页之间交换，说明不是固定某一侧先写。
 - 全量门禁：`scripts/test.ps1` → `TEST_OK`（Rust 447 passed / 1 ignored，Node 132）。
 - 修复前同一探针的失败结果见第 7 节。
 
@@ -195,8 +196,8 @@ return locks.request(HOLDINGS_LOCK_NAME, async () => {
 - 10ms 是让 Chromium 跨渲染进程存储缓存完成同步的短屏障，不是新的业务协议；
   若未来在更慢的存储后端或不同浏览器上出现更长的可见性延迟，应以真实双标签页
   回归测试重新校准，而不是继续堆叠延时。
-- 本次只验证了同一 profile 下的双标签页 demo；普通静态 HTTP 与 `file://` 同为
-  demo 运行时，但未分别重复 5 轮。
+- 本次验证覆盖同一 profile 下的双标签页 demo（`file://` 与普通静态 HTTP）；桌面端与
+  `--serve` 走各自的后端 CAS，不依赖这层屏障。
 
 ## 6. 结论
 
