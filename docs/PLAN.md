@@ -377,7 +377,7 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 
 - `4ac306b`：演示端持仓保存在 Web Lock 内等待跨渲染进程 `localStorage` 可见，修复双标签页丢写入；`file://` 与静态 HTTP 真实双标签页各 5/5 通过。
 - 验证：`scripts/test.ps1` **TEST_OK**（447 Rust passed/1 ignored、132 node）、clippy 0；release smoke `VERSION_INFO_OK 1.4.0.8`、serve 两种拒绝、罗盘三态、`SMOKE_OK`。
-- 发布：构建 `75e6988`，`Shisui-Setup-1.4.0.8.exe` **25,500,790B** SHA256 `2c9d5737fee027168a15cd7279f9e8122c65bc447715bc7d2a2d393967c69120`；`latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push `141d7a6..b0575b2`（四段无 tag）。
+- 发布：构建 `75e6988`，`Shisui-Setup-1.4.0.8.exe` **25,500,790B** SHA256 `2c9d5737fee027168a15cd7279f9e8122c65bc447715bc7d2a2d393967c69120`；`latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push main（四段无 tag；发布产物绑定 `75e6988`）。
 - 仍开：`docs/acceptance/shisui/s7-s9-remediation/report.md` 第 5 节其余真实入口 `NOT_RUN`，1.5.0 前继续门禁。
 
 ### 11.2 剩余 P1 与批次（2026-12-11 回填）
