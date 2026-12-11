@@ -177,7 +177,12 @@
     // 跨标签页串行化：标签页之间是真正并行的，单靠标签页内的同步重读挡不住
     // “A 已重读、B 整段完成”的交错；整段读-校验-写必须落在同一把锁里。
     if (!locks) return saveHoldingsCheckedUnlocked(rows, expected);
-    return locks.request(HOLDINGS_LOCK_NAME, () => saveHoldingsCheckedUnlocked(rows, expected));
+    return locks.request(HOLDINGS_LOCK_NAME, async () => {
+      // 锁只保证访问顺序，不保证另一个渲染进程的 localStorage 写入已同步到本进程。
+      // 同一毫秒内紧接着读取仍可能拿到旧值；让出一个短任务后再做读-校验-写。
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return saveHoldingsCheckedUnlocked(rows, expected);
+    });
   }
 
   async function saveHoldingsCheckedUnlocked(rows, expected) {
