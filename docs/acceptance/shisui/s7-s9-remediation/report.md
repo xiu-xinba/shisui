@@ -1,7 +1,7 @@
 # S7–S9 与复检修复验收记录 — 拾穗
 
 - Date: 2026-12-11
-- Branch: `main`（本地 `75e6988`；修复前基线与构建记录保留在下方）
+- Branch: `main`（发布提交 `75e6988`；验收记录随后提交）
 - Base: `683d0cd`（evidence-ledger UI Batch 1–3 合并）
 - Scope: `docs/PLAN.md` §11.2 剩余 P1（P1-01/02/05/06/07/09）与 2026-12-11 只读审查复检确认的问题。UI 语义未改动。
 - Runtime: Rust 单测 `cargo test --offline`；前端 `node --test`（Node 不在 PATH，用 `C:\Users\31948\.dsh\tools\node-shim\node.cmd`）；发布产物用 `scripts/smoke_release.ps1` 对 release 二进制实跑。
@@ -98,6 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 | target / payload exe SHA-256 | 一致 `c312e2d785ef12f621635c208c94dafdc031b44074f65f07c14aa6b6c7b6046f` |
 | `archive_check` | `OK` |
 | release smoke（对构建出的二进制） | `VERSION_INFO_OK 1.4.0.8`、`SERVE_NO_DATA_DIR_REJECTED`、`SERVE_REAL_APPDATA_REJECTED`、`COMPASS_NOT_RUN/INVALID/VALID_OK`、`SMOKE_OK` |
+| 发布 | `latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push `141d7a6..f31e6f5`（四段无 tag） |
 
 ## 5. NOT_RUN
 
@@ -204,5 +205,6 @@ return locks.request(HOLDINGS_LOCK_NAME, async () => {
 **IMPLEMENTED_WITH_VALIDATION_GAPS**
 
 P1-01/02/05/06/07/09 的代码与反例测试已全部完成并通过全量门禁；P1-01 的演示端跨标签页
-丢写入已定位并修复，真实双标签页 5/5 轮通过。`docs/PLAN.md` §11.3 要求的其余「真实入口验证」
-**尚未执行**，因此本记录不宣称这些缺口已全部关闭，只记录代码状态与未验证范围。发布决策应以此为准。
+丢写入已定位并修复，`file://` 与静态 HTTP 各 5/5 轮通过。`docs/PLAN.md` §11.3 要求的其余
+「真实入口验证」**尚未执行**；1.4.0.8 已按修复后的 `75e6988` 构建、smoke 并发布，
+但这些 `NOT_RUN` 项仍是后续 1.5.0 前的门禁。发布决策应以此为准。

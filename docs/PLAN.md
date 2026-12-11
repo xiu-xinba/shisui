@@ -373,6 +373,13 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - 验证：`scripts/test.ps1` **TEST_OK**（419 Rust passed/1 ignored、118 node）、clippy 0；release smoke `VERSION_INFO_OK 1.4.0.7`、serve 两种拒绝、令牌 API、罗盘三态、`SMOKE_OK`。
 - 发布：构建 `86f973b`，`Shisui-Setup-1.4.0.7.exe` **25,477,526B** SHA256 `34c7e341947b89766c5eb7114bfcd13dad2e5cc988aea35693c59959b070fe1e`；`latest.json` version 1.4.0.7、SHA/size 一致、签名 128 hex、`build_source_commit=86f973b`；push `a30314c..86f973b`（四段无 tag）。
 
+### 11.1.1 已发布的 1.4.0.8（2026-12-11）
+
+- `4ac306b`：演示端持仓保存在 Web Lock 内等待跨渲染进程 `localStorage` 可见，修复双标签页丢写入；`file://` 与静态 HTTP 真实双标签页各 5/5 通过。
+- 验证：`scripts/test.ps1` **TEST_OK**（447 Rust passed/1 ignored、132 node）、clippy 0；release smoke `VERSION_INFO_OK 1.4.0.8`、serve 两种拒绝、罗盘三态、`SMOKE_OK`。
+- 发布：构建 `75e6988`，`Shisui-Setup-1.4.0.8.exe` **25,500,790B** SHA256 `2c9d5737fee027168a15cd7279f9e8122c65bc447715bc7d2a2d393967c69120`；`latest.json` version 1.4.0.8、SHA/size 一致、签名 128 hex、`build_source_commit=75e6988`；push `141d7a6..f31e6f5`（四段无 tag）。
+- 仍开：`docs/acceptance/shisui/s7-s9-remediation/report.md` 第 5 节其余真实入口 `NOT_RUN`，1.5.0 前继续门禁。
+
 ### 11.2 剩余 P1 与批次（2026-12-11 回填）
 
 | ID | 残余缺口 | 批次 | 状态 |
