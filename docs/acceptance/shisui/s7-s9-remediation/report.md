@@ -57,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 | ID | 修复 | 代码 | 反例测试 | 真实入口 |
 | --- | --- | --- | --- | --- |
-| P1-01 | serve 数据目录单实例锁 + serve 拒绝未受检 `save_holdings` + 演示端 `navigator.locks` | ✅ | ✅ | serve 部分**已实测通过**；**演示端部分实测失败，见第 7 节** |
+| P1-01 | serve 数据目录单实例锁 + serve 拒绝未受检 `save_holdings` + 演示端 `navigator.locks` + 跨渲染进程存储屏障 | ✅ | ✅ | serve 部分**已实测通过**；演示端 **5/5 通过（第 8 节）** |
 | P1-02 | `pick_image` 引用保留契约（软件）+ 传当前路径（网页） | ✅ | ✅ | **NOT_RUN** |
 | P1-05 | 缓存命中按目标日校验并重抓（带重试窗口）；ETF 也套目标日；短序列不挡更长备源；盘中行截断 | ✅ | ✅ | **NOT_RUN** |
 | P1-06 | manifest 记录冲突检测标记，未标记旧包国债整段不可用 | ✅ | ✅ | **NOT_RUN** |
@@ -100,7 +100,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 - 真实 `--serve` 进程：双实例同 `--data-dir` 争锁、连接上限、请求头超时、CSP 实际响应、拒绝未受检保存
 - 真实 OCR：连续失败批次下当前批次原图是否保留
-- 真实浏览器双标签页并发保存
 - 盘前/盘中缓存命中后的重抓与重试窗口
 - 旧 Pack（无冲突检测标记）的实际加载与国债降级
 - 罗盘对真实数据的 ERP 时效与评估截止
@@ -109,9 +108,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 - 非 UTC+8 机器上的日期语义
 - 1.4.0.8 的安装版/桌面壳冒烟
 
-## 7. 真实入口验证发现的缺陷：演示端跨标签页保存会丢写入（未修复）
+## 7. 真实入口验证发现的缺陷：演示端跨标签页保存会丢写入（已修复）
 
-**状态：S7b 的 `navigator.locks` 修复未生效，P1-01 的演示端一半仍未关闭。原因未定位。**
+**状态：已定位并修复（`4ac306b`）。第 7 节保留失败阶段的记录，根因与复测见第 8 节。**
 
 验证方式：`src/` 以普通静态 HTTP 提供（无 serve token → `runtime=demo`），用 Edge headless
 （`--headless=new` + CDP）开两个标签页。先清空 `localStorage` 让适配器重新播种，
@@ -137,14 +136,69 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 未定位：应用的保存路径与上述可靠的原始组合之间仍有未找出的差异。
 
-**未做**：没有保留任何推测性修复（曾按「读缓存陈旧」假设加过锁内让出事件循环的读取，
-实测无效且已撤回）。修复方向需要先找出应用路径与原始组合的差异，属于下一批工作。
+**未做**：当时没有保留推测性修复（曾按「读缓存陈旧」假设加过锁内让出事件循环的读取，
+实测无效且已撤回）。后续定位结果见第 8 节。
 
 **影响范围**：仅演示运行时（普通 http / `file://` 网页预览）。桌面端与 `--serve`
 走的是后端 `save_holdings_checked`（内容 revision + 文件级 CAS），不受影响。
 
+## 8. 2026-12-11 追加：跨标签页丢写入的根因与修复（`4ac306b`）
+
+**状态：已修复，真实双标签页复测 5/5 轮通过。**
+
+### 8.1 根因
+
+Web Locks 已经把两个标签页的保存回调串行化；但锁只保证**访问顺序**，不保证另一个
+渲染进程的 `localStorage.setItem` 已经同步到本进程的存储缓存。第一个标签页在临界区内
+写入并释放锁后，第二个标签页的回调可能在同一毫秒内开始，`localStorage.getItem`
+仍返回写入前的旧值；于是它用旧 revision 通过 CAS，再次覆盖第一个标签页的写入。
+
+这与失败阶段的全部现象一致：
+
+- 打桩记录显示两个回调几乎同时开始，且都读到了同一份旧种子；
+- 不经过应用的 Web Locks + `localStorage` 对照探针严格串行；
+- 两个标签页对同一 revision 并发保存时，两个都返回成功，最终只剩一个载荷；
+- 在锁内先让出 10ms 再读，5/5 轮恢复为「一成一冲突、最终只保留一份数据」。
+
+### 8.2 修复
+
+`src/web-adapter.js` 的 `saveHoldingsChecked` 在拿到锁后、执行读-校验-写之前
+等待 10ms：
+
+```js
+return locks.request(HOLDINGS_LOCK_NAME, async () => {
+  // 锁只保证访问顺序，不保证另一个渲染进程的 localStorage 写入已同步到本进程。
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  return saveHoldingsCheckedUnlocked(rows, expected);
+});
+```
+
+这是演示运行时（`localStorage` 存储）的同步屏障，不改变桌面端或 `--serve` 的后端 CAS。
+无 `navigator.locks` 的旧浏览器仍走原来的无锁回退。
+
+### 8.3 复测
+
+- 环境：Edge headless（`--headless=new` + CDP，独立 profile，端口 9335），
+  两个 `file://` 标签页共享同一份 `localStorage`，直接调用真实
+  `window.ShisuiWebAdapter.invoke("save_holdings_checked", ...)`。
+- 每轮两个标签页读取同一 revision，再并发提交不同载荷。
+- 结果：**5/5 轮均为一笔成功、一笔 `HOLDINGS_CONFLICT`，最终存储只保留成功那一笔**；
+  通过轮次中赢家会在两个标签页之间交换，说明不是固定某一侧先写。
+- 全量门禁：`scripts/test.ps1` → `TEST_OK`（Rust 447 passed / 1 ignored，Node 132）。
+- 修复前同一探针的失败结果见第 7 节。
+
+### 8.4 边界
+
+- 10ms 是让 Chromium 跨渲染进程存储缓存完成同步的短屏障，不是新的业务协议；
+  若未来在更慢的存储后端或不同浏览器上出现更长的可见性延迟，应以真实双标签页
+  回归测试重新校准，而不是继续堆叠延时。
+- 本次只验证了同一 profile 下的双标签页 demo；普通静态 HTTP 与 `file://` 同为
+  demo 运行时，但未分别重复 5 轮。
+
 ## 6. 结论
 
-**IMPLEMENTED_WITH_VALIDATION_GAPS（含一处实测失败且未修复）**
+**IMPLEMENTED_WITH_VALIDATION_GAPS**
 
-P1-01/02/05/06/07/09 的代码与反例测试已全部完成并通过全量门禁；`docs/PLAN.md` §11.3 要求的「真实入口验证」**尚未执行**，因此本记录不宣称这些缺口已关闭，只记录代码状态与未验证范围。发布决策应以此为准。
+P1-01/02/05/06/07/09 的代码与反例测试已全部完成并通过全量门禁；P1-01 的演示端跨标签页
+丢写入已定位并修复，真实双标签页 5/5 轮通过。`docs/PLAN.md` §11.3 要求的其余「真实入口验证」
+**尚未执行**，因此本记录不宣称这些缺口已全部关闭，只记录代码状态与未验证范围。发布决策应以此为准。
