@@ -17,52 +17,114 @@ function makeLocalStorage() {
   };
 }
 
-function makeDocument() {
+function makeDocument(options = {}) {
+  let metaNode = options.serveToken != null
+    ? {
+        name: "shisui-serve-token",
+        removed: false,
+        parentNode: null,
+        getAttribute: (attr) => (attr === "content" ? String(options.serveToken) : null),
+        remove() {
+          this.removed = true;
+          metaNode = null;
+        },
+      }
+    : null;
+  if (metaNode) metaNode.parentNode = { removeChild() { metaNode.removed = true; metaNode = null; } };
+  const pickedQueue = Array.isArray(options.pickedFiles) ? [...options.pickedFiles] : [];
   return {
-    querySelector: () => null,
+    _queueFile(file) { pickedQueue.push(file); },
+    _getMetaNode() { return metaNode; },
+    querySelector: (sel) => {
+      if (sel === 'meta[name="shisui-serve-token"]') return metaNode;
+      return null;
+    },
     querySelectorAll: () => [],
-    createElement: () => ({ addEventListener() {}, remove() {}, click() {}, style: {}, appendChild() {} }),
+    createElement: (tag) => {
+      const listeners = new Map();
+      const el = {
+        tagName: String(tag || "").toUpperCase(),
+        files: [],
+        style: {},
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        remove() {},
+        appendChild() {},
+        click() {
+          if (String(tag).toLowerCase() === "input" && pickedQueue.length > 0) {
+            el.files = [pickedQueue.shift()];
+            const handlers = listeners.get("change") || [];
+            handlers.forEach((fn) => fn());
+          }
+        },
+      };
+      return el;
+    },
     body: { appendChild() {}, removeChild() {} },
     documentElement: { requestFullscreen: () => Promise.resolve() },
     fullscreenElement: null,
   };
 }
 
-function installBrowserGlobals(localStorage) {
+const ADAPTER_MODULES = [
+  "../src/web-fixtures.js",
+  "../src/web-import-model.js",
+  "../src/web-adapter.js",
+  "../src/bridge.js",
+];
+
+function resetAdapterCache() {
+  for (const mod of ADAPTER_MODULES) {
+    try {
+      delete require.cache[require.resolve(mod)];
+    } catch (e) {}
+  }
+}
+
+function installBrowserGlobals(localStorage, options = {}) {
+  resetAdapterCache();
   const win = {};
-  win.document = makeDocument();
+  win.document = options.document || makeDocument(options);
   win.crypto = webcrypto;
   win.setTimeout = setTimeout;
   win.clearTimeout = clearTimeout;
   win.addEventListener = () => {};
   win.removeEventListener = () => {};
   win.localStorage = localStorage;
+  if (options.tauriInvoke) {
+    win.__TAURI__ = { core: { invoke: options.tauriInvoke } };
+  }
   globalThis.window = win;
   globalThis.document = win.document;
   // 固定顺序：fixtures/import-model 先安装到 window，adapter 加载时读取它们。
   require("../src/web-fixtures.js");
   require("../src/web-import-model.js");
   require("../src/web-adapter.js");
+  if (options.loadBridge) {
+    if (options.fetchImpl) globalThis.fetch = options.fetchImpl;
+    require("../src/bridge.js");
+  }
 }
 
-/** 返回 { adapter, invoke, fixtures, localStorage }；错误与浏览器一致（字符串）。 */
-function makeDemoAdapter() {
-  const localStorage = makeLocalStorage();
-  if (!globalThis.window || !globalThis.window.ShisuiWebAdapter) {
-    installBrowserGlobals(localStorage);
-  }
-  // 同一进程内的多个实例共享适配器代码，但存储各自独立（等价不同浏览器 profile）。
-  globalThis.window.localStorage = localStorage;
+/** 返回 { adapter, bridge, invoke, fixtures, localStorage, document, queueFile }；每次重建隔离模块状态。 */
+function makeDemoAdapter(options = {}) {
+  const localStorage = options.localStorage || makeLocalStorage();
+  installBrowserGlobals(localStorage, options);
   const adapter = globalThis.window.ShisuiWebAdapter;
   if (!adapter || typeof adapter.invoke !== "function") {
     throw new Error("web-adapter.js 未安装 ShisuiWebAdapter");
   }
   return {
     adapter,
+    bridge: globalThis.window.ShisuiBridge || null,
     invoke: (cmd, args) => adapter.invoke(cmd, args),
     fixtures: globalThis.window.ShisuiWebFixtures,
     localStorage,
+    document: globalThis.document,
+    queueFile: (file) => globalThis.document._queueFile(file),
   };
 }
 
-module.exports = { makeDemoAdapter };
+module.exports = { makeDemoAdapter, makeDocument, makeLocalStorage, resetAdapterCache };

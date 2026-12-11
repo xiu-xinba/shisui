@@ -233,7 +233,18 @@ function h(tag, cls, html) {
   return e;
 }
 function esc(s) {
-  return String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
+  return String(s ?? "").replace(/[&<>"']/g, (m) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[m]));
+}
+function finiteNumber(v) {
+  if (v == null || typeof v === "boolean" || (typeof v === "string" && v.trim() === "")) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
 /** 演示态页头 badge：每个内容页都显示，罗盘传入同名 badge 时去重。 */
@@ -794,17 +805,21 @@ function renderOverview() {
     : signalView.stale
       ? "持仓已变化，技术观察待更新；当前不展示旧指标。"
       : "";
-  const temp = m.temperature;
-  const tempTone = temp > 70 ? "hot" : temp >= 30 ? "warm" : "";
+  const temp = finiteNumber(m.temperature);
+  const tempTone = temp !== null && temp > 70 ? "hot" : temp !== null && temp >= 30 ? "warm" : "";
   // H3：缺失/过期都来自后端逐项标记；全局“部分数据为旧缓存”提示不得反过来
   // 把单条证据当可用。stale 数值一律不展示，也不画温度条。
   const ev = RM.marketEvidence(m);
-  const tempUnavailable = ev.temperature.unavailable || !Number.isFinite(temp);
+  const tempUnavailable = ev.temperature.unavailable || temp === null;
+  const volPctNum = finiteNumber(m.vol_pct);
   const volumeUnavailable = ev.volume.unavailable;
-  const amountUnavailable = ev.amount.unavailable;
+  const amountNum = finiteNumber(m.amount_yi);
+  const amountUnavailable = ev.amount.unavailable || amountNum === null;
   const breadthUnavailable = ev.breadth.unavailable;
-  const hs300PriceUnavailable = ev.hs300Price.unavailable;
-  const hs300PctUnavailable = ev.hs300Pct.unavailable;
+  const hsPriceNum = finiteNumber(m.last_price);
+  const hs300PriceUnavailable = ev.hs300Price.unavailable || hsPriceNum === null;
+  const hsPctNum = finiteNumber(m.last_pct);
+  const hs300PctUnavailable = ev.hs300Pct.unavailable || hsPctNum === null;
   const peRows = model.peRows;
   const risks = m.risks || [];
   const marketDate = m.trade_date || "";
@@ -875,34 +890,37 @@ function renderOverview() {
       : "暂无需要关注的事项：技术观察已覆盖全部持仓，可以继续观察或刷新行情。";
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
-  const breadthCount = m.adv + m.dec;
+  const breadthCount = (finiteNumber(m.adv) ?? 0) + (finiteNumber(m.dec) ?? 0);
   const breadthReasonText = evidenceNoteText(ev.breadth.reason, "涨跌家数不可用");
   const breadthNote = breadthUnavailable
     ? ` · ${breadthReasonText}`
     : breadthCount > 0
-      ? ` · 上涨占比 ${(m.adv / breadthCount * 100).toFixed(0)}%`
+      ? ` · 上涨占比 ${((finiteNumber(m.adv) ?? 0) / breadthCount * 100).toFixed(0)}%`
       : " · 涨跌家数缺失";
   const temperatureReasonText = evidenceNoteText(ev.temperature.reason, "行情数据缺失");
   const breadthReasonAlreadyShown = breadthUnavailable &&
     String(ev.temperature.reason || "").includes(String(ev.breadth.reason || ""));
   const temperatureSub = tempUnavailable
     ? `— · ${temperatureReasonText}${breadthUnavailable && !breadthReasonAlreadyShown ? ` · ${breadthReasonText}` : ""}`
-    : `${esc(m.band)}${breadthNote}`;
+    : `${m.band ?? ""}${breadthNote}`;
   const hs300Notes = [];
   if (hs300PriceUnavailable) {
     hs300Notes.push(evidenceNoteText(ev.hs300Price.reason, "行情数据缺失"));
   } else {
-    hs300Notes.push(model.hsRet60 !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足");
+    hs300Notes.push(finiteNumber(model.hsRet60) !== null ? `60日 ${fmtPct(model.hsRet60)}` : "60日数据不足");
   }
   if (hs300PctUnavailable) {
     hs300Notes.push(evidenceNoteText(ev.hs300Pct.reason, "涨跌幅不可用"));
   }
   const amountNote = amountUnavailable
     ? evidenceNoteText(ev.amount.reason, "两市成交额不可用")
-    : `量能 120 日分位 ${volumeUnavailable ? "—" : `${(m.vol_pct * 100).toFixed(0)}%`}`;
+    : `量能 120 日分位 ${volumeUnavailable || volPctNum === null ? "—" : `${(volPctNum * 100).toFixed(0)}%`}`;
   const volumeNote = volumeUnavailable
     ? ` · ${evidenceNoteText(ev.volume.reason, "量能不可用")}`
     : "";
+  const spreadNum = finiteNumber(model.spread);
+  const marginPct = finiteNumber(model.margin?.pct_float);
+  const etfVolNum = finiteNumber(model.etfVol);
 
   pane.innerHTML = `
     ${pageHead("总览", { badge: `${m.band || "档位未知"}`, actions: `<button type="button" class="btn btn-ghost" data-nav="holdings">${state.rows.length ? "查看持仓" : "添加持仓"} ${icon("chevron")}</button>` })}
@@ -931,11 +949,11 @@ function renderOverview() {
       </section>
       <section class="ov-card ov-market-brief" aria-labelledby="ov-market-title">
         <div class="section-head"><h2 id="ov-market-title">市场关键证据</h2><span class="section-meta">${esc(m.trade_date || "日期未知")}</span></div>
-        <div class="ov-kv"><span>市场温度</span><b class="num">${tempUnavailable ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${temperatureSub}</span></div>
-        <div class="ov-kv"><span>沪深300</span><b class="num">${hs300PriceUnavailable ? "—" : `${m.last_price.toFixed(2)} <span class="${pctClass(m.last_pct)}">${hs300PctUnavailable ? "—" : fmtPct(m.last_pct)}</span>`}</b><span class="ov-kv-sub">${hs300Notes.join(" · ")}</span></div>
-        <div class="ov-kv"><span>两市成交额</span><b class="num">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</b><span class="ov-kv-sub">${amountNote}${volumeNote}</span></div>
-        <div class="ov-kv"><span>结构分化</span><b class="num">${model.spread === null ? "—" : `${(model.spread * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
-        <div class="ov-kv"><span>两融 / ETF</span><b class="num">${Number.isFinite(model.margin?.pct_float) ? model.margin.pct_float.toFixed(2) + "%" : "—"} / ${model.etfVol != null ? (model.etfVol * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
+        <div class="ov-kv"><span>市场温度</span><b class="num">${tempUnavailable ? "—" : `${temp.toFixed(1)} / 100`}</b><span class="ov-kv-sub">${esc(temperatureSub)}</span></div>
+        <div class="ov-kv"><span>沪深300</span><b class="num">${hs300PriceUnavailable ? "—" : `${hsPriceNum.toFixed(2)} <span class="${hs300PctUnavailable ? "" : pctClass(hsPctNum)}">${hs300PctUnavailable ? "—" : fmtPct(hsPctNum)}</span>`}</b><span class="ov-kv-sub">${esc(hs300Notes.join(" · "))}</span></div>
+        <div class="ov-kv"><span>两市成交额</span><b class="num">${amountUnavailable ? "—" : fmtAmount(amountNum)}</b><span class="ov-kv-sub">${esc(amountNote)}${esc(volumeNote)}</span></div>
+        <div class="ov-kv"><span>结构分化</span><b class="num">${spreadNum === null ? "—" : `${(spreadNum * 100).toFixed(1)}<span class="unit">个百分点</span>`}</b><span class="ov-kv-sub">上证50 − 创业板50 · 20日</span></div>
+        <div class="ov-kv"><span>两融 / ETF</span><b class="num">${marginPct !== null ? marginPct.toFixed(2) + "%" : "—"} / ${etfVolNum !== null ? (etfVolNum * 100).toFixed(0) + "%" : "—"}</b><span class="ov-kv-sub">融资余额占流通市值${model.margin?.as_of ? ` · 截至 ${esc(model.margin.as_of)}` : ""}</span></div>
         <div class="ov-risk-line${risks.length ? " warn" : ""}" title="${esc(riskTitle)}">${esc(riskText)}</div>
       </section>
     </div>
@@ -966,29 +984,50 @@ function badgeToneOf(badge) {
   return "hold";
 }
 
-/** PE 证据行（可用=色条；过期/样本不足/缺失=状态说明，不出分档色）。 */
-function peEvidenceRow(p) {
-  if (p.status === "available" && p.pct != null && p.pe != null) {
-    const tone = p.pct <= 0.3 ? "" : p.pct >= 0.7 ? "hot" : "warm";
-    const color = p.pct <= 0.3 ? C.teal : p.pct >= 0.7 ? C.up : C.hold;
-    return `<div class="ov-pe-row">
+/** PE 证据行共享渲染（总览与研判页共用，避免转义与边界校验分叉）。 */
+function renderPeEvidenceRow(p, { isResearch = false } = {}) {
+  const rowClass = isResearch ? "rs-pe-row" : "ov-pe-row";
+  const trackClass = isResearch ? "rs-pe-track" : "ov-pe-track";
+  const pe = finiteNumber(p?.pe);
+  const pct = finiteNumber(p?.pct);
+  if (p?.status === "available" && pct !== null && pe !== null) {
+    const tone = pct <= 0.3 ? "" : pct >= 0.7 ? "hot" : "warm";
+    const color = pct <= 0.3 ? C.teal : pct >= 0.7 ? C.up : C.hold;
+    const widthPct = Math.max(0, Math.min(100, pct * 100)).toFixed(0);
+    return `<div class="${rowClass}">
       <span class="ov-pe-name">${esc(p.name)}</span>
-      <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
-      <span class="ov-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
-      <span class="ov-pe-pct single" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
+      <span class="ov-pe-val">${pe.toFixed(1)}</span>
+      <span class="${trackClass} ${tone}"><i style="width:${widthPct}%"></i></span>
+      <span class="ov-pe-pct single" style="color:${color}">${(pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
     </div>`;
   }
-  const why = {
-    stale: `数据过期（截至 ${esc(p.as_of || "—")}，不出分档）`,
-    insufficient_sample: `样本不足（${p.sample}/500），未知`,
-    missing: "数据缺失，未知",
-  }[p.status] || "未知";
-  return `<div class="ov-pe-row">
-    <span class="ov-pe-name">${esc(p.name)}</span>
-    <span class="ov-pe-val">${p.pe != null ? p.pe.toFixed(1) : "—"}</span>
-    <span class="ov-pe-track"><i style="width:0%"></i></span>
-    <span class="ov-pe-pct">${why}</span>
+  const sample = finiteNumber(p?.sample);
+  const sampleText = sample !== null ? String(sample) : "—";
+  const why = isResearch
+    ? ({
+        stale: `过期（截至 ${esc(p?.as_of || "—")}）`,
+        insufficient_sample: `样本不足（${sampleText}/500）`,
+        missing: "数据缺失",
+      }[p?.status] || "未知")
+    : ({
+        stale: `数据过期（截至 ${esc(p?.as_of || "—")}，不出分档）`,
+        insufficient_sample: `样本不足（${sampleText}/500），未知`,
+        missing: "数据缺失，未知",
+      }[p?.status] || "未知");
+  const tail = isResearch
+    ? `${why} · ${esc(RM.statusLabel(p?.status))} · ${esc(p?.reason)}`
+    : why;
+  return `<div class="${rowClass}">
+    <span class="ov-pe-name">${esc(p?.name)}</span>
+    <span class="ov-pe-val">${pe !== null ? pe.toFixed(1) : "—"}</span>
+    <span class="${trackClass}"><i style="width:0%"></i></span>
+    <span class="ov-pe-pct">${tail}</span>
   </div>`;
+}
+
+/** PE 证据行（可用=色条；过期/样本不足/缺失=状态说明，不出分档色）。 */
+function peEvidenceRow(p) {
+  return renderPeEvidenceRow(p, { isResearch: false });
 }
 
 /* ---------- 持仓 ---------- */
@@ -1298,13 +1337,16 @@ function renderPortfolioReview(rv) {
       : `无已核验同指数暴露`;
     sub.textContent = `${exposureLine} · 有报价覆盖 ${fmtWan(rv.quoted_market_value)}${rv.unquoted_count ? ` · ${rv.unquoted_count} 只无报价` : ""} · 研究优先${pr.status === "ready" ? "就绪" : "未达成"}`;
   }
+  const unverifiedCount = finiteNumber(rv.unverified_count);
   const exposureHtml = exposures.length
     ? exposures.map((e) => {
-        const w = e.weight != null ? ` · 占有报价市值 ${(e.weight * 100).toFixed(1)}%` : "";
-        return `<div class="rs-kv"><span class="k">${esc(e.index_name)}（${esc(e.index_code)}）</span><span class="v">${fmtWanH(e.market_value)}${w}</span></div>
-          <div class="rs-note">经由：${e.funds.map((f) => esc(f)).join("、")}</div>`;
+        const weight = finiteNumber(e.weight);
+        const mv = finiteNumber(e.market_value);
+        const w = weight !== null ? ` · 占有报价市值 ${(weight * 100).toFixed(1)}%` : "";
+        return `<div class="rs-kv"><span class="k">${esc(e.index_name)}（${esc(e.index_code)}）</span><span class="v">${mv !== null ? fmtWanH(mv) : "—"}${w}</span></div>
+          <div class="rs-note">经由：${(Array.isArray(e.funds) ? e.funds : []).map((f) => esc(f)).join("、")}</div>`;
       }).join("")
-    : `<div class="rs-note">暂无已核验的同指数暴露（${rv.unverified_count} 只持仓待核验/未登记/品类不适用；映射核验后方可聚合）。</div>`;
+    : `<div class="rs-note">暂无已核验的同指数暴露（${unverifiedCount !== null ? unverifiedCount : "—"} 只持仓待核验/未登记/品类不适用；映射核验后方可聚合）。</div>`;
   const prHtml = pr.status === "ready"
     ? `<div class="rs-note" style="color:var(--teal)">研究优先状态：就绪（标的已核验、估值证据有效、关键风险有覆盖、资金纪律已确认）。</div>`
     : `<div class="rs-note" style="color:var(--orange)">研究优先状态：未达成。复核项：</div>
@@ -1994,20 +2036,25 @@ async function loadEtfVerify(code, container) {
         rows.push(`<div class="rs-note">${esc(p.detail)}</div>`);
       }
       const t = m.metrics.tracking;
-      const diffOk = Number.isFinite(t.difference);
-      const errOk = Number.isFinite(t.error_annualized);
+      const diffNum = finiteNumber(t.difference);
+      const errNum = finiteNumber(t.error_annualized);
+      const diffOk = diffNum !== null;
+      const errOk = errNum !== null;
+      const windowNum = finiteNumber(t.window);
+      const windowLabel = windowNum !== null ? windowNum : "—";
       if (t.status === "available" && diffOk && errOk) {
-        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
-        rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">${(t.error_annualized * 100).toFixed(2)}%</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${windowLabel} 个共同日，百分点）</span><span class="v"><span class="${diffNum >= 0 ? "pos" : "neg"}">${(diffNum * 100).toFixed(2)}</span> · ${esc(t.start)}…${esc(t.end)}</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">${(errNum * 100).toFixed(2)}%</span></div>`);
       } else if (diffOk) {
         // B3：样本不足/断档时误差不计算；偏离本身如实呈现但标注仅作参考。
-        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${t.window} 个共同日，百分点）</span><span class="v"><span class="${t.difference >= 0 ? "pos" : "neg"}">${(t.difference * 100).toFixed(2)}</span> · 仅作参考</span></div>`);
+        rows.push(`<div class="rs-kv"><span class="k">跟踪偏离（近 ${windowLabel} 个共同日，百分点）</span><span class="v"><span class="${diffNum >= 0 ? "pos" : "neg"}">${(diffNum * 100).toFixed(2)}</span> · 仅作参考</span></div>`);
         rows.push(`<div class="rs-kv"><span class="k">跟踪误差（年化）</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
       } else {
         rows.push(`<div class="rs-kv"><span class="k">跟踪偏离/误差</span><span class="v">—（${esc(RM.statusLabel(t.status))} · ${esc(t.reason)}）</span></div>`);
       }
       rows.push(`<div class="rs-note">${esc(t.detail)}</div>`);
-      rows.push(`<div class="rs-note">净值截至 ${esc(m.metrics.nav_as_of || "—")}（${m.metrics.nav_latest != null ? m.metrics.nav_latest.toFixed(4) : "—"}）；口径：价格为价格指数（不含成份股分红），净值为未复权单位净值。折溢价与跟踪指标只在日期可对齐时计算。</div>`);
+      const navLatest = finiteNumber(m.metrics.nav_latest);
+      rows.push(`<div class="rs-note">净值截至 ${esc(m.metrics.nav_as_of || "—")}（${navLatest !== null ? navLatest.toFixed(4) : "—"}）；口径：价格为价格指数（不含成份股分红），净值为未复权单位净值。折溢价与跟踪指标只在日期可对齐时计算。</div>`);
     } else {
       rows.push(`<div class="rs-note">${esc(b.verification_note || "未登记：不按名称或涨跌猜指数。")}</div>`);
       const p = m.metrics.premium;
@@ -2597,7 +2644,7 @@ function renderImportResult({ keepPreview = false } = {}) {
     <div class="rs-card">
       <div class="card-head">
         <span class="card-title">${isFile ? "文件导入结果" : "识别结果"}</span>
-        <span class="card-sub">${metaText || "可直接修改再入库"}</span>
+        <span class="card-sub">${esc(metaText || "可直接修改再入库")}</span>
       </div>
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>核对</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
@@ -2965,7 +3012,7 @@ function researchWorkbenchHtml() {
       <section class="workbench-panel" aria-labelledby="rw-evidence-heading">
         <div class="section-head">
           <div><h2 id="rw-evidence-heading">证据</h2>
-            <p class="section-meta">${snapshot.coverage?.available ?? 0} 条可用 · ${snapshot.gaps?.length ?? 0} 项缺口</p>
+            <p class="section-meta">${finiteNumber(snapshot.coverage?.available) ?? 0} 条可用 · ${Array.isArray(snapshot.gaps) ? snapshot.gaps.length : 0} 项缺口</p>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${disabled}>导出证据包</button>
         </div>
@@ -3301,27 +3348,7 @@ function researchSectionHtml(model, tab) {
 
 /** PE 证据行：可用=色条+分档；过期/样本不足/缺失=状态与原因码，不出分档。 */
 function peEvidenceRowRs(p) {
-  if (p.status === "available" && p.pct != null && p.pe != null) {
-    const tone = p.pct <= 0.3 ? "" : p.pct >= 0.7 ? "hot" : "warm";
-    const color = p.pct <= 0.3 ? C.teal : p.pct >= 0.7 ? C.up : C.hold;
-    return `<div class="rs-pe-row">
-      <span class="ov-pe-name">${esc(p.name)}</span>
-      <span class="ov-pe-val">${p.pe.toFixed(1)}</span>
-      <span class="rs-pe-track ${tone}"><i style="width:${(p.pct * 100).toFixed(0)}%"></i></span>
-      <span class="ov-pe-pct single" style="color:${color}">${(p.pct * 100).toFixed(0)}% · ${esc(p.band || "")}</span>
-    </div>`;
-  }
-  const why = {
-    stale: `过期（截至 ${esc(p.as_of || "—")}）`,
-    insufficient_sample: `样本不足（${p.sample}/500）`,
-    missing: "数据缺失",
-  }[p.status] || "未知";
-  return `<div class="rs-pe-row">
-    <span class="ov-pe-name">${esc(p.name)}</span>
-    <span class="ov-pe-val">${p.pe != null ? p.pe.toFixed(1) : "—"}</span>
-    <span class="rs-pe-track"><i style="width:0%"></i></span>
-    <span class="ov-pe-pct">${why} · ${RM.statusLabel(p.status)} · ${esc(p.reason)}</span>
-  </div>`;
+  return renderPeEvidenceRow(p, { isResearch: true });
 }
 
 function rsValuation(model) {
@@ -3337,24 +3364,28 @@ function rsValuation(model) {
         ["earnings", review.earnings_spread],
       ].map(([k, s]) => {
         if (!s) return "";
-        const value = s.value == null || !Number.isFinite(s.value)
+        const val = finiteNumber(s.value);
+        const pct = finiteNumber(s.pct);
+        const histVal = finiteNumber(s.history_value);
+        const value = val === null
           ? "—（数据缺失）"
-          : `${s.value >= 0 ? "+" : ""}${s.value.toFixed(2)} 个百分点`;
-        const pctPart = s.pct != null && Number.isFinite(s.pct)
-          ? ` · 历史分位 ${(s.pct * 100).toFixed(0)}%`
+          : `${val >= 0 ? "+" : ""}${val.toFixed(2)} 个百分点`;
+        const pctPart = pct !== null
+          ? ` · 历史分位 ${(pct * 100).toFixed(0)}%`
           : "";
         const stalePart = s.status === "stale" ? " · 数据过期" : "";
-        const historyPart = s.history_value != null && Number.isFinite(s.history_value)
-          ? ` · 历史参考 ${s.history_value >= 0 ? "+" : ""}${s.history_value.toFixed(2)} 个百分点（${esc(s.history_as_of || "—")}）`
+        const historyPart = histVal !== null
+          ? ` · 历史参考 ${histVal >= 0 ? "+" : ""}${histVal.toFixed(2)} 个百分点（${esc(s.history_as_of || "—")}）`
           : "";
-        return `<div class="rs-kv"><span class="k">${RM.spreadSentence(k, s).split("（")[0]}</span>
+        return `<div class="rs-kv"><span class="k">${esc(RM.spreadSentence(k, s).split("（")[0])}</span>
           <span class="v">${value}${pctPart}${stalePart}${historyPart} · 截至 ${esc(s.as_of || "—")}</span></div>
           <div class="rs-note">${esc(s.detail)}（原因码 ${esc(s.reason)}）</div>`;
       }).join("")
     : `<div class="ov-empty">价值研判模块未运行，价差不可用。</div>`;
 
   const spot = model.div;
-  const bond = model.bond10;
+  const spotDy = finiteNumber(spot?.dy);
+  const bond = finiteNumber(model.bond10);
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card">
@@ -3366,14 +3397,14 @@ function rsValuation(model) {
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">股债差（同日）</span><span class="rs-card-sub">两种口径 · 最近共同日期</span></div>
         ${spreadRows}
-        <div class="rs-kv"><span class="k">沪深300 股息率</span><span class="v">${spot ? `${spot.dy.toFixed(2)}% · 截至 ${esc(spot.date || "—")}` : "—"}</span></div>
-        <div class="rs-kv"><span class="k">10 年期国债</span><span class="v">${bond != null ? `${bond.toFixed(2)}% · 截至 ${esc(model.bondAsOf || "—")}` : "—"}</span></div>
+        <div class="rs-kv"><span class="k">沪深300 股息率</span><span class="v">${spot && spotDy !== null ? `${spotDy.toFixed(2)}% · 截至 ${esc(spot.date || "—")}` : "—"}</span></div>
+        <div class="rs-kv"><span class="k">10 年期国债</span><span class="v">${bond !== null ? `${bond.toFixed(2)}% · 截至 ${esc(model.bondAsOf || "—")}` : "—"}</span></div>
         <div class="rs-note">价差只在两列序列存在同一有效日期时生成，并标注该日期；不冒充当日。历史不足时只给数值，不给分位。</div>
       </section>
     </div>
     <section class="rs-card">
       <div class="rs-card-head"><span class="rs-card-title">宽基点位分位</span><span class="rs-card-sub">仅价格背景，不作估值证据</span></div>
-      ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${RM.fmtPctOrNull(v.pct)}</span></div>`).join("")}
+      ${(model.valuations || []).map((v) => `<div class="rs-kv"><span class="k">${esc(v.name)}</span><span class="v">${esc(RM.fmtPctOrNull(v.pct))}</span></div>`).join("")}
       <div class="rs-note">点位截至：${pointAsOfLine || "—"}</div>
       <div class="rs-note">点位的 10 年分位受历史区间影响很大；本书坚持用 PE / 股息率等估值指标，而不是点位预测。</div>
         ${dataSourcesHtml(model.m)}
@@ -3390,25 +3421,27 @@ function rsSentiment(model) {
   const idxLastDate = idxPoints.length ? idxPoints[idxPoints.length - 1].date : "";
   // H3：温度缺失或关键输入过期都不画环、不出 0 值；原因码直接来自后端。
   const ev = RM.marketEvidence(m);
-  const tempUnavailable = ev.temperature.unavailable;
+  const tempNum = finiteNumber(m.temperature);
+  const tempUnavailable = ev.temperature.unavailable || tempNum === null;
   const volumeUnavailable = ev.volume.unavailable;
-  const amountUnavailable = ev.amount.unavailable;
+  const amountNum = finiteNumber(m.amount_yi);
+  const amountUnavailable = ev.amount.unavailable || amountNum === null;
   const temperatureText = tempUnavailable
     ? `— · ${evidenceNoteText(ev.temperature.reason, "行情数据缺失")}`
-    : `${m.temperature.toFixed(1)} · ${esc(m.band)}`;
+    : `${tempNum.toFixed(1)} · ${m.band ?? ""}`;
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card rs-ring">
-        ${tempUnavailable ? `<div class="rs-note">市场温度不可用：${evidenceNoteText(ev.temperature.reason, "行情数据缺失")}</div>` : ringSvg(m.temperature, m.band)}
+        ${tempUnavailable ? `<div class="rs-note">市场温度不可用：${esc(evidenceNoteText(ev.temperature.reason, "行情数据缺失"))}</div>` : ringSvg(tempNum, m.band)}
         <div class="ring-caption">温度越高，市场越热；反向指标</div>
       </section>
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">情绪与量能观察</span><span class="rs-card-sub">反向 · 与估值证据并列</span></div>
         <div class="check-list">${sentimentObs.map(condHtml).join("")}</div>
-        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${amountUnavailable ? "—" : fmtAmount(m.amount_yi)}</span></div>
-        ${amountUnavailable ? `<div class="rs-note">两市成交额不可用：${evidenceNoteText(ev.amount.reason, "amount_missing")}</div>` : ""}
-        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${temperatureText}</span></div>
-        ${volumeUnavailable ? `<div class="rs-note">量能 120 日分位：—（${evidenceNoteText(ev.volume.reason, "量能不可用")}）</div>` : ""}
+        <div class="rs-kv"><span class="k">两市成交额</span><span class="v">${amountUnavailable ? "—" : fmtAmount(amountNum)}</span></div>
+        ${amountUnavailable ? `<div class="rs-note">两市成交额不可用：${esc(evidenceNoteText(ev.amount.reason, "amount_missing"))}</div>` : ""}
+        <div class="rs-kv"><span class="k">市场温度</span><span class="v">${esc(temperatureText)}</span></div>
+        ${volumeUnavailable ? `<div class="rs-note">量能 120 日分位：—（${esc(evidenceNoteText(ev.volume.reason, "量能不可用"))}）</div>` : ""}
         <div class="rs-note">温度与量能是反向指标：冰点不等于立刻反转，过热也不等于马上下跌；情绪与估值是两个维度，冲突时两条事实都保留。</div>
       </section>
     </div>
@@ -3513,7 +3546,7 @@ function rsChecklist(model) {
   return `<div class="rs-section">
     <div class="rs-grid">
       <section class="rs-card">
-        <div class="rs-card-head"><span class="rs-card-title">市场观察清单</span><span class="rs-card-sub">${model.ruleVersion || "规则未运行"} · 评估日 ${esc(model.evalDate || "—")}</span></div>
+        <div class="rs-card-head"><span class="rs-card-title">市场观察清单</span><span class="rs-card-sub">${esc(model.ruleVersion || "规则未运行")} · 评估日 ${esc(model.evalDate || "—")}</span></div>
         <div class="check-list">${obs.map(condHtml).join("")}</div>
         ${model.conflicts.length
           ? model.conflicts.map((c) => `<div class="rs-note" style="color:var(--orange)">${esc(c)}</div>`).join("")
@@ -4883,10 +4916,11 @@ async function loadAppStatus(force = false) {
 }
 
 function fmtBytes(n) {
-  if (!n) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  const num = finiteNumber(n);
+  if (!num || num <= 0) return "0 B";
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function reportStatusHtml(st) {
@@ -4915,7 +4949,7 @@ function reportStatusHtml(st) {
       <h3>最近成功报告</h3>
       <p class="report-state-value">${fileName ? esc(dateText || "日期未知") : "还没有报告"}</p>
       <p class="report-state-meta">${fileName ? `<span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "首次生成后会出现在这里。"}</p>
-      <p class="report-state-meta">历史报告 ${st.report_count ?? 0} 份</p>
+      <p class="report-state-meta">历史报告 ${finiteNumber(st.report_count) ?? 0} 份</p>
       ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest" data-report-path="${esc(st.latest_report)}" title="在资源管理器中显示该报告">在文件夹中显示</button>` : ""}
     </article>
   </div>
@@ -6062,7 +6096,7 @@ function renderDataPanel(panel) {
       statusBox.innerHTML = `<div class="report-status">
         <div class="rs-kv data-path-row"><span class="k">数据目录</span><span class="v"><code class="data-path">${esc(st.data_dir)}</code><button type="button" class="btn btn-ghost btn-sm data-copy" id="copy-data-dir" aria-label="复制数据目录路径">复制路径</button></span></div>
         <div class="rs-kv"><span class="k">行情缓存</span><span class="v">${fmtBytes(st.cache_size)}</span></div>
-        <div class="rs-kv"><span class="k">研判报告</span><span class="v">${st.report_count} 份</span></div>
+        <div class="rs-kv"><span class="k">研判报告</span><span class="v">${finiteNumber(st.report_count) ?? 0} 份</span></div>
       </div>`;
       $("#copy-data-dir")?.addEventListener("click", async () => {
         try {

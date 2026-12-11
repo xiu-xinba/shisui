@@ -1,12 +1,26 @@
 (function () {
   const API = {};
   const fmtSize = (n) => {
-    if (!n || n <= 0) return "";
-    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
-    if (n >= 1024) return Math.round(n / 1024) + " KB";
-    return n + " B";
+    const num = Number(n);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    if (num >= 1024 * 1024) return (num / 1024 / 1024).toFixed(1) + " MB";
+    if (num >= 1024) return Math.round(num / 1024) + " KB";
+    return num + " B";
   };
-  const escText = (s) => (typeof esc === "function" ? esc(String(s ?? "")) : String(s ?? ""));
+  const ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const escText = (s) => {
+    const text = String(s ?? "");
+    if (typeof esc === "function") return esc(text);
+    return text.replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
+  };
+  function clampPercent(percent) {
+    if (percent == null || (typeof percent === "string" && percent.trim() === "") || typeof percent === "boolean") {
+      return null;
+    }
+    const n = Number(percent);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(100, n));
+  }
   const notesList = (text) => {
     const lines = String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (!lines.length) return '<li class="muted">此版本没有附加说明。</li>';
@@ -19,7 +33,7 @@
   // app.js 的 renderUpdateSheet 在加载后被本文件的 renderSheet 覆盖；该函数是实际生效的
   // 更新弹层，所以四步流程条也要在这里输出（与 app.js 同文案，只做视觉指引）。
   const flowHtml = (info) => {
-    const phase = state.updatePhase;
+    const phase = typeof state !== "undefined" && state ? state.updatePhase : "";
     // done 不是 brief 里的分支：安装完成后四步全部标为完成。
     const step = phase === "installing" ? 4 : phase === "verifying" ? 3 : phase === "done" ? 5 : info?.available ? 2 : 1;
     return '<ol class="update-flow" aria-label="更新步骤">' + ["检查", "确认版本", "校验", "安装"].map((label, i) => {
@@ -93,15 +107,16 @@
     ];
     const active = phase === "verifying" ? 0 : phase === "installing" ? 1 : 2;
     // A4：拿不到真实进度时用不确定态，不显示伪造百分比；完成(100)才写确定值。
-    const indeterminate = percent == null;
+    const clamped = clampPercent(percent);
+    const indeterminate = clamped == null;
     const percentHtml = indeterminate
       ? ''
-      : '<span class="update-percent" id="update-percent">' + percent + '%</span>';
+      : '<span class="update-percent" id="update-percent">' + clamped + '%</span>';
     const barAttrs = indeterminate
       ? ' aria-busy="true"'
-      : ' aria-valuenow="' + percent + '"';
+      : ' aria-valuenow="' + clamped + '"';
     const barClass = "update-bar" + (indeterminate ? " indeterminate" : "");
-    const fillStyle = indeterminate ? "" : ' style="width:' + percent + '%"';
+    const fillStyle = indeterminate ? "" : ' style="width:' + clamped + '%"';
     return flowHtml(info) + '<div class="update-progress-card">' +
       '<div class="update-progress-head"><span class="spinner on" aria-hidden="true"></span><b>' +
       (phase === "verifying" ? "正在校验安装包" : phase === "installing" ? "正在准备安装" : "安装程序已启动") +
@@ -115,8 +130,9 @@
   }
 
   function setProgress(percent, message) {
-    const indeterminate = percent == null;
-    state.updatePercent = indeterminate ? null : Math.max(0, Math.min(100, percent));
+    const clamped = clampPercent(percent);
+    const indeterminate = clamped == null;
+    state.updatePercent = clamped;
     const p = document.querySelector("#update-percent");
     if (p) {
       p.hidden = indeterminate;
@@ -314,6 +330,9 @@
     setTimeout(() => { el.classList.remove("show"); setTimeout(() => el.remove(), 300); }, 6000);
   }
 
+  API.escText = escText;
+  API.clampPercent = clampPercent;
+  API.progressHtml = progressHtml;
   API.renderSheet = renderSheet;
   API.check = check;
   API.startInstall = startInstall;

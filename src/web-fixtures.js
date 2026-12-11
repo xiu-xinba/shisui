@@ -349,7 +349,7 @@
 
   function buildAppStatus() {
     return {
-      version: "1.3.14-web",
+      version: "1.4.0-web",
       data_dir: "浏览器本地存储（网页预览）",
       cache_size: 0,
       report_count: 0,

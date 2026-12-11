@@ -6,7 +6,7 @@
   "use strict";
   if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) return;
   const serveTokenMeta = document.querySelector('meta[name="shisui-serve-token"]');
-  const serveLocalOnly = Boolean(serveTokenMeta);
+  const serveLocalOnly = Boolean(serveTokenMeta) || Boolean(window.ShisuiBridge && window.ShisuiBridge.isServe);
 
   const LOCAL_COMMANDS = new Set([
     "pick_holdings_file",
@@ -25,6 +25,8 @@
   const DISCIPLINE_FIELDS = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"];
   const CLOSE_ACTIONS = ["ask", "exit", "tray"];
   const fileTokens = new Map();
+  const MAX_FILE_TOKENS = 8;
+  const FILE_TOKEN_TTL_MS = 10 * 60 * 1000;
   let fileSeq = 0;
   let providerSeq = 0;
 
@@ -170,9 +172,8 @@
   async function saveHoldingsChecked(args) {
     const rows = args && Array.isArray(args.holdings) ? args.holdings : null;
     if (!rows) throw "缺少持仓数据";
-    const expected = args && typeof args.expected_revision === "string"
-      ? args.expected_revision
-      : "";
+    const rawExpected = args ? (args.expected_revision ?? args.expectedRevision) : undefined;
+    const expected = typeof rawExpected === "string" ? rawExpected : "";
     const locks = locksApi();
     // 跨标签页串行化：标签页之间是真正并行的，单靠标签页内的同步重读挡不住
     // “A 已重读、B 整段完成”的交错；整段读-校验-写必须落在同一把锁里。
@@ -328,22 +329,8 @@
     return store;
   }
 
-  function isPrivateHost(hostname) {
-    const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-    if (!host) return true;
-    if (host === "localhost" || host.endsWith(".localhost")) return true;
-    if (host.includes(":")) {
-      if (host === "::1" || host === "::") return true;
-      if (host.startsWith("::ffff:")) return isPrivateHost(host.slice(7));
-      if (/^f[cd]/.test(host) || /^fe[89ab]/.test(host) || /^ff/.test(host)) return true;
-      if (host.startsWith("2001:db8") || host.startsWith("64:ff9b")) return true;
-      return false;
-    }
-    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (!ipv4) return false;
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    const c = Number(ipv4[3]);
+  function isPrivateIpv4Octets(a, b, c, d) {
+    if (![a, b, c, d].every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return true;
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 169 && b === 254) return true;
@@ -356,6 +343,70 @@
     if (a === 203 && b === 0 && c === 113) return true;
     if (a >= 224) return true;
     return false;
+  }
+
+  function parseIpv6Segments(rawHost) {
+    if (!rawHost || rawHost.includes("%")) return null;
+    let addr = rawHost;
+    const lastColon = addr.lastIndexOf(":");
+    if (lastColon >= 0 && addr.slice(lastColon + 1).includes(".")) {
+      const ipv4Part = addr.slice(lastColon + 1).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+      if (!ipv4Part) return null;
+      const octs = ipv4Part.slice(1).map(Number);
+      if (!octs.every((n) => n >= 0 && n <= 255)) return null;
+      const hi = ((octs[0] << 8) | octs[1]).toString(16);
+      const lo = ((octs[2] << 8) | octs[3]).toString(16);
+      addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+    const halves = addr.split("::");
+    if (halves.length > 2) return null;
+    const parsePart = (part) => (part === "" ? [] : part.split(":"));
+    const left = parsePart(halves[0]);
+    const right = halves.length === 2 ? parsePart(halves[1]) : [];
+    const total = left.length + right.length;
+    if (halves.length === 1 && total !== 8) return null;
+    if (halves.length === 2 && total >= 8) return null;
+    const rawSegs = halves.length === 2
+      ? [...left, ...Array(8 - total).fill("0"), ...right]
+      : left;
+    if (rawSegs.length !== 8) return null;
+    const segs = [];
+    for (const s of rawSegs) {
+      if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+      segs.push(parseInt(s, 16));
+    }
+    return segs;
+  }
+
+  function isPrivateHost(hostname) {
+    const host = String(hostname || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "")
+      .replace(/\.+$/, "");
+    if (!host) return true;
+    if (host === "localhost" || host.endsWith(".localhost")) return true;
+    if (host.includes(":")) {
+      const seg = parseIpv6Segments(host);
+      if (!seg) return true;
+      const zerosPrefix = (count) => seg.slice(0, count).every((v) => v === 0);
+      if (zerosPrefix(8) || (zerosPrefix(7) && seg[7] === 1)) return true;
+      const v4Mapped = zerosPrefix(5) && seg[5] === 0xffff;
+      const v4Compatible = zerosPrefix(6);
+      const nat64 = seg[0] === 0x0064 && seg[1] === 0xff9b && seg.slice(2, 6).every((v) => v === 0);
+      if (v4Mapped || v4Compatible || nat64) {
+        return isPrivateIpv4Octets(seg[6] >> 8, seg[6] & 0xff, seg[7] >> 8, seg[7] & 0xff);
+      }
+      if ((seg[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+      if ((seg[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+      if ((seg[0] & 0xff00) === 0xff00) return true; // ff00::/8
+      if (seg[0] === 0x2001 && seg[1] === 0x0db8) return true; // 2001:db8::/32
+      if (seg[0] === 0x0064 && seg[1] === 0xff9b) return true; // 64:ff9b:1::/48 等保留段
+      return false;
+    }
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!ipv4) return false;
+    return isPrivateIpv4Octets(Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4]));
   }
 
   function validateBaseUrl(baseUrl) {
@@ -437,6 +488,19 @@
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
 
+  function pruneFileTokens(now = Date.now()) {
+    for (const [key, entry] of fileTokens) {
+      if (!entry || now - entry.createdAt > FILE_TOKEN_TTL_MS) {
+        fileTokens.delete(key);
+      }
+    }
+    while (fileTokens.size >= MAX_FILE_TOKENS) {
+      const oldest = fileTokens.keys().next().value;
+      if (oldest === undefined) break;
+      fileTokens.delete(oldest);
+    }
+  }
+
   function pickHoldingsFile() {
     return new Promise((resolve) => {
       const input = document.createElement("input");
@@ -468,8 +532,9 @@
           finish(null);
           return;
         }
+        pruneFileTokens();
         const token = `web-file://${++fileSeq}`;
-        fileTokens.set(token, file);
+        fileTokens.set(token, { file, createdAt: Date.now() });
         finish(token);
       });
       input.addEventListener("cancel", () => finish(null));
@@ -481,8 +546,13 @@
 
   async function parseHoldingsFile(args) {
     const token = String(args && args.path ? args.path : "");
-    const file = fileTokens.get(token);
-    if (!file) throw "请重新选择持仓文件（文件会话已失效）";
+    const entry = fileTokens.get(token);
+    if (!entry || !entry.file || Date.now() - entry.createdAt > FILE_TOKEN_TTL_MS) {
+      fileTokens.delete(token);
+      throw "请重新选择持仓文件（文件会话已失效）";
+    }
+    fileTokens.delete(token);
+    const file = entry.file;
     if (file.size === 0) throw "持仓文件为空";
     const buffer = await file.arrayBuffer();
     const api = importer();
@@ -574,7 +644,7 @@
     exit_fullscreen: () => exitFullscreen(),
     clear_data_cache: () => null,
     check_update: () => ({
-      current: "1.3.14-web",
+      current: "1.4.0-web",
       available: false,
       latest: null,
       notes: "网页预览不检查更新；请在桌面版检查。",
@@ -587,7 +657,10 @@
     fetch_market: () => fixtures().buildMarketSnapshot(),
     compute_signals: (args) => fixtures().buildSignals(args && args.holdings, args && args.quotes),
     get_portfolio_review: (args) => fixtures().buildPortfolioReview(args && args.holdings, args && args.quotes),
-    get_etf_metrics: (args) => fixtures().buildEtfMetrics(String(args && args.fundCode ? args.fundCode : "")),
+    get_etf_metrics: (args) => {
+      const code = args && (args.fundCode ?? args.fund_code);
+      return fixtures().buildEtfMetrics(String(code ?? ""));
+    },
     fetch_quotas: () => fixtures().buildQuotaCards(),
     get_app_status: () => fixtures().buildAppStatus(),
     /* 1.4.0c：罗盘三命令在 demo 用明确标注的演示 fixtures，不读真实本机数据。 */

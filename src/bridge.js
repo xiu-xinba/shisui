@@ -8,6 +8,10 @@
   const tauri = window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core.invoke : null;
   const tokenMeta = document.querySelector('meta[name="shisui-serve-token"]');
   const serveToken = tokenMeta ? String(tokenMeta.getAttribute("content") || "") : "";
+  if (tokenMeta) {
+    if (typeof tokenMeta.remove === "function") tokenMeta.remove();
+    else if (tokenMeta.parentNode) tokenMeta.parentNode.removeChild(tokenMeta);
+  }
   const runtime = typeof tauri === "function" ? "tauri" : tokenMeta ? "serve" : "demo";
   const isWeb = runtime !== "tauri";
   const isDemo = runtime === "demo";
