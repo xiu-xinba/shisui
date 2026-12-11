@@ -142,7 +142,8 @@ if ($r.Code -ne 2) { Fail "现代注册目录清单外 assets 文件应拒绝，
 if ((HashOf (Join-Path $regModern "assets\extra.txt")) -ne $before) { Fail "清单外 assets 文件被改写" }
 
 # 12) 待完成状态：只允许当前载荷清单，未知用户文件仍拒绝。
-$payloadList = Join-Path $root "target\release dist 1228-final2\Shisui\install-files.txt"
+$payloadList = Join-Path $dir "current-payload-install-files.txt"
+WriteLines $payloadList @("Shisui.exe")
 $pendingDir = Join-Path $dir "pending-retry"
 New-Item -ItemType Directory -Force -Path $pendingDir | Out-Null
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "write_pending.ps1") -Root $pendingDir -Version "1.2.29" -Stage pre_payload | Out-Null
