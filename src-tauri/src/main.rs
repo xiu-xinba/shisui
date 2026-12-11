@@ -1101,6 +1101,24 @@ fn ai_http_call(
     Err(AiHttpError::Message("AI 接口重定向次数过多".into()))
 }
 
+const MAX_AI_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn parse_ai_completion_reader<R: std::io::Read>(reader: R, limit: u64) -> Result<String, String> {
+    let text = core::data::read_body_limited_str(reader, limit)
+        .map_err(|e| format!("读取 AI 响应失败：{e:#}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("响应解析失败：{e}"))?;
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            format!(
+                "响应缺少 content：{}",
+                text.chars().take(300).collect::<String>()
+            )
+        })
+}
+
 pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
     // SSRF 防护：所有 AI 出站请求统一走公网 http/https 主机校验；带 Key 必须 HTTPS。
     let has_key = !api_key.trim().is_empty();
@@ -1122,18 +1140,7 @@ pub(crate) fn ai_request(prompt: &str, base_url: &str, api_key: &str, model: &st
         std::time::Duration::from_secs(90),
     )
     .map_err(|e| format!("AI 请求失败：{e}"))?;
-    let text = resp.into_string().map_err(|e| e.to_string())?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("响应解析失败：{e}"))?;
-    value["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            format!(
-                "响应缺少 content：{}",
-                text.chars().take(300).collect::<String>()
-            )
-        })
+    parse_ai_completion_reader(resp.into_reader(), MAX_AI_RESPONSE_BYTES)
 }
 
 async fn ai_chat(
@@ -1204,7 +1211,7 @@ async fn fetch_ai_models(
             }
             Err(AiHttpError::Message(e)) => return Err(format!("获取模型列表失败：{e}")),
         };
-        let text = core::data::read_body_limited_str(resp.into_reader(), 20 * 1024 * 1024)
+        let text = core::data::read_body_limited_str(resp.into_reader(), MAX_AI_RESPONSE_BYTES)
             .map_err(|e| format!("读取模型列表响应失败：{e:#}"))?;
         core::ai_models::parse_models_list(&text)
     })
@@ -2513,6 +2520,23 @@ mod picked_path_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ai_response_tests {
+    use super::{parse_ai_completion_reader, MAX_AI_RESPONSE_BYTES};
+
+    #[test]
+    fn parse_ai_completion_reader_rejects_oversized_body() {
+        let err = parse_ai_completion_reader(std::io::repeat(b'a'), 1024)
+            .expect_err("超过限制的 AI 响应体必须被拒绝");
+        assert!(err.contains("响应过大"), "{err}");
+
+        let ok_body = r#"{"choices":[{"message":{"content":"结论摘要"}}]}"#.as_bytes();
+        let parsed = parse_ai_completion_reader(ok_body, MAX_AI_RESPONSE_BYTES)
+            .expect("限制内的合法响应应解析成功");
+        assert_eq!(parsed, "结论摘要");
     }
 }
 

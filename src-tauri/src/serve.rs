@@ -362,7 +362,8 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
     }
 }
 
-/// 仅允许当前 Windows 用户/会话的进程连接；非 Windows 开发环境保留原行为。
+/// 仅允许当前 Windows 用户/会话的进程连接；非 Windows 环境无系统级同用户/会话校验，
+/// 默认拒绝（fail-closed），仅在显式设置 `SHISUI_SERVE_ALLOW_UNVERIFIED_PEER=1` 时放行。
 fn peer_is_current_user(local: std::net::SocketAddr, peer: std::net::SocketAddr) -> bool {
     #[cfg(windows)]
     {
@@ -371,8 +372,17 @@ fn peer_is_current_user(local: std::net::SocketAddr, peer: std::net::SocketAddr)
     #[cfg(not(windows))]
     {
         let _ = (local, peer);
-        true
+        unverified_peer_allowed(
+            std::env::var("SHISUI_SERVE_ALLOW_UNVERIFIED_PEER")
+                .ok()
+                .as_deref(),
+        )
     }
+}
+
+#[cfg(any(not(windows), test))]
+fn unverified_peer_allowed(flag: Option<&str>) -> bool {
+    flag == Some("1")
 }
 
 #[cfg(windows)]
@@ -1275,5 +1285,23 @@ Host: 127.0.0.1
             value["error"].as_str(),
             Some("--serve 模式暂不支持：set_daily_task")
         );
+    }
+
+    #[test]
+    fn non_windows_unverified_peer_defaults_closed_and_requires_exact_opt_in() {
+        assert!(!unverified_peer_allowed(None));
+        assert!(!unverified_peer_allowed(Some("")));
+        assert!(!unverified_peer_allowed(Some("0")));
+        assert!(!unverified_peer_allowed(Some("true")));
+        assert!(unverified_peer_allowed(Some("1")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_peer_is_current_user_defaults_closed() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        if std::env::var_os("SHISUI_SERVE_ALLOW_UNVERIFIED_PEER").is_none() {
+            assert!(!peer_is_current_user(addr, addr));
+        }
     }
 }

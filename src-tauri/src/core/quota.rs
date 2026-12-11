@@ -33,21 +33,63 @@ pub struct QuotaCard {
     pub updated_at: i64,
 }
 
+type CardMeta = (&'static str, &'static str, &'static str, &'static str);
+const OPENCODE_META: CardMeta = ("opencode_go", "OpenCode Go", "Go 套餐", "AI 设置 Key");
+const CODEX_META: CardMeta = ("codex", "Codex", "ChatGPT", "本机 Codex 登录");
+const COPILOT_META: CardMeta = ("copilot", "GitHub Copilot", "Copilot", "本机 CC Switch 登录");
+const CLAUDE_META: CardMeta = ("claude", "Claude Code", "Claude", "本机 Claude 登录");
+
 pub fn fetch_quotas() -> Vec<QuotaCard> {
+    fetch_quotas_with_override(crate::core::store::data_dir_overridden())
+}
+
+pub fn fetch_quotas_with_override(overridden: bool) -> Vec<QuotaCard> {
+    fetch_quotas_with(overridden, opencode_card)
+}
+
+fn fetch_quotas_with(
+    overridden: bool,
+    opencode_fn: impl FnOnce() -> QuotaCard + Send,
+) -> Vec<QuotaCard> {
     // 四张卡片并行请求；输出顺序保持 opencode / codex / copilot / claude。
     let (opencode, codex, copilot, claude) = std::thread::scope(|s| {
-        let opencode = s.spawn(opencode_card);
-        let codex = s.spawn(codex_card);
-        let copilot = s.spawn(copilot_card);
-        let claude = s.spawn(claude_card);
+        let opencode = s.spawn(opencode_fn);
+        let codex = s.spawn(move || codex_card_with_override(overridden));
+        let copilot = s.spawn(move || copilot_card_with_override(overridden));
+        let claude = s.spawn(move || claude_card_with_override(overridden));
         (
-            opencode.join().unwrap(),
-            codex.join().unwrap(),
-            copilot.join().unwrap(),
-            claude.join().unwrap(),
+            join_card(opencode, OPENCODE_META),
+            join_card(codex, CODEX_META),
+            join_card(copilot, COPILOT_META),
+            join_card(claude, CLAUDE_META),
         )
     });
     vec![opencode, codex, copilot, claude]
+}
+
+fn join_card(handle: std::thread::ScopedJoinHandle<'_, QuotaCard>, meta: CardMeta) -> QuotaCard {
+    match handle.join() {
+        Ok(card) => card,
+        Err(_) => {
+            let mut card = base_meta(meta);
+            card.status = "error".to_string();
+            card.status_text = "查询异常".to_string();
+            card.note = Some("后台额度查询线程异常退出".to_string());
+            card
+        }
+    }
+}
+
+fn base_meta(meta: CardMeta) -> QuotaCard {
+    base(meta.0, meta.1, meta.2, meta.3)
+}
+
+fn skip_isolated_card(card: &mut QuotaCard) {
+    empty_card(
+        card,
+        "隔离模式已跳过",
+        "使用 --data-dir 隔离运行时不读取宿主机本机凭据目录",
+    );
 }
 
 fn base(id: &str, name: &str, plan: &str, source: &str) -> QuotaCard {
@@ -189,6 +231,21 @@ fn mask_email(email: &str) -> String {
     }
 }
 
+fn mask_github_login(login: &str) -> String {
+    let chars: Vec<char> = login.trim().chars().collect();
+    match chars.len() {
+        0 => String::new(),
+        1 => "*".to_string(),
+        2 => format!("{}*", chars[0]),
+        3..=5 => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+        n => {
+            let head: String = chars[..2].iter().collect();
+            let tail: String = chars[n - 2..].iter().collect();
+            format!("{head}***{tail}")
+        }
+    }
+}
+
 // ---------- OpenCode Go ----------
 
 /// 判断配置的 base_url 是否确实指向 OpenCode：HTTPS + host 精确匹配。
@@ -232,7 +289,7 @@ fn opencode_card() -> QuotaCard {
 
 /// 只有 Key 非空且 base_url 确实指向 OpenCode 时才会发请求。
 fn opencode_card_with(base_url: &str, key: &str) -> QuotaCard {
-    let mut card = base("opencode_go", "OpenCode Go", "Go 套餐", "AI 设置 Key");
+    let mut card = base_meta(OPENCODE_META);
     if key.trim().is_empty() {
         empty_card(
             &mut card,
@@ -312,8 +369,12 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn codex_card() -> QuotaCard {
-    let mut card = base("codex", "Codex", "ChatGPT", "本机 Codex 登录");
+fn codex_card_with_override(overridden: bool) -> QuotaCard {
+    let mut card = base_meta(CODEX_META);
+    if overridden {
+        skip_isolated_card(&mut card);
+        return card;
+    }
     let dir = std::env::var("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home_dir().join(".codex"));
@@ -430,8 +491,12 @@ fn codex_card() -> QuotaCard {
 
 // ---------- GitHub Copilot ----------
 
-fn copilot_card() -> QuotaCard {
-    let mut card = base("copilot", "GitHub Copilot", "Copilot", "本机 CC Switch 登录");
+fn copilot_card_with_override(overridden: bool) -> QuotaCard {
+    let mut card = base_meta(COPILOT_META);
+    if overridden {
+        skip_isolated_card(&mut card);
+        return card;
+    }
     let path = home_dir().join(".cc-switch").join("copilot_auth.json");
     let auth: Value = match std::fs::read_to_string(&path)
         .ok()
@@ -463,7 +528,10 @@ fn copilot_card() -> QuotaCard {
         return card;
     }
     if let Some(login) = account["user"]["login"].as_str() {
-        card.account = Some(login.to_string());
+        let masked = mask_github_login(login);
+        if !masked.is_empty() {
+            card.account = Some(masked);
+        }
     }
 
     let headers = vec![
@@ -548,8 +616,12 @@ fn copilot_card() -> QuotaCard {
 
 // ---------- Claude Code ----------
 
-fn claude_card() -> QuotaCard {
-    let mut card = base("claude", "Claude Code", "Claude", "本机 Claude 登录");
+fn claude_card_with_override(overridden: bool) -> QuotaCard {
+    let mut card = base_meta(CLAUDE_META);
+    if overridden {
+        skip_isolated_card(&mut card);
+        return card;
+    }
     let dir = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home_dir().join(".claude"));
@@ -708,6 +780,58 @@ mod tests {
         assert!(card.windows.is_empty());
         let note = card.note.unwrap_or_default();
         assert!(!note.contains("未发送"), "空 Key 应走原有文案：{note}");
+    }
+
+    /// --data-dir 隔离模式下，不读取宿主机 ~/.codex / ~/.cc-switch / ~/.claude 凭据目录。
+    #[test]
+    fn overridden_data_dir_skips_host_home_cli_cards() {
+        let cards = fetch_quotas_with(true, || opencode_card_with("https://api.deepseek.com/v1", ""));
+        let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["opencode_go", "codex", "copilot", "claude"]);
+        assert_eq!(cards[0].status, "empty");
+        assert_eq!(cards[0].status_text, "未配置 AI Key");
+        for card in &cards[1..] {
+            assert_eq!(card.status, "empty", "{} 状态应为 empty", card.id);
+            assert_eq!(card.status_text, "隔离模式已跳过", "{}", card.id);
+            assert_eq!(
+                card.note.as_deref(),
+                Some("使用 --data-dir 隔离运行时不读取宿主机本机凭据目录"),
+                "{}",
+                card.id
+            );
+            assert!(card.windows.is_empty(), "{}", card.id);
+            assert!(card.account.is_none(), "{}", card.id);
+        }
+    }
+
+    #[test]
+    fn fetch_quotas_turns_panicking_worker_into_error_card() {
+        let cards = fetch_quotas_with(true, || panic!("simulated worker panic"));
+        assert_eq!(cards.len(), 4);
+        assert_eq!(cards[0].id, "opencode_go");
+        assert_eq!(cards[0].status, "error");
+        assert_eq!(cards[0].status_text, "查询异常");
+        assert_eq!(cards[0].note.as_deref(), Some("后台额度查询线程异常退出"));
+        for card in &cards[1..] {
+            assert_eq!(card.status, "empty");
+            assert_eq!(card.status_text, "隔离模式已跳过");
+        }
+    }
+
+    #[test]
+    fn mask_github_login_hides_middle_chars() {
+        assert_eq!(mask_github_login(""), "");
+        assert_eq!(mask_github_login("a"), "*");
+        assert_eq!(mask_github_login("ab"), "a*");
+        assert_eq!(mask_github_login("abc"), "a***c");
+        assert_eq!(mask_github_login("abcd"), "a***d");
+        assert_eq!(mask_github_login("alice"), "a***e");
+        assert_eq!(mask_github_login("octocat"), "oc***at");
+        assert_eq!(mask_github_login("张小猫名字"), "张***字");
+        let masked = mask_github_login("secretuser");
+        assert_ne!(masked, "secretuser");
+        assert!(masked.contains("***"), "{masked}");
+        assert!(!masked.contains("secret"), "{masked}");
     }
 }
 

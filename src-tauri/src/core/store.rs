@@ -60,6 +60,11 @@ pub fn set_data_dir_override(path: PathBuf) -> bool {
     DATA_DIR_OVERRIDE.set(path).is_ok()
 }
 
+/// 是否处于 `--data-dir` 隔离覆盖模式。
+pub fn data_dir_overridden() -> bool {
+    DATA_DIR_OVERRIDE.get().is_some()
+}
+
 /// 真实桌面应用数据目录（%APPDATA%\ashare-quant）；不创建目录。
 /// serve 用它做“禁止与桌面共用”的拒绝基准。
 pub fn default_app_data_dir() -> PathBuf {

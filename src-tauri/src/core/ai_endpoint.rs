@@ -61,6 +61,9 @@ pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
 /// 校验并规范化 Base URL：去掉首尾空白与末尾 `/`。
 /// 非法/不安全地址返回中文错误（不含任何凭据）。
 pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Base URL 不得包含控制字符".to_string());
+    }
     let base = raw.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err("尚未配置 Base URL".to_string());
@@ -73,8 +76,14 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
     } else {
         return Err("Base URL 必须以 http:// 或 https:// 开头".to_string());
     };
+    if rest.contains(['?', '#', '\\']) {
+        return Err("Base URL 不得包含查询参数、片段或反斜杠".to_string());
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.contains('@') {
+        return Err("Base URL 不得包含用户名或密码".to_string());
+    }
+    let host_port = authority;
     let host = if host_port.starts_with('[') {
         match host_port.find(']') {
             Some(end) => &host_port[1..end],
@@ -263,7 +272,20 @@ mod tests {
         ok("https://opencode.ai/zen/go/v1");
         ok("https://api.example.com:8443/v1/");
         ok("http://example.com");
-        ok("https://user:pass@example.com/v1");
+    }
+
+    #[test]
+    fn rejects_userinfo_query_fragment_and_control_chars() {
+        denied("https://user:pass@example.com/v1");
+        denied("https://user@example.com/v1");
+        denied("https://@example.com/v1");
+        denied("https://example.com/v1?key=secret");
+        denied("https://example.com/v1#frag");
+        denied("https://example.com\\v1");
+        denied("https://example.com/v1\n");
+        denied("https://example.com/v1\r\nX-Test: 1");
+        denied("https://example.com/v1\t");
+        denied("https://example.com/v1\0");
     }
 
     #[test]
