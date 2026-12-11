@@ -145,25 +145,52 @@ pub struct EtfMetrics {
 /// 单位净值序列的一行（日期, 净值, 是否分红日）。
 pub type NavRow = (NaiveDate, f64, bool);
 
-/// 解析东方财富 pingzhongdata 的 Data_netWorthTrend 片段。
-/// 时间戳为 ms（按东八区取日）；unitMoney 非空视为分红日。
-/// B3 完整性：缺时间戳/非法时间戳/非有限非正净值的行跳过（不默认 1970 年）；
-/// 同日不同净值视为冲突并拒绝整份响应；同日同值去重。
-pub fn parse_nav_series(js: &str) -> Result<Vec<NavRow>, String> {
+/// 按括号深度匹配提取 JS 变量绑定的 JSON 数组文本 `[...]`（跳过字符串字面量内的括号与 `];`）。
+fn extract_js_array<'a>(js: &'a str, var_name: &str) -> Result<&'a str, String> {
     let start = js
-        .find("Data_netWorthTrend")
-        .ok_or_else(|| "缺少 Data_netWorthTrend".to_string())?;
+        .find(var_name)
+        .ok_or_else(|| format!("缺少 {var_name}"))?;
     let open = js[start..]
         .find('[')
         .ok_or_else(|| "净值序列缺 [".to_string())?
         + start;
-    let close = js[open..]
-        .find("];")
-        .ok_or_else(|| "净值序列缺 ];".to_string())?
-        + open;
-    let raw = &js[open + 1..close];
+    let mut depth = 0usize;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+    for (offset, ch) in js[open..].char_indices() {
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_string = Some(ch),
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&js[open..=open + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("净值序列缺 ]".to_string())
+}
+
+/// 解析东方财富 pingzhongdata 的 Data_netWorthTrend 片段。
+/// 时间戳为 ms（按东八区取日）；unitMoney 非空视为分红日。
+/// B3 完整性：缺时间戳/非法时间戳/非有限非正净值的行跳过（不默认 1970 年）；
+/// 同日不同净值（超出 `1e-9` 容差）视为冲突并拒绝整份响应；同日容差内去重。
+pub fn parse_nav_series(js: &str) -> Result<Vec<NavRow>, String> {
+    let raw_array = extract_js_array(js, "Data_netWorthTrend")?;
     let values: Vec<serde_json::Value> =
-        serde_json::from_str(&format!("[{raw}]")).map_err(|e| format!("净值序列解析失败：{e}"))?;
+        serde_json::from_str(raw_array).map_err(|e| format!("净值序列解析失败：{e}"))?;
     if values.is_empty() {
         return Err("净值序列为空".to_string());
     }
@@ -199,18 +226,18 @@ pub fn parse_nav_series(js: &str) -> Result<Vec<NavRow>, String> {
         let unit_money = v["unitMoney"].as_str().unwrap_or("").trim().to_string();
         let is_dividend = !unit_money.is_empty() && unit_money != "0.00";
         match seen.get(&date) {
-            Some((prev, prev_div)) if *prev == y => {
+            Some((prev, prev_div)) if (*prev - y).abs() < 1e-9 => {
                 if is_dividend && !*prev_div {
-                    seen.insert(date, (y, true));
+                    seen.insert(date, (*prev, true));
                 }
             }
-            Some((prev, _)) if *prev != y => {
+            Some((prev, _)) => {
                 return Err(format!(
                     "净值序列同日冲突：{} 同时出现 {prev} 与 {y}",
                     date.format("%Y-%m-%d")
                 ));
             }
-            _ => {
+            None => {
                 seen.insert(date, (y, is_dividend));
             }
         }
@@ -416,31 +443,11 @@ pub const TRACKING_MIN_SAMPLES: usize = 30;
 /// 窗口内共同日期最大自然日间隔（超过说明序列断档，误差不可计算）。
 pub const TRACKING_MAX_GAP_DAYS: i64 = 14;
 
-/// MR-ETF-03：最近 60 个共同交易日的跟踪偏离与误差。
-/// 偏离 = 基金累计收益 − 基准累计收益（算术差，百分点；10%−8%=2pp）。
-/// 误差只在以下条件同时满足时计算，否则 insufficient_sample：
-/// - 样本 ≥30 个日差；
-/// - 共同日期最大间隔 ≤14 天（序列断档守卫）；
-/// - 采样对应相邻交易日：中位间隔 ≤4 天，且共同日期之间没有指数交易日被跳过；
-/// - 窗口内无基金分红（未复权净值跳减会让日差不可比，停止输出伪日频误差）。
-#[allow(dead_code)]
-pub fn tracking_assess(
-    nav_series: &[NavRow],
-    index_series: &[(NaiveDate, f64)],
-    eval: NaiveDate,
-) -> TrackingAssess {
-    tracking_assess_with_dividends(nav_series, index_series, eval, &[])
-}
-
 /// B3：分红日可从完整原始响应独立提取；即使除息日净值缺失/非法，也不能丢掉分红事件。
 pub fn parse_dividend_dates(js: &str) -> Vec<NaiveDate> {
     let mut out = std::collections::BTreeSet::new();
-    let Some(start) = js.find("Data_netWorthTrend") else { return Vec::new() };
-    let Some(open_rel) = js[start..].find('[') else { return Vec::new() };
-    let open = start + open_rel;
-    let Some(close_rel) = js[open..].find("];") else { return Vec::new() };
-    let raw = &js[open + 1..open + close_rel];
-    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&format!("[{raw}]")) else { return Vec::new() };
+    let Ok(raw_array) = extract_js_array(js, "Data_netWorthTrend") else { return Vec::new() };
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(raw_array) else { return Vec::new() };
     let cst = FixedOffset::east_opt(8 * 3600).unwrap();
     for v in values {
         let Some(x) = v["x"].as_i64() else { continue };
@@ -640,6 +647,14 @@ pub fn tracking_assess_with_dividends(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tracking_assess(
+        nav_series: &[NavRow],
+        index_series: &[(NaiveDate, f64)],
+        eval: NaiveDate,
+    ) -> TrackingAssess {
+        tracking_assess_with_dividends(nav_series, index_series, eval, &[])
+    }
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
@@ -992,6 +1007,24 @@ mod tests {
         assert_eq!(t.status, Status::InsufficientSample);
         assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT");
         assert!(t.error_annualized.is_none());
+    }
+
+    #[test]
+    fn parse_nav_series_uses_bracket_matching_and_tolerance() {
+        // 含字符串内的 "];"、嵌套括号以及尾部无分号
+        let js = r#"var fS_name = "测试";var fS_code = "510300";var Data_netWorthTrend = [
+            {"x":1794758400000,"y":4.05,"unitMoney":"[note];","tags":["a];b"]},
+            {"x":1794758400000,"y":4.0500000000005,"unitMoney":"0.10"}
+        ] var other = [1, 2];"#;
+        let rows = parse_nav_series(js).expect("括号深度匹配应正确提取数组，1e-9 容差内同日应去重");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].2, "容差内同日分红标记应保留");
+
+        let conflict = r#"var Data_netWorthTrend = [
+            {"x":1794758400000,"y":4.05},
+            {"x":1794758400000,"y":4.05001}
+        ];"#;
+        assert!(parse_nav_series(conflict).is_err(), "超出 1e-9 容差仍应判同日冲突");
     }
 
 }

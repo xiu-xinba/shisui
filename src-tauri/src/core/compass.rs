@@ -1455,7 +1455,7 @@ fn bar_key(date: NaiveDate, period: BarPeriod) -> String {
 
 /// 周期结束日（含）：周线为 ISO 周周日，月线为自然月最后一天。
 /// 完成判定只看它，不看组内最后一条数据日。
-fn period_end_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
+pub(crate) fn period_end_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
     match period {
         BarPeriod::Weekly => {
             let days_to_sunday = 6 - date.weekday().num_days_from_monday() as i64;
@@ -1573,7 +1573,7 @@ pub struct MacdOutcome {
     pub detail: String,
 }
 
-fn ema(values: &[f64], period: usize) -> Vec<f64> {
+pub(crate) fn ema(values: &[f64], period: usize) -> Vec<f64> {
     let alpha = 2.0 / (period as f64 + 1.0);
     let mut out = Vec::with_capacity(values.len());
     let mut prev = values[0];

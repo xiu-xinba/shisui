@@ -1573,8 +1573,17 @@ fn bond10_series_uncached() -> Result<Vec<(String, f64)>> {
 
 fn cell_f64(cell: &calamine::Data) -> Option<f64> {
     match cell {
-        calamine::Data::Float(v) => Some(*v),
+        calamine::Data::Float(v) if v.is_finite() => Some(*v),
         calamine::Data::Int(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn indicator_date_cell(cell: Option<&calamine::Data>) -> Option<String> {
+    match cell? {
+        calamine::Data::Int(i) => Some(i.to_string()),
+        calamine::Data::Float(f) if f.is_finite() => Some(format!("{:.0}", f)),
+        calamine::Data::String(s) => Some(s.trim().to_string()),
         _ => None,
     }
 }
@@ -1619,11 +1628,8 @@ fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
         .map_err(|e| anyhow!("读取工作表失败: {e}"))?;
     let mut out = Vec::new();
     for row in range.rows().skip(1) {
-        let date = match row.first() {
-            Some(calamine::Data::Int(i)) => i.to_string(),
-            Some(calamine::Data::Float(f)) => format!("{:.0}", f),
-            Some(calamine::Data::String(s)) => s.trim().to_string(),
-            _ => continue,
+        let Some(date) = indicator_date_cell(row.first()) else {
+            continue;
         };
         let pe = row.get(6).and_then(cell_f64);
         let dy = row.get(8).and_then(cell_f64);
@@ -1755,11 +1761,10 @@ pub fn histogram(values: &[f64], bins: usize) -> (Vec<u32>, f64, f64) {
 
 pub fn percentile_last(series: &[f64]) -> f64 {
     let Some(&last) = series.last() else { return 0.0 };
-    if series.is_empty() {
+    if !last.is_finite() {
         return 0.0;
     }
-    let le = series.iter().filter(|&&v| v <= last).count();
-    le as f64 / series.len() as f64
+    valuation::percentile_rank(series, last)
 }
 
 /// 只在整个窗口都有样本时计算末值分位；短历史返回 None，不拿短序列冒充长窗口。
@@ -2394,6 +2399,45 @@ struct OnlineMarketData {
     spread_b_result: Result<Cached<Vec<IndexPoint>>>,
 }
 
+fn panic_payload_message(err: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
+fn join_fetch_result<T>(
+    handle: std::thread::ScopedJoinHandle<'_, Result<T>>,
+    label: &str,
+) -> Result<T> {
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => Err(anyhow!(
+            "{label} 抓取线程异常：{}",
+            panic_payload_message(payload)
+        )),
+    }
+}
+
+fn join_breadth_result(
+    handle: std::thread::ScopedJoinHandle<'_, BreadthOutcome>,
+) -> BreadthOutcome {
+    match handle.join() {
+        Ok(outcome) => outcome,
+        Err(payload) => BreadthOutcome {
+            breadth: None,
+            source: "东方财富/乐咕".into(),
+            stale: false,
+            cache_date: None,
+            error: format!("涨跌家数抓取线程异常：{}", panic_payload_message(payload)),
+            origin: DataOrigin::Online,
+        },
+    }
+}
+
 fn fetch_online_market(force: bool) -> OnlineMarketData {
     let (hs300_result, quotes_result, breadth_result, sh_index_result) =
         std::thread::scope(|s| {
@@ -2410,10 +2454,10 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
             let sh_index =
                 s.spawn(move || sina_kline_with("sh000001", 130, force).context("上证指数历史拉取失败"));
             (
-                hs300.join().unwrap(),
-                quotes.join().unwrap(),
-                breadth.join().unwrap(),
-                sh_index.join().unwrap(),
+                join_fetch_result(hs300, "沪深300"),
+                join_fetch_result(quotes, "新浪快照"),
+                join_breadth_result(breadth),
+                join_fetch_result(sh_index, "上证指数"),
             )
         });
 
@@ -2429,9 +2473,10 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
     ) = std::thread::scope(|s| {
         let mut valuation_handles = Vec::with_capacity(VALUATION_SYMBOLS.len() - 1);
         for (symbol, _) in &VALUATION_SYMBOLS[1..] {
-            valuation_handles.push(s.spawn(move || sina_kline_with(symbol, 2500, force)));
+            let symbol = *symbol;
+            valuation_handles.push((symbol, s.spawn(move || sina_kline_with(symbol, 2500, force))));
         }
-        let pe_handles: Vec<_> = [
+        let pe_handles: Vec<(&'static str, _)> = [
             ("000300", "沪深300"),
             ("000905", "中证500"),
             ("000016", "上证50"),
@@ -2439,7 +2484,7 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
         .iter()
         .map(|(code, _)| {
             let code = *code;
-            s.spawn(move || (code, csindex_pe_series_with(code, force)))
+            (code, s.spawn(move || csindex_pe_series_with(code, force)))
         })
         .collect();
         let bond_handle = s.spawn(move || bond10_series_with(force));
@@ -2451,18 +2496,18 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
         (
             valuation_handles
                 .into_iter()
-                .map(|h| h.join().unwrap())
+                .map(|(symbol, h)| join_fetch_result(h, symbol))
                 .collect::<Vec<_>>(),
             pe_handles
                 .into_iter()
-                .map(|h| h.join().unwrap())
+                .map(|(code, h)| (code, join_fetch_result(h, code)))
                 .collect::<Vec<_>>(),
-            bond_handle.join().unwrap(),
-            margin_handle.join().unwrap(),
-            dividend_handle.join().unwrap(),
-            etf_handle.join().unwrap(),
-            spread_a.join().unwrap(),
-            spread_b.join().unwrap(),
+            join_fetch_result(bond_handle, "国债收益率"),
+            join_fetch_result(margin_handle, "两融余额"),
+            join_fetch_result(dividend_handle, "沪深300股息"),
+            join_fetch_result(etf_handle, "510300日线"),
+            join_fetch_result(spread_a, "上证50日线"),
+            join_fetch_result(spread_b, "创业板50日线"),
         )
     });
 
@@ -3360,7 +3405,6 @@ pub fn csindex_pe_series_with(
     })
 }
 
-#[allow(dead_code)]
 pub fn bond10_series() -> Result<Cached<Vec<(String, f64)>>> {
     bond10_series_with(false)
 }
@@ -3369,7 +3413,6 @@ pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
     cached_json_with("bond10", force, bond10_series_uncached)
 }
 
-#[allow(dead_code)]
 pub fn margin_info() -> Result<Cached<MarginInfo>> {
     margin_info_with(false)
 }
@@ -3378,7 +3421,6 @@ pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
     cached_json_with("margin2", force, margin_info_uncached)
 }
 
-#[allow(dead_code)]
 pub fn csindex_indicator(code: &str) -> Result<Cached<Vec<(String, f64, f64)>>> {
     csindex_indicator_with(code, false)
 }
@@ -4030,8 +4072,54 @@ mod tests {
         let short: Vec<f64> = (0..119).map(|i| i as f64).collect();
         assert_eq!(percentile_last_window(&short, 120), None);
         let full: Vec<f64> = (0..120).map(|i| i as f64).collect();
-        assert_eq!(percentile_last_window(&full, 120), Some(1.0));
+        // 统一为 valuation::percentile_rank 中位并列公式 (below + 0.5 * equal) / n。
+        assert_eq!(percentile_last_window(&full, 120), Some(119.5 / 120.0));
         assert_eq!(percentile_last_window(&[1.0], 0), None);
+    }
+
+    #[test]
+    fn percentile_last_matches_midpoint_tie_rank() {
+        assert_eq!(percentile_last(&[]), 0.0);
+        assert!((percentile_last(&[2.0, 2.0, 2.0, 2.0]) - 0.5).abs() < 1e-12);
+        assert!((percentile_last(&[1.0, 2.0, 3.0, 3.0]) - 0.75).abs() < 1e-12);
+        assert!((percentile_last(&[1.0, 2.0, 3.0, 4.0]) - 0.875).abs() < 1e-12);
+        assert!((percentile_last(&[1.0, 2.0, 2.0, 3.0, 2.0]) - 0.5).abs() < 1e-12);
+        let sample = [1.5, 2.0, 2.0, 4.0, 3.0, 2.0];
+        assert!(
+            (percentile_last(&sample) - valuation::percentile_rank(&sample, 2.0)).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn indicator_date_cell_rejects_non_finite_float() {
+        assert_eq!(
+            indicator_date_cell(Some(&calamine::Data::Float(20261118.0))),
+            Some("20261118".to_string())
+        );
+        assert_eq!(
+            indicator_date_cell(Some(&calamine::Data::Int(20261118))),
+            Some("20261118".to_string())
+        );
+        assert_eq!(indicator_date_cell(Some(&calamine::Data::Float(f64::NAN))), None);
+        assert_eq!(
+            indicator_date_cell(Some(&calamine::Data::Float(f64::INFINITY))),
+            None
+        );
+        assert_eq!(cell_f64(&calamine::Data::Float(f64::NAN)), None);
+        assert_eq!(cell_f64(&calamine::Data::Float(f64::INFINITY)), None);
+    }
+
+    #[test]
+    fn fetch_thread_join_catches_worker_panic() {
+        let (res, breadth): (Result<i32>, BreadthOutcome) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| -> Result<i32> { panic!("boom-worker") });
+            let h2 = s.spawn(|| -> BreadthOutcome { panic!("boom-breadth") });
+            (join_fetch_result(h1, "测试源"), join_breadth_result(h2))
+        });
+        let msg = format!("{:#}", res.expect_err("线程 panic 必须转为 Err"));
+        assert!(msg.contains("测试源") && msg.contains("boom-worker"), "{msg}");
+        assert!(breadth.breadth.is_none());
+        assert!(breadth.error.contains("boom-breadth"), "{}", breadth.error);
     }
 
     #[test]

@@ -71,6 +71,9 @@ pub fn rsi_last(close: &[f64], n: usize) -> f64 {
 }
 
 fn rsi_last_impl(close: &[f64], n: usize) -> f64 {
+    if n == 0 || close.len() < 2 || close.iter().any(|v| !v.is_finite()) {
+        return 50.0;
+    }
     let count = close.len() - 1; // 变动值个数
     if count < n {
         return 50.0;
@@ -107,19 +110,28 @@ fn rsi_last_impl(close: &[f64], n: usize) -> f64 {
 /// 距 60 日高点回撤深度，0=创新高，正数=回撤比例。
 pub fn drawdown_depth(close: &[f64], window: usize) -> f64 {
     let tail = &close[close.len().saturating_sub(window)..];
-    if tail.is_empty() {
+    let Some(&last) = tail.last() else {
+        return 0.0;
+    };
+    if !last.is_finite() || tail.iter().any(|v| !v.is_finite()) {
         return 0.0;
     }
-    let hi = tail.iter().cloned().fold(f64::MIN, f64::max);
-    (1.0 - close[close.len() - 1] / hi).max(0.0)
+    let hi = tail.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !hi.is_finite() || hi <= 0.0 {
+        return 0.0;
+    }
+    (1.0 - last / hi).max(0.0)
 }
 
 pub fn annual_vol(close: &[f64], window: usize) -> f64 {
-    if close.len() < 3 {
+    if close.len() < 3 || window == 0 {
         return 0.0;
     }
     let start = close.len().saturating_sub(window + 1);
     let tail = &close[start..];
+    if tail.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return 0.0;
+    }
     let rets: Vec<f64> = tail.windows(2).map(|w| w[1] / w[0] - 1.0).collect();
     if rets.len() < 2 {
         return 0.0;
@@ -134,6 +146,9 @@ pub fn annual_vol(close: &[f64], window: usize) -> f64 {
 pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<TechView, String> {
     if close.len() < 70 {
         return Err(format!("需要至少 70 个交易日数据，当前 {}", close.len()));
+    }
+    if close.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return Err("收盘序列包含非有限或非正价格".to_string());
     }
     let last = *close.last().unwrap();
     let ma20 = sma(close, 20).unwrap();
@@ -368,5 +383,34 @@ mod tests {
     fn drawdown_and_vol() {
         assert!(drawdown_depth(&uptrend(80), 60).abs() < 1e-9);
         assert!(annual_vol(&uptrend(80), 20) >= 0.0);
+    }
+
+    #[test]
+    fn rsi_last_and_drawdown_handle_empty_and_non_positive_inputs() {
+        assert_eq!(rsi_last(&[], 14), 50.0);
+        assert_eq!(rsi_last(&[1.0], 14), 50.0);
+        assert_eq!(rsi_last(&[1.0, 2.0], 0), 50.0);
+
+        assert_eq!(drawdown_depth(&[], 60), 0.0);
+        assert_eq!(drawdown_depth(&[0.0, 0.0], 60), 0.0);
+        assert_eq!(drawdown_depth(&[-2.0, -1.0], 60), 0.0);
+        assert_eq!(drawdown_depth(&[0.0, -1.0], 60), 0.0);
+        assert_eq!(drawdown_depth(&[f64::NAN, 1.0], 60), 0.0);
+
+        let mut with_zero = uptrend(80);
+        with_zero[59] = 0.0;
+        assert!(technical_observations("510300", "测试", &with_zero).is_err());
+
+        let mut with_neg = uptrend(80);
+        with_neg[10] = -1.5;
+        assert!(technical_observations("510300", "测试", &with_neg).is_err());
+
+        let mut with_nan = uptrend(80);
+        with_nan[40] = f64::NAN;
+        assert!(technical_observations("510300", "测试", &with_nan).is_err());
+
+        let mut with_inf = uptrend(80);
+        with_inf[70] = f64::INFINITY;
+        assert!(technical_observations("510300", "测试", &with_inf).is_err());
     }
 }

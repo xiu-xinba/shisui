@@ -90,7 +90,7 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         input
             .quotes
             .iter()
-            .find(|(k, v)| k.trim() == c && *v > 0.0)
+            .find(|(k, v)| k.trim() == c && v.is_finite() && *v > 0.0)
             .map(|(_, v)| *v)
     };
 
@@ -103,14 +103,19 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         let code = h.code.trim().to_string();
         let binding = etf_registry::binding(&code);
         let last_close = price_of(&code);
-        let market_value = last_close.map(|p| p * h.shares);
+        let positive_finite_shares = h.shares.is_finite() && h.shares > 0.0;
+        let market_value = if h.shares.is_finite() && h.shares >= 0.0 {
+            last_close.map(|p| p * h.shares).filter(|mv| mv.is_finite())
+        } else {
+            None
+        };
         if binding.status != "verified" {
             unverified_count += 1;
         }
         match market_value {
-            Some(mv) if h.shares > 0.0 => quoted_mv += mv,
+            Some(mv) if positive_finite_shares => quoted_mv += mv,
             _ => {
-                if h.shares > 0.0 {
+                if positive_finite_shares {
                     unquoted += 1;
                 }
             }
@@ -147,10 +152,13 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         });
     }
 
-    // 同指数聚合：仅 verified + 有报价。
+    // 同指数聚合：仅 verified + 有效正份额 + 有报价。
     let mut by_index: std::collections::BTreeMap<String, IndexExposure> =
         std::collections::BTreeMap::new();
     for p in &positions {
+        if !(p.shares > 0.0 && p.shares.is_finite()) {
+            continue;
+        }
         let (Some(index_code), true, Some(mv)) = (
             p.binding.index_code.clone(),
             p.binding.valuation_applicable,
@@ -158,6 +166,9 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         ) else {
             continue;
         };
+        if !mv.is_finite() {
+            continue;
+        }
         let entry = by_index.entry(index_code.clone()).or_insert_with(|| IndexExposure {
             index_code: index_code.clone(),
             index_name: p.binding.index_name.clone(),
@@ -244,7 +255,6 @@ mod tests {
     use super::*;
     use crate::core::etf_registry::registry;
 
-    #[allow(dead_code)]
     fn h(code: &str, name: &str, cost: f64, shares: f64) -> Holding {
         Holding {
             code: code.into(),
@@ -260,7 +270,6 @@ mod tests {
     }
 
     /// 人工核验后的 binding 构造（verified 路径的输出形状；供后续接入时复用）。
-    #[allow(dead_code)]
     fn verified_binding(code: &str, index: (&str, &str)) -> FundBinding {
         FundBinding {
             registry_version: crate::core::etf_registry::REGISTRY_VERSION,
@@ -442,5 +451,31 @@ mod tests {
         // 若把 risk_note 传成已覆盖文案，且持仓为空：仍应有估值/事件判断 →
         // ready 分支只在 open_items 为空时出现；此处验证 blocked 的完整性。
         assert_eq!(rev.research_priority.status, "blocked");
+    }
+
+    #[test]
+    fn by_index_ignores_negative_and_nan_shares() {
+        let holdings = vec![
+            h("510300", "正常", 3.0, 100.0),
+            h("159919", "负份额", 3.0, -50.0),
+            h("510300", "NaN份额", 3.0, f64::NAN),
+            h("510300", "Inf份额", 3.0, f64::INFINITY),
+            h("510500", "零份额", 5.0, 0.0),
+        ];
+        let q = quotes(&[("510300", 4.0), ("159919", 4.0), ("510500", 5.0)]);
+        let rev = review(&PortfolioInput {
+            holdings: &holdings,
+            quotes: &q,
+            available_valuation_indexes: vec!["000300".to_string()],
+            discipline_open_items: vec![],
+            risk_note: String::new(),
+        });
+        assert!((rev.quoted_market_value - 400.0).abs() < 1e-9, "仅计入有效正份额持仓：{}", rev.quoted_market_value);
+        assert_eq!(rev.index_exposures.len(), 1, "只应有 000300 暴露组");
+        let e0 = &rev.index_exposures[0];
+        assert_eq!(e0.index_code, "000300");
+        assert_eq!(e0.funds, vec!["510300"], "负/NaN/Inf 份额不得进入同指数聚合");
+        assert!((e0.market_value - 400.0).abs() < 1e-9, "暴露市值应为 400：{}", e0.market_value);
+        assert!((e0.weight.unwrap() - 1.0).abs() < 1e-9);
     }
 }

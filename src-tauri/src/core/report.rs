@@ -30,6 +30,7 @@ struct HoldingResult {
 struct PortfolioTotals {
     mv: f64,
     cost: f64,
+    cost_count: usize,
     pnl_mv: f64,
     pnl_cost: f64,
     pnl_count: usize,
@@ -48,7 +49,7 @@ impl PortfolioTotals {
     }
 
     fn pnl_pct(&self) -> Option<f64> {
-        if self.pnl_cost > 0.0 {
+        if self.pnl_cost.is_finite() && self.pnl_cost > 0.0 {
             Some(self.pnl_mv / self.pnl_cost - 1.0)
         } else {
             None
@@ -198,13 +199,13 @@ fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
         }
 
         let shares = r.holding.shares;
-        if shares <= 0.0 {
+        if !shares.is_finite() || shares <= 0.0 {
             continue;
         }
         let price = r
             .price
             .filter(|p| p.is_finite() && *p > 0.0);
-        let has_cost = r.holding.cost > 0.0;
+        let has_cost = r.holding.cost.is_finite() && r.holding.cost != 0.0;
 
         if let Some(p) = price {
             t.mv += shares * p;
@@ -216,6 +217,7 @@ fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
         }
         if has_cost {
             t.cost += shares * r.holding.cost;
+            t.cost_count += 1;
         } else {
             t.missing_cost += 1;
         }
@@ -571,13 +573,13 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
             };
             let price = r.price.filter(|p| p.is_finite() && *p > 0.0);
             let price_text = price.map(|p| format!("{p:.3}")).unwrap_or_else(|| "—".into());
-            let cost = if r.holding.cost > 0.0 {
+            let cost = if r.holding.cost.is_finite() && r.holding.cost != 0.0 {
                 format!("{:.3}", r.holding.cost)
             } else {
                 "—".to_string()
             };
             let shares = shares_label(r.holding.shares);
-            let pnl = match (price, r.holding.cost > 0.0) {
+            let pnl = match (price, r.holding.cost.is_finite() && r.holding.cost > 0.0) {
                 (Some(p), true) => format!("{:+.1}%", (p / r.holding.cost - 1.0) * 100.0),
                 _ => "—".to_string(),
             };
@@ -666,21 +668,30 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
         let _ = writeln!(out, "### 组合汇总");
         let _ = writeln!(out);
         let _ = writeln!(out, "- 持仓市值：{}", money(totals.mv));
-        if totals.cost > 0.0 {
+        if totals.cost_count > 0 {
             let _ = writeln!(out, "- 持仓成本：{}", money(totals.cost));
         }
-        match totals.pnl_pct() {
-            Some(pct) => {
-                let _ = writeln!(
-                    out,
-                    "- 浮动盈亏：{}（{:+.1}%，{} 只可计算）",
-                    money(totals.pnl()),
-                    pct * 100.0,
-                    totals.pnl_count
-                );
-            }
-            None => {
-                let _ = writeln!(out, "- 浮动盈亏：—（缺少成本或行情，无法计算组合浮盈）");
+        if totals.pnl_count == 0 {
+            let _ = writeln!(out, "- 浮动盈亏：—（缺少成本或行情，无法计算组合浮盈）");
+        } else {
+            match totals.pnl_pct() {
+                Some(pct) => {
+                    let _ = writeln!(
+                        out,
+                        "- 浮动盈亏：{}（{:+.1}%，{} 只可计算）",
+                        money(totals.pnl()),
+                        pct * 100.0,
+                        totals.pnl_count
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "- 浮动盈亏：{}（—，{} 只可计算）",
+                        money(totals.pnl()),
+                        totals.pnl_count
+                    );
+                }
             }
         }
         if totals.excluded > 0 {
@@ -870,7 +881,7 @@ fn fmt_margin_net_buy(v: Option<f64>) -> String {
 }
 
 fn shares_label(shares: f64) -> String {
-    if shares <= 0.0 {
+    if !shares.is_finite() || shares <= 0.0 {
         "—".to_string()
     } else if (shares.fract()).abs() < 1e-9 {
         format!("{shares:.0}")
@@ -1298,5 +1309,37 @@ mod tests {
         assert_eq!(fmt_margin_pct(Some(2.5)), "2.50%");
         assert_eq!(fmt_margin_chg20(Some(0.05)), "+5.0%");
         assert_eq!(fmt_margin_net_buy(Some(-15.0)), "-15 亿元");
+    }
+
+    #[test]
+    fn report_includes_negative_diluted_cost_in_pnl_without_inverting_pct() {
+        let neg_only = vec![ok_row("510300", -1.0, 1000.0, 4.0, TechTone::Strong)];
+        let t = portfolio_totals(&neg_only);
+        assert_eq!(t.mv, 4000.0);
+        assert_eq!(t.cost, -1000.0);
+        assert_eq!(t.pnl_count, 1);
+        assert_eq!(t.missing_cost, 0);
+        assert_eq!(t.excluded, 0);
+        assert_eq!(t.pnl(), 5000.0);
+        assert_eq!(t.pnl_pct(), None, "负累计成本分母不得反号计算收益率");
+
+        let md = render("2026-11-18", &snapshot_with_review(), &neg_only);
+        assert!(md.contains("| 4.000 | -1.000 | 1000 | — |"), "单行负成本应展示成本且收益率为 —：{md}");
+        assert!(!md.contains("-500.0%"), "不得出现反号收益率：{md}");
+        assert!(md.contains("- 持仓成本：-1,000 元"), "汇总应展示负持仓成本：{md}");
+        assert!(
+            md.contains("- 浮动盈亏：5,000 元（—，1 只可计算）"),
+            "负成本组合汇总应保留绝对浮盈并将收益率渲染为 —：{md}"
+        );
+
+        let mixed = vec![
+            ok_row("510300", -1.0, 1000.0, 4.0, TechTone::Strong),
+            ok_row("159919", 3.0, 1000.0, 4.0, TechTone::Neutral),
+        ];
+        let tm = portfolio_totals(&mixed);
+        assert_eq!(tm.cost, 2000.0);
+        assert_eq!(tm.pnl_count, 2);
+        assert_eq!(tm.pnl(), 6000.0);
+        assert!((tm.pnl_pct().unwrap() - 3.0).abs() < 1e-12);
     }
 }

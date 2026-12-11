@@ -209,12 +209,34 @@ fn normalize_expected_revision(value: &str) -> Result<String> {
     Ok(format!("{REVISION_PREFIX}{}", hex.to_ascii_lowercase()))
 }
 
+/// 校验持仓记录数值合法性：份额必须为非负有限值，成本必须为有限值（允许负摊薄成本）。
+pub fn validate_holdings(holdings: &[Holding]) -> Result<()> {
+    for (idx, h) in holdings.iter().enumerate() {
+        if !h.shares.is_finite() || h.shares < 0.0 {
+            return Err(anyhow!(
+                "持仓第 {} 项（{}）份额无效：必须为非负有限数值",
+                idx + 1,
+                h.code.trim()
+            ));
+        }
+        if !h.cost.is_finite() {
+            return Err(anyhow!(
+                "持仓第 {} 项（{}）成本无效：必须为有限数值",
+                idx + 1,
+                h.code.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// checked save 的核心；调用方必须已持有 STORE_LOCK。
 fn save_holdings_checked_to(
     path: &Path,
     holdings: &[Holding],
     expected_revision: &str,
 ) -> Result<HoldingsRevision> {
+    validate_holdings(holdings)?;
     let expected = normalize_expected_revision(expected_revision)?;
     let current = current_revision_from(path)?;
     if current != expected {
@@ -227,11 +249,13 @@ fn save_holdings_checked_to(
 /// 原子写入指定文件：备份旧文件 → 写同目录唯一临时文件并 sync_all → rename 覆盖。
 /// 任一步失败都会清理临时文件，目标文件保持原样。
 fn save_holdings_to(path: &Path, holdings: &[Holding]) -> Result<()> {
+    validate_holdings(holdings)?;
     save_holdings_to_revision(path, holdings).map(|_| ())
 }
 
 /// 与 [`save_holdings_to`] 相同的原子写，成功后返回实际写入字节的 revision。
 fn save_holdings_to_revision(path: &Path, holdings: &[Holding]) -> Result<String> {
+    validate_holdings(holdings)?;
     let data = serde_json::to_vec_pretty(holdings)?;
     let revision = revision_for_bytes(&data);
     let dir = path
@@ -807,6 +831,47 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("拒绝覆盖"), "错误应说明拒绝覆盖：{msg}");
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");
+    }
+
+    #[test]
+    fn save_holdings_rejects_non_finite_and_negative_shares() {
+        let dir = TempDir::new("reject-invalid-holdings");
+        let path = dir.holdings();
+
+        for bad in [
+            sample("510300", "负份额", 3.9, -1.0),
+            sample("510300", "NaN份额", 3.9, f64::NAN),
+            sample("510300", "Inf份额", 3.9, f64::INFINITY),
+            sample("510300", "NaN成本", f64::NAN, 100.0),
+            sample("510300", "NegInf成本", f64::NEG_INFINITY, 100.0),
+        ] {
+            let items = [bad];
+            assert!(
+                validate_holdings(&items).is_err(),
+                "validate_holdings 必须拒绝 {:?}",
+                items[0]
+            );
+            assert!(
+                save_holdings_to(&path, &items).is_err(),
+                "save_holdings_to 必须拒绝 {:?}",
+                items[0]
+            );
+            assert!(
+                save_holdings_checked_to(&path, &items, ABSENT_REVISION).is_err(),
+                "save_holdings_checked_to 必须拒绝 {:?}",
+                items[0]
+            );
+            assert!(!path.exists(), "校验失败不得写入文件");
+        }
+
+        // 摊薄负成本且份额合法（含 0 份额）允许保存。
+        let valid = [
+            sample("510300", "摊薄负成本", -1.25, 1000.0),
+            sample("159919", "清仓观察", 0.0, 0.0),
+        ];
+        let rev = save_holdings_checked_to(&path, &valid, ABSENT_REVISION)
+            .expect("负成本与合法非负有限份额应允许保存");
+        assert!(rev.revision.starts_with("sha256:"));
     }
 }
 

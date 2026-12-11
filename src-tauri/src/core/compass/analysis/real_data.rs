@@ -17,7 +17,7 @@ use std::time::Duration;
 use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 
-use crate::core::compass::R_NO_VERIFIED_ETF;
+use crate::core::compass::{R_INSUFFICIENT_COMPLETED_BARS, R_NO_VERIFIED_ETF};
 use crate::core::data::{self, IndexPoint};
 use crate::core::valuation::{Status, PE_MIN_SAMPLES};
 
@@ -426,16 +426,12 @@ fn pe_feature(series: &[(String, f64)], date: &str) -> Feature<f64> {
     pe_feature_from_outcome(&pe_series_outcome(series, date))
 }
 
-fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
-    let mut window: Vec<(String, f64)> = points
-        .iter()
-        .filter(|p| p.date.as_str() <= date && p.close.is_finite() && p.close > 0.0)
-        .map(|p| (p.date.clone(), p.close))
-        .collect();
-    if window.len() > PRICE_PERCENTILE_BARS {
-        window = window.split_off(window.len() - PRICE_PERCENTILE_BARS);
-    }
-    let Some((last_date, current)) = window.last().cloned() else {
+fn price_percentile_from_slices(dates: &[String], closes: &[f64], date: &str) -> PctOutcome {
+    let end = dates.partition_point(|d| d.as_str() <= date);
+    let start = end.saturating_sub(PRICE_PERCENTILE_BARS);
+    let slice_dates = &dates[start..end];
+    let slice_closes = &closes[start..end];
+    let Some(last_date) = slice_dates.last().cloned() else {
         return PctOutcome {
             value: None,
             as_of: None,
@@ -443,7 +439,7 @@ fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_PRICE_HISTORY_INSUFFICIENT),
         };
     };
-    if window.len() < PRICE_PERCENTILE_BARS {
+    if slice_closes.len() < PRICE_PERCENTILE_BARS {
         return PctOutcome {
             value: None,
             as_of: Some(last_date),
@@ -451,11 +447,11 @@ fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_PRICE_HISTORY_INSUFFICIENT),
         };
     }
-    let values: Vec<f64> = window.iter().map(|(_, v)| *v).collect();
+    let current = *slice_closes.last().expect("非空切片");
     PctOutcome {
         value: Some(Percentile {
-            pct: percentile_of(&values, current),
-            sample: values.len(),
+            pct: percentile_of(slice_closes, current),
+            sample: slice_closes.len(),
         }),
         as_of: Some(last_date),
         status: Status::Available,
@@ -463,20 +459,28 @@ fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
     }
 }
 
-fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
-    // 只看会参与分位计算的最近 MIN_VOLUME_SAMPLES 根日线：
-    // 窗口内出现 0/非有限即缺失，更早的历史占位行不影响当前证据。
-    let mut window: Vec<(String, f64)> = points
-        .iter()
-        .filter(|p| p.date.as_str() <= date)
-        .map(|p| (p.date.clone(), p.volume))
-        .collect();
-    if window.len() > MIN_VOLUME_SAMPLES {
-        window = window.split_off(window.len() - MIN_VOLUME_SAMPLES);
+fn price_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+    for p in points {
+        let Some(day) = normalize_date(&p.date) else {
+            continue;
+        };
+        if day.as_str() <= date && p.close.is_finite() && p.close > 0.0 {
+            by_date.insert(day, p.close);
+        }
     }
-    if window
+    let (dates, closes): (Vec<String>, Vec<f64>) = by_date.into_iter().unzip();
+    price_percentile_from_slices(&dates, &closes, date)
+}
+
+fn volume_percentile_from_slices(dates: &[String], volumes: &[f64], date: &str) -> PctOutcome {
+    let end = dates.partition_point(|d| d.as_str() <= date);
+    let start = end.saturating_sub(MIN_VOLUME_SAMPLES);
+    let slice_dates = &dates[start..end];
+    let slice_vols = &volumes[start..end];
+    if slice_vols
         .iter()
-        .any(|(_, volume)| !volume.is_finite() || *volume <= 0.0)
+        .any(|volume| !volume.is_finite() || *volume <= 0.0)
     {
         return PctOutcome {
             value: None,
@@ -485,7 +489,7 @@ fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_VOLUME_INVALID),
         };
     }
-    let Some((last_date, current)) = window.last().cloned() else {
+    let Some(last_date) = slice_dates.last().cloned() else {
         return PctOutcome {
             value: None,
             as_of: None,
@@ -501,7 +505,7 @@ fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_VOLUME_INVALID),
         };
     }
-    if window.len() < MIN_VOLUME_SAMPLES {
+    if slice_vols.len() < MIN_VOLUME_SAMPLES {
         return PctOutcome {
             value: None,
             as_of: Some(last_date),
@@ -509,16 +513,32 @@ fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
             reason: Some(R_SAMPLE_INSUFFICIENT),
         };
     }
-    let values: Vec<f64> = window.iter().map(|(_, v)| *v).collect();
+    let current = *slice_vols.last().expect("非空切片");
     PctOutcome {
         value: Some(Percentile {
-            pct: percentile_of(&values, current),
-            sample: values.len(),
+            pct: percentile_of(slice_vols, current),
+            sample: slice_vols.len(),
         }),
         as_of: Some(last_date),
         status: Status::Available,
         reason: None,
     }
+}
+
+fn volume_percentile(points: &[IndexPoint], date: &str) -> PctOutcome {
+    // 只看会参与分位计算的最近 MIN_VOLUME_SAMPLES 根日线：
+    // 先按日期排序去重（后者覆盖前者），窗口内出现 0/非有限即缺失，更早的历史占位行不影响当前证据。
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+    for p in points {
+        let Some(day) = normalize_date(&p.date) else {
+            continue;
+        };
+        if day.as_str() <= date {
+            by_date.insert(day, p.volume);
+        }
+    }
+    let (dates, volumes): (Vec<String>, Vec<f64>) = by_date.into_iter().unzip();
+    volume_percentile_from_slices(&dates, &volumes, date)
 }
 
 fn pct_feature(
@@ -570,41 +590,15 @@ fn value_map(series: &[(String, f64)], eval: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
-fn erp_feature(
-    parts: &IndexParts,
+fn erp_from_common(
+    common: Option<(String, f64, f64)>,
     date: &str,
-    pe_outcome: Option<&PeSeriesOutcome>,
 ) -> Feature<f64> {
-    if parts.index_code == "399006" {
-        return Feature::missing("index_erp", "NO_PE_SOURCE", "—");
-    }
-    let Some(pe_outcome) = pe_outcome else {
-        return Feature::missing("index_erp", R_PE_HISTORY_MISSING, "—");
-    };
-    if pe_outcome.latest.is_none() {
-        return Feature {
-            metric: "index_erp",
-            value: None,
-            status: pe_outcome.status,
-            as_of: pe_outcome.as_of.clone(),
-            missing_reason: Some(pe_outcome.reason.unwrap_or(R_PE_LATEST_INVALID)),
-            source: "csindex + 国债",
-        };
-    }
-    if parts.bond.is_empty() {
-        return Feature::missing("index_erp", R_BOND10_UNAVAILABLE, "—");
-    }
-    let pe_map = value_map(&parts.pe, date);
-    let bond_map = value_map(&parts.bond, date);
-    let Some(common) = pe_map
-        .keys()
-        .rev()
-        .find(|day| bond_map.contains_key(*day))
-    else {
+    let Some((common_date, pe_value, bond_value)) = common else {
         return Feature::missing("index_erp", R_NO_COMMON_DATE, "—");
     };
     // P1-07：共同日落后评估日超过 ERP_MAX_LAG_DAYS 时不出值，与 snapshot_feature 同口径。
-    let aligned = match (parse_date(common), parse_date(date)) {
+    let aligned = match (parse_date(&common_date), parse_date(date)) {
         (Ok(common_day), Ok(eval_day)) => {
             (eval_day - common_day).num_days().abs() <= ERP_MAX_LAG_DAYS
         }
@@ -613,8 +607,6 @@ fn erp_feature(
     if !aligned {
         return Feature::missing("index_erp", R_HISTORICAL_SNAPSHOT, "csindex + 国债");
     }
-    let pe_value = pe_map[common];
-    let bond_value = bond_map[common];
     if !(pe_value > 0.0 && pe_value <= crate::core::valuation::PE_MAX)
         || !(bond_value > 0.0 && bond_value <= crate::core::valuation::YIELD_MAX)
     {
@@ -624,7 +616,48 @@ fn erp_feature(
     if !value.is_finite() {
         return Feature::missing("index_erp", R_INVALID_VALUE, "—");
     }
-    Feature::available("index_erp", value, common.clone(), "csindex + 国债")
+    Feature::available("index_erp", value, common_date, "csindex + 国债")
+}
+
+fn erp_preflight(parts: &IndexParts, pe_outcome: Option<&PeSeriesOutcome>) -> Option<Feature<f64>> {
+    if parts.index_code == "399006" {
+        return Some(Feature::missing("index_erp", "NO_PE_SOURCE", "—"));
+    }
+    let Some(pe_outcome) = pe_outcome else {
+        return Some(Feature::missing("index_erp", R_PE_HISTORY_MISSING, "—"));
+    };
+    if pe_outcome.latest.is_none() {
+        return Some(Feature {
+            metric: "index_erp",
+            value: None,
+            status: pe_outcome.status,
+            as_of: pe_outcome.as_of.clone(),
+            missing_reason: Some(pe_outcome.reason.unwrap_or(R_PE_LATEST_INVALID)),
+            source: "csindex + 国债",
+        });
+    }
+    if parts.bond.is_empty() {
+        return Some(Feature::missing("index_erp", R_BOND10_UNAVAILABLE, "—"));
+    }
+    None
+}
+
+fn erp_feature(
+    parts: &IndexParts,
+    date: &str,
+    pe_outcome: Option<&PeSeriesOutcome>,
+) -> Feature<f64> {
+    if let Some(early) = erp_preflight(parts, pe_outcome) {
+        return early;
+    }
+    let pe_map = value_map(&parts.pe, date);
+    let bond_map = value_map(&parts.bond, date);
+    let common = pe_map
+        .keys()
+        .rev()
+        .find(|day| bond_map.contains_key(*day))
+        .map(|day| (day.clone(), pe_map[day], bond_map[day]));
+    erp_from_common(common, date)
 }
 
 fn snapshot_feature(
@@ -680,27 +713,288 @@ fn etf_scale_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
     }
 }
 
-/// 用真实/合成 parts 装配同一指数的逐日输入。测试只用合成 parts，不联网。
-pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
-    let mut inputs = Vec::new();
-    for (idx, point) in parts.points.iter().enumerate() {
-        if idx < MIN_MA200_SAMPLES {
-            continue;
-        }
-        let input = build_input(parts, &point.date)?;
-        if !parts.pe.is_empty() && input.pe_percentile.value.is_none() {
-            continue;
-        }
-        inputs.push(input);
-    }
-    Ok(inputs)
+struct PrecomputedPeDay {
+    date: String,
+    conflict: bool,
+    latest_invalid: bool,
+    unique_positive: Option<f64>,
 }
 
-fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
+struct PrecomputedMacd {
+    ends: Vec<NaiveDate>,
+    as_ofs: Vec<String>,
+    dif: Vec<f64>,
+    dea: Vec<f64>,
+}
+
+impl PrecomputedMacd {
+    fn from_points(points: &[IndexPoint], period: BarPeriod, max_date: &str) -> Result<Self, String> {
+        let bars = crate::core::compass::build_bars(points, period, max_date)?;
+        let mut ends = Vec::with_capacity(bars.len());
+        let mut as_ofs = Vec::with_capacity(bars.len());
+        let mut closes = Vec::with_capacity(bars.len());
+        for bar in &bars {
+            let end_date = parse_date(&bar.end)?;
+            ends.push(crate::core::compass::period_end_date(end_date, period));
+            as_ofs.push(bar.end.clone());
+            closes.push(bar.close);
+        }
+        let (dif, dea) = if closes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let ema12 = crate::core::compass::ema(&closes, 12);
+            let ema26 = crate::core::compass::ema(&closes, 26);
+            let dif: Vec<f64> = ema12.iter().zip(ema26.iter()).map(|(a, b)| a - b).collect();
+            let dea = crate::core::compass::ema(&dif, 9);
+            (dif, dea)
+        };
+        Ok(Self {
+            ends,
+            as_ofs,
+            dif,
+            dea,
+        })
+    }
+
+    fn feature_at(&self, period: BarPeriod, eval: NaiveDate) -> Feature<MacdPoint> {
+        let metric = match period {
+            BarPeriod::Weekly => "macd_weekly",
+            BarPeriod::Monthly => "macd_monthly",
+        };
+        let completed_count = self.ends.partition_point(|end| *end < eval);
+        let as_of_bar = completed_count
+            .checked_sub(1)
+            .map(|i| self.as_ofs[i].clone());
+        if completed_count < MIN_MACD_BARS {
+            return Feature {
+                metric,
+                value: None,
+                status: Status::InsufficientSample,
+                as_of: as_of_bar,
+                missing_reason: Some(R_INSUFFICIENT_COMPLETED_BARS),
+                source: "IndexDaily",
+            };
+        }
+        let last = completed_count - 1;
+        let dif = self.dif[last];
+        let dea = self.dea[last];
+        let hist = 2.0 * (dif - dea);
+        Feature::available(
+            metric,
+            MacdPoint {
+                dif,
+                dea,
+                hist,
+                bars_used: completed_count,
+            },
+            self.as_ofs[last].clone(),
+            "IndexDaily",
+        )
+    }
+}
+
+fn precompute_pe_days(series: &[(String, f64)]) -> (Vec<PrecomputedPeDay>, Vec<(String, f64)>) {
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_date, value) in series {
+        let Some(day) = normalize_date(raw_date) else {
+            continue;
+        };
+        by_date.entry(day).or_default().push(*value);
+    }
+    let mut days = Vec::with_capacity(by_date.len());
+    let mut valid = Vec::with_capacity(by_date.len());
+    for (date, rows) in by_date {
+        let unique = distinct_positive(&rows);
+        let conflict = unique.len() > 1;
+        let latest_invalid = rows.iter().any(|value| {
+            !value.is_finite() || *value <= 0.0 || *value > crate::core::valuation::PE_MAX
+        });
+        let unique_positive = if unique.len() == 1 {
+            Some(unique[0])
+        } else {
+            None
+        };
+        if let Some(val) = unique_positive {
+            valid.push((date.clone(), val));
+        }
+        days.push(PrecomputedPeDay {
+            date,
+            conflict,
+            latest_invalid,
+            unique_positive,
+        });
+    }
+    (days, valid)
+}
+
+fn precompute_value_series(series: &[(String, f64)]) -> Vec<(String, f64)> {
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_date, value) in series {
+        let Some(day) = normalize_date(raw_date) else {
+            continue;
+        };
+        by_date.entry(day).or_default().push(*value);
+    }
+    by_date
+        .into_iter()
+        .filter_map(|(date, values)| {
+            let unique = distinct_positive(&values);
+            if unique.len() == 1 {
+                Some((date, unique[0]))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn pe_outcome_from_slices(pe_days: &[PrecomputedPeDay], date: &str, eval: NaiveDate) -> PeSeriesOutcome {
+    let end = pe_days.partition_point(|e| e.date.as_str() <= date);
+    let Some(last) = end.checked_sub(1).map(|i| &pe_days[i]) else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: None,
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_HISTORY_MISSING),
+        };
+    };
+    if last.conflict {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_DATE_CONFLICT),
+        };
+    }
+    if last.latest_invalid {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_LATEST_INVALID),
+        };
+    }
+    let Some(latest) = last.unique_positive else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PE_LATEST_INVALID),
+        };
+    };
+    if last.date != date {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Stale,
+            reason: Some(R_PE_STALE),
+        };
+    }
+    let start = years_before(eval, 5).format("%Y-%m-%d").to_string();
+    let lo = pe_days[..end].partition_point(|e| e.date.as_str() < start.as_str());
+    let values: Vec<f64> = pe_days[lo..end]
+        .iter()
+        .filter(|e| !e.conflict)
+        .filter_map(|e| e.unique_positive)
+        .collect();
+    if values.len() < PE_MIN_SAMPLES {
+        return PeSeriesOutcome {
+            latest: Some(latest),
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::InsufficientSample,
+            reason: Some(R_SAMPLE_INSUFFICIENT),
+        };
+    }
+    PeSeriesOutcome {
+        latest: Some(latest),
+        as_of: Some(last.date.clone()),
+        percentile: Some(Percentile {
+            pct: percentile_of(&values, latest),
+            sample: values.len(),
+        }),
+        status: Status::Available,
+        reason: None,
+    }
+}
+
+fn erp_from_slices(
+    parts: &IndexParts,
+    date: &str,
+    pe_outcome: Option<&PeSeriesOutcome>,
+    pe_valid: &[(String, f64)],
+    bond_valid: &[(String, f64)],
+) -> Feature<f64> {
+    if let Some(early) = erp_preflight(parts, pe_outcome) {
+        return early;
+    }
+    let mut i = pe_valid.partition_point(|(d, _)| d.as_str() <= date);
+    let mut j = bond_valid.partition_point(|(d, _)| d.as_str() <= date);
+    let mut common: Option<(String, f64, f64)> = None;
+    while i > 0 && j > 0 {
+        match pe_valid[i - 1].0.cmp(&bond_valid[j - 1].0) {
+            std::cmp::Ordering::Equal => {
+                common = Some((
+                    pe_valid[i - 1].0.clone(),
+                    pe_valid[i - 1].1,
+                    bond_valid[j - 1].1,
+                ));
+                break;
+            }
+            std::cmp::Ordering::Greater => i -= 1,
+            std::cmp::Ordering::Less => j -= 1,
+        }
+    }
+    erp_from_common(common, date)
+}
+
+fn ma200_from_slices(dates: &[String], closes: &[f64], date: &str) -> Feature<Ma200Point> {
+    let end = dates.partition_point(|d| d.as_str() <= date);
+    let last_date = end.checked_sub(1).map(|i| dates[i].clone());
+    if end < MIN_MA200_SAMPLES {
+        return Feature {
+            metric: "ma200",
+            value: None,
+            status: Status::InsufficientSample,
+            as_of: last_date,
+            missing_reason: Some(R_SAMPLE_INSUFFICIENT),
+            source: "IndexDaily",
+        };
+    }
+    let close = closes[end - 1];
+    let window = &closes[end - MIN_MA200_SAMPLES..end];
+    let ma200 = window.iter().sum::<f64>() / window.len() as f64;
+    Feature::available(
+        "ma200",
+        Ma200Point {
+            close,
+            ma200,
+            samples: end,
+        },
+        last_date.expect("样本非空必有日期"),
+        "IndexDaily",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_compass_input(
+    parts: &IndexParts,
+    date: &str,
+    dividend: Option<(String, f64)>,
+    pe_outcome: Option<PeSeriesOutcome>,
+    erp: Feature<f64>,
+    price_pct: PctOutcome,
+    volume_pct: PctOutcome,
+    ma200: Feature<Ma200Point>,
+    macd_weekly: Feature<MacdPoint>,
+    macd_monthly: Feature<MacdPoint>,
+) -> CompassInput {
     let mut input = CompassInput::empty(parts.index_code, date);
-    let dividend = latest_non_negative(&parts.dividend, date);
-    let pe_outcome = (parts.index_code != "399006")
-        .then(|| pe_series_outcome(&parts.pe, date));
     let pe_pct = pe_outcome
         .as_ref()
         .map(pct_from_pe_outcome)
@@ -710,9 +1004,6 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
             status: Status::Missing,
             reason: Some(R_PE_HISTORY_MISSING),
         });
-    let price_pct = price_percentile(&parts.points, date);
-    let volume_pct = volume_percentile(&parts.points, date);
-
     input.pe = match pe_outcome.as_ref() {
         None => Feature::missing("index_pe", "NO_PE_SOURCE", "—"),
         Some(outcome) => pe_feature_from_outcome(outcome),
@@ -728,16 +1019,16 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
             None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
         }
     };
-    input.erp = erp_feature(parts, date, pe_outcome.as_ref());
+    input.erp = erp;
     input.pe_percentile = if parts.index_code == "399006" {
         Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—")
     } else {
         pct_feature("index_pe_percentile", pe_pct, "csindex")
     };
     input.price_percentile = pct_feature("price_percentile", price_pct, parts.history_source());
-    input.ma200 = ma200_feature(&parts.points, date)?;
-    input.macd_weekly = macd_feature(&parts.points, BarPeriod::Weekly, date)?;
-    input.macd_monthly = macd_feature(&parts.points, BarPeriod::Monthly, date)?;
+    input.ma200 = ma200;
+    input.macd_weekly = macd_weekly;
+    input.macd_monthly = macd_monthly;
     input.volume_percentile = pct_feature("volume_percentile", volume_pct, "IndexDaily");
 
     input.etf_fee = etf_fee_feature(&parts.etf, date);
@@ -760,7 +1051,104 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
     input.quality.payout_ratio =
         Feature::missing("index_payout_ratio", "NO_DIVIDEND_PAYOUT_SERIES", "—");
     input.discipline = DisciplinePlan::empty();
-    Ok(input)
+    input
+}
+
+/// 用真实/合成 parts 装配同一指数的逐日输入。测试只用合成 parts，不联网。
+pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
+    let mut points_by_date: BTreeMap<NaiveDate, IndexPoint> = BTreeMap::new();
+    for p in &parts.points {
+        let d = parse_date(&p.date)?;
+        let mut normalized = p.clone();
+        normalized.date = d.format("%Y-%m-%d").to_string();
+        points_by_date.insert(d, normalized);
+    }
+    if points_by_date.len() <= MIN_MA200_SAMPLES {
+        return Ok(Vec::new());
+    }
+    let sorted_points: Vec<IndexPoint> = points_by_date.into_values().collect();
+    let max_date = &sorted_points.last().expect("非空").date;
+    // 对全部原始点做一次完整合法性校验并预构建周/月 MACD 前缀，保持与逐日 build_input 等价。
+    let weekly_macd = PrecomputedMacd::from_points(&parts.points, BarPeriod::Weekly, max_date)?;
+    let monthly_macd = PrecomputedMacd::from_points(&parts.points, BarPeriod::Monthly, max_date)?;
+
+    let point_dates: Vec<String> = sorted_points.iter().map(|p| p.date.clone()).collect();
+    let point_naive_dates: Vec<NaiveDate> = sorted_points
+        .iter()
+        .map(|p| parse_date(&p.date))
+        .collect::<Result<Vec<_>, _>>()?;
+    let point_closes: Vec<f64> = sorted_points.iter().map(|p| p.close).collect();
+    let point_volumes: Vec<f64> = sorted_points.iter().map(|p| p.volume).collect();
+
+    let (pe_days, pe_valid) = precompute_pe_days(&parts.pe);
+    let bond_valid = precompute_value_series(&parts.bond);
+    let mut div_sorted: Vec<(String, f64)> = parts
+        .dividend
+        .iter()
+        .filter(|(_, v)| v.is_finite() && *v >= 0.0 && *v <= crate::core::valuation::YIELD_MAX)
+        .cloned()
+        .collect();
+    div_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut inputs = Vec::with_capacity(sorted_points.len() - MIN_MA200_SAMPLES);
+    for idx in MIN_MA200_SAMPLES..sorted_points.len() {
+        let date = &point_dates[idx];
+        let eval = point_naive_dates[idx];
+
+        let div_end = div_sorted.partition_point(|(d, _)| d.as_str() <= date.as_str());
+        let dividend = div_end.checked_sub(1).map(|i| div_sorted[i].clone());
+        let pe_outcome =
+            (parts.index_code != "399006").then(|| pe_outcome_from_slices(&pe_days, date, eval));
+        let erp = erp_from_slices(parts, date, pe_outcome.as_ref(), &pe_valid, &bond_valid);
+        let price_pct = price_percentile_from_slices(&point_dates, &point_closes, date);
+        let volume_pct = volume_percentile_from_slices(&point_dates, &point_volumes, date);
+        let ma200 = ma200_from_slices(&point_dates, &point_closes, date);
+        let macd_weekly = weekly_macd.feature_at(BarPeriod::Weekly, eval);
+        let macd_monthly = monthly_macd.feature_at(BarPeriod::Monthly, eval);
+
+        let input = assemble_compass_input(
+            parts,
+            date,
+            dividend,
+            pe_outcome,
+            erp,
+            price_pct,
+            volume_pct,
+            ma200,
+            macd_weekly,
+            macd_monthly,
+        );
+
+        if !parts.pe.is_empty() && input.pe_percentile.value.is_none() {
+            continue;
+        }
+        inputs.push(input);
+    }
+    Ok(inputs)
+}
+
+fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
+    let dividend = latest_non_negative(&parts.dividend, date);
+    let pe_outcome = (parts.index_code != "399006")
+        .then(|| pe_series_outcome(&parts.pe, date));
+    let erp = erp_feature(parts, date, pe_outcome.as_ref());
+    let price_pct = price_percentile(&parts.points, date);
+    let volume_pct = volume_percentile(&parts.points, date);
+    let ma200 = ma200_feature(&parts.points, date)?;
+    let macd_weekly = macd_feature(&parts.points, BarPeriod::Weekly, date)?;
+    let macd_monthly = macd_feature(&parts.points, BarPeriod::Monthly, date)?;
+    Ok(assemble_compass_input(
+        parts,
+        date,
+        dividend,
+        pe_outcome,
+        erp,
+        price_pct,
+        volume_pct,
+        ma200,
+        macd_weekly,
+        macd_monthly,
+    ))
 }
 
 impl IndexParts {
@@ -1940,5 +2328,114 @@ mod tests {
     fn assess_current_unknown_index_is_stable_without_network() {
         let err = assess_current("999999").unwrap_err();
         assert!(err.starts_with("FEATURE_UNKNOWN_INDEX"), "{err}");
+    }
+
+    #[test]
+    fn price_and_volume_percentiles_dedup_unsorted_points() {
+        let base = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let eval = (base + chrono::Duration::days((MIN_VOLUME_SAMPLES - 1) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        // 1) 仅有 119 个唯一交易日，但靠重复日期凑到 120 条：去重后应判样本不足，不能当成 120 条。
+        let mut dup_short: Vec<IndexPoint> = (0..(MIN_VOLUME_SAMPLES - 1))
+            .map(|i| {
+                let d = (base + chrono::Duration::days(i as i64))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let mut p = point(&d, 100.0 + i as f64);
+                p.volume = 1000.0 + i as f64;
+                p
+            })
+            .collect();
+        let eval_short = dup_short.last().unwrap().date.clone();
+        dup_short.push(dup_short[0].clone());
+        let vp_short = volume_percentile(&dup_short, &eval_short);
+        assert_eq!(vp_short.status, Status::InsufficientSample);
+        assert!(vp_short.value.is_none());
+
+        // 2) 乱序 + 同日重复（后者覆盖前者）的 250 个唯一交易日：
+        //    最后一天（eval）放在前面，且较早日期重复出现（后来更新为更高成交量），
+        //    排序去重后必须以 eval 为最新日并按去重后序列算分位。
+        let mut unsorted_vol: Vec<IndexPoint> = (0..MIN_VOLUME_SAMPLES)
+            .map(|i| {
+                let d = (base + chrono::Duration::days(i as i64))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let mut p = point(&d, 100.0 + i as f64);
+                p.volume = 1000.0 + i as f64;
+                p
+            })
+            .collect();
+        // 把第 0 天重复在末尾并改小/改大，同时把最后两天顺序打乱。
+        let mut updated_day0 = unsorted_vol[0].clone();
+        updated_day0.volume = 5000.0;
+        unsorted_vol.push(updated_day0);
+        let len = unsorted_vol.len();
+        unsorted_vol.swap(len - 2, len - 3);
+        let vp = volume_percentile(&unsorted_vol, &eval);
+        assert_eq!(vp.status, Status::Available);
+        assert_eq!(vp.as_of.as_deref(), Some(eval.as_str()));
+        let v_pct = vp.value.expect("250 个唯一日应可用");
+        assert_eq!(v_pct.sample, MIN_VOLUME_SAMPLES);
+        // 第 0 天更新为 5000 > eval 的 1249，所以有 248 个低于 1249、1 个等于 1249：
+        // (248 + 0.5) / 250 = 248.5 / 250
+        assert!((v_pct.pct - (248.5 / 250.0)).abs() < 1e-12, "got {}", v_pct.pct);
+
+        // 3) price_percentile 同样对乱序+重复做日期去重排序（2500 条）。
+        let price_base = NaiveDate::from_ymd_opt(2018, 1, 1).unwrap();
+        let price_eval = (price_base + chrono::Duration::days((PRICE_PERCENTILE_BARS - 1) as i64))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut ordered_then_shuffled: Vec<IndexPoint> = (0..PRICE_PERCENTILE_BARS)
+            .map(|i| {
+                let d = (price_base + chrono::Duration::days(i as i64))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                point(&d, 100.0 + i as f64)
+            })
+            .collect();
+        // 插入同日旧点（较早出现，极高值），原 day0=100.0 在其后覆盖之；并将最后两天及中间行打乱顺序。
+        let mut stale_dup = ordered_then_shuffled[0].clone();
+        stale_dup.close = 99999.0;
+        ordered_then_shuffled.insert(0, stale_dup);
+        let plen = ordered_then_shuffled.len();
+        ordered_then_shuffled.swap(plen - 1, plen - 2);
+        ordered_then_shuffled.swap(5, 500);
+        let pp = price_percentile(&ordered_then_shuffled, &price_eval);
+        assert_eq!(pp.status, Status::Available);
+        assert_eq!(pp.as_of.as_deref(), Some(price_eval.as_str()));
+        let p_pct = pp.value.expect("2500 个唯一日应可用");
+        assert_eq!(p_pct.sample, PRICE_PERCENTILE_BARS);
+        // 最高价在最后一日 (100 + 2499)：2499 个低于，1 个等于 -> 2499.5 / 2500
+        assert!((p_pct.pct - (2499.5 / 2500.0)).abs() < 1e-12, "got {}", p_pct.pct);
+    }
+
+    #[test]
+    fn build_inputs_matches_build_input_bit_for_bit() {
+        let mut parts = synthetic_parts("000300", 700);
+        // 制造几处真实边界：同日 PE 冲突、国债缺一天、某日 0 成交量
+        let conflict_day = parts.points[520].date.clone();
+        parts.pe.push((conflict_day, 99.0));
+        let gap_day = parts.points[650].date.clone();
+        parts.bond.retain(|(d, _)| d != &gap_day);
+        parts.points[660].volume = 0.0;
+
+        let fast = build_inputs(&parts).unwrap();
+        let mut expected = Vec::new();
+        for (idx, point) in parts.points.iter().enumerate() {
+            if idx < MIN_MA200_SAMPLES {
+                continue;
+            }
+            let input = build_input(&parts, &point.date).unwrap();
+            if !parts.pe.is_empty() && input.pe_percentile.value.is_none() {
+                continue;
+            }
+            expected.push(input);
+        }
+        assert_eq!(fast.len(), expected.len());
+        for (a, b) in fast.iter().zip(expected.iter()) {
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "as_of={}", a.as_of);
+        }
     }
 }
