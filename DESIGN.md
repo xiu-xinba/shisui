@@ -60,7 +60,7 @@ The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS
 - **≥1280px (`window.innerWidth`)**: holdings detail docks to the right of the table; compass becomes list + sticky evidence panel; index list is 340–380px.
 - **<1280px**: holdings detail falls back to a modal sheet; compass stacks and picking an index scrolls/focuses the four-question title with a visible `返回指数列表`.
 - **≤1100px**: settings cards, shortcut grid, and AI provider layout collapse to one column; `.rs-grid.three` collapses to 2 columns; `.overview-work` narrows its right column to 300px; acceptance sizes include 980×640.
-- **≤999px**: import preview/OCR side-by-side (`import-work.two-col`) becomes one column.
+- **≤999px**: import preview/OCR side-by-side (`.import-work.two-col`) becomes one column.
 - **≤980px**: `--font-title` steps to 30px; `.rs-grid`, `.rs-grid.three`, `.workbench-grid`, and `.quota-grid` stack to one column.
 - **≤860px**: settings navigation becomes a single horizontal scrollable row above the panel; `.overview-work`, `.report-state-grid`, `.cp-list`, `.cp-q-grid`, and `.cp-log-form` stack to one column; theme previews remain three-up until ≤680px.
 - **≤680px**: `--font-title` steps to 28px, gutter 12px, ledger becomes a 2-column grid (third metric spans full row in `.overview-ledger`), `.theme-grid` stacks to one column, footer shortcut hint hides.

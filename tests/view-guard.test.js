@@ -1098,6 +1098,26 @@ test("Task 6: Compass renders 3rd disclosure, walkforwardError shows 读取失�
   assert.ok(!/data-retry-market[^>]*\sdisabled(?=[\s=>])/.test(barHtml), "[data-retry-market] 忙碌态不得使用原生 disabled");
   assert.match(barHtml, /data-retry-market[^>]*aria-disabled="true"/);
   assert.match(barHtml, /data-retry-market[^>]*aria-busy="true"/);
+
+  const statusHtml = ctx.pageStatusHtml({
+    kind: "error",
+    reason: "行情获取失败",
+    primary: { label: "重试行情", action: "retry-market" },
+    secondary: { label: "数据与缓存", action: "open-data" },
+  });
+  assert.ok(!/data-retry-market[^>]*\sdisabled(?=[\s=>])/.test(statusHtml), "pageStatusHtml [data-retry-market] 忙碌态不得使用原生 disabled");
+  assert.match(statusHtml, /data-retry-market[^>]*aria-disabled="true"/);
+  assert.match(statusHtml, /data-retry-market[^>]*aria-busy="true"/);
+  assert.doesNotMatch(statusHtml, /data-open-data[^>]*aria-busy="true"/, "非重试按钮不应附带行情忙碌态 ARIA");
+
+  st.marketRefreshing = false;
+  st.marketLoading = false;
+  const idleStatusHtml = ctx.pageStatusHtml({
+    kind: "error",
+    reason: "行情获取失败",
+    primary: { label: "重试行情", action: "retry-market" },
+  });
+  assert.doesNotMatch(idleStatusHtml, /data-retry-market[^>]*aria-busy="true"/);
 });
 
 test("Task 6: delete holding confirm specifies name, code, and scope; file-mode import hides OCR checkboxes", async () => {
@@ -1390,6 +1410,12 @@ test("Task 8: 宋刻书卷 × 朱砂账簿 CSS tokens, sharp radii, surface high
 
   // 2. 纸墨表面微刻顶部高光 (--card-shadow)
   assert.match(styles, /--card-shadow\s*:\s*inset\s+0\s+1px\s+0\s+color-mix\(in\s+srgb,\s*var\(--label\)\s*4%,\s*transparent\)/);
+  const lightThemeBlock = styles.match(/\[data-theme="light"\]\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(
+    lightThemeBlock,
+    /--card-shadow\s*:\s*inset\s+0\s+1px\s+0\s+color-mix\(in\s+srgb,\s*#fff8ee\s+55%,\s*transparent\)/,
+    '[data-theme="light"] 必须覆写 --card-shadow 浅色纸面微刻高光',
+  );
   for (const [cssText, selRegex, name] of [
     [styles, /\.card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".card"],
     [styles, /\.sheet\s*\{[^}]*box-shadow\s*:[^;]*(var\(--card-shadow\)|inset\s+0\s+1px\s+0)/, ".sheet"],

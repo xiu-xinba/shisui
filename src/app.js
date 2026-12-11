@@ -328,9 +328,12 @@ const PAGE_STATUS_ACTION_ATTRS = {
 
 function pageStatusHtml(status) {
   if (!status) return "";
+  const busy = state.marketLoading || state.marketRefreshing;
   const actions = [status.primary, status.secondary].filter(Boolean).map((a) => {
     const attr = PAGE_STATUS_ACTION_ATTRS[a.action];
-    return attr ? `<button type="button" class="btn btn-quiet btn-sm" ${attr}>${esc(a.label)}</button>` : "";
+    if (!attr) return "";
+    const busyAttr = a.action === "retry-market" ? busyAttrs(busy) : "";
+    return `<button type="button" class="btn btn-quiet btn-sm" ${attr}${busyAttr}>${esc(a.label)}</button>`;
   }).join("");
   return `<div class="page-status ${status.kind}">
     <div class="page-status-main" role="status" aria-live="polite"><b>${esc(status.reason)}</b>${status.affected ? `<span>${esc(status.affected)}</span>` : ""}</div>

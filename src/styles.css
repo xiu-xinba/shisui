@@ -68,6 +68,7 @@
   --scrollbar: #967e61;
   --overlay: rgba(55, 40, 25, .38);
   --sheet-shadow: 0 20px 56px rgba(55, 40, 25, .25);
+  --card-shadow: inset 0 1px 0 color-mix(in srgb, #fff8ee 55%, transparent);
   --red: #9f3021;
   --green: #386743;
   --orange: #7b4c13;
