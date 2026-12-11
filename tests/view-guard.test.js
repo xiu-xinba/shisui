@@ -594,7 +594,7 @@ test("app.js rsValuation, rsSentiment, rsChecklist, researchWorkbenchHtml, rende
 });
 
 /* ---------- Task 6：app.js 并发竞态、负成本、图表健壮性与无障碍契约 ---------- */
-async function loadTask6AppHarness({ innerWidth = 1280, echartsMock = null } = {}) {
+async function loadTask6AppHarness({ innerWidth = 1280, echartsMock = null, computedProps = null, matchMedia = null } = {}) {
   const elements = new Map();
   const docListeners = { click: [], keydown: [], input: [] };
   const winListeners = { resize: [] };
@@ -732,7 +732,10 @@ async function loadTask6AppHarness({ innerWidth = 1280, echartsMock = null } = {
     ShisuiAiProviders: AP,
     LM,
     echarts: echartsMock,
-    getComputedStyle: () => ({ getPropertyValue: () => "#000000" }),
+    getComputedStyle: () => ({
+      getPropertyValue: (prop) => (computedProps && prop in computedProps ? computedProps[prop] : "#000000"),
+    }),
+    ...(matchMedia ? { matchMedia } : {}),
     requestAnimationFrame: (fn) => {
       rafCallbacks.push(fn);
       return rafCallbacks.length;
@@ -1202,4 +1205,232 @@ test("Task 7: CSS 缺陷修复与样式归属契约验证", () => {
   assert.equal((layout.match(/^\.hold-table-scroll\s*\{/gm) || []).length, 1, ".hold-table-scroll 在 layout.css 只应定义一次");
   assert.match(styles, /\.update-mark\s*\{[^}]*color\s*:\s*var\(--on-primary\)/);
   assert.match(styles, /\.update-bar\s*\{[^}]*background\s*:\s*var\(--track-bg\)/);
+});
+
+test("Task 8: chartThemeTokens, chartAnimationDuration, and buildLineChartOption produce paper-and-ink ECharts config", async () => {
+  const computedProps = {
+    "--label": "#211a12",
+    "--label-2": "#4e4436",
+    "--label-3": "#6b5b47",
+    "--label-4": "rgba(29, 25, 19, .24)",
+    "--hairline": "rgba(55, 45, 33, .21)",
+    "--surface": "#f5ecdb",
+    "--surface-2": "#e8dcc6",
+    "--bg": "#eee4d0",
+    "--blue": "#315d6a",
+    "--red": "#9f3021",
+    "--green": "#386743",
+    "--orange": "#7b4c13",
+    "--chart-area": "rgba(49, 93, 106, .14)",
+    "--sans": '"Segoe UI Variable Text", sans-serif',
+    "--serif": '"Songti SC", serif',
+  };
+  let reducedMatches = false;
+  let lastOption = null;
+  const echartsMock = {
+    init() {
+      return {
+        setOption(opt) { lastOption = opt; },
+        resize() {},
+        dispose() {},
+      };
+    },
+  };
+  const { ctx, doc, getEl, getState, flushRaf } = await loadTask6AppHarness({
+    echartsMock,
+    computedProps,
+    matchMedia: (q) => ({
+      matches: q.includes("prefers-reduced-motion") ? reducedMatches : false,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+  });
+
+  // 1. chartThemeTokens 实时读取全部 15 个 CSS 变量
+  const tokens = ctx.chartThemeTokens();
+  assert.equal(tokens.label, "#211a12");
+  assert.equal(tokens.label2, "#4e4436");
+  assert.equal(tokens.label3, "#6b5b47");
+  assert.equal(tokens.label4, "rgba(29, 25, 19, .24)");
+  assert.equal(tokens.hairline, "rgba(55, 45, 33, .21)");
+  assert.equal(tokens.surface, "#f5ecdb");
+  assert.equal(tokens.surface2, "#e8dcc6");
+  assert.equal(tokens.bg, "#eee4d0");
+  assert.equal(tokens.blue, "#315d6a");
+  assert.equal(tokens.red, "#9f3021");
+  assert.equal(tokens.green, "#386743");
+  assert.equal(tokens.orange, "#7b4c13");
+  assert.equal(tokens.chartArea, "rgba(49, 93, 106, .14)");
+  assert.equal(tokens.sans, '"Segoe UI Variable Text", sans-serif');
+  assert.equal(tokens.serif, '"Songti SC", serif');
+
+  // 2. chartAnimationDuration 遵守 data-motion 与 prefers-reduced-motion
+  doc.documentElement.dataset.motion = "full";
+  reducedMatches = false;
+  assert.equal(ctx.chartAnimationDuration(), 260);
+  doc.documentElement.dataset.motion = "reduced";
+  assert.equal(ctx.chartAnimationDuration(), 0);
+  delete doc.documentElement.dataset.motion;
+  reducedMatches = true;
+  assert.equal(ctx.chartAnimationDuration(), 0);
+  doc.documentElement.dataset.motion = "full";
+  assert.equal(ctx.chartAnimationDuration(), 260);
+
+  // 3. buildLineChartOption 宋刻纸面化配置与 NaN 防护
+  const opt = ctx.buildLineChartOption({
+    dates: ["12-09", "12-10", "12-11"],
+    digits: 2,
+    series: [
+      { name: "沪深300", role: "primary", data: [3900, NaN, 3920] },
+      { name: "MA60", role: "ma60", data: ["-", 3880, 3890] },
+    ],
+  });
+  assert.equal(opt.animationDuration, 260);
+  assert.equal(opt.legend.right, 0);
+  assert.equal(opt.legend.textStyle.color, "#4e4436");
+  assert.equal(opt.tooltip.backgroundColor, "#f5ecdb");
+  assert.equal(opt.tooltip.borderColor, "rgba(29, 25, 19, .24)");
+  assert.equal(opt.tooltip.borderWidth, 1);
+  assert.equal(opt.tooltip.borderRadius, 2);
+  assert.equal(opt.tooltip.axisPointer.type, "cross");
+  assert.equal(opt.tooltip.axisPointer.lineStyle.type, "dashed");
+  assert.equal(opt.xAxis.axisLine.show, true);
+  assert.equal(opt.xAxis.axisLine.lineStyle.color, "rgba(55, 45, 33, .21)");
+  assert.equal(opt.xAxis.axisLabel.color, "#6b5b47");
+  assert.equal(opt.yAxis.splitLine.lineStyle.color, "rgba(55, 45, 33, .21)");
+  assert.equal(opt.yAxis.splitLine.lineStyle.type, "dashed");
+  assert.equal(opt.yAxis.axisLabel.color, "#6b5b47");
+  assert.deepEqual(Array.from(opt.series[0].data), [3900, null, 3920]);
+  assert.equal(opt.series[0].areaStyle.color.type, "linear");
+  assert.equal(opt.series[0].areaStyle.color.colorStops[0].color, "rgba(49, 93, 106, .14)");
+  assert.equal(opt.series[0].areaStyle.color.colorStops[1].color, "transparent");
+
+  const tipHtml = opt.tooltip.formatter([
+    { axisValue: "12-11<script>", seriesName: "沪深300", value: 3920.5, marker: "<i></i>" },
+    { axisValue: "12-11<script>", seriesName: "无效", value: NaN, marker: "<i></i>" },
+    { axisValue: "12-11<script>", seriesName: "MA60", value: "-", marker: "<i></i>" },
+  ]);
+  assert.match(tipHtml, /Songti SC/);
+  assert.match(tipHtml, /tabular-nums/);
+  assert.match(tipHtml, /3920\.50/);
+  assert.ok(!tipHtml.includes("<script>"), "Tooltip 必须转义 XSS");
+  assert.ok(!tipHtml.includes("NaN"), "Tooltip 不得泄漏 NaN");
+
+  // 4. reduced-motion 下 renderIndexChart 与 initHoldingChart 动画时长置 0
+  doc.documentElement.dataset.motion = "reduced";
+  const st = getState();
+  st.market = {
+    trade_date: "2026-12-11",
+    sources: [],
+    risks: [],
+    idx_points: [
+      { date: "2026-12-09", close: 3900 },
+      { date: "2026-12-10", close: 3910 },
+      { date: "2026-12-11", close: 3920 },
+    ],
+  };
+  st.researchMode = "market";
+  st.researchTab = "sentiment";
+  await ctx.navigate("research");
+  getEl("#idx-chart");
+  flushRaf();
+  assert.equal(lastOption.animationDuration, 0);
+  assert.equal(lastOption.tooltip.borderRadius, 2);
+
+  lastOption = null;
+  doc.documentElement.dataset.motion = "full";
+  getEl("#overlay").classList.add("open");
+  st.sheetKind = "detail";
+  st.detailCode = "510300";
+  getEl("#holding-chart");
+  ctx.initHoldingChart("holding-chart", {
+    holding: { code: "510300" },
+    dates: ["2026-12-09", "2026-12-10", "2026-12-11"],
+    closes: [3.9, NaN, 3.95],
+  }, "sheet");
+  assert.equal(lastOption.animationDuration, 260);
+  assert.equal(lastOption.series.length, 3);
+  assert.deepEqual(Array.from(lastOption.series[0].data), [3.9, null, 3.95]);
+  assert.equal(lastOption.series[2].lineStyle.type, "dashed");
+  assert.equal(lastOption.tooltip.backgroundColor, "#f5ecdb");
+});
+
+test("Task 8: 宋刻书卷 × 朱砂账簿 CSS tokens, sharp radii, surface highlights, and first-screen budgets", () => {
+  const readCss = (name) => fs.readFileSync(path.join(__dirname, "..", "src", name), "utf8");
+  const styles = readCss("styles.css");
+  const layout = readCss("layout.css");
+  const research = readCss("research.css");
+  const quota = readCss("quota.css");
+
+  // 1. 统一 2px/4px 圆角秩序，消除偏离圆角
+  const cellRule = styles.match(/\.cell\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(cellRule, /border-radius\s*:\s*var\(--radius-control\)/);
+  assert.doesNotMatch(cellRule, /border-radius\s*:\s*10px/);
+
+  const miniSegRule = styles.match(/\.mini-seg\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(miniSegRule, /border-radius\s*:\s*var\(--radius-control\)/);
+  assert.doesNotMatch(miniSegRule, /border-radius\s*:\s*8px/);
+
+  const miniSegBtnRule = styles.match(/\.mini-seg\s+button\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(miniSegBtnRule, /border-radius\s*:\s*var\(--radius-control\)/);
+  assert.doesNotMatch(miniSegBtnRule, /border-radius\s*:\s*6px/);
+
+  const apcBadgeRule = layout.match(/\.apc-badge\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(apcBadgeRule, /border-radius\s*:\s*var\(--radius-pill\)/);
+  assert.doesNotMatch(apcBadgeRule, /border-radius\s*:\s*999px/);
+
+  const settingsMetaRule = layout.match(/\.settings-page-meta\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(settingsMetaRule, /border-radius\s*:\s*var\(--radius-pill\)/);
+  assert.doesNotMatch(settingsMetaRule, /border-radius\s*:\s*999px/);
+
+  const srBarRule = styles.match(/\.sr-bar\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(srBarRule, /border-radius\s*:\s*2px/);
+  const srBarIRule = styles.match(/\.sr-bar\s+i\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(srBarIRule, /border-radius\s*:\s*2px/);
+
+  // 2. 纸墨表面微刻顶部高光 (--card-shadow)
+  assert.match(styles, /--card-shadow\s*:\s*inset\s+0\s+1px\s+0\s+color-mix\(in\s+srgb,\s*var\(--label\)\s*4%,\s*transparent\)/);
+  for (const [cssText, selRegex, name] of [
+    [styles, /\.card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".card"],
+    [styles, /\.sheet\s*\{[^}]*box-shadow\s*:[^;]*(var\(--card-shadow\)|inset\s+0\s+1px\s+0)/, ".sheet"],
+    [layout, /\.ov-card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".ov-card"],
+    [layout, /\.rs-card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".rs-card"],
+    [layout, /\.settings-card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".settings-card"],
+    [layout, /\.report-state-card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".report-state-card"],
+    [layout, /\.ledger-metrics\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".ledger-metrics"],
+    [quota, /\.quota-card\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".quota-card"],
+    [research, /\.workbench-panel\s*\{[^}]*box-shadow\s*:\s*var\(--card-shadow\)/, ".workbench-panel"],
+  ]) {
+    assert.match(cssText, selRegex, `${name} 必须应用微刻顶部高光`);
+  }
+
+  // 3. 朱砂左标线统一到 inset 3px 0 0 var(--accent-ink)
+  assert.match(layout, /\.nav-item\.active\s*\{[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+  assert.match(layout, /\.ov-focus:hover[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+  assert.match(layout, /\.hold-table\s+tr\.is-selected\s*>\s*th:first-child\s*\{[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+  assert.match(layout, /\.ai-provider-card\[aria-current="true"\]\s*\{[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+  assert.match(layout, /\.ai-preset-card:hover\s*\{[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+  assert.match(research, /\.cp-row\.selected\s*\{[^}]*inset\s+3px\s+0\s+0\s+var\(--accent-ink\)/);
+
+  // 4. 空态与 <details> 折叠面板样式统一
+  assert.match(styles, /\.empty-import\s*\{[^}]*border\s*:/);
+  assert.match(layout, /\.ov-empty\s*\{[^}]*border\s*:/);
+  assert.match(research, /\.workbench-empty\s*\{[^}]*border\s*:/);
+  assert.match(research, /\.rs-empty\s*\{[^}]*border\s*:/);
+  assert.match(quota, /\.quota-not-queried\s*\{[^}]*border\s*:/);
+  assert.match(layout, /\.overview-sources\s+summary::-webkit-details-marker/);
+  assert.match(research, /\.cp-secondary\s*>\s*summary::-webkit-details-marker/);
+  assert.match(research, /\.research-summary-details\s+summary::-webkit-details-marker/);
+  assert.match(research, /\.workbench-example\s+summary::-webkit-details-marker/);
+  assert.match(layout, /\.health-details\s+summary::-webkit-details-marker/);
+
+  // 5. 980x640 / 1280x820 首屏垂直预算不得膨胀
+  assert.match(layout, /\.page-head\s*\{[^}]*margin-bottom\s*:\s*10px[^}]*padding-bottom\s*:\s*8px/);
+  assert.match(layout, /\.context-bar\s*\{[^}]*min-height\s*:\s*30px[^}]*margin\s*:\s*-2px\s+0\s+12px[^}]*padding-bottom\s*:\s*8px/);
+  assert.match(layout, /\.overview-ledger\s+\.ledger-metric\s*\{[^}]*padding\s*:\s*5px\s+15px/);
+  assert.match(layout, /\.hold-toolbar\s*\{[^}]*padding\s*:\s*4px\s+10px/);
+  assert.match(layout, /\.hold-sort\s*\{[^}]*min-height\s*:\s*34px/);
+  assert.match(research, /#tab-research\s+\.research-mode\s*\{[^}]*margin-bottom\s*:\s*8px/);
+  assert.match(research, /#tab-research\s+\.research-summary\s*\{[^}]*padding\s*:\s*8px\s+14px/);
+  assert.match(research, /\.cp-row\s*\{[^}]*padding\s*:\s*9px\s+8px/);
 });

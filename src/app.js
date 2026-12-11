@@ -22,12 +22,9 @@ const icon = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden=
 
 /* ---------- 主题 ---------- */
 const CHART_TOKENS = {
-  up: "--up", down: "--down", hold: "--orange", blue: "--blue", teal: "--teal",
-  axis: "--label-2", grid: "--hairline", label4: "--label-4",
-  ringTrack: "--track-bg", ma60: "--label-3", tooltipBg: "--surface-2", tooltipFg: "--label",
-  areaTop: "--chart-area",
+  up: "--up", down: "--down", hold: "--orange", teal: "--teal", ringTrack: "--track-bg",
 };
-const C = { areaBottom: "transparent" };
+const C = {};
 let themeName = "dark";
 let densityName = "comfortable";
 let motionName = "full";
@@ -2124,50 +2121,227 @@ function computeMovingAverage(closes, window, digits = 4) {
   });
 }
 
+const CHART_FALLBACK_TOKENS = {
+  label: "#f0e7d6",
+  label2: "#c8bca9",
+  label3: "#aa9d8a",
+  label4: "rgba(240, 231, 214, .24)",
+  hairline: "rgba(240, 231, 214, .17)",
+  surface: "#191612",
+  surface2: "#211d18",
+  bg: "#13110e",
+  blue: "#94b2bb",
+  red: "#e48371",
+  green: "#92ae8b",
+  orange: "#ddb468",
+  chartArea: "rgba(148, 178, 187, .16)",
+  sans: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif',
+  serif: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", "Source Han Serif SC", serif',
+};
+
+/** 从根元素实时读取 CSS 语义令牌，供 ECharts 纸面化主题使用。 */
+function chartThemeTokens() {
+  const style = typeof getComputedStyle === "function" && document?.documentElement
+    ? getComputedStyle(document.documentElement)
+    : null;
+  const read = (cssVar, fallback) => {
+    const v = style?.getPropertyValue?.(cssVar)?.trim();
+    return v || fallback;
+  };
+  return {
+    label: read("--label", CHART_FALLBACK_TOKENS.label),
+    label2: read("--label-2", CHART_FALLBACK_TOKENS.label2),
+    label3: read("--label-3", CHART_FALLBACK_TOKENS.label3),
+    label4: read("--label-4", CHART_FALLBACK_TOKENS.label4),
+    hairline: read("--hairline", CHART_FALLBACK_TOKENS.hairline),
+    surface: read("--surface", CHART_FALLBACK_TOKENS.surface),
+    surface2: read("--surface-2", CHART_FALLBACK_TOKENS.surface2),
+    bg: read("--bg", CHART_FALLBACK_TOKENS.bg),
+    blue: read("--blue", CHART_FALLBACK_TOKENS.blue),
+    red: read("--red", CHART_FALLBACK_TOKENS.red),
+    green: read("--green", CHART_FALLBACK_TOKENS.green),
+    orange: read("--orange", CHART_FALLBACK_TOKENS.orange),
+    chartArea: read("--chart-area", CHART_FALLBACK_TOKENS.chartArea),
+    sans: read("--sans", CHART_FALLBACK_TOKENS.sans),
+    serif: read("--serif", CHART_FALLBACK_TOKENS.serif),
+  };
+}
+
+/** 遵守 UX-CONTRACT §8 与 data-motion：减少动效时图表动画时长置 0，否则 260ms。 */
+function chartAnimationDuration() {
+  const root = document?.documentElement;
+  const domMotion = root?.dataset?.motion ?? root?.getAttribute?.("data-motion");
+  if (domMotion === "reduced") return 0;
+  if (domMotion === "full") return 260;
+  if (motionName === "reduced") return 0;
+  try {
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return 0;
+  } catch (e) {}
+  return 260;
+}
+
+/**
+ * 构建「宋刻纸面化」折线图 ECharts option。
+ * 统一坐标轴细线、虚线网格、十字准星、区域微渐变与宋体账簿 Tooltip。
+ */
+function buildLineChartOption({
+  dates = [],
+  series = [],
+  gridRight = 10,
+  xLabelDivisor = 5,
+  digits = 3,
+  unitSuffix = "",
+  tokens = null,
+  duration = null,
+} = {}) {
+  const t = tokens || chartThemeTokens();
+  const animDuration = duration != null ? duration : chartAnimationDuration();
+  const safeDates = (Array.isArray(dates) ? dates : []).map((d) => (d == null || String(d).trim() === "" ? "—" : String(d)));
+  const labelInterval = safeDates.length ? Math.max(1, Math.floor(safeDates.length / Math.max(1, xLabelDivisor))) : 0;
+  const serifFamily = String(t.serif || "").replace(/"/g, "'");
+  const sansFamily = String(t.sans || "").replace(/"/g, "'");
+
+  const normalizedSeries = (Array.isArray(series) ? series : []).map((raw, idx) => {
+    const item = raw && typeof raw === "object" ? raw : {};
+    const role = item.role || (idx === 0 ? "primary" : "");
+    const isPrimary = role === "primary";
+    const strokeColor = item.lineStyle?.color || item.itemStyle?.color || (
+      isPrimary ? t.blue : role === "ma20" ? t.orange : role === "ma60" ? t.label3 : t.blue
+    );
+    const strokeWidth = item.lineStyle?.width ?? (isPrimary ? 2 : 1.25);
+    const lineType = item.lineStyle?.type ?? (role === "ma60" ? "dashed" : "solid");
+    const safeData = (Array.isArray(item.data) ? item.data : []).map((val) => {
+      if (val === "-") return "-";
+      return finiteNumber(val);
+    });
+    const built = {
+      name: item.name ?? "",
+      type: item.type || "line",
+      data: safeData,
+      showSymbol: item.showSymbol ?? false,
+      symbol: "circle",
+      symbolSize: 5,
+      lineStyle: { width: strokeWidth, color: strokeColor, type: lineType },
+      itemStyle: { color: strokeColor },
+    };
+    if (item.areaStyle) {
+      built.areaStyle = item.areaStyle;
+    } else if (isPrimary || item.area) {
+      built.areaStyle = {
+        color: {
+          type: "linear",
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: t.chartArea },
+            { offset: 1, color: "transparent" },
+          ],
+        },
+      };
+    }
+    return built;
+  });
+
+  return {
+    animation: animDuration > 0,
+    animationDuration: animDuration,
+    animationEasing: "cubicOut",
+    grid: { left: 4, right: gridRight, top: 32, bottom: 4, containLabel: true },
+    legend: {
+      top: 0,
+      right: 0,
+      icon: "roundRect",
+      itemWidth: 10,
+      itemHeight: 2,
+      itemGap: 14,
+      textStyle: { color: t.label2, fontSize: 11, fontFamily: t.sans },
+    },
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      backgroundColor: t.surface,
+      borderColor: t.label4,
+      borderWidth: 1,
+      borderRadius: 2,
+      padding: [8, 10],
+      textStyle: { color: t.label, fontSize: 12, fontFamily: t.sans },
+      extraCssText: "border-radius:2px;box-shadow:0 8px 24px rgba(0,0,0,0.2);",
+      axisPointer: {
+        type: "cross",
+        lineStyle: { color: t.label4, type: "dashed", width: 1 },
+        crossStyle: { color: t.label4, type: "dashed", width: 1 },
+        label: {
+          backgroundColor: t.surface2,
+          borderColor: t.hairline,
+          borderWidth: 1,
+          borderRadius: 2,
+          color: t.label2,
+          fontSize: 10.5,
+          fontFamily: t.sans,
+        },
+      },
+      formatter: (params) => {
+        const list = Array.isArray(params) ? params : [params];
+        const head = list[0]?.axisValue ?? "—";
+        const rows = list
+          .filter((p) => p && p.value !== "-" && finiteNumber(p.value) !== null)
+          .map((p) => {
+            const numVal = finiteNumber(p.value);
+            const numText = numVal.toFixed(digits) + unitSuffix;
+            const dot = p.marker || (p.color ? `<span style="display:inline-block;width:6px;height:6px;border-radius:1px;background:${esc(p.color)};"></span>` : "");
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;font-family:${esc(sansFamily)};line-height:1.55;">` +
+              `<span style="display:inline-flex;align-items:center;gap:5px;color:${esc(t.label2)};">${dot}${esc(p.seriesName)}</span>` +
+              `<b style="font-variant-numeric:tabular-nums;font-weight:650;color:${esc(t.label)};">${esc(numText)}</b>` +
+            `</div>`;
+          })
+          .join("");
+        return `<div style="font-family:${esc(serifFamily)};font-weight:600;font-size:12.5px;color:${esc(t.label)};padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${esc(t.hairline)};">${esc(head)}</div>` +
+          (rows || `<div style="color:${esc(t.label3)};font-size:11.5px;">—</div>`);
+      },
+    },
+    xAxis: {
+      type: "category",
+      data: safeDates,
+      boundaryGap: false,
+      axisLine: { show: true, lineStyle: { color: t.hairline, width: 1 } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: t.label3,
+        fontSize: 10.5,
+        fontFamily: t.sans,
+        interval: labelInterval,
+      },
+    },
+    yAxis: {
+      scale: true,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisPointer: { label: { precision: digits } },
+      splitLine: { lineStyle: { color: t.hairline, type: "dashed", width: 1 } },
+      axisLabel: {
+        color: t.label3,
+        fontSize: 10.5,
+        fontFamily: t.sans,
+        formatter: (val) => {
+          const n = finiteNumber(val);
+          if (n === null) return "—";
+          return Number.isInteger(n) ? String(n) : String(+n.toFixed(digits));
+        },
+      },
+    },
+    series: normalizedSeries,
+  };
+}
+
 /** 共享折线图构建与挂载：销毁同槽旧实例，rAF 二次校验连接与激活态后调整尺寸。 */
-function mountLineChart({ div, refKey, isStillActive, dates, series, duration = 600, gridRight = 10, xLabelDivisor = 5 }) {
+function mountLineChart({ div, refKey, isStillActive, dates, series, duration, gridRight = 10, xLabelDivisor = 5, digits = 3, unitSuffix = "" }) {
   if (!div || !div.isConnected || !window.echarts) return null;
   if (typeof isStillActive === "function" && !isStillActive()) return null;
   if (state[refKey]) { try { state[refKey].dispose(); } catch (e) {} state[refKey] = null; }
   const chart = echarts.init(div, null, { renderer: "canvas" });
-  const animate = motionName !== "reduced";
-  chart.setOption({
-    animation: animate,
-    animationDuration: animate ? duration : 0,
-    animationEasing: "cubicOut",
-    grid: { left: 4, right: gridRight, top: 30, bottom: 2, containLabel: true },
-    legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
-    tooltip: {
-      trigger: "axis",
-      confine: true,
-      backgroundColor: C.tooltipBg,
-      borderWidth: 0,
-      padding: [8, 12],
-      textStyle: { color: C.tooltipFg, fontSize: 12 },
-      extraCssText: "border-radius:10px;box-shadow:0 4px 14px rgba(0,0,0,0.5);",
-      axisPointer: { type: "line", lineStyle: { color: C.label4, type: "dashed" } },
-      formatter: (params) => {
-        const list = Array.isArray(params) ? params : [params];
-        const head = list[0]?.axisValue ?? "";
-        const rows = list
-          .filter((p) => p.value !== "-" && finiteNumber(p.value) !== null)
-          .map((p) => `${p.marker}${esc(p.seriesName)} ${Number(p.value).toFixed(3)}`)
-          .join("<br>");
-        return `${esc(head)}<br>${rows}`;
-      },
-    },
-    xAxis: {
-      type: "category", data: dates, boundaryGap: false,
-      axisLine: { show: false }, axisTick: { show: false },
-      axisLabel: { color: C.axis, fontSize: 10.5, interval: Math.max(1, Math.floor(dates.length / xLabelDivisor)) },
-    },
-    yAxis: {
-      scale: true,
-      splitLine: { lineStyle: { color: C.grid } },
-      axisLabel: { color: C.axis, fontSize: 10.5, fontFamily: "Consolas, monospace" },
-    },
-    series,
-  });
+  chart.setOption(buildLineChartOption({ dates, series, duration, gridRight, xLabelDivisor, digits, unitSuffix }));
   state[refKey] = chart;
   requestAnimationFrame(() => {
     if (state[refKey] !== chart || !div.isConnected) return;
@@ -2207,18 +2381,16 @@ function initHoldingChart(divId, v, owner = "sheet") {
     refKey: owner === "panel" ? "panelChart" : "sheetChart",
     isStillActive,
     dates,
-    duration: 600,
     gridRight: 10,
     xLabelDivisor: 5,
+    digits: 3,
     series: [
       {
         // C3：数据是 ETF 收盘价序列，图例不得写成「净值」。
-        name: "收盘价", type: "line", data: closes, showSymbol: false,
-        lineStyle: { width: 2, color: C.blue }, itemStyle: { color: C.blue },
-        areaStyle: { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: C.areaTop }, { offset: 1, color: C.areaBottom }] } },
+        name: "收盘价", role: "primary", data: closes,
       },
-      { name: "MA20", type: "line", data: computeMovingAverage(closes, 20, 4), showSymbol: false, lineStyle: { width: 1.2, color: C.hold }, itemStyle: { color: C.hold } },
-      { name: "MA60", type: "line", data: computeMovingAverage(closes, 60, 4), showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
+      { name: "MA20", role: "ma20", data: computeMovingAverage(closes, 20, 4) },
+      { name: "MA60", role: "ma60", data: computeMovingAverage(closes, 60, 4) },
     ],
   });
 }
@@ -3407,7 +3579,11 @@ function renderResearch() {
     pane.querySelectorAll("#idx-seg button").forEach((b) => {
       b.addEventListener("click", () => {
         state.idxPeriod = Number(b.dataset.p);
-        pane.querySelectorAll("#idx-seg button").forEach((x) => x.classList.toggle("active", x === b));
+        pane.querySelectorAll("#idx-seg button").forEach((x) => {
+          const active = x === b;
+          x.classList.toggle("active", active);
+          x.setAttribute("aria-pressed", String(active));
+        });
         renderIndexChart();
       });
     });
@@ -3545,8 +3721,8 @@ function rsSentiment(model) {
         <span class="rs-card-title">沪深300</span>
         <span class="rs-card-sub">趋势仅作辅助</span>
         <span class="spacer"></span>
-        ${hasIdxSeries ? `<div class="mini-seg" id="idx-seg">
-          ${[[62, "3月"], [124, "6月"], [245, "1年"]].map(([p, label]) => `<button data-p="${p}" class="${p === state.idxPeriod ? "active" : ""}">${label}</button>`).join("")}
+        ${hasIdxSeries ? `<div class="mini-seg" id="idx-seg" role="group" aria-label="行情周期">
+          ${[[62, "3月"], [124, "6月"], [245, "1年"]].map(([p, label]) => `<button type="button" data-p="${p}" class="${p === state.idxPeriod ? "active" : ""}" aria-pressed="${p === state.idxPeriod}">${label}</button>`).join("")}
         </div>` : ""}
       </div>
       <div class="chart-meta">
@@ -3808,16 +3984,14 @@ function renderIndexChart() {
     refKey: "idxChart",
     isStillActive,
     dates,
-    duration: 550,
     gridRight: 12,
     xLabelDivisor: 6,
+    digits: 2,
     series: [
       {
-        name: "沪深300", type: "line", data: closes, showSymbol: false,
-        lineStyle: { width: 2, color: C.blue }, itemStyle: { color: C.blue },
-        areaStyle: { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: C.areaTop }, { offset: 1, color: C.areaBottom }] } },
+        name: "沪深300", role: "primary", data: closes,
       },
-      { name: "MA60", type: "line", data: ma, showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
+      { name: "MA60", role: "ma60", data: ma },
     ],
   });
 }
