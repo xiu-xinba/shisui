@@ -74,6 +74,12 @@
 .research-summary-text { margin: 6px 0 0; color: var(--label-2); font-size: 13px; line-height: 1.65; text-wrap: pretty; }
 .research-summary-details { margin-top: 6px; }
 .research-summary-details summary { cursor: pointer; color: var(--label-3); font-size: 11.5px; }
+/* 研判首屏：摘要压缩 14px，把 980 的证据页签抬到 330 以内；不隐藏任何证据行。 */
+#tab-research .research-mode { margin-bottom: 8px; }
+#tab-research .research-summary { padding: 8px 14px; }
+#tab-research .research-summary-text { margin-top: 4px; }
+#tab-research .research-summary-details { margin-top: 4px; }
+.ai-review-model { font-size: var(--font-aux); color: var(--label-3); }
 .chart-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 2px 0 6px; color: var(--label-3); font-size: 11px; }
 .rs-empty { padding: 20px 0; color: var(--label-3); font-size: 12.5px; }
 
@@ -201,32 +207,12 @@
 }
 
 /* ---------- 1.4.0c：ETF 决策罗盘 ---------- */
-.cp-health-card { margin-bottom: var(--space-4); }
-.cp-health-actions { margin-top: 10px; display: flex; justify-content: flex-end; }
 .cp-loading { padding: 24px 0; text-align: center; color: var(--label-2); }
 .cp-empty b { display: block; margin-bottom: 6px; }
-.cp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
-.cp-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 14px 16px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-}
-.cp-card.selected { border-color: color-mix(in srgb, var(--accent-ink) 55%, transparent); }
-.cp-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.cp-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.cp-title b { font: 600 15px/1.3 var(--serif); }
 .cp-code { font-size: 11px; color: var(--label-3); font-variant-numeric: tabular-nums; }
-.cp-rep { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; min-width: 0; }
-.cp-rep-label { color: var(--label-3); flex-shrink: 0; }
-.cp-rep-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cp-meta { font-size: 11.5px; color: var(--label-2); line-height: 1.6; }
-.cp-alts, .cp-details { margin-top: 4px; }
-.cp-alts summary, .cp-details summary { cursor: pointer; font-size: 11.5px; color: var(--label-2); }
+.cp-details { margin-top: 4px; }
+.cp-details summary { cursor: pointer; font-size: 11.5px; color: var(--label-2); }
 .cp-detail-body { padding-top: 6px; }
 .cp-detail-body .rs-kv { font-size: 11.5px; }
 .cp-q-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); margin-top: var(--space-4); }
@@ -267,11 +253,8 @@
 #cp-log-status[data-dirty="true"]::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
 .cp-log-form [aria-invalid="true"] { border-color: var(--red); }
 [data-compass-pick][aria-busy="true"], #compass-assessment-reload[aria-busy="true"] { cursor: progress; }
-@media (max-width: 1280px) {
-  .cp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
 @media (max-width: 860px) {
-  .cp-grid, .cp-q-grid, .cp-log-form { grid-template-columns: minmax(0, 1fr); }
+  .cp-q-grid, .cp-log-form { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* 1.4.1：罗盘改为紧凑指数列表 + 相邻四问证据；窄窗列表两列，选中后滚动到证据。 */
@@ -299,7 +282,7 @@
   .cp-evidence-panel { position: sticky; top: 0; max-height: calc(100dvh - 190px); overflow: auto; scrollbar-gutter: stable; }
   .cp-back-list { display: none; }
 }
-@media (max-width: 1279px) {
+@media (max-width: 1279.98px) {
   .cp-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cp-row { padding-inline: 8px; }
   .cp-back-list { display: inline-flex; }

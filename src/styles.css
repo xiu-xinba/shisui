@@ -142,7 +142,6 @@ textarea { resize: none; }
 }
 
 /* ---------- 通用控件 ---------- */
-.date-chip { font-size: 12px; color: var(--label-2); white-space: nowrap; }
 .icon-btn {
   width: 34px; height: 34px; flex: none;
   display: flex; align-items: center; justify-content: center;
@@ -204,14 +203,14 @@ textarea { resize: none; }
   cursor: pointer;
   transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
-.btn:hover:not(:disabled) { background: var(--surface-2); color: var(--label); border-color: var(--label-4); }
+.btn:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--surface-2); color: var(--label); border-color: var(--label-4); }
 .btn .ic { width: 15px; height: 15px; }
 .btn-primary {
   background: var(--primary);
   border-color: var(--primary);
   color: var(--on-primary);
 }
-.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
+.btn-primary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
 .btn-quiet { border-color: transparent; }
 .btn-sm { min-height: 30px; padding: 4px 10px; font-size: 12px; }
 .btn:disabled { opacity: .48; cursor: not-allowed; }
@@ -286,9 +285,15 @@ textarea { resize: none; }
 }
 .spinner.on { display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
+[data-motion="reduced"] .spinner { animation-duration: 2.5s; }
+[data-motion="reduced"] .btn,
+[data-motion="reduced"] .icon-btn,
+[data-motion="reduced"] .cell { transition: none; }
 @media (prefers-reduced-motion: reduce) {
-  .spinner { animation-duration: 2.5s; }
-  .btn, .icon-btn, .cell { transition: none; }
+  :root:not([data-motion="full"]) .spinner { animation-duration: 2.5s; }
+  :root:not([data-motion="full"]) .btn,
+  :root:not([data-motion="full"]) .icon-btn,
+  :root:not([data-motion="full"]) .cell { transition: none; }
 }
 
 .error { color: var(--red); font-size: 13px; margin-top: 12px; }
@@ -362,7 +367,7 @@ details.raw pre {
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .sheet {
   width: min(560px, calc(100vw - 48px));
-  max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--hairline);
@@ -376,7 +381,10 @@ details.raw pre {
   from { opacity: 0; transform: translateY(12px) scale(0.98); }
   to { opacity: 1; transform: none; }
 }
-@media (prefers-reduced-motion: reduce) { .sheet { animation: none; } }
+[data-motion="reduced"] .sheet { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .sheet { animation: none; }
+}
 
 .sheet-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
 .sheet-title { font-size: 24px; font-weight: 650; letter-spacing: -.02em;  font-family: var(--serif); }
@@ -440,16 +448,11 @@ details.raw pre {
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 860px) {
-  .pane { padding: 24px 20px 48px; }
-  .page-head h1 { font-size: 22px; }
   .row-grid { grid-template-columns: 84px 1fr 96px 96px 36px; }
-  .date-chip { display: none; }
 }
 
 /* ---------- 大屏（≥1600px） ---------- */
 @media (min-width: 1600px) {
-  .page-head h1 { font-size: 26px; }
-  .page-head .sub { font-size: 13.5px; margin-top: 8px; }
   .ring-wrap { width: 280px; height: 280px; }
   .ring-val { font-size: 50px; }
   .ring-band { font-size: 14px; }
@@ -524,7 +527,7 @@ details.raw pre {
 
 .action-card ol { margin: 0; padding-left: 22px; }
 .action-card li { font-size: 13.5px; line-height: 2; color: var(--label-2); }
-.action-card li::marker { color: var(--primary); font-weight: 700; }
+.action-card li::marker { color: var(--accent-ink); font-weight: 700; }
 
 @media (max-width: 680px) {
   .struct-row { grid-template-columns: 76px 0 1fr 66px; }
@@ -535,7 +538,7 @@ details.raw pre {
 /* v1.3.3 更新体验 */
 .update-hero { display:flex; align-items:center; gap:14px; padding:18px 18px 14px; border:1px solid var(--hairline); border-radius:var(--radius-control); background:var(--surface-2); margin-bottom:14px; }
 .update-hero.small { padding:16px 18px; }
-.update-mark { width:42px; height:42px; flex:none; border-radius:var(--radius-control); display:grid; place-items:center; font-size:22px; font-weight:700; color:#fff; background:var(--primary); }
+.update-mark { width:42px; height:42px; flex:none; border-radius:var(--radius-control); display:grid; place-items:center; font-size:22px; font-weight:700; color:var(--on-primary); background:var(--primary); }
 .update-mark.ok { background:var(--green); color:var(--bg); }
 .update-hero-copy { min-width:0; flex:1; }
 .update-kicker { color:var(--label-3); font-size:11px; letter-spacing:.08em; text-transform:uppercase; margin-bottom:2px; }
@@ -565,12 +568,15 @@ details.raw pre {
 .update-progress-head { display:flex; align-items:center; gap:10px; }
 .update-progress-head b { flex:1; font-size:14px; }
 .update-percent { font-variant-numeric:tabular-nums; color:var(--accent-ink); font-weight:700; }
-.update-bar { height:8px; border-radius:var(--radius-control); background:rgba(127,127,127,.18); overflow:hidden; margin:14px 0 12px; }
+.update-bar { height:8px; border-radius:var(--radius-control); background:var(--track-bg); overflow:hidden; margin:14px 0 12px; }
 .update-bar i { display:block; height:100%; width:0; border-radius:var(--radius-control); background:var(--primary); transition:width .25s ease; }
 /* A4：无真实进度时的不确定态进度条；减少动效时退化为静态半条。 */
 .update-bar.indeterminate i { width:35%; animation:update-indeterminate 1.1s ease-in-out infinite; }
 @keyframes update-indeterminate { from { transform:translateX(-100%); } to { transform:translateX(300%); } }
 [data-motion="reduced"] .update-bar.indeterminate i { animation:none; transform:none; }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .update-bar.indeterminate i { animation:none; transform:none; }
+}
 .update-steps { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
 .update-steps span { font-size:11px; color:var(--label-3); border:1px solid var(--hairline); border-radius:var(--radius-control); padding:3px 8px; }
 .update-steps span.active { color:var(--accent-ink); border-color:var(--accent-ink); background:var(--selection); }

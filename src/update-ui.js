@@ -93,12 +93,12 @@
       }
     }
 
-    // 四步更新流程条（Task 7 负责重命名类名 ol.update-flow）。
+    // 四步更新流程条。
     function flowHtml(info) {
       const st = getState();
       const phase = st ? st.updatePhase : "";
       const step = phase === "installing" ? 4 : phase === "verifying" ? 3 : phase === "done" ? 5 : info?.available ? 2 : 1;
-      return '<ol class="update-flow" aria-label="更新步骤">' + ["检查", "确认版本", "校验", "安装"].map((label, i) => {
+      return '<ol class="update-steps-bar" aria-label="更新步骤">' + ["检查", "确认版本", "校验", "安装"].map((label, i) => {
         const stepState = i + 1 < step ? "done" : i + 1 === step ? "current" : "next";
         return '<li data-state="' + stepState + '">' + (i + 1) + " " + label + "</li>";
       }).join("") + "</ol>";

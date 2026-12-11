@@ -1122,3 +1122,84 @@ test("Task 6: delete holding confirm specifies name, code, and scope; file-mode 
   const prevHtml = getEl("#import-preview").innerHTML;
   assert.ok(!/data-review=/.test(prevHtml), "文件导入模式不得渲染 OCR 逐行核对复选框");
 });
+
+test("Task 7: CSS 缺陷修复与样式归属契约验证", () => {
+  const readCss = (name) => fs.readFileSync(path.join(__dirname, "..", "src", name), "utf8");
+  const styles = readCss("styles.css");
+  const layout = readCss("layout.css");
+  const research = readCss("research.css");
+  const quota = readCss("quota.css");
+
+  for (const [name, css] of [["styles.css", styles], ["layout.css", layout], ["research.css", research], ["quota.css", quota]]) {
+    let depth = 0;
+    for (const ch of css) {
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      assert.ok(depth >= 0, `${name} 花括号不配对（多余闭合）`);
+    }
+    assert.equal(depth, 0, `${name} 花括号必须成对闭合`);
+  }
+
+  // 1. .settings-card-ai 不裁剪 #ai-model-pop
+  assert.match(layout, /\.settings-card-ai\s*\{[^}]*\}/);
+  const cardAiRule = layout.match(/\.settings-card-ai\s*\{[^}]*\}/)[0];
+  assert.doesNotMatch(cardAiRule, /overflow\s*:\s*hidden/, ".settings-card-ai 不得设置 overflow: hidden");
+
+  // 2. .sheet sticky 底部 22px 贴底
+  const sheetActionsRule = layout.match(/\.sheet\s*>\s*\.sheet-actions,\s*\.sheet\s+\.sheet-actions\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(sheetActionsRule, /padding-bottom\s*:\s*22px|padding\s*:[^;]*\b22px\s*;/);
+  assert.match(sheetActionsRule, /margin-bottom\s*:\s*-22px/);
+  const importConfirmRule = layout.match(/\.import-confirm\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(importConfirmRule, /padding\s*:\s*10px\s+0\s+22px/);
+  assert.match(importConfirmRule, /margin-bottom\s*:\s*-22px/);
+
+  // 3. 暗色对比度修复（--accent-ink）
+  const closePrefRule = layout.match(/\.settings-panel\s+\[data-close-pref\]\.active\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(closePrefRule, /color\s*:\s*var\(--accent-ink\)/);
+  assert.match(closePrefRule, /border-color\s*:\s*var\(--accent-ink\)/);
+  assert.match(layout, /\.theme-option-state\s*\{[^}]*color\s*:\s*var\(--accent-ink\)/);
+  assert.match(layout, /\.update-version-row\s+\.to\s*\{[^}]*color\s*:\s*var\(--accent-ink\)/);
+  assert.match(styles, /\.action-card\s+li::marker\s*\{[^}]*color\s*:\s*var\(--accent-ink\)/);
+
+  // 4. ol.update-steps-bar 重命名
+  assert.match(layout, /ol\.update-steps-bar\s*\{/);
+  assert.doesNotMatch(layout, /ol\.update-flow/);
+
+  // 5. 缺失规则与忙态 hover
+  assert.match(quota, /\.quota-not-queried\s*\{[^}]*grid-column\s*:\s*1\s*\/\s*-1/);
+  assert.match(research, /\.ai-review-model\s*\{[^}]*font-size\s*:\s*var\(--font-aux\)[^}]*color\s*:\s*var\(--label-3\)/);
+  assert.match(styles, /\.btn:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)/);
+  assert.match(styles, /\.btn-primary:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)/);
+
+  // 6. 断点、100dvh 与 prefers-reduced-motion
+  assert.match(research, /@media\s*\(max-width:\s*1279\.98px\)/);
+  assert.doesNotMatch(research, /@media\s*\(max-width:\s*1279px\)/);
+  assert.match(quota, /@media\s*\(max-width:\s*980px\)/);
+  assert.doesNotMatch(quota, /@media\s*\(max-width:\s*960px\)/);
+  assert.match(styles, /\.sheet\s*\{[^}]*max-height\s*:\s*calc\(100dvh\s*-\s*120px\)/);
+  assert.doesNotMatch(layout, /\*\s*,\s*\*::before\s*,\s*\*::after\s*\{[^}]*animation-duration\s*:\s*\.01ms/);
+  assert.match(layout, /\[data-motion="reduced"\][\s\S]*:not\(\.spinner\)/);
+  assert.match(layout, /:root:not\(\[data-motion="full"\]\)[\s\S]*:not\(\.spinner\)/);
+  assert.match(layout, /\.spinner\s*\{\s*animation-duration\s*:\s*2\.5s/);
+  assert.match(styles, /:root:not\(\[data-motion="full"\]\)\s+\.spinner\s*\{\s*animation-duration\s*:\s*2\.5s/);
+
+  // 6b. <=680px 响应式修复
+  const layout680 = layout.slice(layout.indexOf("@media (max-width: 680px)"));
+  assert.match(layout680, /\.import-sheet\s+\.rs-card\s*\{[^}]*overflow-x\s*:\s*auto/);
+  assert.match(layout680, /\.ov-pe-row/);
+  assert.match(layout680, /\.rs-pe-row/);
+  assert.match(layout680, /\.overview-ledger\s+\.ledger-metric:last-child\s*\{[^}]*grid-column\s*:\s*1\s*\/\s*-1/);
+
+  // 7. 死选择器与重复清理 + 语义令牌
+  assert.doesNotMatch(styles, /\.date-chip/);
+  assert.doesNotMatch(layout, /\.date-chip/);
+  assert.doesNotMatch(research, /\.cp-grid\b|\.cp-card\b/);
+  assert.doesNotMatch(layout, /\.model-pop\[hidden\]/);
+  assert.doesNotMatch(layout, /#tab-research\s+\.research-mode/);
+  assert.match(research, /#tab-research\s+\.research-mode/);
+  assert.equal((layout.match(/^\.page-head\s*\{/gm) || []).length, 1, ".page-head 在 layout.css 只应定义一次");
+  assert.equal((layout.match(/^\.hold-toolbar\s*\{/gm) || []).length, 1, ".hold-toolbar 在 layout.css 只应定义一次");
+  assert.equal((layout.match(/^\.hold-table-scroll\s*\{/gm) || []).length, 1, ".hold-table-scroll 在 layout.css 只应定义一次");
+  assert.match(styles, /\.update-mark\s*\{[^}]*color\s*:\s*var\(--on-primary\)/);
+  assert.match(styles, /\.update-bar\s*\{[^}]*background\s*:\s*var\(--track-bg\)/);
+});

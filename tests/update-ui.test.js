@@ -377,3 +377,11 @@ test("同一次 done 状态超过 15 秒未自动退出时显示手动退出提�
   assert.ok(statusEl);
   assert.match(statusEl.textContent, /安装助手已启动；若软件没有自动关闭，请手动退出后重新打开/);
 });
+
+test("Task 7: 四步流程条使用 ol.update-steps-bar 且保留版本对比栏 div.update-flow", () => {
+  const h = createUpdateHarness();
+  h.controller.renderSheet(h.state.updateInfo, 1);
+  assert.match(h.bodyEl.innerHTML, /<ol class="update-steps-bar"[^>]*aria-label="更新步骤">/);
+  assert.doesNotMatch(h.bodyEl.innerHTML, /<ol class="update-flow"/);
+  assert.match(h.bodyEl.innerHTML, /<div class="update-flow">/);
+});
