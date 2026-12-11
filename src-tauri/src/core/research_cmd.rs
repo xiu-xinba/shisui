@@ -206,7 +206,8 @@ fn save_research_bundle_in(dir: &std::path::Path, bundle: &mut R::ResearchBundle
     let md_path = dir.join(format!("{id}.md"));
     assert_candidate_path_inside(dir, &md_path, "研报")?;
     let md = R::report_markdown(&bundle.report, &bundle.snapshot);
-    let _ = crate::core::store::write_atomic(&md_path, md.as_bytes());
+    crate::core::store::write_atomic(&md_path, md.as_bytes())
+        .map_err(|e| format!("保存研报 Markdown 失败：{e:#}"))?;
     assert_written_path_inside(dir, &md_path, "研报")?;
     Ok(path)
 }
@@ -314,13 +315,27 @@ pub fn parse_financial_text(text: String, format: String) -> Result<Value, Strin
 }
 
 #[tauri::command]
-pub fn save_financial_report(report: R::FinancialReport) -> Result<String, String> {
+pub fn save_financial_report(mut report: R::FinancialReport) -> Result<String, String> {
     let dir = financials_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建财报目录失败：{e}"))?;
-    let path = dir.join(format!("{}-{}.json", report.code, report.period));
-    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    crate::core::store::write_atomic(&path, text.as_bytes()).map_err(|e| format!("保存财报失败：{e:#}"))?;
+    let path = save_financial_report_in(&dir, &mut report)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+fn save_financial_report_in(
+    dir: &std::path::Path,
+    report: &mut R::FinancialReport,
+) -> Result<std::path::PathBuf, String> {
+    R::normalize_financial(report)?;
+    let file_id = format!("{}-{}", report.code, report.period);
+    validate_path_id(&file_id)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建财报目录失败：{e}"))?;
+    let path = dir.join(format!("{file_id}.json"));
+    assert_candidate_path_inside(dir, &path, "财报")?;
+    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    crate::core::store::write_atomic(&path, text.as_bytes())
+        .map_err(|e| format!("保存财报失败：{e:#}"))?;
+    assert_written_path_inside(dir, &path, "财报")?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -757,5 +772,43 @@ mod tests {
         for bad in ["../evil", "..\\evil", "C:\\evil", "nested/path"] {
             assert!(load_research_bundle_in(&dir, bad).is_err(), "应拒绝：{bad}");
         }
+    }
+
+    #[test]
+    fn save_financial_report_in_rejects_traversal_and_rooted_code() {
+        let parent = scratch("financial-guard");
+        let dir = parent.join("financials");
+        let base = R::parse_financial_json(
+            r#"{"code":"600000","market":"SH","company":"示例","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"revenue":{"value":100}}}"#,
+        )
+        .expect("测试财报应有效");
+
+        for (tag, code, period) in [
+            ("dotdot-code", "../ai_config", "2025-12-31"),
+            ("backslash-period", "600000", "..\\evil"),
+            ("rooted-code", "C:\\evil", "2025-12-31"),
+        ] {
+            let mut report = base.clone();
+            report.code = code.into();
+            report.period = period.into();
+            assert!(
+                save_financial_report_in(&dir, &mut report).is_err(),
+                "{tag} 必须被拒绝"
+            );
+        }
+        assert!(
+            !parent.join("ai_config-2025-12-31.json").exists(),
+            "不得写入目标目录外"
+        );
+        assert!(!parent.join("ai_config.json").exists(), "不得写入目标目录外");
+        assert_no_files(&dir);
+
+        let mut valid = base;
+        let saved = save_financial_report_in(&dir, &mut valid).expect("合法财报应保存成功");
+        assert!(saved
+            .canonicalize()
+            .unwrap()
+            .starts_with(dir.canonicalize().unwrap()));
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

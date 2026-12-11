@@ -12,6 +12,7 @@
 //! 只作展示参考，绝不冒充持仓数据截至日期。
 use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use serde::Serialize;
+use std::io::Read;
 use std::path::Path;
 
 use super::store::Holding;
@@ -52,8 +53,26 @@ enum ColumnKind {
     SharesFallback,
 }
 
+fn read_bounded_stream<R: Read>(reader: R, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取持仓文件失败：{e}"))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(format!(
+            "持仓文件过大（超过 {} 字节），最大支持 {} 字节",
+            max_bytes, max_bytes
+        ));
+    }
+    Ok(raw)
+}
+
 pub fn parse_holdings_file(path: &Path) -> Result<ParsedHoldings, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("读取持仓文件信息失败：{e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("读取持仓文件失败：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取持仓文件信息失败：{e}"))?;
     if !meta.is_file() {
         return Err("所选路径不是文件".to_string());
     }
@@ -67,14 +86,17 @@ pub fn parse_holdings_file(path: &Path) -> Result<ParsedHoldings, String> {
             MAX_FILE_BYTES
         ));
     }
-    let raw = std::fs::read(path).map_err(|e| format!("读取持仓文件失败：{e}"))?;
+    let raw = read_bounded_stream(file, MAX_FILE_BYTES)?;
+    if raw.is_empty() {
+        return Err("持仓文件为空".to_string());
+    }
     let text = decode_text(&raw)?;
     let source = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("持仓文件")
         .to_string();
-    let file_modified = modified_timestamp(path).ok();
+    let file_modified = modified_timestamp_from_meta(&meta).ok();
     let as_of = content_date(&text);
     let parsed = parse_holdings_text(&text, &source, as_of.as_deref())?;
     Ok(ParsedHoldings {
@@ -90,7 +112,8 @@ pub fn parse_holdings_file(path: &Path) -> Result<ParsedHoldings, String> {
 
 fn decode_text(raw: &[u8]) -> Result<String, String> {
     if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let text = String::from_utf8_lossy(&raw[3..]).into_owned();
+        let text = std::str::from_utf8(&raw[3..])
+            .map_err(|_| "持仓文件包含无法解码的 UTF-8 字符".to_string())?;
         return Ok(text.trim_start_matches('\u{feff}').to_string());
     }
     if raw.starts_with(&[0xFF, 0xFE]) {
@@ -211,8 +234,7 @@ fn is_summary_row(cells: &[String], code: &str, name: &str) -> bool {
 }
 
 /// 文件修改时间（本地时区），仅供 `file_modified` 展示，不进入 as_of。
-fn modified_timestamp(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("读取持仓文件信息失败：{e}"))?;
+fn modified_timestamp_from_meta(meta: &std::fs::Metadata) -> Result<String, String> {
     let modified = meta.modified().map_err(|e| format!("读取文件修改时间失败：{e}"))?;
     let local: chrono::DateTime<chrono::Local> = modified.into();
     Ok(local.format("%Y-%m-%d %H:%M").to_string())
@@ -900,5 +922,33 @@ mod tests {
         assert_eq!(content_date("数据日期：2026-11-18 12:30:00"), Some("2026-11-18".to_string()));
         assert_eq!(content_date("数据日期：20261118导出"), Some("2026-11-18".to_string()));
 
+    }
+
+    #[test]
+    fn decode_text_rejects_invalid_utf8_with_bom() {
+        let bad = [0xEF, 0xBB, 0xBF, 0xFF, 0xFE, b'a'];
+        let err = decode_text(&bad).expect_err("UTF-8 BOM 后出现非法字节序列必须拒绝");
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn parse_holdings_file_and_bounded_reader_reject_oversized_input() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("holdings-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("oversized.csv");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+
+        let err = parse_holdings_file(&big).expect_err("超过 MAX_FILE_BYTES 的文件必须拒绝");
+        assert!(err.contains("过大"), "{err}");
+
+        let stream_err = read_bounded_stream(std::io::repeat(b'a'), 1024)
+            .expect_err("流式读取超过上限时必须在有界读取后拒绝");
+        assert!(stream_err.contains("过大"), "{stream_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

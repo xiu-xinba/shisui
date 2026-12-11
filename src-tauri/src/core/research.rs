@@ -506,7 +506,7 @@ pub fn parse_financial_csv(text: &str) -> Result<FinancialReport, String> {
     Ok(f)
 }
 
-fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
+pub fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if f.code.len() != 6 || !f.code.chars().all(|c| c.is_ascii_digit()) { return Err("证券代码必须是 6 位数字".into()); }
     let period = chrono::NaiveDate::parse_from_str(&f.period, "%Y-%m-%d").map_err(|_| "报告期末必须是合法 YYYY-MM-DD".to_string())?;
     if !f.disclosed_at.is_empty() {

@@ -24,14 +24,10 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
       "assetProtocol": {
-        "enable": true,
-        "scope": [
-          "$DATA/ashare-quant/ocr_preview/**",
-          "$APPDATA/../ashare-quant/ocr_preview/**",
-          "$DATA/../ashare-quant/ocr_preview/**"
-        ]
+        "enable": false,
+        "scope": []
       }
     }
   },

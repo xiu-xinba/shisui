@@ -5,8 +5,11 @@ mod commands;
 mod core;
 mod serve;
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -165,13 +168,104 @@ async fn compute_signals(holdings: Vec<Holding>, quotes: Option<Vec<core::data::
     .map_err(|e| format!("信号计算线程异常退出：{e}"))?
 }
 
+const MAX_OCR_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+static AUTHORIZED_PICKED_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn authorized_picked_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    AUTHORIZED_PICKED_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_verbatim_disk_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 7
+        && bytes.starts_with(br"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && (bytes[6] == b'\\' || bytes[6] == b'/')
+}
+
+fn is_disallowed_path(path: &Path, raw_hint: Option<&str>) -> bool {
+    let hint = raw_hint.or_else(|| path.to_str());
+    if let Some(raw) = hint {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            return true;
+        }
+        if trimmed.starts_with(r"\\") && !is_verbatim_disk_str(trimmed) {
+            return true;
+        }
+    }
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            return !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+        }
+    }
+    false
+}
+
+/// 校验并规范化本地常规文件路径，拒绝 UNC/网络共享/设备路径及符号链接到 UNC 的目标。
+fn canonical_local_file(path: &Path, raw_hint: Option<&str>) -> Result<PathBuf, String> {
+    if is_disallowed_path(path, raw_hint) {
+        return Err("拒绝访问网络共享或设备路径（UNC）".to_string());
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("文件不存在或不可访问：{e}"))?;
+    if is_disallowed_path(&canonical, None) {
+        return Err("拒绝访问网络共享或设备路径（UNC）".to_string());
+    }
+    if !canonical.is_file() {
+        return Err("所选路径不是有效文件".to_string());
+    }
+    Ok(canonical)
+}
+
+/// 登记用户通过原生文件对话框（或显式 OCR_TEST_IMAGE）选中的本地文件路径，拒绝 UNC/设备路径。
+fn register_picked_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = canonical_local_file(path, None)?;
+    let mut guard = authorized_picked_paths()
+        .lock()
+        .map_err(|_| "文件路径白名单锁已损坏，请重启软件".to_string())?;
+    guard.insert(canonical.clone());
+    Ok(canonical)
+}
+
+/// 校验文件读取请求是否指向本会话已授权的本地文件（同时拒绝 UNC/设备路径与越权路径）。
+fn require_picked_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("文件路径不能为空".to_string());
+    }
+    let canonical = canonical_local_file(Path::new(raw), Some(raw))?;
+    let guard = authorized_picked_paths()
+        .lock()
+        .map_err(|_| "文件路径白名单锁已损坏，请重启软件".to_string())?;
+    if guard.contains(&canonical) {
+        Ok(canonical)
+    } else {
+        Err("未通过文件选择对话框授权的文件路径，拒绝读取".to_string())
+    }
+}
+
+fn read_bounded_preview_stream<R: Read>(reader: R, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取预览图失败：{e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("预览图超过 20MB 上限".to_string());
+    }
+    Ok(bytes)
+}
+
 #[tauri::command]
 async fn run_ocr(path: String) -> Result<OcrResponse, String> {
+    let authorized = require_picked_path(&path)?;
     tokio::task::spawn_blocking(move || {
+        let authorized_str = authorized.to_string_lossy().to_string();
         // 走进程级缓存入口：Environment 与 OcrEngine 都只初始化一次，后续导入直接复用。
         let (lines, preview) = core::ocr::with_ocr_engine(|engine| {
             let lines = engine
-                .recognize(&path)
+                .recognize(&authorized_str)
                 .map_err(|e| anyhow::anyhow!("识别失败：{e:#}"))?;
             let preview = core::ocr::parse_holdings(&lines);
             Ok((lines, preview))
@@ -186,21 +280,41 @@ async fn run_ocr(path: String) -> Result<OcrResponse, String> {
 /// A2：OCR 预览图通过 IPC 读回为 data URL，避免依赖 asset 协议目录作用域。
 #[tauri::command]
 fn read_ocr_preview(path: String) -> Result<String, String> {
-    use base64::Engine as _;
     let root = core::store::data_dir().join("ocr_preview");
-    let root = root.canonicalize().map_err(|e| format!("预览目录不可用：{e}"))?;
-    let file = PathBuf::from(&path)
-        .canonicalize()
-        .map_err(|e| format!("预览图不存在或不可读：{e}"))?;
-    if !file.starts_with(&root) {
+    read_ocr_preview_in(&root, &path)
+}
+
+fn read_ocr_preview_in(preview_dir: &Path, path: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    if path.trim().is_empty() || is_disallowed_path(Path::new(path), Some(path)) {
         return Err("预览图不在允许的 OCR 预览目录内，拒绝读取".to_string());
     }
-    let meta = std::fs::metadata(&file).map_err(|e| format!("读取预览图信息失败：{e}"))?;
-    if meta.len() > 20 * 1024 * 1024 {
+    let root = preview_dir
+        .canonicalize()
+        .map_err(|e| format!("预览目录不可用：{e}"))?;
+    let file_path = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("预览图不存在或不可读：{e}"))?;
+    if !file_path.starts_with(&root) {
+        return Err("预览图不在允许的 OCR 预览目录内，拒绝读取".to_string());
+    }
+    let file = std::fs::File::open(&file_path)
+        .map_err(|e| format!("读取预览图失败：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取预览图信息失败：{e}"))?;
+    if !meta.is_file() {
+        return Err("预览图不存在或不可读".to_string());
+    }
+    if meta.len() > MAX_OCR_PREVIEW_BYTES {
         return Err("预览图超过 20MB 上限".to_string());
     }
-    let bytes = std::fs::read(&file).map_err(|e| format!("读取预览图失败：{e}"))?;
-    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let bytes = read_bounded_preview_stream(file, MAX_OCR_PREVIEW_BYTES)?;
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -211,9 +325,18 @@ fn read_ocr_preview(path: String) -> Result<String, String> {
     Ok(format!("data:{mime};base64,{encoded}"))
 }
 
+fn register_dev_ocr_test_path(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    register_picked_path(Path::new(&raw)).ok()?;
+    Some(raw)
+}
+
 #[tauri::command]
 fn dev_ocr_test() -> Option<String> {
-    std::env::var("OCR_TEST_IMAGE").ok()
+    register_dev_ocr_test_path(std::env::var("OCR_TEST_IMAGE").ok())
 }
 
 /// Enter 进入全屏前的入口：进全屏前先落盘窗口化几何，避免全屏中退出丢失位置。
@@ -744,6 +867,9 @@ fn preview_sort_key(path: &Path) -> Option<(u128, u64)> {
 
 /// 只接受预览目录内、由本程序生成的预览作为保留引用；其余一律忽略。
 fn validated_preview_keep(preview_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    if is_disallowed_path(candidate, None) {
+        return None;
+    }
     let canonical_dir = std::fs::canonicalize(preview_dir).ok()?;
     let canonical = std::fs::canonicalize(candidate).ok()?;
     if !canonical.is_file() || !canonical.starts_with(&canonical_dir) {
@@ -800,8 +926,10 @@ async fn pick_image(app: tauri::AppHandle, keep: Option<String>) -> Result<Optio
         let source = picked
             .into_path()
             .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
+        let _ = canonical_local_file(&source, None)?;
         let preview_dir = core::store::data_dir().join("ocr_preview");
         let dest = copy_preview_image(&source, &preview_dir, keep.as_deref().map(Path::new))?;
+        register_picked_path(&dest)?;
         dest.to_str()
             .map(|path| Some(path.to_string()))
             .ok_or_else(|| "预览图路径包含无法处理的字符".to_string())
@@ -827,7 +955,11 @@ async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, Str
         let source = picked
             .into_path()
             .map_err(|e| format!("读取所选持仓文件路径失败：{e}"))?;
-        Ok(source.to_str().map(|s| s.to_string()))
+        register_picked_path(&source)?;
+        source
+            .to_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| "持仓文件路径包含无法处理的字符".to_string())
     })
     .await
     .map_err(|e| format!("文件对话框线程异常退出：{e}"))?
@@ -838,8 +970,9 @@ async fn pick_holdings_file(app: tauri::AppHandle) -> Result<Option<String>, Str
 async fn parse_holdings_file(
     path: String,
 ) -> Result<core::holdings_import::ParsedHoldings, String> {
+    let authorized = require_picked_path(&path)?;
     tokio::task::spawn_blocking(move || {
-        core::holdings_import::parse_holdings_file(Path::new(&path)).map_err(|e| format!("{e:#}"))
+        core::holdings_import::parse_holdings_file(&authorized).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| format!("文件解析线程异常退出：{e}"))?
@@ -2277,6 +2410,109 @@ mod daily_task_tests {
             DAILY_TASK_ON_MESSAGE,
             "已开启每日自动研判（每个交易日 16:10；非交易日自动跳过）"
         );
+    }
+}
+
+#[cfg(test)]
+mod picked_path_tests {
+    use super::{
+        read_bounded_preview_stream, read_ocr_preview_in, register_dev_ocr_test_path,
+        register_picked_path, require_picked_path, MAX_OCR_PREVIEW_BYTES,
+    };
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("picked-path-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    #[test]
+    fn picked_path_whitelist_rejects_unpicked_and_unc_paths() {
+        let dir = scratch("whitelist");
+        let picked = dir.join("picked.csv");
+        let unpicked = dir.join("unpicked.csv");
+        std::fs::write(&picked, "证券代码\t证券名称\n").unwrap();
+        std::fs::write(&unpicked, "证券代码\t证券名称\n").unwrap();
+
+        assert!(
+            require_picked_path(unpicked.to_str().unwrap()).is_err(),
+            "未通过 picker 登记的路径必须被拒绝"
+        );
+        for unc in [
+            r"\\server\share\a.csv",
+            "//server/share/a.csv",
+            r"\\?\UNC\server\share\a.csv",
+            r"\\.\pipe\evil",
+        ] {
+            assert!(
+                require_picked_path(unc).is_err(),
+                "UNC/设备路径必须被 require_picked_path 拒绝：{unc}"
+            );
+            assert!(
+                register_picked_path(std::path::Path::new(unc)).is_err(),
+                "UNC/设备路径必须被 register_picked_path 拒绝：{unc}"
+            );
+        }
+
+        let canonical = register_picked_path(&picked).expect("合法本地文件应允许登记");
+        let resolved = require_picked_path(picked.to_str().unwrap()).expect("已登记文件应允许访问");
+        assert_eq!(resolved, canonical);
+
+        let dev_img = dir.join("dev_ocr.png");
+        std::fs::write(&dev_img, b"png").unwrap();
+        assert!(
+            register_dev_ocr_test_path(Some(r"\\server\share\dev_ocr.png".to_string())).is_none(),
+            "UNC OCR_TEST_IMAGE 不得被登记"
+        );
+        let registered_dev = register_dev_ocr_test_path(Some(dev_img.to_str().unwrap().to_string()))
+            .expect("合法 OCR_TEST_IMAGE 应可登记");
+        assert_eq!(registered_dev, dev_img.to_str().unwrap());
+        assert!(
+            require_picked_path(&registered_dev).is_ok(),
+            "登记后的 OCR_TEST_IMAGE 应可通过 require_picked_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_ocr_preview_in_rejects_oversized_and_unc_paths() {
+        let dir = scratch("preview-limit");
+        let preview_dir = dir.join("ocr_preview");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        let big = preview_dir.join("preview_1_1.png");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_OCR_PREVIEW_BYTES + 1).unwrap();
+
+        let err = read_ocr_preview_in(&preview_dir, big.to_str().unwrap())
+            .expect_err("超过 20MB 的预览图必须拒绝");
+        assert!(err.contains("20MB"), "{err}");
+        let stream_err = read_bounded_preview_stream(std::io::repeat(0x41), 1024)
+            .expect_err("流式预览读取超限必须拒绝");
+        assert!(stream_err.contains("20MB"), "{stream_err}");
+
+        let outside = dir.join("outside.png");
+        std::fs::write(&outside, b"png").unwrap();
+        assert!(
+            read_ocr_preview_in(&preview_dir, outside.to_str().unwrap()).is_err(),
+            "预览目录外文件必须拒绝"
+        );
+        let ok_img = preview_dir.join("preview_2_1.png");
+        std::fs::write(&ok_img, b"png").unwrap();
+        let data_url = read_ocr_preview_in(&preview_dir, ok_img.to_str().unwrap())
+            .expect("目录内正常预览图应可读取");
+        assert!(data_url.starts_with("data:image/png;base64,"));
+
+        assert!(
+            read_ocr_preview_in(&preview_dir, r"\\server\share\preview_1_1.png").is_err(),
+            "UNC 预览路径必须拒绝"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
