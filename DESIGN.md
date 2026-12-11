@@ -35,7 +35,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
   3. 研判: single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid. The workbench stays reachable during a market failure.
   4. 罗盘: page status/health line → index list + four-question evidence (`cp-work`) → walk-forward/decision log disclosures.
   5. 每日研判: three state cards → action row/status message.
-  6. 设置: 204px header with `返回工作台` + demo badge, six-section nav, right panel max 820px; 数据健康 summary → folded per-source details; update sheet uses a four-step flow + sticky actions.
+  6. 设置: 204px header with `返回工作台` + demo badge, six-section nav, right panel uses the shared `--content-max` and centers on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow + sticky actions.
 
 ## Primitives
 
@@ -50,7 +50,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
 | `.import-steps` / `.import-confirm` | Three import steps; sticky bottom confirmation bar with source/date/counts and actions; hidden when empty |
 | `.report-state-grid` | Three equal state cards (task / last run / latest report); 3 columns down to 860px, then stacked |
 | `.health-summary` / `.health-details` | One readable data-health sentence; per-source rows folded by default; long paths wrap |
-| `.settings-surface` | Full-width settings: 204px section nav (header has `返回工作台` + demo badge) + 820px-max panel, both scroll independently |
+| `.settings-surface` | Full-width settings: 204px section nav (header has `返回工作台` + demo badge) + content centered at the shared `--content-max`, both scroll independently |
 | `.sheet` (`.sheet-head`/`.sheet-title` + body), `.sheet .sheet-actions` | Sheet head/body/sticky action row; Esc/guard/focus return unchanged |
 
 The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS it is realized by `.hold-layout.with-panel` and `.cp-work` rather than a single generic class. `.ledger` similarly ships as `.overview-ledger` + `.ledger-metrics`/`.ledger-metric`.
