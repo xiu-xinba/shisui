@@ -1,7 +1,7 @@
 # S7–S9 与复检修复验收记录 — 拾穗
 
 - Date: 2026-12-11
-- Branch: `main`（本地；`9edf5e9` 未 push）
+- Branch: `main`（本地 `75e6988`；修复前基线与构建记录保留在下方）
 - Base: `683d0cd`（evidence-ledger UI Batch 1–3 合并）
 - Scope: `docs/PLAN.md` §11.2 剩余 P1（P1-01/02/05/06/07/09）与 2026-12-11 只读审查复检确认的问题。UI 语义未改动。
 - Runtime: Rust 单测 `cargo test --offline`；前端 `node --test`（Node 不在 PATH，用 `C:\Users\31948\.dsh\tools\node-shim\node.cmd`）；发布产物用 `scripts/smoke_release.ps1` 对 release 二进制实跑。
@@ -86,13 +86,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1
 
 ## 4. 发布产物验证（1.4.0.8）
 
+> 2026-12-11 修复跨标签页丢写入后按 `75e6988` 重建；下表为 attempt-02。
+> attempt-01（`9edf5e9`）的旧包不再作为发布候选。
+
 | 项 | 结果 |
 | --- | --- |
 | `RELEASE_OK` | ✅ |
-| 安装包 | `Shisui-Setup-1.4.0.8.exe`，25,496,258 B |
-| SHA-256 | `f8abe6b8e0265aa6bc562036dacbbf84196c3b7cdd885219e251930e4d560422` |
-| `build_source_commit` | `9edf5e915365dd18eb2e1ce8fa0adba4578dd6f0`，`source_clean=true` |
-| target / payload exe SHA-256 | 一致 `c182e093f346b91d1dd5359afcd0dd8017cda354c06fd7af44787981f7d48bfb` |
+| 安装包 | `Shisui-Setup-1.4.0.8.exe`，25,500,790 B |
+| SHA-256 | `2c9d5737fee027168a15cd7279f9e8122c65bc447715bc7d2a2d393967c69120` |
+| `build_source_commit` | `75e6988c44328e1f8efa001305524abc6fb33912`，`source_clean=true` |
+| target / payload exe SHA-256 | 一致 `c312e2d785ef12f621635c208c94dafdc031b44074f65f07c14aa6b6c7b6046f` |
 | `archive_check` | `OK` |
 | release smoke（对构建出的二进制） | `VERSION_INFO_OK 1.4.0.8`、`SERVE_NO_DATA_DIR_REJECTED`、`SERVE_REAL_APPDATA_REJECTED`、`COMPASS_NOT_RUN/INVALID/VALID_OK`、`SMOKE_OK` |
 
