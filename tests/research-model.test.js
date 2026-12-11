@@ -193,6 +193,57 @@ test("portfolioStats never uses technical last_close as price", () => {
   assert.equal(stats.pnl, 0);
 });
 
+test("portfolioStats includes negative diluted cost in cost basis and pnl while keeping pnlPct null when pnlCost <= 0", () => {
+  const negOnlyRows = [{ code: "510300", shares: 1000, cost: -1.0 }];
+  const negOnlySignals = [{ holding: { code: "510300" }, quote: { price: 4.0 }, tech: { tone: "strong" } }];
+  const negStats = RM.portfolioStats(negOnlyRows, negOnlySignals);
+  assert.equal(negStats.mv, 4000);
+  assert.equal(negStats.cost, -1000);
+  assert.equal(negStats.costCount, 1);
+  assert.equal(negStats.pnlMv, 4000);
+  assert.equal(negStats.pnlCost, -1000);
+  assert.equal(negStats.pnl, 5000);
+  assert.equal(negStats.pnlCount, 1);
+  assert.equal(negStats.missingCost, 0);
+  assert.equal(negStats.costNotUsable, 0, "有效摊薄负成本不得归入 costNotUsable");
+  assert.equal(negStats.pnlPct, null, "负累计成本分母不得反号计算收益率");
+
+  const mixedRows = [
+    { code: "510300", shares: 1000, cost: -1.0 },
+    { code: "159919", shares: 1000, cost: 3.0 },
+  ];
+  const mixedSignals = [
+    { holding: { code: "510300" }, quote: { price: 4.0 }, tech: { tone: "strong" } },
+    { holding: { code: "159919" }, quote: { price: 4.0 }, tech: { tone: "neutral" } },
+  ];
+  const mixedStats = RM.portfolioStats(mixedRows, mixedSignals);
+  assert.equal(mixedStats.mv, 8000);
+  assert.equal(mixedStats.cost, 2000);
+  assert.equal(mixedStats.costCount, 2);
+  assert.equal(mixedStats.pnl, 6000);
+  assert.equal(mixedStats.pnlCount, 2);
+  assert.equal(mixedStats.costNotUsable, 0);
+  assert.ok(Math.abs(mixedStats.pnlPct - 3.0) < 1e-12, "混合正负成本且净成本为正时按净成本计算收益率");
+
+  const zeroVsNegRows = [
+    { code: "510300", shares: 100, cost: -1 },
+    { code: "510500", shares: 10, cost: 0 },
+    { code: "510800", shares: 10, cost: null },
+  ];
+  const zeroVsNegSignals = [
+    { holding: { code: "510300" }, quote: { price: 2 } },
+    { holding: { code: "510500" }, quote: { price: 2 } },
+    { holding: { code: "510800" }, quote: { price: 2 } },
+  ];
+  const znStats = RM.portfolioStats(zeroVsNegRows, zeroVsNegSignals);
+  assert.equal(znStats.pnlCount, 1);
+  assert.equal(znStats.costNotUsable, 1, "仅 cost === 0 归入 costNotUsable");
+  assert.equal(znStats.missingCost, 1);
+  assert.equal(znStats.cost, -100);
+  assert.equal(znStats.pnl, 300);
+  assert.equal(znStats.pnlPct, null);
+});
+
 /** 最低验收：任何输出都不得出现加减仓/仓位比例。 */
 test("no directional verdicts anywhere in the display layer", () => {
   const model = RM.researchModel(marketFixture({

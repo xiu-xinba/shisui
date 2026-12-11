@@ -255,7 +255,10 @@ function loadAppHarness() {
     setItem: (k, v) => { storageMap.set(String(k), String(v)); },
     removeItem: (k) => { storageMap.delete(String(k)); },
   };
-  let invokeHandler = async () => null;
+  let invokeHandler = async (cmd) => {
+    if (cmd === "load_holdings_state") return { holdings: [], revision: "sha256:init" };
+    return null;
+  };
   const win = {
     innerWidth: 1280,
     document: doc,
@@ -588,4 +591,534 @@ test("app.js rsValuation, rsSentiment, rsChecklist, researchWorkbenchHtml, rende
   });
   assert.ok(!repHtml.includes("<img"));
   assert.match(repHtml, /历史报告 0 份/);
+});
+
+/* ---------- Task 6：app.js 并发竞态、负成本、图表健壮性与无障碍契约 ---------- */
+async function loadTask6AppHarness({ innerWidth = 1280, echartsMock = null } = {}) {
+  const elements = new Map();
+  const docListeners = { click: [], keydown: [], input: [] };
+  const winListeners = { resize: [] };
+  const rafCallbacks = [];
+
+  function makeEl(id = "", tagName = "DIV") {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName,
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      dataset: {},
+      style: {},
+      elements: {},
+      attributes: attrs,
+      classList: {
+        add(...xs) { xs.forEach((x) => classes.add(x)); },
+        remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+        toggle(x, f) {
+          if (f === undefined) {
+            if (classes.has(x)) classes.delete(x);
+            else classes.add(x);
+          } else if (f) classes.add(x);
+          else classes.delete(x);
+        },
+        contains(x) { return classes.has(x); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn, capture) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push({ fn, capture: !!capture });
+      },
+      removeEventListener(type, fn) {
+        if (!listeners.has(type)) return;
+        listeners.set(type, listeners.get(type).filter((x) => x.fn !== fn));
+      },
+      dispatch(type, eventObj = {}) {
+        let stopped = false;
+        let prevented = false;
+        const ev = {
+          target: el,
+          currentTarget: el,
+          preventDefault() { prevented = true; },
+          stopPropagation() { stopped = true; },
+          ...eventObj,
+        };
+        for (const h of listeners.get(type) || []) {
+          h.fn(ev);
+          if (stopped) break;
+        }
+        return { prevented, stopped };
+      },
+      querySelector(sel) { return getEl(sel); },
+      querySelectorAll() { return []; },
+      closest() { return null; },
+      contains(other) { return other === el; },
+      insertBefore() {},
+      insertAdjacentHTML() {},
+      insertAdjacentElement() {},
+      appendChild() {},
+      remove() {},
+      focus() { doc.activeElement = el; },
+      select() {},
+      scrollIntoView() {},
+      getClientRects() { return [{}]; },
+      setSelectionRange() {},
+    };
+    return el;
+  }
+
+  const getEl = (sel) => {
+    if (!elements.has(sel)) {
+      const id = sel.startsWith("#") ? sel.slice(1) : "";
+      elements.set(sel, makeEl(id));
+    }
+    return elements.get(sel);
+  };
+
+  const doc = {
+    documentElement: { dataset: {}, style: {} },
+    body: makeEl("body", "BODY"),
+    activeElement: null,
+    querySelector: (sel) => getEl(sel),
+    querySelectorAll: () => [],
+    getElementById: (id) => getEl(`#${id}`),
+    createElement: (tag) => makeEl("", String(tag || "div").toUpperCase()),
+    addEventListener(type, fn, capture) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push({ fn, capture: !!capture });
+    },
+    removeEventListener(type, fn, capture) {
+      if (!docListeners[type]) return;
+      docListeners[type] = docListeners[type].filter((x) => x.fn !== fn || x.capture !== !!capture);
+    },
+  };
+  doc.activeElement = doc.body;
+
+  const storageMap = new Map();
+  const storage = {
+    getItem: (k) => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+    setItem: (k, v) => { storageMap.set(String(k), String(v)); },
+    removeItem: (k) => { storageMap.delete(String(k)); },
+  };
+  let invokeHandler = async (cmd) => {
+    if (cmd === "load_holdings_state") return { holdings: [], revision: "sha256:init" };
+    return null;
+  };
+  let confirmHandler = async () => true;
+  const win = {
+    innerWidth,
+    document: doc,
+    localStorage: storage,
+    sessionStorage: storage,
+    navigator: { clipboard: { writeText: async () => {} } },
+    ShisuiBridge: {
+      runtime: "demo",
+      isWeb: true,
+      isDemo: true,
+      isServe: false,
+      invoke: (cmd, args) => invokeHandler(cmd, args),
+      resetDemoData: async () => null,
+    },
+    ShisuiHoldingsModel: HM,
+    ShisuiResearchModel: RM,
+    ShisuiViewGuard: VG,
+    ShisuiAiProviders: AP,
+    LM,
+    echarts: echartsMock,
+    getComputedStyle: () => ({ getPropertyValue: () => "#000000" }),
+    requestAnimationFrame: (fn) => {
+      rafCallbacks.push(fn);
+      return rafCallbacks.length;
+    },
+    setTimeout,
+    clearTimeout,
+    addEventListener(type, fn) {
+      if (!winListeners[type]) winListeners[type] = [];
+      winListeners[type].push(fn);
+    },
+    removeEventListener() {},
+  };
+
+  const ctx = vm.createContext({
+    ...win,
+    window: win,
+    document: doc,
+    localStorage: storage,
+    sessionStorage: storage,
+    navigator: win.navigator,
+    LM,
+    confirm: (msg) => confirmHandler(msg),
+    getComputedStyle: win.getComputedStyle,
+    requestAnimationFrame: win.requestAnimationFrame,
+    HTMLElement: function () {},
+    CSS: { escape: (s) => String(s) },
+    Blob: globalThis.Blob,
+    URL: globalThis.URL,
+    console: globalThis.console,
+    setTimeout,
+    clearTimeout,
+  });
+  const code = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
+  vm.runInContext(code, ctx, { filename: "src/app.js" });
+
+  // 等待 app.js 启动时触发的 loadMarket() / loadHoldings() 微任务自然收尾
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+
+  return {
+    ctx,
+    doc,
+    win,
+    getEl,
+    makeEl,
+    setInvoke: (fn) => { invokeHandler = fn; },
+    setConfirm: (fn) => { confirmHandler = fn; },
+    getState: () => vm.runInContext("state", ctx),
+    getCurrentPage: () => vm.runInContext("currentPage", ctx),
+    flushRaf: () => {
+      while (rafCallbacks.length) {
+        const fn = rafCallbacks.shift();
+        fn();
+      }
+    },
+    dispatchDocKeydownCapture: async (key, extra = {}) => {
+      let prevented = false;
+      let stopped = false;
+      const ev = {
+        key,
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+        ...extra,
+      };
+      for (const h of docListeners.keydown.filter((x) => x.capture)) {
+        await h.fn(ev);
+        if (stopped) break;
+      }
+      return { prevented, stopped };
+    },
+  };
+}
+
+test("Task 6: negative diluted cost parity across overview, holdings row, and holding detail", async () => {
+  const { ctx, getEl, getState } = await loadTask6AppHarness();
+  const st = getState();
+  st.holdingsLoadState = "ready";
+  st.holdingsLoaded = true;
+  st.holdingsError = null;
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: -1.0, shares: 1000 }];
+  st.signals = [{ holding: { code: "510300", name: "沪深300ETF" }, quote: { price: 4.0, date: "2026-12-11", source: "demo" }, tech: null }];
+  st.signalsRev = st.holdingsRev;
+  st.market = {
+    trade_date: "2026-12-11",
+    temperature: 45,
+    band: "温和",
+    adv: 2500,
+    dec: 2000,
+    last_price: 3900,
+    last_pct: 0.01,
+    amount_yi: 9000,
+    vol_pct: 0.5,
+    spread20: 0.01,
+    etf_vol_pct: 0.5,
+    idx_points: [],
+    risks: [],
+    sources: [],
+  };
+
+  ctx.renderOverview();
+  const ovHtml = getEl("#tab-overview").innerHTML;
+  assert.match(ovHtml, /\+0\.50<span class="unit">万<\/span>/, "总览负成本组合应显示绝对浮盈 +0.50万");
+  assert.match(ovHtml, /— · 1 只可计算/, "总览负成本组合收益率必须显式为 —");
+
+  const rowHtml = ctx.holdingsRowHtml({
+    row: st.rows[0],
+    index: 0,
+    tech: null,
+    quote: { price: 4.0 },
+    techError: "",
+  });
+  assert.match(rowHtml, /-1\.000/);
+  assert.ok(!rowHtml.includes(">不适用<"), "持仓表负成本收益率单元格不得渲染为 不适用");
+  assert.match(rowHtml, /<td class="hold-num hold-pnl " title="[^"]*">—<\/td>/);
+
+  ctx.renderHoldings();
+  const holdHtml = getEl("#tab-holdings").innerHTML;
+  assert.match(holdHtml, /-0\.10<span class="unit">万<\/span>/, "持仓汇总成本卡应显示负成本 -0.10万");
+  assert.match(holdHtml, /\+0\.50<span class="unit">万<\/span>/, "持仓汇总浮盈卡应显示 +0.50万");
+  assert.match(holdHtml, /— · 1 只可计算/, "持仓汇总浮盈说明收益率应显式为 —");
+
+  const detail = ctx.holdingDetailBody(0);
+  assert.match(detail.html, /— · \+0\.50<span class="unit">万<\/span>/, "详情面板负成本应显示「— · +0.50万」");
+  assert.ok(!detail.html.includes("不适用"), "详情面板负成本有价格与份额时不得显示 不适用");
+});
+
+test("Task 6: loadHoldings coalesces in-flight calls and sets ready before computeSignals", async () => {
+  const { ctx, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  st.holdingsLoadState = "loading";
+  st.holdingsLoaded = false;
+
+  let loadCalls = 0;
+  let loadStateWhenSignalsStarted = null;
+  let resolveLoad;
+  const loadDeferred = new Promise((r) => { resolveLoad = r; });
+
+  setInvoke(async (cmd) => {
+    if (cmd === "load_holdings_state") {
+      loadCalls += 1;
+      return loadDeferred;
+    }
+    if (cmd === "get_quote_snapshot") {
+      loadStateWhenSignalsStarted = st.holdingsLoadState;
+      return { quotes: [] };
+    }
+    if (cmd === "compute_signals") return [];
+    return null;
+  });
+
+  const p1 = ctx.loadHoldings();
+  const p2 = ctx.loadHoldings();
+  assert.equal(p1, p2, "并发 loadHoldings 调用必须复用同一在途 Promise");
+
+  resolveLoad({ holdings: [{ code: "510300", name: "沪深300", cost: 3.5, shares: 100 }], revision: "sha256:abc" });
+  await Promise.all([p1, p2]);
+  assert.equal(loadCalls, 1, "并发 loadHoldings 只应触发一次后端读取");
+  assert.equal(st.holdingsLoadState, "ready");
+  assert.equal(loadStateWhenSignalsStarted, "ready", "触发 computeSignals 时 holdingsLoadState 必须已为 ready");
+});
+
+test("Task 6: refreshMarket keeps state.marketRefreshing guard until all sub-tasks finish", async () => {
+  const { ctx, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  let resolveSignals;
+  const sigPromise = new Promise((r) => { resolveSignals = r; });
+  let marketCalls = 0;
+
+  setInvoke(async (cmd) => {
+    if (cmd === "fetch_market") {
+      marketCalls += 1;
+      return { trade_date: "2026-12-11", sources: [], idx_points: [], risks: [] };
+    }
+    if (cmd === "get_quote_snapshot") {
+      await sigPromise;
+      return { quotes: [] };
+    }
+    if (cmd === "compute_signals") return [];
+    return null;
+  });
+
+  const firstRefresh = ctx.refreshMarket();
+  assert.equal(st.marketRefreshing, true);
+  // 模拟 loadMarket 已返回，但 computeSignals 仍在途
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.equal(st.marketLoading, false);
+  assert.equal(st.marketRefreshing, true, "loadMarket 结束后 marketRefreshing 必须仍为 true");
+
+  // 此时再次触发 refreshMarket 应被守卫拦住
+  await ctx.refreshMarket();
+  assert.equal(marketCalls, 1, "marketRefreshing 期间不得重复启动 refreshMarket");
+
+  resolveSignals();
+  await firstRefresh;
+  assert.equal(st.marketRefreshing, false, "全部异步子任务完成后才释放 marketRefreshing");
+});
+
+test("Task 6: ECharts normalizes missing dates / NaN closes and guards rAF initialization against page switches", async () => {
+  let initCalls = 0;
+  let lastOption = null;
+  const echartsMock = {
+    init() {
+      initCalls += 1;
+      return {
+        setOption(opt) { lastOption = opt; },
+        resize() {},
+        dispose() {},
+      };
+    },
+  };
+  const { ctx, getEl, getState, flushRaf } = await loadTask6AppHarness({ echartsMock });
+  const st = getState();
+  st.market = {
+    trade_date: "2026-12-11",
+    sources: [],
+    risks: [],
+    idx_points: [
+      { date: "2026-12-09", close: 3900 },
+      { date: null, close: NaN },
+      { date: "2026-12-11", close: 3920 },
+    ],
+  };
+  st.researchMode = "market";
+  st.researchTab = "sentiment";
+
+  // 进入研判情绪页排入 rAF，但在帧回调前切走页面 -> 不得初始化 idxChart
+  await ctx.navigate("research");
+  await ctx.navigate("overview");
+  flushRaf();
+  assert.equal(initCalls, 0, "切页后 rAF 回调不得在隐藏 DOM 初始化 ECharts");
+  assert.equal(st.idxChart, null);
+
+  // 留在研判情绪页：安全清洗缺失日期与 NaN close
+  await ctx.navigate("research");
+  getEl("#idx-chart");
+  flushRaf();
+  assert.equal(initCalls, 1, "停留在当前页时应初始化 idxChart");
+  assert.deepEqual(Array.from(lastOption.xAxis.data), ["12-09", "—", "12-11"]);
+  assert.deepEqual(Array.from(lastOption.series[0].data), [3900, null, 3920]);
+});
+
+test("Task 6: AI model picker ARIA contract, focusout close, and Escape closes popup before fullscreen", async () => {
+  const { ctx, doc, makeEl, setInvoke, dispatchDocKeydownCapture } = await loadTask6AppHarness();
+  const invCalls = [];
+  setInvoke(async (cmd) => {
+    invCalls.push(cmd);
+    if (cmd === "is_fullscreen") return true;
+    return null;
+  });
+
+  // 1. HTML 属性检查
+  const st = ctx.window;
+  assert.ok(st);
+  const vmState = vm.runInContext("state", ctx);
+  vmState.aiDraft = { id: "p1", name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o", isNew: false };
+  vmState.aiProviders = { active_id: "p1", providers: [{ id: "p1", name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o", has_key: true }] };
+  const editorHtml = ctx.aiProviderEditorHtml();
+  const modelMatch = editorHtml.match(/<input id="ai-model"[^>]*>/);
+  assert.ok(modelMatch);
+  assert.ok(!/role="combobox"|aria-expanded=|aria-controls=|aria-haspopup=|aria-autocomplete=/.test(modelMatch[0]), "#ai-model 必须是纯文本输入框");
+  assert.match(editorHtml, /id="ai-model-caret"[^>]*aria-expanded="false"/);
+  assert.match(editorHtml, /id="ai-model-caret"[^>]*aria-controls="ai-model-pop"/);
+  assert.match(editorHtml, /id="ai-model-caret"[^>]*aria-haspopup="dialog"/);
+  assert.match(editorHtml, /id="ai-model-search"[^>]*role="combobox"/);
+  assert.match(editorHtml, /id="ai-model-search"[^>]*aria-expanded="true"/);
+  assert.match(editorHtml, /id="ai-model-search"[^>]*aria-controls="ai-model-list"/);
+  assert.match(editorHtml, /id="ai-model-search"[^>]*aria-autocomplete="list"/);
+
+  // 2. bindModelPicker 行为 + focusout + Escape 优先级
+  const fieldEl = makeEl("ai-model-field");
+  const modelInput = makeEl("ai-model", "INPUT");
+  const caretBtn = makeEl("ai-model-caret", "BUTTON");
+  const pop = makeEl("ai-model-pop");
+  pop.hidden = true;
+  const searchInput = makeEl("ai-model-search", "INPUT");
+  const listEl = makeEl("ai-model-list", "UL");
+  const emptyEl = makeEl("ai-model-pop-empty");
+  const countEl = makeEl("ai-model-pop-count");
+  const outsideEl = makeEl("ai-fetch-models", "BUTTON");
+
+  const insideSet = new Set([fieldEl, modelInput, caretBtn, pop, searchInput, listEl, emptyEl, countEl]);
+  fieldEl.contains = (target) => insideSet.has(target);
+  pop.closest = (sel) => (sel === "#ai-model-field" ? fieldEl : null);
+
+  const origGetById = doc.getElementById;
+  doc.getElementById = (id) => {
+    if (id === "ai-model-pop") return pop;
+    if (id === "ai-model-caret") return caretBtn;
+    if (id === "ai-model-search") return searchInput;
+    if (id === "ai-model") return modelInput;
+    if (id === "ai-model-field") return fieldEl;
+    return origGetById(id);
+  };
+
+  const picker = ctx.bindModelPicker({
+    modelInput,
+    caretBtn,
+    pop,
+    searchInput,
+    listEl,
+    emptyEl,
+    countEl,
+    getModels: () => ["gpt-4o", "gpt-4.1"],
+  });
+  picker.refresh();
+  picker.open();
+  assert.equal(pop.hidden, false);
+  assert.equal(caretBtn.getAttribute("aria-expanded"), "true");
+
+  // 焦点仍在 field 内部时不关闭
+  fieldEl.dispatch("focusout", { relatedTarget: searchInput });
+  assert.equal(pop.hidden, false, "焦点留在 #ai-model-field 内部时不应关闭");
+
+  // 焦点移出 #ai-model-field 时自动关闭
+  fieldEl.dispatch("focusout", { relatedTarget: outsideEl });
+  assert.equal(pop.hidden, true, "focusout 移出 #ai-model-field 时必须关闭 #ai-model-pop");
+  assert.equal(caretBtn.getAttribute("aria-expanded"), "false");
+
+  // 重新打开并触发捕获阶段 Escape：必须优先关闭 #ai-model-pop 而不调用 is_fullscreen / exit_fullscreen
+  picker.open();
+  assert.equal(pop.hidden, false);
+  const escRes = await dispatchDocKeydownCapture("Escape");
+  assert.equal(escRes.prevented, true);
+  assert.equal(pop.hidden, true, "捕获阶段 Escape 必须优先关闭 #ai-model-pop");
+  assert.equal(caretBtn.getAttribute("aria-expanded"), "false");
+  assert.ok(!invCalls.includes("exit_fullscreen") && !invCalls.includes("is_fullscreen"), "关闭模型下拉时不得触发退出全屏");
+
+  doc.getElementById = origGetById;
+});
+
+test("Task 6: Compass renders 3rd disclosure, walkforwardError shows 读取失败, aria-live removed on containers, busy buttons use aria-disabled", async () => {
+  const { ctx, getEl, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  setInvoke(async (cmd) => {
+    if (cmd === "get_compass_walkforward_report") throw new Error("walkforward file corrupted");
+    return null;
+  });
+  ctx.renderCompass();
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+
+  const cpHtml = getEl("#tab-compass").innerHTML;
+  const detailsCount = (cpHtml.match(/<details class="cp-secondary"/g) || []).length;
+  assert.equal(detailsCount, 3, "罗盘必须包含 3 个 .cp-secondary 折叠区");
+  assert.match(cpHtml, /id="compass-tech-wrap"[\s\S]*技术指令说明/);
+  assert.match(cpHtml, /conclusion_allowed=false/);
+  assert.equal(getEl("#cp-wf-summary-chip").textContent, "读取失败", "walkforwardError 存在时摘要 chip 必须显示 读取失败");
+
+  assert.ok(!/<section id="compass-assessment"[^>]*aria-live=/.test(cpHtml), "#compass-assessment 不得带容器级 aria-live");
+
+  const repHtml = ctx.reportPanelHtml();
+  assert.ok(!/<div id="report-status"[^>]*aria-live=/.test(repHtml), "#report-status 不得带容器级 aria-live");
+
+  ctx.renderDataPanel(getEl("#settings-panel"));
+  const dataHtml = getEl("#settings-panel").innerHTML;
+  assert.ok(!/<div[^>]*id="data-status"[^>]*aria-live=/.test(dataHtml), "#data-status 不得带容器级 aria-live");
+  assert.ok(!/<div[^>]*id="pack-status-body"[^>]*aria-live=/.test(dataHtml), "#pack-status-body 不得带容器级 aria-live");
+  assert.ok(!/<div[^>]*id="pack-health-body"[^>]*aria-live=/.test(dataHtml), "#pack-health-body 不得带容器级 aria-live");
+
+  st.marketRefreshing = true;
+  const barHtml = ctx.contextBarHtml();
+  assert.ok(!/data-retry-market[^>]*\sdisabled(?=[\s=>])/.test(barHtml), "[data-retry-market] 忙碌态不得使用原生 disabled");
+  assert.match(barHtml, /data-retry-market[^>]*aria-disabled="true"/);
+  assert.match(barHtml, /data-retry-market[^>]*aria-busy="true"/);
+});
+
+test("Task 6: delete holding confirm specifies name, code, and scope; file-mode import hides OCR checkboxes", async () => {
+  const { ctx, getEl, getState, setConfirm } = await loadTask6AppHarness();
+  const st = getState();
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: 3.9, shares: 1000 }];
+
+  const confirms = [];
+  setConfirm(async (msg) => {
+    confirms.push(msg);
+    return false;
+  });
+
+  ctx.openHoldingForm(0);
+  const delBtn = getEl("#hf-delete");
+  await delBtn.dispatch("click");
+  assert.equal(confirms.length, 1);
+  assert.match(confirms[0], /沪深300ETF/);
+  assert.match(confirms[0], /510300/);
+  assert.match(confirms[0], /行情缓存/);
+
+  st.ocr.kind = "file";
+  st.ocr.preview = [{ code: "510300", name: "沪深300ETF", cost: 3.9, shares: 1000 }];
+  ctx.renderImportResult();
+  const prevHtml = getEl("#import-preview").innerHTML;
+  assert.ok(!/data-review=/.test(prevHtml), "文件导入模式不得渲染 OCR 逐行核对复选框");
 });

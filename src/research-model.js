@@ -236,6 +236,7 @@
     });
     let mv = 0;
     let cost = 0;
+    let costCount = 0;
     let pnlMv = 0;
     let pnlCost = 0;
     let pnlCount = 0;
@@ -244,20 +245,31 @@
     let costNotUsable = 0;
     const coverage = { total: 0, observed: 0, strong: 0, weak: 0, neutral: 0 };
     (rows || []).forEach((r) => {
-      const shares = Number(r.shares) || 0;
+      const rawShares = Number(r.shares);
+      const shares = r.shares !== null && r.shares !== undefined && typeof r.shares !== "boolean" &&
+        String(r.shares).trim() !== "" && Number.isFinite(rawShares) && rawShares > 0
+        ? rawShares
+        : 0;
       const p = price[String(r.code).trim()];
       const hasPrice = shares > 0 && Number(p) > 0;
       const rawCost = Number(r.cost);
-      const costKnown = r.cost !== null && r.cost !== undefined && String(r.cost).trim() !== "" && Number.isFinite(rawCost);
-      const hasUsableCost = shares > 0 && costKnown && rawCost > 0;
+      const costKnown = r.cost !== null && r.cost !== undefined && typeof r.cost !== "boolean" &&
+        String(r.cost).trim() !== "" && Number.isFinite(rawCost);
+      // 有效摊薄负成本（cost !== 0 && Number.isFinite(cost)）计入成本基数与绝对浮盈；
+      // 仅零成本（cost === 0）不可用于收益率分母且归入 costNotUsable。
+      const hasUsableCost = shares > 0 && costKnown && rawCost !== 0;
       if (hasPrice) mv += shares * p;
       else if (shares > 0) missingPrice += 1;
-      if (costKnown) cost += shares * rawCost;
-      else if (shares > 0) missingCost += 1;
-      if (shares > 0 && costKnown && rawCost <= 0) costNotUsable += 1;
+      if (hasUsableCost) {
+        cost += shares * rawCost;
+        costCount += 1;
+      } else if (shares > 0) {
+        if (costKnown) costNotUsable += 1;
+        else missingCost += 1;
+      }
       if (hasPrice && hasUsableCost) {
         pnlMv += shares * p;
-        pnlCost += shares * Number(r.cost);
+        pnlCost += shares * rawCost;
         pnlCount += 1;
       }
     });
@@ -273,7 +285,7 @@
     });
     const pnl = pnlMv - pnlCost;
     return {
-      mv, cost, pnlMv, pnlCost, pnl, pnlCount, missingPrice, missingCost, costNotUsable,
+      mv, cost, costCount, pnlMv, pnlCost, pnl, pnlCount, missingPrice, missingCost, costNotUsable,
       hasPrice: mv > 0,
       pnlPct: pnlCost > 0 ? pnl / pnlCost : null,
       coverage,

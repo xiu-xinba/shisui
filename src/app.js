@@ -41,6 +41,7 @@ const state = {
   market: null,
   marketError: null,
   marketLoading: false,
+  marketRefreshing: false,
   rows: [],
   holdingsLoaded: false,
   holdingsLoadState: "loading",
@@ -226,12 +227,6 @@ function applyTheme(name, rerender = true) {
 }
 
 /* ---------- 基础工具 ---------- */
-function h(tag, cls, html) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (html != null) e.innerHTML = html;
-  return e;
-}
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (m) => ({
     "&": "&amp;",
@@ -246,6 +241,17 @@ function finiteNumber(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
+function setBusyButton(btn, busy) {
+  if (!btn || !btn.isConnected) return;
+  if (busy) {
+    btn.setAttribute("aria-disabled", "true");
+    btn.setAttribute("aria-busy", "true");
+  } else {
+    btn.removeAttribute("aria-disabled");
+    btn.removeAttribute("aria-busy");
+  }
+}
+const busyAttrs = (busy) => (busy ? ' aria-disabled="true" aria-busy="true"' : "");
 
 /** 演示态页头 badge：每个内容页都显示，罗盘传入同名 badge 时去重。 */
 function demoBadgeHtml() {
@@ -299,12 +305,13 @@ function contextBarHtml() {
   const date = state.market?.trade_date || "";
   const provenance = marketProvenanceText();
   const mode = marketModeText();
+  const busy = state.marketLoading || state.marketRefreshing;
   return `<div class="context-bar" role="group" aria-label="数据上下文">
     <span class="ctx-date">数据 <b>${esc(date || (state.marketLoading ? "加载中…" : "未获取"))}</b>${state.marketLoading ? `<span class="ctx-loading">刷新中…</span>` : ""}</span>
     <span class="ctx-src" title="${esc(marketProvenanceTitle(provenance))}">${esc(provenance)}</span>
     <span class="ctx-mode"${mode ? "" : " hidden"}>${esc(mode)}</span>
     <span class="spacer"></span>
-    <button type="button" class="btn btn-quiet btn-sm" data-retry-market${state.marketLoading ? " disabled" : ""}>${icon("refresh")}刷新</button>
+    <button type="button" class="btn btn-quiet btn-sm" data-retry-market${busyAttrs(busy)}>${icon("refresh")}刷新</button>
   </div>`;
 }
 
@@ -470,8 +477,10 @@ document.addEventListener("click", (e) => {
 
 // 错误横幅里的重试按钮用事件委托，隐藏 pane 中的实例同样生效。
 document.addEventListener("click", (e) => {
-  if (e.target.closest("[data-retry-market]")) {
+  const btn = e.target.closest("[data-retry-market]");
+  if (btn) {
     e.preventDefault();
+    if (state.marketLoading || state.marketRefreshing || btn.getAttribute("aria-disabled") === "true") return;
     refreshMarket();
   }
 });
@@ -482,7 +491,7 @@ document.addEventListener("keydown", (e) => {
   const nav = e.target.closest?.("[data-nav]");
   if (!nav || nav.tagName === "BUTTON") return;
   e.preventDefault();
-  navigate(nav.dataset.nav, { section: nav.dataset.section });
+  navigate(nav.dataset.nav, { section: nav.dataset.section, researchMode: nav.dataset.researchMode });
 });
 
 /* ---------- 顶栏 / 状态 ---------- */
@@ -552,36 +561,15 @@ function setStatus() {
   if (compassStatus && compassStatus.isConnected) compassStatus.innerHTML = pageStatusHtml(marketStatusModel());
 }
 
-function loadingPage(title, text) {
-  return `<div class="page-head"><div class="page-title-row"><h1>${esc(title)}</h1>${demoBadgeHtml()}</div><div class="sub">${esc(text)}</div></div>
-    <div class="rs-card" style="display:flex;align-items:center;gap:12px;color:var(--label-2)">
-      <span class="spinner on"></span><span>${esc(text)}</span>
-    </div>`;
-}
-
-// 行情错误横幅：有旧数据时标明“显示上次数据”，无数据时由失败页承载。
-function marketErrorBanner() {
-  if (!state.marketError) return "";
-  const m = state.market;
-  const msg = m
-    ? `行情刷新失败，当前显示 ${m.trade_date || "上次"} 的数据：${state.marketError}`
-    : `行情加载失败：${state.marketError}`;
-  return `<div class="rs-note market-banner" role="alert">
-    <span>${esc(msg)}</span>
-    <button class="btn btn-ghost btn-sm" data-retry-market ${state.marketLoading ? "disabled" : ""}>重试行情</button>
-  </div>`;
-}
-
-function marketFailurePage(title) {
-  return `<div class="page-head"><div class="page-title-row"><h1>${esc(title)}</h1>${demoBadgeHtml()}</div><div class="sub" style="color:var(--red)">行情加载失败</div></div>
-    <div class="rs-card">${marketErrorBanner()}${packFailureNoteHtml()}</div>`;
+function syncRetryMarketButtons(busy = state.marketLoading || state.marketRefreshing) {
+  document.querySelectorAll("[data-retry-market]").forEach((b) => setBusyButton(b, busy));
 }
 
 /* ---------- 行情加载 ---------- */
 async function loadMarket(force = false) {
   if (state.marketLoading) return;
   state.marketLoading = true;
-  document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
+  syncRetryMarketButtons(true);
   setStatus();
 
   // 无旧数据时先把 loading 页顶上去；有旧数据则保持原样，避免闪白。
@@ -609,7 +597,6 @@ async function loadMarket(force = false) {
     }
   } finally {
     state.marketLoading = false;
-    document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = false; });
     setStatus();
     if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
@@ -617,19 +604,20 @@ async function loadMarket(force = false) {
     else if (currentPage === "report") renderReportPage();
     // 罗盘页只更新健康条（data_mode 随新快照变化），不重建页面以免冲掉表单草稿。
     else if (currentPage === "compass") renderCompassHealth();
+    syncRetryMarketButtons();
   }
 }
 
 async function refreshMarket() {
-  if (state.marketLoading) return;
-  document.querySelectorAll("[data-retry-market]").forEach((b) => { b.disabled = true; });
+  if (state.marketLoading || state.marketRefreshing) return;
+  state.marketRefreshing = true;
+  syncRetryMarketButtons(true);
   state.refreshGen += 1;
   try {
     await Promise.all([loadMarket(true), computeSignals(), refreshCompassFromTopBar()]);
   } finally {
-    document.querySelectorAll("[data-retry-market]").forEach((b) => {
-      if (b.isConnected) b.disabled = false;
-    });
+    state.marketRefreshing = false;
+    syncRetryMarketButtons();
   }
 }
 
@@ -669,34 +657,6 @@ function dataSourcesHtml(m) {
   return `${modeLine}<details class="raw source-details"><summary>数据来源与日期（${list.length} 项；缓存抓取日 ≠ 数据日期）</summary><div class="source-list">${rows}</div></details>`;
 }
 
-/** P1.7b：无 Pack 且必需数据失败时，明示未初始化/校验失败，不编造数据。 */
-function packFailureNoteHtml() {
-  if (IS_DEMO) {
-    return `<div class="rs-note">网页预览不读写本机 Pack；请在桌面版使用。</div>`;
-  }
-  if (state.packStatusLoading) {
-    return `<div class="rs-note">正在读取本地 Pack 状态…</div>`;
-  }
-  // 状态读取失败时不能归成“未初始化”（状态未知 ≠ 没有 Pack）。
-  if (!state.packStatus && state.packStatusError) {
-    return `<div class="rs-note err">本地 Pack 状态读取失败：${esc(state.packStatusError)}；无法判断 Pack 是否可用。</div>`;
-  }
-  const view = RM.packStatusView(state.packStatus);
-  if (view.valid) {
-    // 失败页没有 market 快照，页面未展示任何 Pack 数据；只说明 Pack 与本次失败的关系。
-    const id = state.packStatus?.pack_id || "—";
-    const asOf = state.packStatus?.as_of || "—";
-    return `<div class="rs-note">本地 Pack ${esc(id)}（as_of ${esc(asOf)}）可用，但当前必需行情未能加载/装配；不会用 Pack 旧数据冒充当日。可稍后刷新或检查数据源。</div>`;
-  }
-  if (view.invalid) {
-    return `<div class="rs-note err">本地 Pack 校验失败${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用时不会用旧值冒充当日。</div>`;
-  }
-  if (view.missing) {
-    return `<div class="rs-note err">本地 Pack 未初始化${view.error ? `：${esc(view.error)}` : ""}；必需数据不可用。</div>`;
-  }
-  return "";
-}
-
 function overviewFocusHtml(focusShown, focusHidden, emptyText) {
   return `<div class="ov-focus-list">
     ${focusShown.length ? focusShown.map((f) => `
@@ -713,14 +673,15 @@ function overviewFocusHtml(focusShown, focusHidden, emptyText) {
 function overviewUnavailableHtml(status) {
   const focusShown = state.rows.slice(0, OVERVIEW_FOCUS_LIMIT);
   const focusHidden = state.rows.length - focusShown.length;
+  const busy = state.marketLoading || state.marketRefreshing;
   const rows = focusShown.map((r) => {
-    const costOk = Number.isFinite(Number(r.cost)) && Number(r.cost) > 0;
+    const costNum = finiteNumber(r.cost);
     const sharesOk = Number.isFinite(Number(r.shares)) && Number(r.shares) > 0;
     const name = r.name || r.code;
     return `<button type="button" class="ov-focus" data-focus-code="${esc(r.code)}"
       aria-label="打开 ${esc(name)}（${esc(r.code)}）详情">
     <span class="ov-focus-name">${esc(name)}<span class="ov-signal-code">${esc(r.code)}</span></span>
-    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${costOk ? Number(r.cost).toFixed(3) : "—"} · 份额 ${sharesOk ? fmtShares(r.shares) : "—"}</span></span>
+    <span class="ov-focus-right"><span class="ov-focus-note">成本 ${costNum !== null ? costNum.toFixed(3) : "—"} · 份额 ${sharesOk ? fmtShares(r.shares) : "—"}</span></span>
   </button>`;
   }).join("");
   return `${pageHead("总览", { context: true })}
@@ -745,7 +706,7 @@ function overviewUnavailableHtml(status) {
         <div class="section-head"><h2>市场证据</h2></div>
         <div class="ov-empty">行情尚未读取成功，市场温度、量能、估值与结构证据暂不可用。</div>
         <div class="ov-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-retry-market>重试行情</button>
+          <button type="button" class="btn btn-primary btn-sm" data-retry-market${busyAttrs(busy)}>重试行情</button>
           <button type="button" class="btn btn-ghost btn-sm" data-open-data>数据与缓存</button>
         </div>
       </section>
@@ -932,10 +893,12 @@ function renderOverview() {
         { name: "持仓市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
         {
           name: "可计算浮盈",
-          valueHtml: stats.pnlPct !== null ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
+          valueHtml: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
           value: "—",
-          note: stats.pnlPct !== null ? `${fmtPct(stats.pnlPct)} · ${coverageNote}` : coverageNote,
-          tone: stats.pnlPct === null ? "" : stats.pnl >= 0 ? "pos" : "neg",
+          note: stats.pnlCount > 0
+            ? `${stats.pnlPct !== null ? fmtPct(stats.pnlPct) : "—"} · ${coverageNote}`
+            : coverageNote,
+          tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
         },
         { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
       ])}
@@ -1039,44 +1002,54 @@ function isRevisionCommandUnavailable(error, cmd) {
      text.includes("unknown command") || text.includes("not found"));
 }
 
-async function loadHoldings() {
-  // 重新读取也走提交队列（save=false）：避免读取与进行中的保存互相覆盖。
-  state.holdingsLoadState = "loading";
-  state.holdingsError = null;
-  try {
-    await commitHoldings(async () => {
-      try {
-        const loaded = await inv("load_holdings_state");
-        if (!loaded || !Array.isArray(loaded.holdings) || typeof loaded.revision !== "string") {
-          throw new Error("load_holdings_state 返回格式异常");
-        }
-        return {
-          rows: loaded.holdings.map(normHolding),
-          revision: loaded.revision,
-        };
-      } catch (e) {
-        if (!isRevisionCommandUnavailable(e, "load_holdings_state")) throw e;
-        // 兼容旧本地服务二进制：可继续使用，但本次会话无法检测冲突。
-        const rows = await inv("load_holdings");
-        return { rows: rows.map(normHolding), revision: null };
-      }
-    }, { save: false });
+let holdingsLoadPromise = null;
+
+function loadHoldings() {
+  // 并发调用复用同一在途 Promise；首次未加载或失败重读时先标 loading，已有持仓（冲突重读）
+  // 等队列出队真正读取时再置 loading，避免阻塞排在前面的保存操作。
+  if (holdingsLoadPromise) return holdingsLoadPromise;
+  if (!state.holdingsLoaded || state.holdingsLoadState === "error") {
+    state.holdingsLoadState = "loading";
     state.holdingsError = null;
-    state.holdingsLoaded = true;
-    state.holdingsLoadState = "ready";
-    if (currentPage === "holdings") renderHoldings();
-    else if (currentPage === "overview") renderOverview();
-    else if (currentPage === "research") renderResearch();
-    else if (currentPage === "report") renderReportPage();
-  } catch (e) {
-    state.holdingsError = String(e);
-    state.holdingsLoaded = true;
-    state.holdingsLoadState = "error";
-    if (currentPage === "holdings") renderHoldings();
-    else if (currentPage === "overview") renderOverview();
-    else if (currentPage === "research") renderResearch();
-    else if (currentPage === "report") renderReportPage();
   }
+  holdingsLoadPromise = (async () => {
+    try {
+      await commitHoldings(async () => {
+        state.holdingsLoadState = "loading";
+        state.holdingsError = null;
+        try {
+          const loaded = await inv("load_holdings_state");
+          if (!loaded || !Array.isArray(loaded.holdings) || typeof loaded.revision !== "string") {
+            throw new Error("load_holdings_state 返回格式异常");
+          }
+          return {
+            rows: loaded.holdings.map(normHolding),
+            revision: loaded.revision,
+          };
+        } catch (e) {
+          if (!isRevisionCommandUnavailable(e, "load_holdings_state")) throw e;
+          // 兼容旧本地服务二进制：可继续使用，但本次会话无法检测冲突。
+          const rows = await inv("load_holdings");
+          return { rows: rows.map(normHolding), revision: null };
+        }
+      }, { save: false, recompute: false });
+      state.holdingsError = null;
+      state.holdingsLoaded = true;
+      state.holdingsLoadState = "ready";
+      computeSignals();
+    } catch (e) {
+      state.holdingsError = String(e);
+      state.holdingsLoaded = true;
+      state.holdingsLoadState = "error";
+    } finally {
+      holdingsLoadPromise = null;
+      if (currentPage === "holdings") renderHoldings();
+      else if (currentPage === "overview") renderOverview();
+      else if (currentPage === "research") renderResearch();
+      else if (currentPage === "report") renderReportPage();
+    }
+  })();
+  return holdingsLoadPromise;
 }
 
 function normHolding(x) {
@@ -1153,10 +1126,18 @@ function holdingsConflictNoticeHtml() {
 function wireHoldingsConflictReload(root) {
   const btn = root?.querySelector("[data-holdings-conflict-reload]");
   btn?.addEventListener("click", async () => {
-    if (btn.disabled || !root.isConnected) return;
-    btn.disabled = true;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true" || !root.isConnected) return;
+    const originalHtml = btn.innerHTML;
+    setBusyButton(btn, true);
     btn.textContent = "重新读取中…";
-    await loadHoldings();
+    try {
+      await loadHoldings();
+    } finally {
+      if (btn.isConnected) {
+        setBusyButton(btn, false);
+        btn.innerHTML = originalHtml;
+      }
+    }
     if (!root.isConnected) return;
     if (state.holdingsLoadState === "ready") {
       root.innerHTML = `<div class="settings-status ok">已重新读取，请再次提交。</div>`;
@@ -1200,7 +1181,7 @@ function sortedHoldingsItems(items) {
       case "price": return quotePrice ?? -Infinity;
       case "cost": return Number.isFinite(row.cost) ? row.cost : -Infinity;
       case "pnl":
-        return quotePrice != null && row.cost > 0
+        return quotePrice != null && Number.isFinite(row.cost) && row.cost > 0
           ? quotePrice / row.cost - 1
           : -Infinity;
       case "ret20": return tech?.metrics?.ret20 ?? -Infinity;
@@ -1221,17 +1202,17 @@ function sortedHoldingsItems(items) {
 
 function holdingsRowHtml(item) {
   const { row, index, tech, quote, techError } = item;
-  const cost = Number(row.cost);
+  const cost = finiteNumber(row.cost);
   const quotePrice = Number.isFinite(quote?.price) && quote.price > 0 ? quote.price : null;
-  const pnl = quotePrice != null && cost > 0 ? quotePrice / cost - 1 : null;
-  const pnlText = quotePrice != null ? (cost > 0 ? fmtPct(pnl) : "不适用") : "—";
-  const pnlTitle = tech && cost <= 0 ? "成本不大于 0，收益率不适用（成本与份额仍如实展示）" : "";
+  const pnl = quotePrice != null && cost !== null && cost > 0 ? quotePrice / cost - 1 : null;
+  const pnlText = pnl !== null ? fmtPct(pnl) : "—";
+  const pnlTitle = cost !== null && cost <= 0 ? "成本不大于 0，收益率不适用（成本与份额仍如实展示）" : "";
   const meta = row.source
     ? (row.as_of ? `${row.source} · 截至 ${row.as_of}` : `${row.source} · 数据日期未知`)
     : "";
   const name = row.name || tech?.name || "未命名";
   const priceText = quotePrice != null ? quotePrice.toFixed(3) : "—";
-  const costText = Number.isFinite(cost) ? cost.toFixed(3) : "—";
+  const costText = cost !== null ? cost.toFixed(3) : "—";
   // 技术语气 chip：偏强/偏弱/中性（事实描述，不含加减仓指令）。
   const toneHtml = tech
     ? `<span class="verdict ${RM.toneClass(tech.tone)}">${RM.toneLabel(tech.tone)}</span>`
@@ -1473,12 +1454,12 @@ function renderHoldings() {
     <div class="hold-summary is-compact">
       ${ledgerMetrics("持仓汇总", [
         { name: "市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
-        { name: "成本", valueHtml: stats.cost > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
+        { name: "成本", valueHtml: stats.costCount > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
         {
           name: "浮动盈亏",
           valueHtml: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
           value: "—",
-          note: `${stats.pnlPct !== null ? fmtPct(stats.pnlPct) + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
+          note: `${stats.pnlCount > 0 ? (stats.pnlPct !== null ? fmtPct(stats.pnlPct) : "—") + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
           tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
         },
         { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
@@ -1641,11 +1622,6 @@ async function computeSignals() {
   }
 }
 
-/** 信号与持仓版本是否一致；不一致时页面要给出明确提示而不是混用数据。 */
-function signalsStale() {
-  return state.signalsRev !== state.holdingsRev;
-}
-
 function openHoldingForm(index) {
   const editing = index !== null && index !== undefined;
   const r = editing ? state.rows[index] : { code: "", name: "", cost: 0, shares: 0 };
@@ -1659,6 +1635,7 @@ function openHoldingForm(index) {
     ? String(Number(r.cost))
     : "";
   const deleteCode = originalCode;
+  const deleteName = String(r.name ?? "").trim();
   openSheet(`${sheetHead(editing ? "编辑持仓" : "添加持仓")}
     <div id="hf-error" class="error" role="alert" hidden style="margin-bottom:10px"></div>
     <div class="form-row"><label for="hf-code">ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" aria-describedby="hf-error" value="${esc(r.code)}"></div>
@@ -1799,7 +1776,8 @@ function openHoldingForm(index) {
     setBusy(true);
     let confirmed;
     try {
-      confirmed = await confirm("删除这只持仓？");
+      const deleteTarget = deleteName ? `「${deleteName}」（${deleteCode}）` : `「${deleteCode}」`;
+      confirmed = await confirm(`确定删除持仓${deleteTarget}？仅从本地持仓列表移除，不删除历史行情缓存与研判报告。`);
     } catch (e) {
       busy = false;
       setBusy(false);
@@ -1847,12 +1825,6 @@ function holdingIndexByCode(code) {
   const c = String(code || "").trim();
   if (!c) return -1;
   return state.rows.findIndex((r) => String(r.code).trim() === c);
-}
-
-function openHoldingDetail(index) {
-  const r = state.rows[index];
-  if (!r) return;
-  openHoldingDetailByCode(String(r.code).trim());
 }
 
 function openHoldingDetailByCode(code) {
@@ -1918,7 +1890,13 @@ function renderDetailPanel() {
   $("#dp-close")?.addEventListener("click", closeDetailPanel);
   $("#dp-close-btn")?.addEventListener("click", closeDetailPanel);
   $("#dp-edit")?.addEventListener("click", () => openHoldingForm(index));
-  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v, "panel"));
+  if (v?.tech) {
+    const targetCode = String(r.code).trim();
+    requestAnimationFrame(() => {
+      if (currentPage !== "holdings" || !isWideEnough() || String(state.detailCode || "").trim() !== targetCode) return;
+      initHoldingChart("holding-chart", v, "panel");
+    });
+  }
   const verifyBox = document.getElementById("etf-verify");
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
@@ -1938,29 +1916,36 @@ function holdingDetailBody(index) {
   const lastDate = Array.isArray(v?.dates) && v.dates.length ? v.dates[v.dates.length - 1] : "";
   const marketDate = state.market?.trade_date || "";
   const staleSignal = Boolean(lastDate && marketDate && lastDate < marketDate);
-  // B8：详情与列表同口径——市值/浮盈不用 0 或技术尾价替代缺失。
-  const sharesNum = Number(r.shares);
-  const sharesOk = Number.isFinite(sharesNum) && sharesNum > 0;
-  const costNum = Number(r.cost);
-  const costOk = Number.isFinite(costNum) && costNum > 0;
+  // B8：详情与列表同口径——市值/浮盈不用 0 或技术尾价替代缺失；有效负成本计入金额，收益率仅 cost > 0 时计算。
+  const sharesNum = finiteNumber(r.shares);
+  const sharesOk = sharesNum !== null && sharesNum > 0;
+  const costNum = finiteNumber(r.cost);
+  const costValid = costNum !== null && costNum !== 0;
   const marketValue = quotePrice != null && sharesOk ? quotePrice * sharesNum : null;
-  const pnlPct = quotePrice != null && costOk ? quotePrice / costNum - 1 : null;
-  const pnlAmount = quotePrice != null && costOk && sharesOk ? (quotePrice - costNum) * sharesNum : null;
+  const pnlPct = quotePrice != null && costNum !== null && costNum > 0 ? quotePrice / costNum - 1 : null;
+  const pnlAmount = quotePrice != null && costValid && sharesOk ? (quotePrice - costNum) * sharesNum : null;
   const marketValueText = quotePrice == null ? "—" : !sharesOk ? "不适用" : fmtWanH(marketValue);
-  const pnlText = quotePrice == null
-    ? "—"
-    : !costOk
-      ? "不适用"
-      : `${fmtPct(pnlPct)}${sharesOk ? ` · ${pnlAmount >= 0 ? "+" : ""}${fmtWanH(pnlAmount)}` : " · 金额—"}`;
+  let pnlText = "—";
+  let pnlTone = "";
+  if (quotePrice != null && costValid) {
+    const pctPart = pnlPct !== null ? fmtPct(pnlPct) : "—";
+    if (pnlAmount !== null) {
+      pnlText = `${pctPart} · ${pnlAmount >= 0 ? "+" : ""}${fmtWanH(pnlAmount)}`;
+      pnlTone = pctClass(pnlAmount);
+    } else if (pnlPct !== null) {
+      pnlText = `${pctPart} · 金额—`;
+      pnlTone = pctClass(pnlPct);
+    }
+  }
   const holdingMetrics = [
     ["份额", fmtShares(r.shares), ""],
-    ["成本", Number.isFinite(Number(r.cost)) ? Number(r.cost).toFixed(3) : "—", ""],
+    ["成本", costNum !== null ? costNum.toFixed(3) : "—", ""],
   ];
   const metrics = [
     ...holdingMetrics,
     ["现价", quotePrice != null ? quotePrice.toFixed(3) : "—", ""],
     ["持仓市值", marketValueText, ""],
-    ["浮动盈亏", pnlText, pnlPct != null ? pctClass(pnlPct) : ""],
+    ["浮动盈亏", pnlText, pnlTone],
     ...(s ? [
       ["20 日动量", fmtPct(s.metrics.ret20), pctClass(s.metrics.ret20)],
       ["RSI (14)", s.metrics.rsi14.toFixed(0), ""],
@@ -2087,38 +2072,70 @@ function openHoldingDetailSheet(index) {
 
   $("#hd-edit")?.addEventListener("click", () => openHoldingForm(index));
   $("#hd-close")?.addEventListener("click", () => requestCloseSheet());
-  if (v?.tech) requestAnimationFrame(() => initHoldingChart("holding-chart", v));
+  if (v?.tech) {
+    const targetCode = String(r.code).trim();
+    const token = sheetSeq;
+    requestAnimationFrame(() => {
+      if (token !== sheetSeq || !overlayEl.classList.contains("open") || state.sheetKind !== "detail") return;
+      if (String(state.detailCode || "").trim() !== targetCode) return;
+      initHoldingChart("holding-chart", v, "sheet");
+    });
+  }
   const verifyBox = document.getElementById("etf-verify");
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
-/**
- * 持仓走势图（第四组：侧栏面板与模态 sheet 各自管理实例）。
- * owner="panel" → state.panelChart；owner="sheet" → state.sheetChart。
- * 模态弹层开合只销毁 sheetChart，不波及侧栏面板的图；同一 owner 重建时
- * 只替换自己的旧实例。
- */
-function initHoldingChart(divId, v, owner = "sheet") {
-  const div = document.getElementById(divId);
-  if (!div || !window.echarts || !v?.closes || v.closes.length < 2) return;
-  const refKey = owner === "panel" ? "panelChart" : "sheetChart";
-  if (state[refKey]) { try { state[refKey].dispose(); } catch (e) {} state[refKey] = null; }
-  const tail = Math.max(0, v.closes.length - 250);
-  const closes = v.closes.slice(tail);
-  const dates = v.dates.slice(tail).map((d) => d.slice(5));
-  const ma = (w) => closes.map((_, i) => {
-    if (i + 1 < w) return "-";
+/** 格式化图表日期标签：安全处理缺失/短日期字符串。 */
+function formatChartDateLabel(raw) {
+  if (raw == null) return "—";
+  const s = String(raw).trim();
+  if (!s) return "—";
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(5, 10) : (s.length > 5 ? s.slice(5) : s);
+}
+
+/** 规范化图表序列，安全处理缺失日期与 NaN/null 收盘价。 */
+function normalizeChartSeries(rawDates, rawCloses, limit = 0) {
+  const closesArr = Array.isArray(rawCloses) ? rawCloses : [];
+  const datesArr = Array.isArray(rawDates) ? rawDates : [];
+  const start = limit > 0 ? Math.max(0, closesArr.length - limit) : 0;
+  const dates = [];
+  const closes = [];
+  let validCount = 0;
+  for (let i = start; i < closesArr.length; i++) {
+    dates.push(formatChartDateLabel(datesArr[i]));
+    const val = finiteNumber(closesArr[i]);
+    if (val !== null) validCount += 1;
+    closes.push(val);
+  }
+  return { dates, closes, validCount };
+}
+
+/** 计算移动均线序列：窗口内任一点缺失时返回 "-"，避免 NaN 污染整条曲线。 */
+function computeMovingAverage(closes, window, digits = 4) {
+  return closes.map((_, i) => {
+    if (i + 1 < window) return "-";
     let sum = 0;
-    for (let k = i + 1 - w; k <= i; k++) sum += closes[k];
-    return +(sum / w).toFixed(4);
+    for (let k = i + 1 - window; k <= i; k++) {
+      const val = closes[k];
+      if (val === null || !Number.isFinite(val)) return "-";
+      sum += val;
+    }
+    return +(sum / window).toFixed(digits);
   });
+}
+
+/** 共享折线图构建与挂载：销毁同槽旧实例，rAF 二次校验连接与激活态后调整尺寸。 */
+function mountLineChart({ div, refKey, isStillActive, dates, series, duration = 600, gridRight = 10, xLabelDivisor = 5 }) {
+  if (!div || !div.isConnected || !window.echarts) return null;
+  if (typeof isStillActive === "function" && !isStillActive()) return null;
+  if (state[refKey]) { try { state[refKey].dispose(); } catch (e) {} state[refKey] = null; }
   const chart = echarts.init(div, null, { renderer: "canvas" });
   const animate = motionName !== "reduced";
   chart.setOption({
     animation: animate,
-    animationDuration: animate ? 600 : 0,
+    animationDuration: animate ? duration : 0,
     animationEasing: "cubicOut",
-    grid: { left: 4, right: 10, top: 30, bottom: 2, containLabel: true },
+    grid: { left: 4, right: gridRight, top: 30, bottom: 2, containLabel: true },
     legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
     tooltip: {
       trigger: "axis",
@@ -2133,7 +2150,7 @@ function initHoldingChart(divId, v, owner = "sheet") {
         const list = Array.isArray(params) ? params : [params];
         const head = list[0]?.axisValue ?? "";
         const rows = list
-          .filter((p) => p.value !== "-" && p.value != null)
+          .filter((p) => p.value !== "-" && finiteNumber(p.value) !== null)
           .map((p) => `${p.marker}${esc(p.seriesName)} ${Number(p.value).toFixed(3)}`)
           .join("<br>");
         return `${esc(head)}<br>${rows}`;
@@ -2142,13 +2159,57 @@ function initHoldingChart(divId, v, owner = "sheet") {
     xAxis: {
       type: "category", data: dates, boundaryGap: false,
       axisLine: { show: false }, axisTick: { show: false },
-      axisLabel: { color: C.axis, fontSize: 10.5, interval: Math.max(1, Math.floor(dates.length / 5)) },
+      axisLabel: { color: C.axis, fontSize: 10.5, interval: Math.max(1, Math.floor(dates.length / xLabelDivisor)) },
     },
     yAxis: {
       scale: true,
       splitLine: { lineStyle: { color: C.grid } },
       axisLabel: { color: C.axis, fontSize: 10.5, fontFamily: "Consolas, monospace" },
     },
+    series,
+  });
+  state[refKey] = chart;
+  requestAnimationFrame(() => {
+    if (state[refKey] !== chart || !div.isConnected) return;
+    if (typeof isStillActive === "function" && !isStillActive()) return;
+    try { chart.resize(); } catch (e) {}
+  });
+  return chart;
+}
+
+/**
+ * 持仓走势图（第四组：侧栏面板与模态 sheet 各自管理实例）。
+ * owner="panel" → state.panelChart；owner="sheet" → state.sheetChart。
+ * 模态弹层开合只销毁 sheetChart，不波及侧栏面板的图；同一 owner 重建时
+ * 只替换自己的旧实例。
+ */
+function initHoldingChart(divId, v, owner = "sheet") {
+  const isStillActive = () => {
+    if (owner === "panel") {
+      const panel = $("#detail-panel");
+      if (currentPage !== "holdings" || !isWideEnough() || state.detailCode == null) return false;
+      if (!panel || !panel.isConnected || panel.hidden) return false;
+      if (v?.holding?.code && String(v.holding.code).trim() !== String(state.detailCode).trim()) return false;
+      return true;
+    }
+    if (!overlayEl.classList.contains("open") || state.sheetKind !== "detail") return false;
+    if (v?.holding?.code && state.detailCode != null && String(v.holding.code).trim() !== String(state.detailCode).trim()) return false;
+    return true;
+  };
+  if (!isStillActive() || !window.echarts) return;
+  const scopeRoot = owner === "panel" ? $("#detail-panel") : $("#sheet");
+  const scopedDiv = scopeRoot?.querySelector?.(`#${CSS.escape(divId)}`);
+  const div = (scopedDiv && scopedDiv.id === divId ? scopedDiv : null) || document.getElementById(divId);
+  const { dates, closes, validCount } = normalizeChartSeries(v?.dates, v?.closes, 250);
+  if (!div || validCount < 2) return;
+  mountLineChart({
+    div,
+    refKey: owner === "panel" ? "panelChart" : "sheetChart",
+    isStillActive,
+    dates,
+    duration: 600,
+    gridRight: 10,
+    xLabelDivisor: 5,
     series: [
       {
         // C3：数据是 ETF 收盘价序列，图例不得写成「净值」。
@@ -2156,12 +2217,10 @@ function initHoldingChart(divId, v, owner = "sheet") {
         lineStyle: { width: 2, color: C.blue }, itemStyle: { color: C.blue },
         areaStyle: { color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: C.areaTop }, { offset: 1, color: C.areaBottom }] } },
       },
-      { name: "MA20", type: "line", data: ma(20), showSymbol: false, lineStyle: { width: 1.2, color: C.hold }, itemStyle: { color: C.hold } },
-      { name: "MA60", type: "line", data: ma(60), showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
+      { name: "MA20", type: "line", data: computeMovingAverage(closes, 20, 4), showSymbol: false, lineStyle: { width: 1.2, color: C.hold }, itemStyle: { color: C.hold } },
+      { name: "MA60", type: "line", data: computeMovingAverage(closes, 60, 4), showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
     ],
   });
-  state[refKey] = chart;
-  requestAnimationFrame(() => { try { chart.resize(); } catch (e) {} });
 }
 
 function resizeCharts() {
@@ -2170,31 +2229,37 @@ function resizeCharts() {
   try { if (state.panelChart) state.panelChart.resize(); } catch (e) {}
 }
 let lastWideLayout = isWideEnough();
+let resizePending = false;
 window.addEventListener("resize", () => {
-  resizeCharts();
-  const wide = isWideEnough();
-  if (wide === lastWideLayout) return;
-  lastWideLayout = wide;
-  if (currentPage !== "holdings" || state.detailCode == null) return;
-  // 只有详情弹层可跟随断点迁移；导入/编辑/AI/更新等工作面不得被详情顶替。
-  if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") {
-    if (!wide) renderDetailPanel(); // 窄窗隐藏背后侧栏，但不触碰当前工作面
-    return;
-  }
-  if (wide) {
-    // 窄窗模态 → 宽窗侧栏：关闭模态但保留 detailCode，重渲染出侧栏。
-    if (overlayEl.classList.contains("open")) closeSheet({ keepDetail: true });
-    state.detailSheetOpen = false;
-    renderHoldings();
-  } else {
-    // 宽窗侧栏 → 窄窗模态：保留代码，改为模态。
-    const index = holdingIndexByCode(state.detailCode);
-    const code = state.detailCode;
-    state.detailSheetOpen = false;
-    renderHoldings();
-    document.querySelector(`[data-hold-code="${CSS.escape(code)}"]`)?.focus?.();
-    if (index >= 0) openHoldingDetailSheet(index);
-  }
+  if (resizePending) return;
+  resizePending = true;
+  requestAnimationFrame(() => {
+    resizePending = false;
+    resizeCharts();
+    const wide = isWideEnough();
+    if (wide === lastWideLayout) return;
+    lastWideLayout = wide;
+    if (currentPage !== "holdings" || state.detailCode == null) return;
+    // 只有详情弹层可跟随断点迁移；导入/编辑/AI/更新等工作面不得被详情顶替。
+    if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") {
+      if (!wide) renderDetailPanel(); // 窄窗隐藏背后侧栏，但不触碰当前工作面
+      return;
+    }
+    if (wide) {
+      // 窄窗模态 → 宽窗侧栏：关闭模态但保留 detailCode，重渲染出侧栏。
+      if (overlayEl.classList.contains("open")) closeSheet({ keepDetail: true });
+      state.detailSheetOpen = false;
+      renderHoldings();
+    } else {
+      // 宽窗侧栏 → 窄窗模态：保留代码，改为模态。
+      const index = holdingIndexByCode(state.detailCode);
+      const code = state.detailCode;
+      state.detailSheetOpen = false;
+      renderHoldings();
+      document.querySelector(`[data-hold-code="${CSS.escape(code)}"]`)?.focus?.();
+      if (index >= 0) openHoldingDetailSheet(index);
+    }
+  });
 });
 
 /* ---------- 导入（sheet） ---------- */
@@ -2607,9 +2672,9 @@ function renderImportResult({ keepPreview = false } = {}) {
       <input class="cell num" data-i="${i}" data-k="shares" value="${sharesKnown ? esc(String(Number(row.shares))) : ""}"
         placeholder="${sharesKnown ? "" : "待确认"}" aria-label="第 ${i + 1} 行份额${sharesKnown ? "" : "（未识别，请填写）"}"
         ${sharesKnown ? "" : 'aria-describedby="ocr-pending-hint"'}>
-      <label class="ocr-review" title="逐行核对后勾选">
+      ${!isFile ? `<label class="ocr-review" title="逐行核对后勾选">
         <input type="checkbox" data-review="${i}" ${row.reviewed ? "checked" : ""}> 已核对
-      </label>
+      </label>` : `<span class="ocr-review" aria-hidden="true"></span>`}
       <button class="icon-btn sm" data-del="${i}" title="删除此行" aria-label="删除第 ${i + 1} 行${row.code ? `（${esc(row.code)}）` : ""}">${icon("trash")}</button>
     </div>`;
   }).join("");
@@ -2646,7 +2711,7 @@ function renderImportResult({ keepPreview = false } = {}) {
         <span class="card-title">${isFile ? "文件导入结果" : "识别结果"}</span>
         <span class="card-sub">${esc(metaText || "可直接修改再入库")}</span>
       </div>
-      <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>核对</span><span></span></div>
+      <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>${isFile ? "" : "核对"}</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
       ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
       <div id="ocr-pending-hint" class="hint" style="margin-top:8px"${pendingCount ? "" : " hidden"}>${pendingCount ? `有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。` : ""}</div>
@@ -2811,14 +2876,8 @@ async function mergePreview() {
   const notice = $("#import-notice");
   const btn = $("#btn-merge");
   if (importCommitPending || (btn && (btn.disabled || btn.getAttribute("aria-disabled") === "true"))) return;
-  // A2：点击合并即冻结当次预览与来源/日期——队列执行期间改预览不影响本次提交。
+  // A2：点击合并即冻结当次预览——队列执行期间改预览不影响本次提交。
   const frozenPreview = state.ocr.preview.map((r) => ({ ...r }));
-  const frozen = {
-    kind: state.ocr.kind,
-    source: state.ocr.source,
-    as_of: state.ocr.as_of,
-    as_of_known: state.ocr.as_of_known,
-  };
   // B1：OCR 行未逐行确认时，第一次点合并只提示，不触发保存。
   const unreviewed = frozenPreview.filter((r) => r.requires_manual_review && r.reviewed !== true);
   if (unreviewed.length) {
@@ -2962,7 +3021,9 @@ function researchWorkbenchHtml() {
   const degradationNote = RM.reportDegradationNote(report);
   const itemLabels = new Map(snapshot?.items.map((item) => [item.id, item.label]));
   const unavailable = workbenchInput(w.scope);
-  const disabled = w.busy ? " disabled" : "";
+  const busyAttr = busyAttrs(w.busy);
+  const buildDisabledAttr = w.busy ? busyAttr : unavailable ? ' aria-disabled="true"' : "";
+  const finSaveDisabledAttr = w.busy ? busyAttr : !w.financial ? ' aria-disabled="true"' : "";
   return `<section id="research-workbench" class="research-workbench" aria-label="研报工作台" aria-busy="${w.busy}">
     <div class="workbench-toolbar">
       <div class="workbench-scope" role="group" aria-label="研报范围">
@@ -2970,9 +3031,9 @@ function researchWorkbenchHtml() {
           aria-pressed="${w.scope === key}" class="btn btn-ghost">${label}</button>`).join("")}
       </div>
       <div class="workbench-actions">
-        <button type="button" class="btn btn-ghost" id="rw-import"${disabled}>${icon("upload")}导入研报</button>
-        <button type="button" class="btn ${snapshot ? "btn-ghost" : "btn-primary"}" id="rw-build"${w.busy || unavailable ? " disabled" : ""}>构建快照</button>
-        ${snapshot ? `<button type="button" class="btn btn-primary" id="rw-generate"${disabled}>${icon("sparkle")}生成研报</button>` : ""}
+        <button type="button" class="btn btn-ghost" id="rw-import"${busyAttr}>${icon("upload")}导入研报</button>
+        <button type="button" class="btn ${snapshot ? "btn-ghost" : "btn-primary"}" id="rw-build"${buildDisabledAttr}>构建快照</button>
+        ${snapshot ? `<button type="button" class="btn btn-primary" id="rw-generate"${busyAttr}>${icon("sparkle")}生成研报</button>` : ""}
         <input type="file" id="rw-import-file" accept=".json,application/json" hidden>
       </div>
     </div>
@@ -3003,8 +3064,8 @@ function researchWorkbenchHtml() {
         <p class="rw-fin-result" id="rw-fin-result">${w.financial
           ? esc([w.financial.company, w.financial.period, w.financial.unit, w.financial.scope === "consolidated" ? "合并报表" : "母公司报表"].filter(Boolean).join(" · "))
           : ""}</p>
-        <button type="button" class="btn btn-ghost" id="rw-fin-parse"${disabled}>解析并核对</button>
-        <button type="button" class="btn btn-ghost" id="rw-fin-save"${w.busy || !w.financial ? " disabled" : ""}>保存财报</button>
+        <button type="button" class="btn btn-ghost" id="rw-fin-parse"${busyAttr}>解析并核对</button>
+        <button type="button" class="btn btn-ghost" id="rw-fin-save"${finSaveDisabledAttr}>保存财报</button>
       </div>
     </section>` : ""}
 
@@ -3014,7 +3075,7 @@ function researchWorkbenchHtml() {
           <div><h2 id="rw-evidence-heading">证据</h2>
             <p class="section-meta">${finiteNumber(snapshot.coverage?.available) ?? 0} 条可用 · ${Array.isArray(snapshot.gaps) ? snapshot.gaps.length : 0} 项缺口</p>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${disabled}>导出证据包</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${busyAttr}>导出证据包</button>
         </div>
         <div class="rw-evidence" tabindex="0" role="region" aria-label="证据条目，可滚动">
           ${snapshot.items.length ? snapshot.items.map((item) => `<article class="rw-ev" data-ev-id="${esc(item.id)}" tabindex="-1">
@@ -3028,8 +3089,8 @@ function researchWorkbenchHtml() {
       <section class="workbench-panel" aria-labelledby="rw-report-heading">
         <div class="section-head"><h2 id="rw-report-heading">研报</h2>
           ${report ? `<div class="workbench-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="rw-save"${disabled}>保存</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="rw-export"${disabled}>导出</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-save"${busyAttr}>保存</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-export"${busyAttr}>导出</button>
           </div>` : ""}
         </div>
         ${report ? `<div class="rw-report">
@@ -3080,7 +3141,7 @@ function wireResearchWorkbench() {
     changeStatus(message);
     $("#research-workbench")?.setAttribute("aria-busy", "true");
     $("#research-workbench")?.querySelectorAll(".workbench-actions button, .workbench-footer button").forEach((button) => {
-      button.disabled = true;
+      setBusyButton(button, true);
     });
     try {
       const result = await action();
@@ -3090,6 +3151,10 @@ function wireResearchWorkbench() {
     } finally {
       if (seq === w.seq) {
         w.busy = false;
+        $("#research-workbench")?.setAttribute("aria-busy", "false");
+        $("#research-workbench")?.querySelectorAll(".workbench-actions button, .workbench-footer button").forEach((button) => {
+          setBusyButton(button, false);
+        });
         renderAndFocus(focusId);
       }
     }
@@ -3106,6 +3171,7 @@ function wireResearchWorkbench() {
     document.querySelector(`[data-rw-scope="${w.scope}"]`)?.focus({ preventScroll: true });
   }));
   $("#rw-build")?.addEventListener("click", () => {
+    if (w.busy) return;
     const unavailable = workbenchInput(w.scope);
     if (unavailable) { changeStatus(unavailable); return; }
     const rev = state.holdingsRev;
@@ -3124,23 +3190,40 @@ function wireResearchWorkbench() {
       changeStatus("已冻结当前证据。");
     });
   });
-  $("#rw-generate")?.addEventListener("click", () => run("正在生成研报…",
-    () => inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }),
-    (bundle) => {
-      w.bundle = bundle;
-      changeStatus("研报已生成，可核对引用。");
-    }));
-  $("#rw-save")?.addEventListener("click", () => run("正在保存研报…",
-    () => inv("save_research_bundle", { bundle: w.bundle }), (path) => changeStatus("已保存至 " + path)));
-  $("#rw-export")?.addEventListener("click", () => run("正在导出研报…",
-    () => inv("export_research_bundle", { bundle: w.bundle }), (paths) => changeStatus("已导出至 " + paths.join(" · "))));
-  $("#rw-pack")?.addEventListener("click", () => run("正在导出证据包…",
-    () => inv("export_evidence_pack", { snapshot: w.snapshot }), (path) => changeStatus("证据包已导出至 " + path)));
+  $("#rw-generate")?.addEventListener("click", () => {
+    if (!w.snapshot) return;
+    run("正在生成研报…",
+      () => inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }),
+      (bundle) => {
+        w.bundle = bundle;
+        changeStatus("研报已生成，可核对引用。");
+      });
+  });
+  $("#rw-save")?.addEventListener("click", () => {
+    if (!w.bundle) return;
+    run("正在保存研报…",
+      () => inv("save_research_bundle", { bundle: w.bundle }), (path) => changeStatus("已保存至 " + path));
+  });
+  $("#rw-export")?.addEventListener("click", () => {
+    if (!w.bundle) return;
+    run("正在导出研报…",
+      () => inv("export_research_bundle", { bundle: w.bundle }), (paths) => changeStatus("已导出至 " + paths.join(" · ")));
+  });
+  $("#rw-pack")?.addEventListener("click", () => {
+    if (!w.snapshot) return;
+    run("正在导出证据包…",
+      () => inv("export_evidence_pack", { snapshot: w.snapshot }), (path) => changeStatus("证据包已导出至 " + path));
+  });
 
-  $("#rw-import")?.addEventListener("click", () => $("#rw-import-file")?.click());
+  $("#rw-import")?.addEventListener("click", () => {
+    if (w.busy) return;
+    $("#rw-import-file")?.click();
+  });
   $("#rw-import-file")?.addEventListener("change", (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+    const input = event.target;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || w.busy) return;
     run("正在导入研报…", async () => inv("import_research_bundle", { text: await file.text() }), (bundle) => {
       w.bundle = bundle;
       w.snapshot = bundle.snapshot;
@@ -3164,10 +3247,15 @@ function wireResearchWorkbench() {
     $("#research-workbench")?.setAttribute("aria-busy", "false");
     ["#rw-build", "#rw-fin-save", "#rw-generate"].forEach((selector) => {
       const control = $(selector);
-      if (control) control.disabled = true;
+      if (control) {
+        control.setAttribute("aria-disabled", "true");
+        control.removeAttribute("aria-busy");
+      }
     });
-    $("#rw-import").disabled = false;
-    $("#rw-fin-parse").disabled = false;
+    ["#rw-import", "#rw-fin-parse"].forEach((selector) => {
+      const control = $(selector);
+      if (control) setBusyButton(control, false);
+    });
     $("#rw-fin-result").textContent = "";
     changeStatus("草稿已更改，请重新解析。");
   };
@@ -3183,8 +3271,11 @@ function wireResearchWorkbench() {
       discardSnapshot();
       changeStatus("财报已解析，可构建证据快照。");
     }));
-  $("#rw-fin-save")?.addEventListener("click", () => run("正在保存财报…",
-    () => inv("save_financial_report", { report: w.financial }), (path) => changeStatus("财报已保存至 " + path)));
+  $("#rw-fin-save")?.addEventListener("click", () => {
+    if (!w.financial) return;
+    run("正在保存财报…",
+      () => inv("save_financial_report", { report: w.financial }), (path) => changeStatus("财报已保存至 " + path));
+  });
 
   document.querySelectorAll("[data-rw-ref]").forEach((button) => button.addEventListener("click", () => {
     const evidence = [...document.querySelectorAll("[data-ev-id]")].find((row) => row.dataset.evId === button.dataset.rwRef);
@@ -3320,7 +3411,10 @@ function renderResearch() {
         renderIndexChart();
       });
     });
-    requestAnimationFrame(renderIndexChart);
+    requestAnimationFrame(() => {
+      if (currentPage !== "research" || state.researchMode !== "market" || state.researchTab !== "sentiment") return;
+      renderIndexChart();
+    });
   }
 }
 
@@ -3417,8 +3511,9 @@ function rsSentiment(model) {
   const sentimentObs = (model.marketObs || []).filter((o) => o.key.startsWith("sentiment:"));
   // 周期切换只在有足够点位时才有意义；空/单点序列不保留可点击的无操作控件。
   const idxPoints = Array.isArray(m.idx_points) ? m.idx_points : [];
-  const hasIdxSeries = idxPoints.length >= 2;
-  const idxLastDate = idxPoints.length ? idxPoints[idxPoints.length - 1].date : "";
+  const idxNorm = normalizeChartSeries(idxPoints.map((p) => p?.date), idxPoints.map((p) => p?.close));
+  const hasIdxSeries = idxNorm.validCount >= 2;
+  const idxLastDate = idxPoints.length ? (idxPoints[idxPoints.length - 1]?.date || "") : "";
   // H3：温度缺失或关键输入过期都不画环、不出 0 值；原因码直接来自后端。
   const ev = RM.marketEvidence(m);
   const tempNum = finiteNumber(m.temperature);
@@ -3691,60 +3786,31 @@ function rsHistory() {
 
 /* ---------- 行情图（研判·情绪） ---------- */
 function renderIndexChart() {
+  const isStillActive = () =>
+    currentPage === "research" &&
+    state.researchMode === "market" &&
+    state.researchTab === "sentiment" &&
+    Boolean(state.market);
+  if (!isStillActive() || !window.echarts) return;
   const div = document.getElementById("idx-chart");
-  if (!div || !window.echarts || !state.market) return;
-  if (state.idxChart) { try { state.idxChart.dispose(); } catch (e) {} state.idxChart = null; }
-  const pts = state.market.idx_points;
-  if (!pts || pts.length < 2) return;
-  const closesAll = pts.map((p) => p.close);
-  const datesAll = pts.map((p) => p.date.slice(5));
-  const maAll = closesAll.map((_, i) => {
-    if (i + 1 < 60) return "-";
-    let sum = 0;
-    for (let k = i + 1 - 60; k <= i; k++) sum += closesAll[k];
-    return +(sum / 60).toFixed(2);
-  });
-  const n = Math.min(state.idxPeriod, pts.length);
-  const closes = closesAll.slice(-n);
-  const dates = datesAll.slice(-n);
+  const pts = Array.isArray(state.market.idx_points) ? state.market.idx_points : [];
+  if (!div || pts.length < 2) return;
+  const norm = normalizeChartSeries(pts.map((p) => p?.date), pts.map((p) => p?.close));
+  if (norm.validCount < 2) return;
+  const maAll = computeMovingAverage(norm.closes, 60, 2);
+  const n = Math.min(state.idxPeriod, norm.closes.length);
+  const closes = norm.closes.slice(-n);
+  const dates = norm.dates.slice(-n);
   const ma = maAll.slice(-n);
-  const chart = echarts.init(div, null, { renderer: "canvas" });
-  const animate = motionName !== "reduced";
-  chart.setOption({
-    animation: animate,
-    animationDuration: animate ? 550 : 0,
-    animationEasing: "cubicOut",
-    grid: { left: 4, right: 12, top: 30, bottom: 2, containLabel: true },
-    legend: { top: 0, left: 0, icon: "circle", itemWidth: 8, itemHeight: 8, itemGap: 16, textStyle: { color: C.axis, fontSize: 10.5 } },
-    tooltip: {
-      trigger: "axis",
-      confine: true,
-      backgroundColor: C.tooltipBg,
-      borderWidth: 0,
-      padding: [8, 12],
-      textStyle: { color: C.tooltipFg, fontSize: 12 },
-      extraCssText: "border-radius:10px;box-shadow:0 4px 14px rgba(0,0,0,0.5);",
-      axisPointer: { type: "line", lineStyle: { color: C.label4, type: "dashed" } },
-      formatter: (params) => {
-        const list = Array.isArray(params) ? params : [params];
-        const head = list[0]?.axisValue ?? "";
-        const rows = list
-          .filter((p) => p.value !== "-" && p.value != null)
-          .map((p) => `${p.marker}${esc(p.seriesName)} ${Number(p.value).toFixed(3)}`)
-          .join("<br>");
-        return `${esc(head)}<br>${rows}`;
-      },
-    },
-    xAxis: {
-      type: "category", data: dates, boundaryGap: false,
-      axisLine: { show: false }, axisTick: { show: false },
-      axisLabel: { color: C.axis, fontSize: 10.5, interval: Math.max(1, Math.floor(dates.length / 6)) },
-    },
-    yAxis: {
-      scale: true,
-      splitLine: { lineStyle: { color: C.grid } },
-      axisLabel: { color: C.axis, fontSize: 10.5, fontFamily: "Consolas, monospace" },
-    },
+  if (closes.filter((v) => v !== null).length < 2) return;
+  mountLineChart({
+    div,
+    refKey: "idxChart",
+    isStillActive,
+    dates,
+    duration: 550,
+    gridRight: 12,
+    xLabelDivisor: 6,
     series: [
       {
         name: "沪深300", type: "line", data: closes, showSymbol: false,
@@ -3754,8 +3820,6 @@ function renderIndexChart() {
       { name: "MA60", type: "line", data: ma, showSymbol: false, lineStyle: { width: 1.2, color: C.ma60 }, itemStyle: { color: C.ma60 } },
     ],
   });
-  state.idxChart = chart;
-  requestAnimationFrame(() => { try { chart.resize(); } catch (e) {} });
 }
 
 function ringSvg(value, band) {
@@ -4169,17 +4233,16 @@ function aiProviderEditorHtml() {
       <label for="ai-model">模型</label>
       <div class="model-row">
         <div class="model-field" id="ai-model-field">
-          <input id="ai-model" placeholder="deepseek-v4.1-flash" value="${esc(draft.model)}" autocomplete="off" spellcheck="false"
-            role="combobox" aria-expanded="false" aria-controls="ai-model-list" aria-haspopup="listbox" aria-autocomplete="none">
-          <button type="button" class="model-caret" id="ai-model-caret" aria-label="从已获取的模型中选择" aria-haspopup="listbox" disabled>${icon("chevron", "model-caret-ic")}</button>
-          <div class="model-pop" id="ai-model-pop" hidden>
+          <input id="ai-model" placeholder="deepseek-v4.1-flash" value="${esc(draft.model)}" autocomplete="off" spellcheck="false">
+          <button type="button" class="model-caret" id="ai-model-caret" aria-label="从已获取的模型中选择" aria-expanded="false" aria-controls="ai-model-pop" aria-haspopup="dialog" disabled>${icon("chevron", "model-caret-ic")}</button>
+          <div class="model-pop" id="ai-model-pop" role="dialog" aria-label="选择模型" hidden>
             <div class="model-pop-head">
               <span class="model-pop-title">选择模型</span>
               <span class="model-pop-count" id="ai-model-pop-count"></span>
               <span class="spacer"></span>
               <button type="button" class="btn btn-quiet btn-sm" id="ai-model-refresh">${icon("refresh")}刷新</button>
             </div>
-            <input id="ai-model-search" class="model-pop-search" type="text" placeholder="搜索模型 ID" autocomplete="off" spellcheck="false" aria-label="搜索模型" role="searchbox">
+            <input id="ai-model-search" class="model-pop-search" type="text" placeholder="搜索模型 ID" autocomplete="off" spellcheck="false" aria-label="搜索模型" role="combobox" aria-expanded="true" aria-controls="ai-model-list" aria-autocomplete="list">
             <ul class="model-pop-list" id="ai-model-list" role="listbox" aria-label="可用模型"></ul>
             <div class="model-pop-empty" id="ai-model-pop-empty" hidden>没有匹配的模型</div>
           </div>
@@ -4192,10 +4255,10 @@ function aiProviderEditorHtml() {
     <div class="setting-actions ai-editor-actions">
       <button class="btn btn-primary btn-sm" id="ai-save">${icon("check")}保存</button>
       <button class="btn btn-ghost btn-sm" id="ai-test">测试连接</button>
-      <button class="btn btn-ghost btn-sm" id="ai-set-active"${!draft.id || isActive ? " disabled" : ""}>${isActive ? "已是当前" : "设为当前"}</button>
+      <button class="btn btn-ghost btn-sm" id="ai-set-active"${!draft.id || isActive ? ' aria-disabled="true"' : ""}>${isActive ? "已是当前" : "设为当前"}</button>
       <span class="spacer"></span>
       <button class="btn btn-quiet btn-sm" id="ai-duplicate">复制</button>
-      <button class="btn btn-quiet btn-sm" id="ai-delete"${!draft.id ? " disabled" : ""}>删除</button>
+      <button class="btn btn-quiet btn-sm" id="ai-delete"${!draft.id ? ' aria-disabled="true"' : ""}>删除</button>
     </div>`;
 }
 
@@ -4333,6 +4396,30 @@ function renderAiPackagePanel(panel) {
   else reloadAiProviders();
 }
 
+function closeOpenModelPop() {
+  const pop = document.getElementById("ai-model-pop");
+  if (!pop || !pop.isConnected || pop.hidden) return false;
+  if (typeof pop._closePicker === "function") {
+    pop._closePicker();
+  } else {
+    pop.hidden = true;
+    const caret = document.getElementById("ai-model-caret");
+    caret?.classList.remove("open");
+    caret?.setAttribute("aria-expanded", "false");
+    document.getElementById("ai-model-search")?.setAttribute("aria-expanded", "false");
+  }
+  const caret = document.getElementById("ai-model-caret");
+  const modelInput = document.getElementById("ai-model");
+  const active = document.activeElement;
+  if (pop.contains(active) || active === caret) {
+    if (caret && !caret.disabled) caret.focus();
+    else modelInput?.focus?.();
+  } else if (active === modelInput) {
+    modelInput.focus();
+  }
+  return true;
+}
+
 /* ---- 模型选择器（输入框 + 箭头 + 可搜索列表，编辑区内复用） ---- */
 function bindModelPicker(opts) {
   const { modelInput, caretBtn, pop, searchInput, listEl, emptyEl, countEl } = opts;
@@ -4344,10 +4431,11 @@ function bindModelPicker(opts) {
   const closePop = () => {
     if (!pop || !pop.isConnected || pop.hidden) return;
     pop.hidden = true;
-    modelInput.setAttribute("aria-expanded", "false");
     caretBtn?.classList.remove("open");
     caretBtn?.setAttribute("aria-expanded", "false");
+    searchInput?.setAttribute("aria-expanded", "false");
   };
+  if (pop) pop._closePicker = closePop;
   const renderList = () => {
     if (!listEl || !listEl.isConnected) return;
     const models = currentModels();
@@ -4367,15 +4455,19 @@ function bindModelPicker(opts) {
       countEl.textContent = query ? `${visible.length}/${models.length}` : `${models.length} 个`;
     }
     if (searchInput && searchInput.isConnected) {
-      searchInput.setAttribute("aria-activedescendant", activeIndex >= 0 ? `ai-model-opt-${activeIndex}` : "");
+      if (activeIndex >= 0 && visible[activeIndex]) {
+        searchInput.setAttribute("aria-activedescendant", `ai-model-opt-${activeIndex}`);
+      } else {
+        searchInput.removeAttribute("aria-activedescendant");
+      }
     }
   };
   const openPop = (focusSearch = false) => {
     if (!pop || !pop.isConnected || !currentModels().length) return;
     pop.hidden = false;
-    modelInput.setAttribute("aria-expanded", "true");
     caretBtn?.classList.add("open");
     caretBtn?.setAttribute("aria-expanded", "true");
+    searchInput?.setAttribute("aria-expanded", "true");
     activeIndex = -1;
     renderList();
     if (focusSearch && searchInput && searchInput.isConnected) {
@@ -4444,6 +4536,11 @@ function bindModelPicker(opts) {
       modelInput.focus();
     }
   });
+  // 阻止非焦点的选项列表 mousedown 提前触发 focusout 导致点击选中丢失
+  listEl?.addEventListener("mousedown", (e) => e.preventDefault());
+  pop?.addEventListener("mousedown", (e) => {
+    if (e.target !== searchInput && !e.target.closest?.("button")) e.preventDefault();
+  });
   listEl?.addEventListener("click", (e) => {
     const row = e.target.closest("[data-model-id]");
     if (row) chooseModel(row.dataset.modelId);
@@ -4456,6 +4553,13 @@ function bindModelPicker(opts) {
       activeIndex = idx;
       renderList();
     }
+  });
+  const fieldEl = pop?.closest?.("#ai-model-field") || document.getElementById("ai-model-field");
+  fieldEl?.addEventListener("focusout", (e) => {
+    if (!popOpen()) return;
+    const next = e.relatedTarget;
+    if (next && fieldEl.contains(next)) return;
+    closePop();
   });
   const onDocClick = (e) => {
     if (!pop.isConnected) {
@@ -4537,21 +4641,28 @@ function bindAiEditor(panel) {
   });
   picker.refresh();
 
-  const busySelectors = ["#ai-save", "#ai-test", "#ai-fetch-models", "#ai-set-active", "#ai-duplicate", "#ai-delete"];
+  const busySelectors = ["#ai-save", "#ai-test", "#ai-fetch-models", "#ai-model-refresh", "#ai-set-active", "#ai-duplicate", "#ai-delete"];
+  const syncEditorActionStates = () => {
+    const view = aiProvidersView();
+    const activeButton = $("#ai-set-active");
+    if (activeButton && activeButton.isConnected) {
+      if (!state.aiDraft?.id || state.aiDraft.id === view.active_id) {
+        activeButton.setAttribute("aria-disabled", "true");
+      } else {
+        activeButton.removeAttribute("aria-disabled");
+      }
+    }
+    const deleteButton = $("#ai-delete");
+    if (deleteButton && deleteButton.isConnected) {
+      if (!state.aiDraft?.id) deleteButton.setAttribute("aria-disabled", "true");
+      else deleteButton.removeAttribute("aria-disabled");
+    }
+  };
   const setBusy = (busy) => {
     state.aiBusy = busy;
     // 重新渲染后旧引用会断开：按选择器更新当前 DOM，避免新按钮永久禁用。
-    busySelectors.forEach((sel) => {
-      const b = $(sel);
-      if (b && b.isConnected) b.disabled = busy;
-    });
-    if (!busy) {
-      const view = aiProvidersView();
-      const activeButton = $("#ai-set-active");
-      if (activeButton && activeButton.isConnected) {
-        activeButton.disabled = !state.aiDraft?.id || state.aiDraft.id === view.active_id;
-      }
-    }
+    busySelectors.forEach((sel) => setBusyButton($(sel), busy));
+    if (!busy) syncEditorActionStates();
   };
   setBusy(!!state.aiBusy);
 
@@ -4659,7 +4770,7 @@ function bindAiEditor(panel) {
 
   activeBtn?.addEventListener("click", async () => {
     const d = readDraft();
-    if (!d.id || state.aiBusy) return;
+    if (!d.id || d.id === aiProvidersView().active_id || state.aiBusy) return;
     if (state.aiDirty && !(await confirm("当前修改尚未保存，切换当前档案会丢弃这些修改。继续？"))) return;
     setBusy(true);
     setStatus("正在切换当前档案…");
@@ -4958,7 +5069,7 @@ function reportStatusHtml(st) {
 
 function reportPanelHtml() {
   return `
-    <div id="report-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+    <div id="report-status"><div class="settings-status">读取状态…</div></div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="btn-run-report">${icon("refresh")}立即生成</button>
       <button class="btn btn-ghost btn-sm" id="btn-open-reports">${icon("external")}打开报告文件夹</button>
@@ -5151,47 +5262,6 @@ function compassHealthHtml() {
   return `<span class="cp-health-item">模式 ${esc(mode)}</span>
     <span class="cp-health-item">${esc(packText)}${h?.pack_as_of ? ` · as_of ${esc(h.pack_as_of)}` : ""}</span>
     <button type="button" class="btn btn-ghost btn-sm" data-nav="settings" data-section="data">数据与缓存</button>`;
-}
-
-function compassCardHtml(card) {
-  const c = state.compass;
-  const s = card.selection;
-  const rep = s.representative;
-  const selected = c.selected === card.code;
-  // 选中且读取中：按钮显示读取中（aria-busy），但不禁用——其它卡片始终可点。
-  const loading = selected && c.assessmentLoading;
-  const metaParts = [];
-  if (rep && rep.scaleYi != null) metaParts.push(`规模 ${RM.compassFixed(rep.scaleYi, 2)} 亿`);
-  if (rep && rep.feePct != null) metaParts.push(`费率 ${RM.compassFixed(rep.feePct, 2)}%`);
-  const meta = metaParts.join(" · ") || "代表 ETF 证据缺失";
-  const altRows = s.alternatives
-    .map((a) => `<div class="rs-kv"><span class="k">${esc(a.code)} ${esc(a.name)}</span><span class="v">${a.scaleYi != null ? `${esc(RM.compassFixed(a.scaleYi, 2))} 亿` : "—"} · ${a.feePct != null ? `${esc(RM.compassFixed(a.feePct, 2))}%` : "—"}</span></div>`)
-    .join("");
-  const missingRows = card.missingRows
-    .map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">${esc(RM.statusLabel(r.availability))}${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`)
-    .join("");
-  const naRows = card.naRows
-    .map((r) => `<div class="rs-kv"><span class="k">${esc(r.label)}</span><span class="v">不适用${r.reasonLabel ? ` · ${esc(r.reasonLabel)}` : ""}</span></div>`)
-    .join("");
-  return `<article class="cp-card${selected ? " selected" : ""}" id="cp-card-${esc(card.code)}" aria-labelledby="cp-name-${esc(card.code)}">
-    <header class="cp-card-head">
-      <div class="cp-title"><b id="cp-name-${esc(card.code)}">${esc(card.name)}</b><span class="cp-code">${esc(card.code)}</span></div>
-      <button type="button" class="btn ${selected ? "btn-primary" : "btn-ghost"} btn-sm" data-compass-pick="${esc(card.code)}" id="cp-pick-${esc(card.code)}" aria-pressed="${selected ? "true" : "false"}"${loading ? ` aria-busy="true"` : ""}>${loading ? "读取中…" : selected ? "已选" : "查看四问"}</button>
-    </header>
-    <div class="cp-rep"><span class="cp-rep-label">代表 ETF</span><b class="cp-rep-name">${rep ? `${esc(rep.code)} ${esc(rep.name)}` : "—"}</b></div>
-    <div class="cp-meta">${esc(meta)}${rep?.scaleAsOf && rep?.scaleYi != null ? `（规模 ${esc(rep.scaleAsOf)}）` : ""}</div>
-    <div class="cp-meta">证据核验 ${esc(rep?.verifiedAt || "—")} · ${esc(card.quoteSymbol || "—")}</div>
-    ${s.alternatives.length ? `<details class="cp-alts"><summary>备选 ${s.alternatives.length} 只</summary>${altRows}</details>` : `<div class="cp-meta">备选：无</div>`}
-    <details class="cp-details">
-      <summary>缺失 ${card.missingRows.length} 项 · 不适用 ${card.naRows.length} 项 · 许可未核对 ${card.unverifiedRows.length} 项</summary>
-      <div class="cp-detail-body">
-        ${missingRows || `<div class="rs-note">无缺失项。</div>`}
-        ${card.naRows.length ? `<div class="rs-note">不适用（口径上不适用，不算数据缺口）：</div>${naRows}` : ""}
-        <div class="rs-note">许可：${card.unverifiedRows.length} 项来源标注「未核对」，再分发前需逐源确认。</div>
-        <div class="rs-note">代表选择规则：${esc(s.rankingRule || "—")}</div>
-      </div>
-    </details>
-  </article>`;
 }
 
 function compassCompactCardHtml(card) {
@@ -5457,20 +5527,23 @@ function compassLogStatusText() {
   return entry.empty ? "未保存" : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
 }
 
-/** 二级折叠区的状态 chip：walk-forward 三态与日志保存状态。 */
+/** 二级折叠区的状态 chip：walk-forward 三态/读取失败与日志保存状态。 */
 function syncCompassSecondarySummary() {
-  const wf = state.compass.walkforward;
+  const c = state.compass;
+  const wf = c.walkforward;
   const wfChip = $("#cp-wf-summary-chip");
   if (wfChip) {
-    wfChip.textContent = state.compass.walkforwardLoading
+    wfChip.textContent = c.walkforwardLoading
       ? "读取中…"
-      : !wf
-        ? "未运行"
-        : wf.status === "valid"
-          ? "valid"
-          : wf.status === "invalid"
-            ? "invalid"
-            : "未运行";
+      : c.walkforwardError
+        ? "读取失败"
+        : !wf
+          ? "未运行"
+          : wf.status === "valid"
+            ? "valid"
+            : wf.status === "invalid"
+              ? "invalid"
+              : "未运行";
   }
   const logChip = $("#cp-log-summary-chip");
   if (logChip) logChip.textContent = compassLogStatusText();
@@ -5779,7 +5852,7 @@ function renderCompass() {
         <div id="compass-cards">${compassCardsHtml()}</div>
       </section>
       <aside class="cp-evidence-panel" aria-label="当前四问证据">
-        <section id="compass-assessment" aria-live="polite">${compassAssessmentHtml()}</section>
+        <section id="compass-assessment">${compassAssessmentHtml()}</section>
         <details class="cp-secondary" id="compass-walkforward-wrap">
           <summary>Walk-forward 报告 <span class="chip chip-dim" id="cp-wf-summary-chip">读取中…</span></summary>
           <div id="compass-walkforward">${compassWalkforwardHtml()}</div>
@@ -5787,6 +5860,18 @@ function renderCompass() {
         <details class="cp-secondary" id="compass-log-wrap">
           <summary>本地决策日志 <span class="chip chip-dim" id="cp-log-summary-chip">未保存</span></summary>
           <section id="compass-log">${compassLogHtml()}</section>
+        </details>
+        <details class="cp-secondary" id="compass-tech-wrap">
+          <summary>技术指令说明 <span class="chip chip-dim" id="cp-tech-summary-chip">只读校准</span></summary>
+          <div class="rs-card" id="compass-tech-note" aria-label="技术指令说明">
+            <div class="rs-card-head">
+              <span class="rs-card-title">只读技术指令与口径边界</span>
+              <span class="chip chip-dim">conclusion_allowed=false</span>
+            </div>
+            <div class="rs-note">罗盘仅展示只读证据与缺口，当前策略结论未认证（<code>conclusion_allowed=false</code>）：只陈述估值、质量、趋势量能、纪律与产品事实，不提供买卖建议、目标价、收益判断或系统仓位比例。</div>
+            <div class="cp-cli">shisui.exe --compass-walkforward --data-dir &lt;隔离数据目录&gt;</div>
+            <div class="rs-note">以上只读命令行用于离线生成或核验 walk-forward 样本摘要；界面内不发起联网回测，也不改动持仓与交易记录。</div>
+          </div>
         </details>
       </aside>
     </div>`;
@@ -6045,7 +6130,7 @@ function renderDataPanel(panel) {
     <div class="settings-stack">
       <section class="settings-card settings-card-summary">
         <div class="settings-card-head"><div><h3>存储概览</h3><p class="desc">查看数据目录、缓存占用与报告份数；清理缓存不会影响持仓和报告。</p></div></div>
-        <div class="settings-section" id="data-status" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+        <div class="settings-section" id="data-status"><div class="settings-status">读取状态…</div></div>
         <div class="setting-actions">
           <button class="btn btn-ghost btn-sm" id="btn-clear-cache">清空行情缓存</button>
           <button class="btn btn-ghost btn-sm" id="btn-open-reports-dir">${icon("external")}打开报告目录</button>
@@ -6057,7 +6142,7 @@ function renderDataPanel(panel) {
       <div class="settings-grid settings-grid-data">
         <section class="settings-card" aria-labelledby="pack-status-title">
           <div class="settings-card-head"><div><h3 id="pack-status-title">本地 Pack</h3><p class="desc">当前 Pack 与刷新来源；更新/回滚只会改本地 Pack，不会写入持仓。</p></div></div>
-          <div id="pack-status-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+          <div id="pack-status-body"><div class="settings-status">读取状态…</div></div>
           <div class="setting-actions">
             ${IS_DEMO ? "" : `
               <button class="btn btn-primary btn-sm" id="btn-update-pack">更新 Pack</button>
@@ -6067,7 +6152,7 @@ function renderDataPanel(panel) {
         </section>
         <section class="settings-card" aria-labelledby="health-title">
           <div class="settings-card-head"><div><h3 id="health-title">数据健康</h3><p class="desc">当前 data_mode、逐来源 origin 与缺口；仅展示，不把本地 Pack 当刷新来源。</p></div></div>
-          <div id="pack-health-body" aria-live="polite" aria-atomic="true"><div class="settings-status">读取状态…</div></div>
+          <div id="pack-health-body"><div class="settings-status">读取状态…</div></div>
         </section>
       </div>
     </div>`;
@@ -6165,13 +6250,11 @@ function renderDataPanel(panel) {
   } else {
     const setPackBusy = (on) => {
       packBusy = on;
-      ["#btn-update-pack", "#btn-rollback-pack"].forEach((sel) => {
-        const btn = $(sel);
-        if (btn && btn.isConnected) btn.disabled = on;
-      });
+      ["#btn-update-pack", "#btn-rollback-pack"].forEach((sel) => setBusyButton($(sel), on));
     };
     $("#btn-update-pack")?.addEventListener("click", async () => {
-      if (packBusy) return;
+      const btn = $("#btn-update-pack");
+      if (packBusy || btn?.getAttribute("aria-disabled") === "true") return;
       setPackBusy(true);
       setPackMsg("正在更新 Pack…");
       try {
@@ -6186,7 +6269,8 @@ function renderDataPanel(panel) {
       }
     });
     $("#btn-rollback-pack")?.addEventListener("click", async () => {
-      if (packBusy) return;
+      const btn = $("#btn-rollback-pack");
+      if (packBusy || btn?.getAttribute("aria-disabled") === "true") return;
       setPackBusy(true);
       setPackMsg("正在回滚 Pack…");
       try {
@@ -6211,21 +6295,6 @@ function relevantUpdateResult(info) {
   if (info?.available && info.latest && last.version && last.version !== info.latest) return null;
   if (!info?.available && info?.current && last.version === info.current && last.status !== "success") return null;
   return last;
-}
-
-function lastUpdateWarning(info) {
-  const last = relevantUpdateResult(info);
-  if (!last) return "";
-  if (last.status === "failed") {
-    return `<div class="update-result err" role="alert">上次更新未完成：${esc(last.message || "安装程序未完成")}</div>`;
-  }
-  if (last.status === "running") {
-    return `<div class="update-result warn" role="status">上次更新未完成：更新助手没有返回结果，可重试。</div>`;
-  }
-  if (last.status === "success" && info.available) {
-    return `<div class="update-result warn" role="status">上次更新记录显示已完成，但当前仍是 v${esc(info.current)}，请重试。</div>`;
-  }
-  return "";
 }
 
 function syncUpdateBadge() {
@@ -6334,103 +6403,6 @@ async function checkForUpdates({ silent = false } = {}) {
   }
 }
 
-function bindUpdateSheetActions(token) {
-  $("#update-later")?.addEventListener("click", () => requestCloseSheet());
-  $("#update-close")?.addEventListener("click", () => requestCloseSheet());
-  $("#update-install")?.addEventListener("click", () => startUpdateInstall(token));
-  $("#update-recheck")?.addEventListener("click", () => {
-    if (token === updateSheetRun) runUpdateSheetCheck(token);
-  });
-  $("#update-open-dir")?.addEventListener("click", () => {
-    inv("open_folder", { kind: "updates" }).catch((e) => {
-      const status = $("#update-sheet-status");
-      if (status) {
-        status.textContent = "打开更新目录失败：" + e;
-        status.className = "settings-status err";
-      }
-    });
-  });
-}
-
-function renderUpdateSheet(info, token, checkError = "") {
-  const body = $("#update-sheet-body");
-  if (!body || token !== updateSheetRun) return;
-  const current = info?.current || "—";
-  const warning = lastUpdateWarning(info);
-  const source = info?.source
-    ? `<div class="update-source">更新源：${esc(info.source)}</div>`
-    : "";
-  const error = checkError || info?.error || "";
-  const errorHtml = error ? `<div class="update-result err" role="alert">${esc(error)}</div>` : "";
-  const step = state.updatePhase === "installing" ? 4 : state.updatePhase === "verifying" ? 3 : info?.available ? 2 : 1;
-  const flow = `<ol class="update-flow" aria-label="更新步骤">${["检查", "确认版本", "校验", "安装"].map((label, i) => `<li data-state="${i + 1 < step ? "done" : i + 1 === step ? "current" : "next"}">${i + 1} ${label}</li>`).join("")}</ol>`;
-  if (info?.available) {
-    body.innerHTML = `
-      ${flow}
-      <div class="update-version-row">
-        <span class="from">当前 v${esc(current)}</span>
-        <span class="arrow">→</span>
-        <span class="to">v${esc(info.latest)}</span>
-        <span class="spacer"></span>
-        <span class="from">本机更新包</span>
-      </div>
-      ${errorHtml}
-      <div class="update-notes">${esc(info.notes || "此版本没有附加说明。")}</div>
-      ${warning}
-      <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true">更新包已校验；安装会关闭软件并自动重启。</div>
-      ${source}
-      <div class="sheet-actions">
-        <button class="btn btn-ghost" id="update-later">稍后</button>
-        <span class="spacer"></span>
-        <button class="btn btn-primary" id="update-install">安装 v${esc(info.latest)}</button>
-      </div>`;
-    bindUpdateSheetActions(token);
-    return;
-  }
-  body.innerHTML = `
-    ${flow}
-    <div class="update-result ${error ? "err" : ""}" ${error ? 'role="alert"' : ""}>${esc(error || info?.notes || `当前已是最新版本 v${current}`)}</div>
-    ${warning}
-    ${source}
-    <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>
-    <div class="sheet-actions">
-      <button class="btn btn-ghost" id="update-open-dir">打开更新目录</button>
-      <button class="btn btn-ghost" id="update-recheck">重新检查</button>
-      <span class="spacer"></span>
-      <button class="btn btn-primary" id="update-close">关闭</button>
-    </div>`;
-  bindUpdateSheetActions(token);
-}
-
-async function runUpdateSheetCheck(token) {
-  const body = $("#update-sheet-body");
-  if (!body || token !== updateSheetRun) return;
-  state.updateChecking = true;
-  state.updateError = null;
-  body.innerHTML = `<div class="update-progress">
-    <span class="spinner on" aria-hidden="true"></span>
-    <div><b>正在检查更新</b><div class="hint">读取本机更新清单并校验签名与 SHA-256…</div></div>
-  </div>`;
-  syncUpdateBadge();
-  syncAboutUpdate();
-  try {
-    const info = await inv("check_update");
-    state.updateInfo = info;
-    if (token === updateSheetRun && $("#update-sheet-body")) {
-      renderUpdateSheet(info, token);
-    }
-  } catch (e) {
-    state.updateError = String(e);
-    if (token === updateSheetRun && $("#update-sheet-body")) {
-      renderUpdateSheet(state.updateInfo, token, "检查更新失败：" + e);
-    }
-  } finally {
-    state.updateChecking = false;
-    syncUpdateBadge();
-    syncAboutUpdate();
-  }
-}
-
 function openUpdateSheet() {
   if (IS_SERVE) {
     syncAboutUpdate();
@@ -6444,58 +6416,7 @@ function openUpdateSheet() {
   state.updatePrepared = null;
   openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`, { kind: "update" });
   sheetCloseGuard = async () => !state.updateInstalling;
-  runUpdateSheetCheck(token);
-}
-
-async function startUpdateInstall(token) {
-  if (IS_SERVE) return;
-  const info = state.updateInfo;
-  if (!info?.available || state.updateInstalling || token !== updateSheetRun) return;
-  let ok = false;
-  try {
-    ok = await confirm(`将关闭软件并安装 v${info.latest}，完成后自动重启。继续？`);
-  } catch (e) {
-    ok = false;
-  }
-  if (!ok || token !== updateSheetRun) return;
-  state.updateInstalling = true;
-  state.updateError = null;
-  syncUpdateBadge();
-  syncAboutUpdate();
-  const body = $("#update-sheet-body");
-  if (body) {
-    body.innerHTML = `<div class="update-progress">
-      <span class="spinner on" aria-hidden="true"></span>
-      <div><b>正在安装更新</b><div class="hint">更新助手已准备好，软件即将关闭；安装完成后会自动重新打开。</div></div>
-    </div>
-    <div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true">正在校验并启动更新助手…</div>`;
-  }
-  try {
-    const msg = await inv("install_update");
-    const status = $("#update-sheet-status");
-    if (status) {
-      status.textContent = msg;
-      status.className = "settings-status ok";
-    }
-    // 正常情况下主程序在 800ms 后退出；若没有退出，解锁弹层，避免界面永久卡住。
-    setTimeout(() => {
-      if (!state.updateInstalling) return;
-      state.updateInstalling = false;
-      const s = $("#update-sheet-status");
-      if (s) {
-        s.textContent = "更新助手已启动；若软件没有自动关闭，请手动退出后重新打开。";
-        s.className = "settings-status err";
-      }
-      syncUpdateBadge();
-      syncAboutUpdate();
-    }, 15000);
-  } catch (e) {
-    state.updateInstalling = false;
-    state.updateError = String(e);
-    renderUpdateSheet(state.updateInfo, token, "更新失败：" + e);
-    syncUpdateBadge();
-    syncAboutUpdate();
-  }
+  (window.ShisuiUpdateUI?.check || window.runUpdateSheetCheck)?.(token);
 }
 
 let closePrefSeq = 0;
@@ -7160,15 +7081,21 @@ window.__TAURI__?.event?.listen?.("app-close-requested", async (e) => {
 /* ---------- 全屏快捷键（F11 切换 / Esc 退出） ---------- */
 let fullscreenKeyBusy = false;
 
-// 捕获阶段注册：优先级为「弹层 > 详情面板 > 全屏 > 默认」。
+// 捕获阶段注册：优先级为「弹层 > 打开的模型下拉框 > 详情面板 > 全屏 > 默认」。
 // 弹层内 Esc 只走 requestCloseSheet（可触发未保存确认），绝不退出全屏；
-// 详情面板打开时 Esc 先收起面板并归还焦点，仍不退出全屏。
+// 模型下拉框或详情面板打开时 Esc 先收起并归还焦点，仍不退出全屏。
 document.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") {
     if (overlayEl.classList.contains("open")) {
       e.preventDefault();
       e.stopPropagation();
       await requestCloseSheet();
+      return;
+    }
+
+    if (closeOpenModelPop()) {
+      e.preventDefault();
+      e.stopPropagation();
       return;
     }
 
