@@ -9,13 +9,17 @@ use std::sync::Arc;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, EXPECT, HOST, ORIGIN};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// 早拒响应最多后台排空的请求体；超出即停止，避免早拒路径变成无上限读取。
+const EARLY_REJECT_DRAIN_LIMIT: usize = 64 * 1024;
+/// 早拒响应后台排空的总超时；超时后放弃并关闭连接。
+const EARLY_REJECT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const TOKEN_HEADER: &str = "x-shisui-token";
 
 pub struct ServeConfig {
@@ -207,25 +211,70 @@ fn origin_ok(cfg: &ServeConfig, origin: Option<&str>) -> bool {
     origin == format!("http://127.0.0.1:{}", cfg.port) || origin == format!("http://localhost:{}", cfg.port)
 }
 
+/// 早拒响应返回前启动有界请求体排空。
+///
+/// hyper 在请求体接收端被丢弃时只排空已缓冲数据，否则 `close_read()`；客户端晚到的
+/// 请求体会触发 RST，.NET 把它记成 KeepAliveFailure。这里把 `Incoming` 交给后台任务，
+/// 响应仍立即返回；任务在 64KiB/2s 内读完（或放弃），连接随后干净关闭。
+///
+/// `Expect: 100-continue` 时不能轮询请求体，否则 hyper 可能在最终 401/403 之后才发
+/// 100 Continue；客户端尚未发送请求体，直接关闭即可。
+fn early_reject(
+    req: Request<Incoming>,
+    response: Response<Full<Bytes>>,
+) -> Response<Full<Bytes>> {
+    let expects_continue = req
+        .headers()
+        .get(EXPECT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("100-continue"));
+    if !expects_continue {
+        let incoming = req.into_body();
+        tokio::spawn(async move {
+            let drain = async move {
+                let mut incoming = incoming;
+                let mut size = 0usize;
+                while let Some(frame) = incoming.frame().await {
+                    let Ok(frame) = frame else { break };
+                    if let Some(data) = frame.data_ref() {
+                        size += data.len();
+                        if size > EARLY_REJECT_DRAIN_LIMIT {
+                            break;
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(EARLY_REJECT_DRAIN_TIMEOUT, drain).await;
+        });
+    }
+    response
+}
+
 async fn handle(
     req: Request<Incoming>,
     cfg: Arc<ServeConfig>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
     if !host_ok(&cfg, host) {
-        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
     }
     let origin = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok());
     if !origin_ok(&cfg, origin) {
-        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
     }
     let path = req.uri().path().to_string();
     if req.method() == Method::OPTIONS {
-        return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+        return Ok(early_reject(
+            req,
+            text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
+        ));
     }
     if path.starts_with("/api/") {
         if req.method() != Method::POST || path != "/api/invoke" {
-            return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+            return Ok(early_reject(
+                req,
+                text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
+            ));
         }
         let token = req
             .headers()
@@ -233,7 +282,7 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !constant_time_eq(token, &cfg.token) {
-            return Ok(text(StatusCode::UNAUTHORIZED, "未授权"));
+            return Ok(early_reject(req, text(StatusCode::UNAUTHORIZED, "未授权")));
         }
         let content_type = req
             .headers()
@@ -241,7 +290,10 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !content_type.to_ascii_lowercase().starts_with("application/json") {
-            return Ok(text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "仅接受 application/json"));
+            return Ok(early_reject(
+                req,
+                text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "仅接受 application/json"),
+            ));
         }
         let (mut body, mut size) = (Vec::new(), 0usize);
         let mut incoming = req.into_body();
@@ -296,7 +348,10 @@ async fn handle(
         return Ok(json_response(StatusCode::OK, payload.to_string()));
     }
     if req.method() != Method::GET {
-        return Ok(text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"));
+        return Ok(early_reject(
+            req,
+            text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
+        ));
     }
     Ok(static_file(&cfg, &path).await)
 }
@@ -346,7 +401,7 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
                     // S6-3：token 仍校验，但连接必须来自当前 Windows 用户/会话；
                     // 共享主机上的其他用户即使读到页面 token 也无法调用 /api/invoke。
                     if !same_user {
-                        return Ok(text(StatusCode::FORBIDDEN, "来源被拒绝"));
+                        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
                     }
                     handle(req, cfg).await
                 }
@@ -899,6 +954,38 @@ mod tests {
         (cfg, addr)
     }
 
+    fn read_until_headers(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).expect("读取响应头");
+            if n == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            assert!(buf.len() < 16 * 1024, "响应头过大");
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn read_full_response(stream: &mut TcpStream) -> String {
+        let headers = read_until_headers(stream);
+        let content_length = headers
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+            .and_then(|line| line.split_once(':').map(|(_, v)| v.trim()))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            stream.read_exact(&mut body).expect("读取响应体");
+        }
+        headers + &String::from_utf8_lossy(&body)
+    }
+
     fn raw_request(
         addr: SocketAddr,
         method: &str,
@@ -990,6 +1077,63 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn early_reject_reads_late_body_and_closes_without_reset() {
+        let (_cfg, addr) = start_server();
+        let mut stream = TcpStream::connect(addr).expect("连接测试服务");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
+        stream.write_all(get.as_bytes()).expect("写入 GET");
+        let first = read_full_response(&mut stream);
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+        // 只发早拒请求头，不立刻发请求体；必须能先读到 401。
+        let late_body = "x".repeat(64);
+        let post = format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            late_body.len()
+        );
+        stream.write_all(post.as_bytes()).expect("写入 POST 头");
+        let rejected = read_full_response(&mut stream);
+        assert!(rejected.starts_with("HTTP/1.1 401"), "{rejected}");
+
+        // 401 已完整读出后间隔 50ms 再发请求体；服务端必须继续读完并有界关闭。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stream
+            .write_all(late_body.as_bytes())
+            .expect("写入迟到请求体");
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("期望干净 EOF，实际读到 {n} 字节"),
+            Err(e) => panic!("期望干净 EOF，实际错误：{e}"),
+        }
+    }
+
+    #[test]
+    fn early_reject_with_expect_continue_does_not_send_100_after_401() {
+        let (_cfg, addr) = start_server();
+        let mut stream = TcpStream::connect(addr).expect("连接测试服务");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let post = format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 16\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(post.as_bytes()).expect("写入 POST 头");
+        let rejected = read_full_response(&mut stream);
+        assert!(
+            rejected.starts_with("HTTP/1.1 401"),
+            "必须直接返回最终 401，而不是 100 Continue：{rejected}"
+        );
+        assert!(!rejected.contains("100 Continue"), "{rejected}");
     }
 
     #[test]
