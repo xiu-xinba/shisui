@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+
+- **个股多期财务质量与防未来函数（`shisui-research-snapshot/2` / `shisui-financial/2`）**：
+  - 新增 `FinancialSeries::filter_as_of(eval_date, strict_backtest)`：`disclosed_at > eval_date` 硬剔除，严格回测模式下禁用缺披露日财报，实盘展示模式下附带警告。
+  - 新增 3–5 年多期评估 `compute_multi_period_quality` 与 `build_stock_series_snapshot`：输出所有者盈余近似 `OE_proxy = operating_cash_flow - |capex|`、累计 `OE/净利比`（含净利非正双负防护）、ROE 中位数/最小值/标准差、连续 `ROE >= 15%` 期数、非金融高杠杆高 ROE 预警、分红连续性与净股本变化率，并在存在 2 期以上保存财报时接入 `build_research_snapshot`。
+  - 银行/保险/券商等金融行业强制豁免 `OE_proxy`、`free_cash_flow_proxy` 与 `cum_oe_ratio` 失真惩罚（标为 `not_applicable` / `FINANCIAL_SECTOR_EXEMPT`）。
+- **Tier 1 宏观与结构风向标**：
+  - 注册 `DatasetId::AhPremium` 并接入东方财富 HSAHP AH 股溢价指数（`parse_eastmoney_kline_close` / `ah_premium_info`）与沪深300/中证500 PE 估值剪刀差（`compute_valuation_scissors`），在市场观察中新增 `macro:margin_pct_float`（`<2.0%` / `2.0%–3.0%` / `3.0%–4.0%` / `>=4.0%` 四档杠杆观测）、`macro:ah_premium` 与 `macro:valuation_scissors`。
+  - 在 `ContextAnswer` 与 `MarketReview` 预留 Tier 2 `BuffettIndexReserve` 与 `SupplyDemandReserve` 结构。
+- **组合集中度与成本汇总**：`portfolio.rs` 与 `report.rs` 新增单标的超 40% 集中度警告及组合成本/盈亏统计（含缺失/非正数量明细）。
+
+### Changed
+
+- **罗盘投资内核升级（`shisui-compass-analysis/2`）**：
+  - PE 分位回看窗口由 5 年扩至 10 年（`PE_PERCENTILE_WINDOW_YEARS = 10`）；新增指数股息率差（`index_dy_spread`）与 PB 分位槽位（`index_pb_percentile`）。
+  - **剥离右侧技术门控**：移除 `UndervaluedConfirmed` / `UndervaluedUnconfirmed`；新版 `ValuationState` 固定为 `deep_undervalued` / `undervalued` / `fair` / `overvalued` / `insufficient_data` 联合阈值表，PE ≤20% 但绝对锚缺失时保守封顶为 `undervalued`。
+  - `TrendAnswer` 降级为正交背景观测（`role_note`），仅在高估区间叠加高量能（`>=80%`）与动量转弱时产出 `stagnation_warning`；存在正 `PB` 与 `PE` 时在 `QualityAnswer` 输出 `ImpliedRoeProxy = PB / PE`（明确不参与评分）。
+  - **Walk-Forward 非重叠与多折扩展**：新增 `SamplingMode`（`NonOverlapping` / `MonthlyEnd` / `QuarterlyEnd`、`WF_MIN_NON_OVERLAPPING_OOS = 12`）、默认 3 折扩展窗口 `WalkForwardFold` 与 `CrossFoldStateSummary`，显式披露未复权/不含分红价格口径并保持 `conclusion_allowed = false`。
+- **交易日历与周/月线完成判定**：`compass.rs` 与 `check_completed_macd` 接入 `TradingCalendar::last_trading_day_in_range`，周五收盘/节前/月末最后交易日当日即可确认当期 completed bar。
+- **前端视图与演示夹具同步**：`research-model.js`、`web-fixtures.js`、`app.js` 与 `layout.css` 同步支持 v2 状态与 Tier 1 宏观字段展示，并弱化持仓表短期技术标签视觉权重。
+
+### Fixed
+
+- 修复本地算法与边界 8 项缺陷：财报 `cash_profit_ratio` 非正基数屏蔽、报告文本否定句式红线校验（`contains_unnegated_banned`）、`capex.abs()` 现金流折算、市场温度 MA60 连续映射与分级风险提示（去除仓位指令）、代表 ETF 规模+20 日成交额双档优选（红利低波切换至 `563020`）、`signals.rs` 对称 ±5% 阈值与 `tech:vol20`、ETF 跟踪指标 `BTreeMap::range` 窗口优化与除息跨日剔除、市场冲突范围收口至核心宽基指数。
+
 ## [1.4.0.12] - 2026-12-12
 
 ### Fixed

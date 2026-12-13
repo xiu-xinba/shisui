@@ -349,7 +349,7 @@
 
   function buildAppStatus() {
     return {
-      version: "1.4.0-web",
+      version: "1.5.0-web",
       data_dir: "浏览器本地存储（网页预览）",
       cache_size: 0,
       report_count: 0,
@@ -535,7 +535,7 @@
     ["000905", "中证500", "sh000905", "510500", "中证500ETF南方", 419.08, 0.15, 0.05, 1],
     ["399006", "创业板", "sz399006", "159915", "创业板ETF易方达", 650.43, 0.15, 0.05, 1],
     ["000688", "科创50", "sh000688", "588000", "科创50ETF华夏", 941.29, 0.15, 0.05, 1],
-    ["H30269", "红利低波", "H30269（CSIndex 专用）", "512890", "红利低波ETF华泰柏瑞", 312.87, 0.5, 0.1, 3],
+    ["H30269", "红利低波", "H30269（CSIndex 专用）", "563020", "红利低波ETF易方达", 124.48, 0.15, 0.05, 3],
   ];
 
   function compassRow(metric, group, availability, missingReason, licenseStatus) {
@@ -619,11 +619,11 @@
     const asOf = TRADE_DATE;
     // 演示状态沿用真实数据的形态（2026-12-04）：创业板估值证据不足、上证50/科创50 估值偏高、
     // 红利低波趋势混合；其余 fair_hold / downtrend。label 字段照后端口径，展示文案以前端中性映射为准。
-    const valuationState = code === "399006" ? "insufficient_evidence" : (code === "000016" || code === "000688") ? "overvalued_tighten" : "fair_hold";
-    const valuationLabel = { insufficient_evidence: "证据不足", overvalued_tighten: "高估收紧" }[valuationState] || "合理持有";
+    const valuationState = code === "399006" ? "insufficient_data" : (code === "000016" || code === "000688") ? "overvalued" : "fair";
+    const valuationLabel = { insufficient_data: "证据不足", overvalued: "高估", undervalued: "低估", deep_undervalued: "深度低估" }[valuationState] || "合理";
     const trendState = code === "H30269" ? "mixed" : "downtrend";
     return {
-      rule_version: "shisui-compass-analysis/1",
+      rule_version: "shisui-compass-analysis/2",
       index_code: code,
       index_name: name,
       as_of: asOf,
@@ -644,32 +644,34 @@
       stage_conclusion: null,
       gaps: ["index_pb:NO_PB_SERIES", "etf_liquidity_20d:NO_ETF_AMOUNT_HISTORY", "index_weighted_roe:NO_FUNDAMENTAL_WEIGHTS"],
       assessment: {
-        rule_version: "shisui-compass-analysis/1",
+        rule_version: "shisui-compass-analysis/2",
         index_code: code,
         as_of: asOf,
-        state: "fair_hold",
+        state: valuationState,
         representative_etf: {
           fund_code: fund, fund_name: fundName, index_code: code, scale_yi: meta[5],
           scale_as_of: "2026-09-30", management_fee_pct: meta[6], custody_fee_pct: meta[7],
           verified_at: "2026-12-03", source_url: "https://example.com/demo",
         },
         valuation: {
-          state: valuationState, label: valuationLabel, status: valuationState === "insufficient_evidence" ? "insufficient_sample" : "available", as_of: asOf,
-          pe: 13.13, pb: null, dividend_yield: 3, erp: 6.06,
-          pe_percentile: valuationState === "insufficient_evidence" ? null : { pct: 0.6914, sample: 1212 },
+          state: valuationState, label: valuationLabel, status: valuationState === "insufficient_data" ? "insufficient_sample" : "available", as_of: asOf,
+          pe: 13.13, pb: null, pb_percentile: null, dividend_yield: 3, erp: 6.06,
+          dy_spread: valuationState === "insufficient_data" ? null : 1.4,
+          pe_percentile: valuationState === "insufficient_data" ? null : { pct: 0.6914, sample: 1212 },
           price_percentile: { pct: 0.567, sample: 2500 },
-          confirmation: null, confirmation_detail: "趋势确认不适用于当前估值状态（演示）。",
+          confirmation: null, confirmation_detail: "处于合理估值区间且绝对回报未恶化；右侧趋势仅作背景观察（演示）。",
           evidence_ids: [`${code}:index_pe`, `${code}:index_dividend_yield`],
           missing: [{ evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" }]
-            .concat(valuationState === "insufficient_evidence"
+            .concat(valuationState === "insufficient_data"
               ? [{ evidence_id: `${code}:index_pe_percentile`, metric: "index_pe_percentile", reason: "SAMPLE_INSUFFICIENT" }]
               : []),
-          detail: valuationState === "insufficient_evidence"
+          detail: valuationState === "insufficient_data"
             ? "演示：PE 分位样本不足，估值证据不足。"
-            : "演示：30% < PE 分位 < 70%，估值处于中间区间。",
+            : "演示：30% < PE 分位 < 70%，估值处于合理区间。",
         },
         quality: {
-          state: "evidence_insufficient", status: "missing", as_of: asOf, available: [],
+          state: "insufficient_data", status: "missing", as_of: asOf, available: [],
+          implied_roe_proxy: null,
           evidence_ids: [],
           missing: [
             { evidence_id: `${code}:index_weighted_roe`, metric: "index_weighted_roe", reason: "NO_FUNDAMENTAL_WEIGHTS" },
@@ -680,6 +682,8 @@
         },
         trend: {
           state: trendState, label: trendState === "mixed" ? "混合" : "下行", status: "available", as_of: asOf,
+          role_note: "仅作背景观察，不参与估值定档",
+          stagnation_warning: null,
           ma200: { close: 4005.79, ma200: 4566.42, samples: 2500 }, ma200_position: "below",
           macd_weekly: { dif: -178.12, dea: -133.3, hist: -89.62, bars_used: 526 },
           macd_monthly: { dif: 94.01, dea: 174.71, hist: -161.39, bars_used: 124 },
@@ -708,10 +712,12 @@
           detail: "演示：ETF 产品证据只展示，不参与估值/趋势状态。",
         },
         context: {
-          status: "available", as_of: asOf, margin_balance: 15000.0, advance_decline: 0.55,
+          status: "available", as_of: asOf, margin_balance: 15000.0,
+          margin_pct_float: 2.42, margin_level: "中性 (2.0%-3.0%)",
+          ah_premium: 132.5, valuation_scissors: 11.4, advance_decline: 0.55,
           evidence_ids: [], missing: [], detail: "演示：市场背景仅作观察。",
         },
-        scenario: { id: "fair_hold", label: "演示情景观测", detail: "演示数据，不产出结论。" },
+        scenario: { id: valuationState, label: "演示情景观测", detail: "演示数据，不产出结论。" },
         transition: null,
         missing: [
           { evidence_id: `${code}:index_pb`, metric: "index_pb", reason: "NO_PB_SERIES" },
