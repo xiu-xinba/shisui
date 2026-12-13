@@ -543,6 +543,7 @@ div.hold-empty {
 .verdict.up { color: var(--red); background: color-mix(in srgb, var(--red) 12%, var(--surface)); }
 .verdict.down { color: var(--green); background: color-mix(in srgb, var(--green) 12%, var(--surface)); }
 .verdict.hold { color: var(--orange); background: color-mix(in srgb, var(--orange) 12%, var(--surface)); }
+.hold-table .verdict { opacity: 0.78; font-weight: 500; }
 
 /* ---------- 研判与设置布局 ---------- */
 .rs-section { display: flex; flex-direction: column; gap: 16px; }

@@ -15,6 +15,7 @@ use super::etf_registry::{self, FundBinding};
 use super::store::Holding;
 
 pub const PORTFOLIO_RULE_VERSION: &str = "shisui-portfolio-review/1";
+pub const SINGLE_INDEX_CONCENTRATION_LIMIT: f64 = 0.40;
 
 /// 单只持仓的组合层信息。
 #[derive(Clone, Debug, Serialize)]
@@ -28,6 +29,10 @@ pub struct PositionReview {
     pub cost: f64,
     /// 有报价时的市值（None=不进入覆盖分母）。
     pub market_value: Option<f64>,
+    /// 仅当 shares > 0 且 cost > 0 时有效，负摊薄/零成本不进入收益率分母。
+    pub cost_value: Option<f64>,
+    pub unrealized_pnl: Option<f64>,
+    pub unrealized_pnl_pct: Option<f64>,
     /// 该持仓的估值证据状态：available / missing / not_applicable（按绑定指数判定）。
     pub valuation_status: &'static str,
     /// 估值判定的具体说明（绑定了哪个指数、可用或为何缺失）。
@@ -61,6 +66,17 @@ pub struct PortfolioReview {
     pub index_exposures: Vec<IndexExposure>,
     /// 有报价持仓总市值（覆盖分母）。
     pub quoted_market_value: f64,
+    /// 有报价且 cost > 0 的可计算持仓成本合计。
+    pub quoted_cost_basis: f64,
+    /// 上述可计算持仓的浮动盈亏合计（无可计算持仓时为 None）。
+    pub quoted_pnl: Option<f64>,
+    /// 组合级收益率（quoted_pnl / quoted_cost_basis）。
+    pub quoted_pnl_pct: Option<f64>,
+    pub pnl_calculable_count: usize,
+    pub missing_cost_count: usize,
+    pub non_positive_cost_count: usize,
+    /// 单一指数权重超过 40% 参考线的事实型集中度提示（不改写研究优先门控）。
+    pub concentration_warnings: Vec<String>,
     /// 无报价持仓数（部分覆盖说明）。
     pub unquoted_count: usize,
     /// 未登记/待核验/不适用 持仓数（不进入同指数聚合）。
@@ -97,6 +113,11 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
     let mut positions: Vec<PositionReview> = Vec::new();
     let mut unverified_count = 0usize;
     let mut quoted_mv = 0.0f64;
+    let mut quoted_cost_basis = 0.0f64;
+    let mut quoted_pnl_acc = 0.0f64;
+    let mut pnl_calculable_count = 0usize;
+    let mut missing_cost_count = 0usize;
+    let mut non_positive_cost_count = 0usize;
     let mut unquoted = 0usize;
 
     for h in input.holdings {
@@ -109,6 +130,21 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         } else {
             None
         };
+        let valid_pos_cost = h.cost.is_finite() && h.cost > 0.0;
+        let cost_value = if positive_finite_shares && valid_pos_cost {
+            Some(h.cost * h.shares).filter(|v| v.is_finite())
+        } else {
+            None
+        };
+        let unrealized_pnl = match (market_value, cost_value) {
+            (Some(mv), Some(cv)) => Some(mv - cv).filter(|v| v.is_finite()),
+            _ => None,
+        };
+        let unrealized_pnl_pct = if valid_pos_cost {
+            last_close.map(|p| p / h.cost - 1.0).filter(|v| v.is_finite())
+        } else {
+            None
+        };
         if binding.status != "verified" {
             unverified_count += 1;
         }
@@ -118,6 +154,17 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
                 if positive_finite_shares {
                     unquoted += 1;
                 }
+            }
+        }
+        if positive_finite_shares {
+            if !h.cost.is_finite() {
+                missing_cost_count += 1;
+            } else if h.cost <= 0.0 {
+                non_positive_cost_count += 1;
+            } else if let (Some(cv), Some(pnl)) = (cost_value, unrealized_pnl) {
+                quoted_cost_basis += cv;
+                quoted_pnl_acc += pnl;
+                pnl_calculable_count += 1;
             }
         }
         // B3：每只持仓用其绑定指数估值——判定只看该持仓自己的绑定指数。
@@ -147,6 +194,9 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
             shares: h.shares,
             cost: h.cost,
             market_value,
+            cost_value,
+            unrealized_pnl,
+            unrealized_pnl_pct,
             valuation_status,
             valuation_detail,
         });
@@ -186,6 +236,32 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         }
     }
     index_exposures.sort_by(|a, b| b.market_value.partial_cmp(&a.market_value).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut concentration_warnings: Vec<String> = Vec::new();
+    for e in &index_exposures {
+        if let Some(w) = e.weight {
+            if w > SINGLE_INDEX_CONCENTRATION_LIMIT {
+                concentration_warnings.push(format!(
+                    "单一指数集中度提示：{}（{}）占有报价组合市值 {:.1}%（超过 {:.0}% 参考线，经由 {}）",
+                    e.index_name,
+                    e.index_code,
+                    w * 100.0,
+                    SINGLE_INDEX_CONCENTRATION_LIMIT * 100.0,
+                    e.funds.join("、")
+                ));
+            }
+        }
+    }
+    let quoted_pnl = if pnl_calculable_count > 0 {
+        Some(quoted_pnl_acc)
+    } else {
+        None
+    };
+    let quoted_pnl_pct = if pnl_calculable_count > 0 && quoted_cost_basis > 0.0 {
+        Some(quoted_pnl_acc / quoted_cost_basis)
+    } else {
+        None
+    };
 
     // 研究优先状态：四要素齐备才 ready；缺口逐条列出（短期涨跌不在要素内）。
     let mut open_items: Vec<String> = Vec::new();
@@ -242,6 +318,13 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         positions,
         index_exposures,
         quoted_market_value: quoted_mv,
+        quoted_cost_basis,
+        quoted_pnl,
+        quoted_pnl_pct,
+        pnl_calculable_count,
+        missing_cost_count,
+        non_positive_cost_count,
+        concentration_warnings,
         unquoted_count: unquoted,
         unverified_count,
         research_priority,
@@ -477,5 +560,41 @@ mod tests {
         assert_eq!(e0.funds, vec!["510300"], "负/NaN/Inf 份额不得进入同指数聚合");
         assert!((e0.market_value - 400.0).abs() < 1e-9, "暴露市值应为 400：{}", e0.market_value);
         assert!((e0.weight.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn portfolio_computes_cost_pnl_summary_and_concentration_warnings() {
+        let holdings = vec![
+            h("510300", "沪深300A", 3.0, 1000.0),   // mv 4000, cost 3000, pnl +1000
+            h("159919", "沪深300B", 2.0, 2000.0),   // mv 4000, cost 4000, pnl 0
+            h("510500", "负成本", -0.5, 500.0),     // non_positive_cost_count += 1, 不入 cost_basis
+            h("510500", "缺成本", f64::NAN, 100.0), // missing_cost_count += 1
+        ];
+        let q = quotes(&[("510300", 4.0), ("159919", 2.0), ("510500", 2.0)]);
+        let rev = review(&PortfolioInput {
+            holdings: &holdings,
+            quotes: &q,
+            available_valuation_indexes: vec!["000300".into(), "000905".into()],
+            discipline_open_items: vec![],
+            risk_note: "已覆核".into(),
+        });
+        assert_eq!(rev.pnl_calculable_count, 2);
+        assert_eq!(rev.non_positive_cost_count, 1);
+        assert_eq!(rev.missing_cost_count, 1);
+        assert!((rev.quoted_cost_basis - 7000.0).abs() < 1e-9);
+        assert!((rev.quoted_pnl.unwrap() - 1000.0).abs() < 1e-9);
+        assert!((rev.quoted_pnl_pct.unwrap() - 1000.0 / 7000.0).abs() < 1e-9);
+        assert_eq!(
+            rev.positions.iter().find(|p| p.name == "负成本").unwrap().unrealized_pnl_pct,
+            None,
+            "负摊薄成本收益率必须不适用"
+        );
+        // 000300 暴露 8000 / 9200 ≈ 87.0% > 40% → 触发集中度提示，且不改变四要素 ready
+        assert!(
+            rev.concentration_warnings.iter().any(|w| w.contains("000300") && w.contains("87.0%")),
+            "{:?}",
+            rev.concentration_warnings
+        );
+        assert_eq!(rev.research_priority.status, "ready", "集中度提示不应改写研究优先门控");
     }
 }

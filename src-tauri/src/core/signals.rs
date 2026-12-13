@@ -52,8 +52,12 @@ pub struct TechView {
     pub name: String,
     /// 价格口径标识；前端据此展示「未复权、不含分红」。
     pub price_basis: &'static str,
-    /// 汇总语气（偏多/偏空计数聚合，实验参数）：仅描述用，不作为交易指令。
+    /// 汇总语气（顺势与逆势超买/超卖分离校正后，仅描述用，不作为交易指令）。
     pub tone: TechTone,
+    /// 顺势 4 项（MA20/均线排列/20日动量/60日回撤）单独聚合语气。
+    pub trend_tone: TechTone,
+    /// 逆势 RSI(14) 独立状态："overbought" / "oversold" / "neutral"。
+    pub overbought_oversold: &'static str,
     pub metrics: SignalMetrics,
     pub observations: Vec<TechObs>,
 }
@@ -159,8 +163,15 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
     let ann_vol = annual_vol(close, 20);
 
     let mut observations: Vec<TechObs> = Vec::new();
-    // TECH-01：价格 vs MA20（拾穗实验参数）
-    observations.push(if last > ma20 {
+    // TECH-01：价格 vs MA20（严格相等归入中性）
+    observations.push(if (last - ma20).abs() <= 1e-12 {
+        TechObs {
+            key: "tech:ma20",
+            label: format!("收盘 {last:.3} 与 MA20({ma20:.3}) 持平"),
+            tone: TechTone::Neutral,
+            basis: "收盘价与 MA20 相等（实验参数）".into(),
+        }
+    } else if last > ma20 {
         TechObs {
             key: "tech:ma20",
             label: format!("收盘 {last:.3} 在 MA20({ma20:.3}) 上方，短线偏强"),
@@ -175,8 +186,15 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
             basis: "收盘价低于 MA20（实验参数）".into(),
         }
     });
-    // TECH-02：MA20/MA60 相对位
-    observations.push(if ma20 > ma60 {
+    // TECH-02：MA20/MA60 相对位（严格相等归入中性）
+    observations.push(if (ma20 - ma60).abs() <= 1e-12 {
+        TechObs {
+            key: "tech:ma_align",
+            label: "MA20 = MA60，中期均线粘合".into(),
+            tone: TechTone::Neutral,
+            basis: "MA20 与 MA60 相等（实验参数）".into(),
+        }
+    } else if ma20 > ma60 {
         TechObs {
             key: "tech:ma_align",
             label: "MA20 > MA60，中期多头排列".into(),
@@ -191,13 +209,13 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
             basis: "MA20 与 MA60 相对位（实验参数）".into(),
         }
     });
-    // TECH-03：20 日动量（>0 / < −5% / 其余中性）
-    observations.push(if ret20 > 0.0 {
+    // TECH-03：20 日动量（>+5% / <-5% / ±5% 内中性，口径与阈值严格对称一致）
+    observations.push(if ret20 > 0.05 {
         TechObs {
             key: "tech:ret20",
             label: format!("20 日动量 {:+.1}%", ret20 * 100.0),
             tone: TechTone::Strong,
-            basis: "20 日收益差 >0（实验参数）".into(),
+            basis: "20 日收益差 >+5%（实验参数）".into(),
         }
     } else if ret20 < -0.05 {
         TechObs {
@@ -215,6 +233,13 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
         }
     });
     // TECH-04：RSI(14) 超买/超卖（>70 / <30；30–35 之间不归为超卖）
+    let overbought_oversold = if rsi14 > 70.0 {
+        "overbought"
+    } else if rsi14 < 30.0 {
+        "oversold"
+    } else {
+        "neutral"
+    };
     observations.push(if rsi14 > 70.0 {
         TechObs {
             key: "tech:rsi",
@@ -260,16 +285,53 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
             basis: "60 日回撤在 1%–15% 之间视为中性（实验参数）".into(),
         }
     });
+    // TECH-06：20 日年化波动率（非方向性事实呈现，不参与顺势投票）
+    let vol_tag = if ann_vol > 0.30 {
+        "波动偏高"
+    } else if ann_vol < 0.12 {
+        "波动较低"
+    } else {
+        "常规波动"
+    };
+    observations.push(TechObs {
+        key: "tech:vol20",
+        label: format!("20 日年化波动率 {:.1}%（{vol_tag}）", ann_vol * 100.0),
+        tone: TechTone::Neutral,
+        basis: "20 日年化波动率非方向性参考，不参与偏强/偏弱计数（实验参数）".into(),
+    });
 
-    // 汇总语气：偏多/偏空计数对比（实验参数：强>弱 → 偏强；弱>强 → 偏弱；相等 → 中性）。
-    let strong = observations.iter().filter(|o| o.tone == TechTone::Strong).count();
-    let weak = observations.iter().filter(|o| o.tone == TechTone::Weak).count();
-    let tone = if strong > weak {
+    // 顺势 4 项与逆势 RSI 分开聚合，避免主升浪/急跌末期 4:1 掩盖超买/超卖极值风险。
+    let trend_strong = observations
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.key,
+                "tech:ma20" | "tech:ma_align" | "tech:ret20" | "tech:dd60"
+            ) && o.tone == TechTone::Strong
+        })
+        .count();
+    let trend_weak = observations
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.key,
+                "tech:ma20" | "tech:ma_align" | "tech:ret20" | "tech:dd60"
+            ) && o.tone == TechTone::Weak
+        })
+        .count();
+    let trend_tone = if trend_strong > trend_weak {
         TechTone::Strong
-    } else if weak > strong {
+    } else if trend_weak > trend_strong {
         TechTone::Weak
     } else {
         TechTone::Neutral
+    };
+    let tone = if (trend_tone == TechTone::Strong && overbought_oversold == "overbought")
+        || (trend_tone == TechTone::Weak && overbought_oversold == "oversold")
+    {
+        TechTone::Neutral
+    } else {
+        trend_tone
     };
 
     Ok(TechView {
@@ -277,6 +339,8 @@ pub fn technical_observations(code: &str, name: &str, close: &[f64]) -> Result<T
         name: name.to_string(),
         price_basis: PRICE_BASIS,
         tone,
+        trend_tone,
+        overbought_oversold,
         metrics: SignalMetrics {
             ma20,
             ma60,
@@ -331,16 +395,42 @@ mod tests {
 
     #[test]
     fn uptrend_reads_strong_and_downtrend_reads_weak() {
-        let up = technical_observations("510300", "测试", &uptrend(80)).unwrap();
-        assert_eq!(up.tone, TechTone::Strong);
-        assert!(up.observations.len() >= 3);
+        // 温和阶梯上行/下行（含周期性回吐使 RSI 维持在 30–70 区间）：顺势净强/净弱且未触发超买/超卖
+        let up_factors = [1.015_f64, 1.012, 0.982];
+        let mut mild_up = vec![1.0_f64; 80];
+        for i in 1..80 {
+            mild_up[i] = mild_up[i - 1] * up_factors[(i - 1) % 3];
+        }
+        let mild_up_view = technical_observations("510300", "测试", &mild_up).unwrap();
+        assert_eq!(mild_up_view.overbought_oversold, "neutral", "RSI={}", mild_up_view.metrics.rsi14);
+        assert_eq!(mild_up_view.trend_tone, TechTone::Strong);
+        assert_eq!(mild_up_view.tone, TechTone::Strong);
+        assert!(mild_up_view.observations.len() >= 3);
 
-        let down = technical_observations("510300", "测试", &downtrend(80)).unwrap();
-        assert_eq!(down.tone, TechTone::Weak);
-        assert!(down
+        let down_factors = [0.985_f64, 0.988, 1.018];
+        let mut mild_down = vec![2.0_f64; 80];
+        for i in 1..80 {
+            mild_down[i] = mild_down[i - 1] * down_factors[(i - 1) % 3];
+        }
+        let mild_down_view = technical_observations("510300", "测试", &mild_down).unwrap();
+        assert_eq!(mild_down_view.overbought_oversold, "neutral", "RSI={}", mild_down_view.metrics.rsi14);
+        assert_eq!(mild_down_view.trend_tone, TechTone::Weak);
+        assert_eq!(mild_down_view.tone, TechTone::Weak);
+        assert!(mild_down_view
             .observations
             .iter()
             .any(|o| o.key == "tech:ma20" && o.tone == TechTone::Weak));
+
+        // 单边连涨/连跌进入 RSI 极值区：顺势与超买/超卖分离并中和顶层 tone，不以 4:1 掩盖过热/超卖风险
+        let overheated = technical_observations("510300", "测试", &uptrend(80)).unwrap();
+        assert_eq!(overheated.trend_tone, TechTone::Strong);
+        assert_eq!(overheated.overbought_oversold, "overbought");
+        assert_eq!(overheated.tone, TechTone::Neutral);
+
+        let oversold = technical_observations("510300", "测试", &downtrend(80)).unwrap();
+        assert_eq!(oversold.trend_tone, TechTone::Weak);
+        assert_eq!(oversold.overbought_oversold, "oversold");
+        assert_eq!(oversold.tone, TechTone::Neutral);
     }
 
     #[test]
@@ -412,5 +502,50 @@ mod tests {
         let mut with_inf = uptrend(80);
         with_inf[70] = f64::INFINITY;
         assert!(technical_observations("510300", "测试", &with_inf).is_err());
+    }
+
+    #[test]
+    fn equality_boundaries_ret20_symmetry_and_vol20_observation() {
+        let flat = vec![2.0; 80];
+        let v_flat = technical_observations("510300", "测试", &flat).unwrap();
+        assert_eq!(
+            v_flat.observations.iter().find(|o| o.key == "tech:ma20").unwrap().tone,
+            TechTone::Neutral,
+            "last == ma20 应为中性"
+        );
+        assert_eq!(
+            v_flat.observations.iter().find(|o| o.key == "tech:ma_align").unwrap().tone,
+            TechTone::Neutral,
+            "ma20 == ma60 应为中性"
+        );
+        assert!(
+            v_flat.observations.iter().any(|o| o.key == "tech:vol20" && o.tone == TechTone::Neutral),
+            "应包含非方向性年化波动率观察"
+        );
+
+        let mut s_mid = vec![1.0; 80];
+        s_mid[79] = 1.02; // ret20 = +2%（在 ±5% 内）
+        let v_mid = technical_observations("510300", "测试", &s_mid).unwrap();
+        assert_eq!(
+            v_mid.observations.iter().find(|o| o.key == "tech:ret20").unwrap().tone,
+            TechTone::Neutral,
+            "+2% 应在 ±5% 中性区间内"
+        );
+
+        let mut s_strong = vec![1.0; 80];
+        s_strong[79] = 1.06; // ret20 = +6% (> +5%)
+        let v_strong = technical_observations("510300", "测试", &s_strong).unwrap();
+        assert_eq!(
+            v_strong.observations.iter().find(|o| o.key == "tech:ret20").unwrap().tone,
+            TechTone::Strong
+        );
+
+        let mut s_weak = vec![1.0; 80];
+        s_weak[79] = 0.94; // ret20 = -6% (< -5%)
+        let v_weak = technical_observations("510300", "测试", &s_weak).unwrap();
+        assert_eq!(
+            v_weak.observations.iter().find(|o| o.key == "tech:ret20").unwrap().tone,
+            TechTone::Weak
+        );
     }
 }

@@ -778,6 +778,22 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
             money(pf.quoted_market_value),
             pf.unquoted_count
         );
+        if let Some(pnl) = pf.quoted_pnl {
+            let pct_str = pf
+                .quoted_pnl_pct
+                .map(|p| format!("（{:+.2}%）", p * 100.0))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- 可计算持仓成本合计（{} 只）：{}；浮动盈亏：{:+.2} 元{pct_str}",
+                pf.pnl_calculable_count,
+                money(pf.quoted_cost_basis),
+                pnl
+            );
+        }
+        for warn in &pf.concentration_warnings {
+            let _ = writeln!(out, "- {warn}");
+        }
         if pf.index_exposures.is_empty() {
             let _ = writeln!(
                 out,
@@ -929,6 +945,8 @@ mod tests {
             name: "沪深300ETF".to_string(),
             price_basis: signals::PRICE_BASIS,
             tone,
+            trend_tone: tone,
+            overbought_oversold: "neutral",
             metrics: signals::SignalMetrics {
                 last_close: price,
                 ..Default::default()
@@ -1005,6 +1023,9 @@ mod tests {
             breadth_stale: false,
             spread20: Some(0.01),
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         MarketSnapshot {
             review,
@@ -1029,6 +1050,9 @@ mod tests {
             breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         let snap = MarketSnapshot {
             review,
@@ -1124,6 +1148,9 @@ mod tests {
             breadth_stale: true,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         let snap = MarketSnapshot {
             review,

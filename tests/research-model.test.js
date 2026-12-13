@@ -613,6 +613,12 @@ test("compassReadinessView keeps representative rule, missing rows and license f
 test("compass state labels carry no action words and state chips stay neutral", () => {
   // 展示文案：不含持有/收紧/确认等动作词；后端预注册 state id 不变（放 title）。
   const expected = {
+    deep_undervalued: "深度低估",
+    undervalued: "低估",
+    fair: "合理",
+    overvalued: "高估",
+    overvalued_high_volume: "高估·高位放量波动",
+    insufficient_data: "证据不足",
     fair_hold: "估值居中",
     overvalued_tighten: "估值偏高",
     undervalued_confirmed: "估值偏低·趋势已确认",
@@ -700,6 +706,43 @@ test("compassAssessmentView passes through four questions and never claims a con
   assert.equal(view.product.missing[0].reasonLabel, "无 ETF 成交额历史");
   assert.equal(view.blockers[0].label, "仅未复权价格、不含分红");
   assert.equal(view.priceBasis, "unadjusted_price_only_no_dividends");
+
+  assert.equal(RM.compassMetricLabel("index_dy_spread"), "股息率差");
+  assert.equal(RM.compassMetricLabel("margin_pct_float"), "两融占流通市值");
+  assert.equal(RM.compassMetricLabel("ah_premium"), "AH 股溢价");
+  assert.equal(RM.compassMetricLabel("valuation_scissors"), "估值剪刀差");
+
+  const v2 = RM.compassAssessmentView({
+    ...resp,
+    rule_version: "shisui-compass-analysis/2",
+    assessment: {
+      ...resp.assessment,
+      valuation: { ...resp.assessment.valuation, state: "deep_undervalued", dy_spread: 1.45 },
+      quality: {
+        ...resp.assessment.quality,
+        state: "insufficient_data",
+        implied_roe_proxy: { value: 0.14, is_proxy: true, note: "隐含 ROE 代理" },
+      },
+      trend: {
+        ...resp.assessment.trend,
+        role_note: "仅作背景观察，不参与估值定档",
+        stagnation_warning: "高位放量滞涨提示",
+      },
+      context: {
+        status: "available",
+        margin_pct_float: 2.45,
+        margin_level: "中性 (2.0%-3.0%)",
+        ah_premium: 132.5,
+        valuation_scissors: 11.4,
+      },
+    },
+  });
+  assert.equal(v2.valuation.dySpread, 1.45);
+  assert.equal(v2.valuation.label, "深度低估");
+  assert.equal(v2.quality.impliedRoeProxy.value, 0.14);
+  assert.equal(v2.trend.roleNote, "仅作背景观察，不参与估值定档");
+  assert.equal(v2.trend.stagnationWarning, "高位放量滞涨提示");
+  assert.equal(v2.context.marginLevel, "中性 (2.0%-3.0%)");
 });
 
 test("compassAssessmentView treats a non-boolean conclusion_allowed as not allowed", () => {
@@ -788,7 +831,7 @@ test("demo get_compass_assessment returns the selected index for all six (camelC
     ["000905", "中证500", "510500"],
     ["399006", "创业板", "159915"],
     ["000688", "科创50", "588000"],
-    ["H30269", "红利低波", "512890"],
+    ["H30269", "红利低波", "563020"],
   ];
   for (const [code, name, fund] of expected) {
     const byCamel = await demo.invoke("get_compass_assessment", { indexCode: code });

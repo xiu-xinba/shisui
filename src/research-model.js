@@ -421,8 +421,10 @@
     index_adjusted_price: "指数复权价",
     index_pe: "指数 PE",
     index_pb: "指数 PB",
+    index_pb_percentile: "PB 分位",
     index_dividend_yield: "股息率",
     index_erp: "ERP",
+    index_dy_spread: "股息率差",
     index_pe_percentile: "PE 分位",
     price_percentile: "价格分位",
     ma200: "MA200",
@@ -447,6 +449,9 @@
     discipline_counterfactual: "反事实",
     discipline_review_date: "复盘日期",
     margin_balance: "两融余额",
+    margin_pct_float: "两融占流通市值",
+    ah_premium: "AH 股溢价",
+    valuation_scissors: "估值剪刀差",
     advance_decline: "涨跌家数",
   };
 
@@ -511,6 +516,12 @@
   // 估值/趋势的 EvidenceInsufficient 序列化为 insufficient_evidence，
   // 质量的是 evidence_insufficient——两个 id 都映射成「证据不足」。
   const COMPASS_STATE_LABELS = {
+    deep_undervalued: "深度低估",
+    undervalued: "低估",
+    fair: "合理",
+    overvalued: "高估",
+    overvalued_high_volume: "高估·高位放量波动",
+    insufficient_data: "证据不足",
     undervalued_unconfirmed: "估值偏低·趋势未确认",
     undervalued_confirmed: "估值偏低·趋势已确认",
     fair_hold: "估值居中",
@@ -710,6 +721,7 @@
     const trend = a.trend || {};
     const discipline = a.discipline || {};
     const product = a.product || {};
+    const context = a.context || {};
     return {
       ruleVersion: String(data.rule_version ?? ""),
       indexCode: String(data.index_code ?? ""),
@@ -732,8 +744,10 @@
         asOf: String(valuation.as_of ?? ""),
         pe: Number.isFinite(valuation.pe) ? valuation.pe : null,
         pb: Number.isFinite(valuation.pb) ? valuation.pb : null,
+        pbPercentile: pctView(valuation.pb_percentile),
         dividendYield: Number.isFinite(valuation.dividend_yield) ? valuation.dividend_yield : null,
         erp: Number.isFinite(valuation.erp) ? valuation.erp : null,
+        dySpread: Number.isFinite(valuation.dy_spread) ? valuation.dy_spread : null,
         pePercentile: pctView(valuation.pe_percentile),
         pricePercentile: pctView(valuation.price_percentile),
         confirmation: typeof valuation.confirmation === "boolean" ? valuation.confirmation : null,
@@ -752,6 +766,11 @@
           asOf: String(q?.as_of ?? ""),
           source: String(q?.source ?? ""),
         })),
+        impliedRoeProxy: quality.implied_roe_proxy && Number.isFinite(quality.implied_roe_proxy.value) ? {
+          value: Number(quality.implied_roe_proxy.value),
+          isProxy: quality.implied_roe_proxy.is_proxy === true,
+          note: String(quality.implied_roe_proxy.note ?? ""),
+        } : null,
         detail: String(quality.detail ?? ""),
         missing: evidenceMissingView(quality.missing),
       },
@@ -760,6 +779,8 @@
         label: compassStateLabel(trend.state),
         status: String(trend.status ?? ""),
         asOf: String(trend.as_of ?? ""),
+        roleNote: String(trend.role_note ?? ""),
+        stagnationWarning: trend.stagnation_warning ? String(trend.stagnation_warning) : null,
         ma200: trend.ma200 && Number.isFinite(trend.ma200.ma200) ? {
           close: Number(trend.ma200.close),
           ma200: Number(trend.ma200.ma200),
@@ -797,6 +818,18 @@
         etfTrackingError: Number.isFinite(product.etf_tracking_error) ? product.etf_tracking_error : null,
         detail: String(product.detail ?? ""),
         missing: evidenceMissingView(product.missing),
+      },
+      context: {
+        status: String(context.status ?? ""),
+        asOf: String(context.as_of ?? ""),
+        marginBalance: Number.isFinite(context.margin_balance) ? context.margin_balance : null,
+        marginPctFloat: Number.isFinite(context.margin_pct_float) ? context.margin_pct_float : null,
+        marginLevel: context.margin_level ? String(context.margin_level) : null,
+        ahPremium: Number.isFinite(context.ah_premium) ? context.ah_premium : null,
+        valuationScissors: Number.isFinite(context.valuation_scissors) ? context.valuation_scissors : null,
+        advanceDecline: Number.isFinite(context.advance_decline) ? context.advance_decline : null,
+        detail: String(context.detail ?? ""),
+        missing: evidenceMissingView(context.missing),
       },
       missing: evidenceMissingView(a.missing),
     };

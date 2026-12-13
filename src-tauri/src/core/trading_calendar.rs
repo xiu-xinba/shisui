@@ -486,6 +486,39 @@ impl TradingCalendar {
         None
     }
 
+    /// 解析内置官方交易日历（目前内置 2026 年），供无磁盘路径的纯计算函数使用。
+    pub fn builtin() -> Self {
+        let mut cal = Self::default();
+        match YearCalendar::parse(BUILTIN_CALENDAR, BUILTIN_YEAR) {
+            Ok(year_cal) => cal.insert_year(year_cal),
+            Err(e) => {
+                cal.load_errors.insert(BUILTIN_YEAR, e);
+            }
+        }
+        cal
+    }
+
+    /// 查询 `[start, end]` 区间内的最后一个明确交易日；若区间内任一日期处于日历未覆盖/
+    /// 不可靠状态（`DayStatus::Unknown`），立即返回 `None`，绝不在未知年份误判完结。
+    pub fn last_trading_day_in_range(&self, start: NaiveDate, end: NaiveDate) -> Option<NaiveDate> {
+        if start > end {
+            return None;
+        }
+        let mut cursor = end;
+        loop {
+            match self.day_info(cursor).status {
+                DayStatus::Trading => return Some(cursor),
+                DayStatus::Closed => {}
+                DayStatus::Unknown => return None,
+            }
+            if cursor <= start {
+                break;
+            }
+            cursor = cursor.pred_opt()?;
+        }
+        None
+    }
+
     /// 对每个已加载年份分别交叉校验；返回各年报告。
     #[allow(dead_code)] // P1.3 API：测试覆盖；生产接线待数据健康页。
     pub fn cross_check_kline(&mut self, kline_dates: &[NaiveDate]) -> Vec<CrossCheckReport> {
@@ -1034,5 +1067,26 @@ mod tests {
         assert_eq!(oct01.date, date("2026-10-01"));
         assert_eq!(oct01.day.status, DayStatus::Closed);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_trading_day_in_range_handles_weeks_months_and_unknown_years() {
+        let cal = TradingCalendar::builtin();
+        assert_eq!(
+            cal.last_trading_day_in_range(date("2026-11-30"), date("2026-12-06")),
+            Some(date("2026-12-04"))
+        );
+        assert_eq!(
+            cal.last_trading_day_in_range(date("2026-12-01"), date("2026-12-31")),
+            Some(date("2026-12-31"))
+        );
+        assert_eq!(
+            cal.last_trading_day_in_range(date("2026-10-01"), date("2026-10-31")),
+            Some(date("2026-10-30"))
+        );
+        assert_eq!(
+            cal.last_trading_day_in_range(date("2019-12-01"), date("2019-12-31")),
+            None
+        );
     }
 }

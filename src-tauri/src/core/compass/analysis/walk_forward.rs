@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
 
 use crate::core::data::IndexPoint;
@@ -63,10 +63,23 @@ impl BacktestAssumptions {
     }
 }
 
+pub const WF_MIN_NON_OVERLAPPING_OOS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingMode {
+    NonOverlapping,
+    MonthlyEnd,
+    QuarterlyEnd,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WalkForwardConfig {
     pub split_index: usize,
     pub horizon: usize,
+    pub sampling_mode: SamplingMode,
+    pub sampling_step: usize,
+    pub fold_count: usize,
     pub min_oos: usize,
     pub min_state_samples: usize,
     pub assumptions: BacktestAssumptions,
@@ -77,7 +90,10 @@ impl WalkForwardConfig {
         Self {
             split_index,
             horizon,
-            min_oos: WF_MIN_OOS,
+            sampling_mode: SamplingMode::NonOverlapping,
+            sampling_step: horizon.max(1),
+            fold_count: 3,
+            min_oos: WF_MIN_NON_OVERLAPPING_OOS,
             min_state_samples: WF_MIN_STATE_SAMPLES,
             assumptions: BacktestAssumptions::default(),
         }
@@ -110,6 +126,27 @@ pub struct StateForwardStats {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct WalkForwardFold {
+    pub fold_index: usize,
+    pub train_end_index: usize,
+    pub oos_start_date: String,
+    pub oos_end_date: String,
+    pub oos_count: usize,
+    pub priced_oos: usize,
+    pub by_state: Vec<StateForwardStats>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CrossFoldStateSummary {
+    pub state: ValuationState,
+    pub label: &'static str,
+    pub folds_present: usize,
+    pub total_samples: usize,
+    pub mean_of_fold_medians: Option<f64>,
+    pub positive_folds: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct WalkForwardResult {
     pub rule_version: &'static str,
     pub index_code: String,
@@ -120,10 +157,14 @@ pub struct WalkForwardResult {
     pub oos_count: usize,
     pub priced_oos: usize,
     pub horizon: usize,
+    pub sampling_mode: SamplingMode,
+    pub sampling_step: usize,
     pub oos_start: Option<String>,
     pub oos_end: Option<String>,
     pub observations: Vec<WalkForwardObservation>,
     pub by_state: Vec<StateForwardStats>,
+    pub folds: Vec<WalkForwardFold>,
+    pub cross_fold_summary: Vec<CrossFoldStateSummary>,
     pub assumptions: BacktestAssumptions,
     pub assumptions_fully_specified: bool,
     /// 1.4.0b 固定 false：本模块只算未复权价格收益，不能认证策略净收益。
@@ -135,11 +176,10 @@ pub struct WalkForwardResult {
 }
 
 const VALUATION_STATES: &[ValuationState] = &[
-    ValuationState::UndervaluedUnconfirmed,
-    ValuationState::UndervaluedConfirmed,
-    ValuationState::FairHold,
-    ValuationState::OvervaluedTighten,
-    ValuationState::InsufficientEvidence,
+    ValuationState::DeepUndervalued,
+    ValuationState::Undervalued,
+    ValuationState::Fair,
+    ValuationState::Overvalued,
 ];
 
 fn mean(values: &[f64]) -> f64 {
@@ -159,7 +199,7 @@ fn median(values: &[f64]) -> f64 {
 
 fn state_stats(state: ValuationState, returns: Vec<f64>, min_samples: usize) -> StateForwardStats {
     let samples = returns.len();
-    if samples < min_samples || state == ValuationState::InsufficientEvidence {
+    if samples < min_samples || state == ValuationState::InsufficientData {
         return StateForwardStats {
             state,
             samples,
@@ -178,6 +218,80 @@ fn state_stats(state: ValuationState, returns: Vec<f64>, min_samples: usize) -> 
         median_price_return: Some(median(&returns)),
         positive_ratio: Some(positive),
     }
+}
+
+fn collect_state_stats(observations: &[WalkForwardObservation], min_state_samples: usize) -> Vec<StateForwardStats> {
+    let mut out = Vec::new();
+    for state in VALUATION_STATES
+        .iter()
+        .copied()
+        .chain(std::iter::once(ValuationState::InsufficientData))
+    {
+        let returns: Vec<f64> = observations
+            .iter()
+            .filter(|o| o.state == state)
+            .filter_map(|o| o.forward_price_return)
+            .collect();
+        if returns.is_empty() {
+            continue;
+        }
+        out.push(state_stats(state, returns, min_state_samples));
+    }
+    out
+}
+
+fn select_oos_indices(
+    inputs: &[CompassInput],
+    config: &WalkForwardConfig,
+) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    match config.sampling_mode {
+        SamplingMode::NonOverlapping => {
+            let step = config.sampling_step.max(config.horizon).max(1);
+            let mut idx = config.split_index;
+            while idx < inputs.len() {
+                out.push(idx);
+                idx += step;
+            }
+        }
+        SamplingMode::MonthlyEnd => {
+            let mut last_bucket: Option<(i32, u32)> = None;
+            let mut last_idx = None;
+            for (idx, item) in inputs.iter().enumerate().skip(config.split_index) {
+                let d = parse_date(&item.as_of)?;
+                let bucket = (d.year(), d.month());
+                if last_bucket != Some(bucket) {
+                    if let Some(prev_idx) = last_idx {
+                        out.push(prev_idx);
+                    }
+                    last_bucket = Some(bucket);
+                }
+                last_idx = Some(idx);
+            }
+            if let Some(prev_idx) = last_idx {
+                out.push(prev_idx);
+            }
+        }
+        SamplingMode::QuarterlyEnd => {
+            let mut last_bucket: Option<(i32, u32)> = None;
+            let mut last_idx = None;
+            for (idx, item) in inputs.iter().enumerate().skip(config.split_index) {
+                let d = parse_date(&item.as_of)?;
+                let bucket = (d.year(), (d.month() - 1) / 3);
+                if last_bucket != Some(bucket) {
+                    if let Some(prev_idx) = last_idx {
+                        out.push(prev_idx);
+                    }
+                    last_bucket = Some(bucket);
+                }
+                last_idx = Some(idx);
+            }
+            if let Some(prev_idx) = last_idx {
+                out.push(prev_idx);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 样本外 walk-forward。阈值不参与拟合；只按状态分组统计未复权价格收益。
@@ -233,11 +347,18 @@ pub fn walk_forward(
     }
     let price_dates: Vec<NaiveDate> = price_map.keys().copied().collect();
 
-    let mut observations = Vec::new();
+    let sampled_indices = select_oos_indices(inputs, config)?;
+    let eff_step = match config.sampling_mode {
+        SamplingMode::NonOverlapping => config.sampling_step.max(config.horizon).max(1),
+        _ => config.sampling_step.max(1),
+    };
+
+    let mut observations = Vec::with_capacity(sampled_indices.len());
     let mut gaps = Vec::new();
     let mut previous_state = None;
     let mut priced_oos = 0usize;
-    for input in &inputs[config.split_index..] {
+    for &idx in &sampled_indices {
+        let input = &inputs[idx];
         let assessment = assess_with_previous(input, previous_state)?;
         previous_state = Some(assessment.state);
         let as_of_date = parse_date(&input.as_of)?;
@@ -277,7 +398,7 @@ pub fn walk_forward(
         });
     }
 
-    let oos_count = inputs.len() - config.split_index;
+    let oos_count = sampled_indices.len();
     let sufficient = oos_count >= config.min_oos && priced_oos >= config.min_oos;
     if !sufficient {
         gaps.push(WalkForwardGap {
@@ -286,18 +407,73 @@ pub fn walk_forward(
         });
     }
 
-    let mut by_state = Vec::new();
-    if sufficient {
-        for state in VALUATION_STATES {
-            let returns: Vec<f64> = observations
+    let by_state = if sufficient {
+        collect_state_stats(&observations, config.min_state_samples)
+    } else {
+        Vec::new()
+    };
+
+    let mut folds = Vec::new();
+    if sufficient && !observations.is_empty() {
+        let k = config.fold_count.max(1).min(observations.len());
+        let base_len = observations.len() / k;
+        let rem = observations.len() % k;
+        let mut start = 0usize;
+        for f in 0..k {
+            let chunk = base_len + usize::from(f < rem);
+            let end = start + chunk;
+            let slice = &observations[start..end];
+            let train_end_index = if start == 0 {
+                config.split_index
+            } else {
+                sampled_indices[start]
+            };
+            let priced_in_fold = slice
                 .iter()
-                .filter(|o| o.state == *state)
-                .filter_map(|o| o.forward_price_return)
-                .collect();
-            if returns.is_empty() {
-                continue;
+                .filter(|o| o.forward_price_return.is_some())
+                .count();
+            folds.push(WalkForwardFold {
+                fold_index: f + 1,
+                train_end_index,
+                oos_start_date: slice.first().map(|o| o.as_of.clone()).unwrap_or_default(),
+                oos_end_date: slice.last().map(|o| o.as_of.clone()).unwrap_or_default(),
+                oos_count: slice.len(),
+                priced_oos: priced_in_fold,
+                by_state: collect_state_stats(slice, config.min_state_samples),
+            });
+            start = end;
+        }
+    }
+
+    let mut cross_fold_summary = Vec::new();
+    if !folds.is_empty() {
+        for &state in VALUATION_STATES {
+            let mut folds_present = 0usize;
+            let mut total_samples = 0usize;
+            let mut medians = Vec::new();
+            let mut positive_folds = 0usize;
+            for fold in &folds {
+                if let Some(st) = fold.by_state.iter().find(|s| s.state == state) {
+                    folds_present += 1;
+                    total_samples += st.samples;
+                    if let Some(med) = st.median_price_return {
+                        medians.push(med);
+                        if med > 0.0 {
+                            positive_folds += 1;
+                        }
+                    }
+                }
             }
-            by_state.push(state_stats(*state, returns, config.min_state_samples));
+            if folds_present > 0 {
+                cross_fold_summary.push(CrossFoldStateSummary {
+                    state,
+                    label: state.label(),
+                    folds_present,
+                    total_samples,
+                    mean_of_fold_medians: (!medians.is_empty()).then(|| mean(&medians)),
+                    positive_folds,
+                });
+            }
         }
     }
 
@@ -331,10 +507,14 @@ pub fn walk_forward(
         oos_count,
         priced_oos,
         horizon: config.horizon,
-        oos_start: inputs.get(config.split_index).map(|i| i.as_of.clone()),
-        oos_end: inputs.last().map(|i| i.as_of.clone()),
+        sampling_mode: config.sampling_mode,
+        sampling_step: eff_step,
+        oos_start: observations.first().map(|o| o.as_of.clone()),
+        oos_end: observations.last().map(|o| o.as_of.clone()),
         observations,
         by_state,
+        folds,
+        cross_fold_summary,
         assumptions: config.assumptions,
         assumptions_fully_specified: config.assumptions.fully_specified(),
         // 1.4.0b 只计算未复权价格收益；即使假设全开也不认证策略净收益。
@@ -342,7 +522,7 @@ pub fn walk_forward(
         conclusion_blockers,
         stage_conclusion: None,
         gaps,
-        detail: "样本外价格收益按估值状态分组；未复权、不含分红，未扣费用/跟踪/税费/滑点；entry=as_of 收盘，仅统计口径，不代表可执行成交或收益承诺。",
+        detail: "非重叠/周期末样本外价格收益按估值状态多折扩展评估；价格口径明确为未复权、不含分红（unadjusted_price_only_no_dividends），未扣费用/跟踪/税费/滑点；仅统计口径，不代表可执行成交或收益承诺。",
     })
 }
 
@@ -436,17 +616,33 @@ mod tests {
     }
 
     #[test]
-    fn walk_forward_uses_oos_and_price_only_evidence() {
-        let (inputs, mut prices) = series(100);
-        extend_prices(&mut prices, 5);
+    fn walk_forward_uses_non_overlapping_multi_fold_and_price_only_evidence() {
+        // 500 期输入，horizon=5 -> 非重叠 96 个样本，3 折每折 32 个样本，各状态稳定 >= 5 样本。
+        let (inputs, mut prices) = series(500);
+        extend_prices(&mut prices, 10);
         let result = walk_forward(&inputs, &prices, &WalkForwardConfig::new(20, 5)).unwrap();
         assert_eq!(result.status, Status::Available);
         assert_eq!(result.in_sample_count, 20);
-        assert_eq!(result.oos_count, 80);
-        assert_eq!(result.priced_oos, 80);
-        assert_eq!(result.observations.len(), 80);
+        assert_eq!(result.sampling_mode, SamplingMode::NonOverlapping);
+        assert_eq!(result.sampling_step, 5);
+        assert_eq!(result.oos_count, 96);
+        assert_eq!(result.priced_oos, 96);
+        assert_eq!(result.observations.len(), 96);
+        // 验证相邻样本外点间隔 >= horizon 天，绝无时间窗口重叠
+        for pair in result.observations.windows(2) {
+            let d0 = NaiveDate::parse_from_str(&pair[0].as_of, "%Y-%m-%d").unwrap();
+            let d1 = NaiveDate::parse_from_str(&pair[1].as_of, "%Y-%m-%d").unwrap();
+            assert!((d1 - d0).num_days() >= 5, "相邻观测日期不得重叠：{pair:?}");
+        }
+        assert!(result.folds.len() >= 3);
+        assert!(!result.cross_fold_summary.is_empty());
+        assert!(result
+            .cross_fold_summary
+            .iter()
+            .any(|s| s.mean_of_fold_medians.is_some() && s.positive_folds >= 3));
         assert_eq!(result.price_basis, PRICE_BASIS);
         assert!(result.price_basis.contains("unadjusted"));
+        assert!(result.detail.contains("未复权、不含分红"));
         assert!(!result.conclusion_allowed);
         assert!(result.stage_conclusion.is_none());
         assert!(result
@@ -472,7 +668,7 @@ mod tests {
         let (inputs, prices) = series(30);
         let result = walk_forward(&inputs, &prices, &WalkForwardConfig::new(20, 5)).unwrap();
         assert_eq!(result.status, Status::InsufficientSample);
-        assert_eq!(result.oos_count, 10);
+        assert_eq!(result.oos_count, 2);
         assert!(result.by_state.is_empty());
         assert!(result.stage_conclusion.is_none());
         assert!(result
@@ -494,10 +690,7 @@ mod tests {
         let result = walk_forward(&inputs, &prices, &WalkForwardConfig::new(20, 5)).unwrap();
         assert_eq!(result.status, Status::InsufficientSample);
         assert_eq!(result.by_state.len(), 1);
-        assert_eq!(
-            result.by_state[0].state,
-            ValuationState::InsufficientEvidence
-        );
+        assert_eq!(result.by_state[0].state, ValuationState::InsufficientData);
         assert_eq!(result.by_state[0].status, Status::InsufficientSample);
         assert!(result.by_state[0].mean_price_return.is_none());
         assert!(result
@@ -511,7 +704,7 @@ mod tests {
         let (inputs, prices) = series(100);
         let result = walk_forward(&inputs, &prices, &WalkForwardConfig::new(20, 70)).unwrap();
         assert_eq!(result.status, Status::InsufficientSample);
-        assert_eq!(result.priced_oos, 10);
+        assert_eq!(result.priced_oos, 1);
         assert!(result
             .gaps
             .iter()

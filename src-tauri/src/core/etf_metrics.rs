@@ -534,37 +534,9 @@ pub fn tracking_assess_with_dividends(
             ..base
         };
     }
-    let mut nav_cum = 1.0f64;
-    let mut idx_cum = 1.0f64;
-    let mut diffs: Vec<f64> = Vec::new();
-    let mut gaps: Vec<i64> = Vec::new();
-    let mut skipped_index_days = 0usize;
-    for pair in window.windows(2) {
-        let (d0, nav0, idx0, _) = pair[0];
-        let (d1, nav1, idx1, _) = pair[1];
-        let rn = nav1 / nav0 - 1.0;
-        let ri = idx1 / idx0 - 1.0;
-        nav_cum *= 1.0 + rn;
-        idx_cum *= 1.0 + ri;
-        diffs.push(rn - ri);
-        gaps.push((*d1 - *d0).num_days());
-        // 相邻共同日期之间若还有指数交易日，说明采样跳过了交易日。
-        skipped_index_days += idx_map
-            .keys()
-            .filter(|d| **d > *d0 && **d < *d1)
-            .count();
-    }
-    gaps.sort_unstable();
-    let median_gap = gaps[gaps.len() / 2];
-    let max_gap_days = *gaps.iter().max().unwrap_or(&0);
-    // B3 定义：偏离 = 基金累计收益 − 基准累计收益（算术差，百分点）。
-    let difference = nav_cum - idx_cum;
-    let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
-    let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (diffs.len() as f64 - 1.0).max(1.0);
-    let error_annualized = var.sqrt() * ANNUALIZATION.sqrt();
     let window_start = window.first().map(|(d, _, _, _)| *d);
     let window_end = window.last().map(|(d, _, _, _)| *d);
-    let dividends_in_window = match (window_start, window_end) {
+    let window_div_dates: std::collections::BTreeSet<NaiveDate> = match (window_start, window_end) {
         (Some(s), Some(e)) => {
             let mut dates: std::collections::BTreeSet<NaiveDate> = nav_series
                 .iter()
@@ -572,25 +544,71 @@ pub fn tracking_assess_with_dividends(
                 .map(|(d, _, _)| *d)
                 .collect();
             for d in extra_dividend_dates {
-                if *d >= s && *d <= e { dates.insert(*d); }
+                if *d >= s && *d <= e {
+                    dates.insert(*d);
+                }
             }
-            dates.len()
+            dates
         }
-        _ => 0,
+        _ => std::collections::BTreeSet::new(),
+    };
+    let dividends_in_window = window_div_dates.len();
+
+    let mut nav_cum = 1.0f64;
+    let mut idx_cum = 1.0f64;
+    let mut diffs: Vec<f64> = Vec::new();
+    let mut gaps: Vec<i64> = Vec::new();
+    let mut skipped_index_days = 0usize;
+    let mut excluded_div_pairs = 0usize;
+    for pair in window.windows(2) {
+        let (d0, nav0, idx0, _) = pair[0];
+        let (d1, nav1, idx1, _) = pair[1];
+        let rn = nav1 / nav0 - 1.0;
+        let ri = idx1 / idx0 - 1.0;
+        nav_cum *= 1.0 + rn;
+        idx_cum *= 1.0 + ri;
+        gaps.push((*d1 - *d0).num_days());
+        let crosses_dividend = window_div_dates
+            .range((std::ops::Bound::Excluded(*d0), std::ops::Bound::Included(*d1)))
+            .next()
+            .is_some();
+        if crosses_dividend {
+            excluded_div_pairs += 1;
+        } else {
+            diffs.push(rn - ri);
+            // 相邻共同日期之间若还有指数交易日，说明采样跳过了交易日（O(W log N) 范围查询）。
+            if d0 < d1 {
+                skipped_index_days += idx_map
+                    .range((std::ops::Bound::Excluded(*d0), std::ops::Bound::Excluded(*d1)))
+                    .count();
+            }
+        }
+    }
+    gaps.sort_unstable();
+    let median_gap = gaps[gaps.len() / 2];
+    let max_gap_days = *gaps.iter().max().unwrap_or(&0);
+    // B3 定义：偏离 = 基金累计收益 − 基准累计收益（算术差，百分点）。
+    let difference = nav_cum - idx_cum;
+    let error_annualized = if diffs.len() >= 2 {
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let var =
+            diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (diffs.len() as f64 - 1.0);
+        Some(var.sqrt() * ANNUALIZATION.sqrt())
+    } else {
+        None
     };
     let start = window.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
     let end = window.last().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
 
-    // 守卫顺序：分红/口径 → 断档 → 非日频/跳日 → 样本。
+    // 守卫顺序：非有限值 → 断档 → 非日频/跳日 → 有效日差样本（含分红剔除后不足）。
     let guard_note;
-    let (status, reason, error_out) = if !difference.is_finite() || !error_annualized.is_finite() || !nav_cum.is_finite() || !idx_cum.is_finite() {
+    let (status, reason, error_out) = if !difference.is_finite()
+        || !nav_cum.is_finite()
+        || !idx_cum.is_finite()
+        || error_annualized.is_some_and(|e| !e.is_finite())
+    {
         guard_note = "收益/偏离/误差出现非有限值，指标不可用。".to_string();
         (Status::Missing, "TRACKING_NON_FINITE", None)
-    } else if dividends_in_window > 0 {
-        guard_note = format!(
-            "窗口内基金分红 {dividends_in_window} 次（未复权净值跳减），日收益口径不可比，跟踪误差不可计算；偏离仅作参考。"
-        );
-        (Status::InsufficientSample, "TRACKING_DIVIDEND_EVENT", None)
     } else if max_gap_days > TRACKING_MAX_GAP_DAYS {
         guard_note = format!(
             "窗口内共同日期最大间隔 {} 个自然日（>{}，序列断档），跟踪误差不可计算。",
@@ -604,15 +622,33 @@ pub fn tracking_assess_with_dividends(
         );
         (Status::InsufficientSample, "TRACKING_NOT_ADJACENT", None)
     } else if diffs.len() < TRACKING_MIN_SAMPLES {
-        guard_note = format!(
-            "日差样本 {} 个（<{}），跟踪误差不可计算；偏离仅作参考。",
-            diffs.len(),
-            TRACKING_MIN_SAMPLES
-        );
-        (Status::InsufficientSample, "TRACKING_SAMPLE_INSUFFICIENT", None)
+        if dividends_in_window > 0 {
+            guard_note = format!(
+                "窗口内基金分红 {dividends_in_window} 次（剔除 {excluded_div_pairs} 个跨除息日收益差后，剩余有效日差 {} 个 < {}），跟踪误差不可计算；偏离仅作参考。",
+                diffs.len(),
+                TRACKING_MIN_SAMPLES
+            );
+            (Status::InsufficientSample, "TRACKING_DIVIDEND_EVENT", None)
+        } else {
+            guard_note = format!(
+                "日差样本 {} 个（<{}），跟踪误差不可计算；偏离仅作参考。",
+                diffs.len(),
+                TRACKING_MIN_SAMPLES
+            );
+            (Status::InsufficientSample, "TRACKING_SAMPLE_INSUFFICIENT", None)
+        }
     } else {
-        guard_note = String::new();
-        (Status::Available, "OK", Some(error_annualized))
+        guard_note = if excluded_div_pairs > 0 {
+            format!(
+                "窗口内基金分红 {} 次，已剔除 {} 个跨除息日收益差，基于其余 {} 个正常交易日差计算跟踪误差；累计偏离仍为未复权口径，含分红跳减影响。",
+                dividends_in_window,
+                excluded_div_pairs,
+                diffs.len()
+            )
+        } else {
+            String::new()
+        };
+        (Status::Available, "OK", error_annualized)
     };
 
     let mut detail = format!(
@@ -621,7 +657,7 @@ pub fn tracking_assess_with_dividends(
          最近 {} 个共同交易日。",
         window.len()
     );
-    if dividends_in_window > 0 {
+    if dividends_in_window > 0 && excluded_div_pairs == 0 {
         detail.push_str(&format!(
             " 窗口内基金分红 {} 次（净值跳减），偏离含分红影响，解读时需剔除该因素。",
             dividends_in_window
@@ -668,9 +704,9 @@ mod tests {
     }
 
 
-    /// B3：指数除息日缺行情时，完整净值窗口里的分红仍必须阻止年化误差。
+    /// B3：指数除息日缺行情时，完整净值窗口里的分红日期仍会被识别并剔除该跨除息日收益差。
     #[test]
-    fn tracking_dividend_with_missing_index_day_still_blocks_error() {
+    fn tracking_dividend_with_missing_index_day_excludes_dividend_pair() {
         let eval = date(2026, 11, 18);
         let idx = series(80, 4000.0, eval);
         let mut nav: Vec<NavRow> = idx
@@ -686,15 +722,16 @@ mod tests {
             .map(|(_, x)| *x)
             .collect();
         let t = tracking_assess(&nav, &idx_missing, eval);
-        assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT", "{}", t.detail);
-        assert!(t.error_annualized.is_none(), "分红窗口不得年化");
+        assert_eq!(t.status, Status::Available, "{}", t.detail);
         assert!(t.dividend_events >= 1);
+        assert!(t.error_annualized.unwrap() < 0.001, "跨除息日跳减应已剔除");
+        assert!(t.detail.contains("已剔除"), "{}", t.detail);
     }
 
 
-    /// B3：除息日净值 null 时，分红日仍从原始响应独立保留并阻止年化。
+    /// B3：除息日净值 null 时，extra_dividend_dates 独立保留并剔除跨日收益差。
     #[test]
-    fn dividend_date_survives_null_nav_and_blocks_error() {
+    fn dividend_date_survives_null_nav_and_excludes_jump() {
         use chrono::TimeZone;
         let eval = date(2026, 11, 18);
         let cst = FixedOffset::east_opt(8 * 3600).unwrap();
@@ -703,6 +740,9 @@ mod tests {
             let d = eval - chrono::Duration::days((79 - i) as i64);
             if i == 40 {
                 format!("{{\"x\":{},\"y\":null,\"unitMoney\":\"0.20\"}}", ms(d))
+            } else if i > 40 {
+                // 除息后净值整体下移，跨越 i=40 的收益差若不剔除会严重污染误差
+                format!("{{\"x\":{},\"y\":{},\"unitMoney\":\"\"}}", ms(d), 3.8 + i as f64 * 0.001)
             } else {
                 format!("{{\"x\":{},\"y\":{},\"unitMoney\":\"\"}}", ms(d), 4.0 + i as f64 * 0.001)
             }
@@ -717,8 +757,10 @@ mod tests {
         assert_eq!(nav.len(), 79, "null 净值不进入可计算序列");
         let idx = series(80, 4000.0, eval);
         let t = tracking_assess_with_dividends(&nav, &idx, eval, &divs);
-        assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT", "{}", t.detail);
-        assert!(t.error_annualized.is_none());
+        assert_eq!(t.status, Status::Available, "{}", t.detail);
+        assert_eq!(t.dividend_events, 1);
+        assert!(t.error_annualized.unwrap() < 0.01, "未入 common 的 extra_dividend_dates 仍应剔除跨日跳变");
+        assert!(t.detail.contains("已剔除"), "{}", t.detail);
     }
     /// B3：写缓存前拒绝未来净值与极小净值；正常同日净值通过。
     #[test]
@@ -821,16 +863,19 @@ mod tests {
         assert!(t2.difference.unwrap() > 0.0);
         assert!(t2.error_annualized.unwrap() < 0.001, "恒定日差的误差应≈0");
 
-        // 窗口内分红日 → dividend_events≥1 且 detail 标注
+        // 窗口内单次分红日且除息跳跌 -5% → dividend_events=1、剔除跨除息对后其余 58 日仍可算出误差且不受污染
         let mut nav3 = nav.clone();
         let n = nav3.len();
         nav3[n - 10].2 = true; // 分红标记
+        for item in &mut nav3[(n - 10)..] {
+            item.1 *= 0.95; // 除息跳水 -5% 并维持除息后平台
+        }
         let t3 = tracking_assess(&nav3, &idx, eval);
         assert_eq!(t3.dividend_events, 1);
         assert!(t3.detail.contains("分红"), "{}", t3.detail);
-        assert_eq!(t3.status, Status::InsufficientSample);
-        assert_eq!(t3.reason, "TRACKING_DIVIDEND_EVENT");
-        assert!(t3.error_annualized.is_none(), "分红窗口不得输出伪日频年化误差");
+        assert!(t3.detail.contains("已剔除"), "{}", t3.detail);
+        assert_eq!(t3.status, Status::Available);
+        assert!(t3.error_annualized.unwrap() < 0.001, "单次除息跳空剔除后不应污染年化跟踪误差");
     }
 
     /// B3 定义回归（任务书例子）：基金累计 10%、基准累计 8% → 偏离 2 个百分点。
@@ -992,7 +1037,7 @@ mod tests {
         assert!(t.detail.contains("相邻交易日"), "{}", t.detail);
     }
 
-    /// B3：窗口内有分红（未复权净值跳减）→ 停止输出年化误差。
+    /// B3：高频分红导致剔除后正常日差 < 30 → 停止输出年化误差（TRACKING_DIVIDEND_EVENT）。
     #[test]
     fn tracking_dividend_window_stops_annualized_error() {
         let eval = date(2026, 11, 18);
@@ -1002,11 +1047,15 @@ mod tests {
             .map(|(d, v)| (*d, v * 4.0 / 4000.0, false))
             .collect();
         let n = nav.len();
-        nav[n - 10].2 = true;
+        // 最近 60 日窗口内标记 30 个非首日分红日，剔除 30 个跨除息对后仅剩 29 个正常日差（< 30）
+        for i in (n - 59..n).step_by(2) {
+            nav[i].2 = true;
+        }
         let t = tracking_assess(&nav, &idx, eval);
         assert_eq!(t.status, Status::InsufficientSample);
         assert_eq!(t.reason, "TRACKING_DIVIDEND_EVENT");
         assert!(t.error_annualized.is_none());
+        assert!(t.detail.contains("剩余有效日差"), "{}", t.detail);
     }
 
     #[test]

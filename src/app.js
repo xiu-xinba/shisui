@@ -5536,20 +5536,26 @@ function compassAssessmentHtml() {
     compassKv("PB", val.pb != null ? esc(RM.compassFixed(val.pb, 2)) : "—", val.pb == null ? compassMissReason(val.missing, "index_pb") : ""),
     compassKv("股息率", val.dividendYield != null ? `${esc(RM.compassFixed(val.dividendYield, 2))}%` : "—", val.dividendYield == null ? compassMissReason(val.missing, "index_dividend_yield") : ""),
     compassKv("ERP", val.erp != null ? esc(RM.compassFixed(val.erp, 2)) : "—", val.erp == null ? compassMissReason(val.missing, "index_erp") : ""),
+    compassKv("股息率差", val.dySpread != null ? `${esc(RM.compassFixed(val.dySpread, 2))}%` : "—", val.dySpread == null ? compassMissReason(val.missing, "index_dy_spread") : ""),
     compassKv("PE 分位", val.pePercentile ? `${esc(RM.compassPct01(val.pePercentile.pct))}（样本 ${val.pePercentile.sample}）` : "—", val.pePercentile ? "" : compassMissReason(val.missing, "index_pe_percentile")),
     compassKv("价格分位", val.pricePercentile ? `${esc(RM.compassPct01(val.pricePercentile.pct))}（样本 ${val.pricePercentile.sample}；仅价格背景）` : "—", val.pricePercentile ? "" : compassMissReason(val.missing, "price_percentile")),
-    compassKv("趋势确认", esc(val.confirmationDetail || "—")),
+    compassKv("估值联合说明", esc(val.confirmationDetail || "—")),
   ].join("");
 
   // 质量/纪律/产品 chip 同样只陈述状态，不用颜色表示好坏。
   const qualityChip = compassStateChipHtml(quality.state);
-  const qualityRows = quality.items.length
+  const qualityBaseRows = quality.items.length
     ? quality.items.map((item) => compassKv(item.label, esc(RM.compassFixed(item.value, 2)), item.asOf ? `截至 ${item.asOf}` : "")).join("")
     : ["index_weighted_roe", "index_earnings_growth", "index_payout_ratio"]
       .map((metric) => compassKv(RM.compassMetricLabel(metric), "—", compassMissReason(quality.missing, metric)))
       .join("");
+  const qualityRows = qualityBaseRows + (quality.impliedRoeProxy
+    ? compassKv("隐含 ROE (代理)", esc(RM.compassPct01(quality.impliedRoeProxy.value)), quality.impliedRoeProxy.note)
+    : "");
 
   const trendRows = [
+    compassKv("角色定位", esc(trend.roleNote || "仅作背景观察，不参与估值定档")),
+    trend.stagnationWarning ? compassKv("高位放量观测", esc(trend.stagnationWarning)) : "",
     compassKv(
       "收盘 / MA200",
       trend.ma200 ? `${esc(RM.compassFixed(trend.ma200.close, 2))} / ${esc(RM.compassFixed(trend.ma200.ma200, 2))}（收盘${trend.ma200Position === "below" ? "低于" : trend.ma200Position === "above" ? "高于" : "—"} MA200，样本 ${trend.ma200.samples}）` : "—",
@@ -5602,6 +5608,12 @@ function compassAssessmentHtml() {
     : c.assessmentError
       ? `<span class="cp-refresh-note err" role="status">重新读取失败：${esc(c.assessmentError)}；以下仍是 as_of ${esc(v.asOf)} 的数据。</span>`
       : "";
+  const ctx = v.context || {};
+  const ctxSummary = [
+    ctx.marginPctFloat != null ? `两融占流通 ${esc(RM.compassFixed(ctx.marginPctFloat, 2))}%${ctx.marginLevel ? `（${esc(ctx.marginLevel)}）` : ""}` : "两融占比 —",
+    ctx.ahPremium != null ? `AH 溢价 ${esc(RM.compassFixed(ctx.ahPremium, 2))}` : "AH 溢价 —",
+    ctx.valuationScissors != null ? `估值剪刀差 ${esc(RM.compassFixed(ctx.valuationScissors, 2))}` : "估值剪刀差 —",
+  ].join(" · ");
   return `<div class="rs-card cp-verdict" role="note">
       <b>当前策略结论未认证（conclusion_allowed=false）</b>
       <div class="rs-note">只展示四问证据、状态与缺口；不提供收益判断、目标价、买卖指令或系统仓位比例。</div>
@@ -5615,7 +5627,7 @@ function compassAssessmentHtml() {
         <button type="button" class="btn btn-ghost btn-sm" id="compass-assessment-reload" title="重新请求该指数的最新四问证据"${c.assessmentLoading ? ` aria-busy="true"` : ""}>重新读取</button>
         <button type="button" class="btn btn-quiet btn-sm cp-back-list" data-compass-back>返回指数列表</button>
       </div>
-      <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项</div>
+      <div class="cp-meta">价格口径：${esc(compassPriceBasisLabel(v.priceBasis))} · blockers ${v.blockers.length} 项 · gaps ${v.gaps.length} 项 · 宏观背景：${ctxSummary}</div>
       <div class="cp-q-grid">
         ${compassQuestionHtml("估值", compassStateChipHtml(val.state), valuationRows, val.detail)}
         ${compassQuestionHtml("质量", qualityChip, qualityRows, quality.detail)}

@@ -35,14 +35,15 @@ use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::core::data::IndexPoint;
+use crate::core::trading_calendar::TradingCalendar;
 use crate::core::valuation::Status;
 
 pub const COMPASS_RULE_VERSION: &str = "shisui-compass-readiness/1";
 pub const EVIDENCE_SCHEMA: &str = "shisui-compass-evidence/1";
 pub const EVIDENCE_SCALE_AS_OF: &str = "2026-09-30";
 
-/// PE 分位沿用 valuation 的实验参数：近 5 自然年、≥500 有效样本。
-pub const PE_PERCENTILE_WINDOW_YEARS: u32 = 5;
+/// PE 分位窗口升级为近 10 自然年（优先长周期，≥500 有效样本）。
+pub const PE_PERCENTILE_WINDOW_YEARS: u32 = 10;
 /// 价格分位沿用现有 2500 个交易日（约 10 年）窗口。
 pub const PRICE_PERCENTILE_BARS: usize = 2500;
 /// 周/月 MACD 至少 35 个已完成 bar（12/26/9 的稳定起步样本）。
@@ -470,8 +471,11 @@ pub struct EtfSelection {
     pub detail: String,
 }
 
+pub const ADEQUATE_SCALE_YI: f64 = 10.0;
+pub const ADEQUATE_TURNOVER_20D_YI: f64 = 0.5;
+
 const RANKING_RULE: &str =
-    "规模/流动性优先：净资产（最新披露，亿元）降序 → 20 日成交额降序 → 综合费率（管理+托管）升序 → 跟踪误差升序 → 基金代码升序；规模/成交额缺失的候选排后，不得以 0 代替。";
+    "流动性/规模达标后低费率优先：满足门槛（净资产 ≥ 10 亿元且已知 20 日成交额 ≥ 0.5 亿元，缺净资产时 20 日成交额 ≥ 0.5 亿元）的候选，按综合费率（管理+托管）升序 → 跟踪误差升序 → 净资产降序 → 20 日成交额降序 → 代码升序；未达标候选排在达标之后按规模/成交额降序；全部缺失不得以 0 代替。";
 
 fn positive(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite() && *x > 0.0)
@@ -479,6 +483,20 @@ fn positive(v: Option<f64>) -> Option<f64> {
 
 fn non_negative(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+fn meets_liquidity_threshold(c: &EtfCandidateView) -> bool {
+    if let Some(s) = positive(c.scale_yi) {
+        let turnover_ok = match positive(c.turnover_20d_yi) {
+            Some(t) => t >= ADEQUATE_TURNOVER_20D_YI,
+            None => true,
+        };
+        s >= ADEQUATE_SCALE_YI && turnover_ok
+    } else if let Some(t) = positive(c.turnover_20d_yi) {
+        t >= ADEQUATE_TURNOVER_20D_YI
+    } else {
+        false
+    }
 }
 
 fn cmp_opt_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
@@ -500,20 +518,48 @@ fn cmp_opt_asc(a: Option<f64>, b: Option<f64>) -> Ordering {
 }
 
 fn compare_candidates(a: &EtfCandidateView, b: &EtfCandidateView) -> Ordering {
-    cmp_opt_desc(positive(a.scale_yi), positive(b.scale_yi))
-        .then_with(|| cmp_opt_desc(positive(a.turnover_20d_yi), positive(b.turnover_20d_yi)))
-        .then_with(|| {
-            a.total_fee_pct()
-                .partial_cmp(&b.total_fee_pct())
-                .unwrap_or(Ordering::Equal)
-        })
-        .then_with(|| {
-            cmp_opt_asc(
-                non_negative(a.tracking_error_annualized),
-                non_negative(b.tracking_error_annualized),
-            )
-        })
-        .then_with(|| a.fund_code.cmp(&b.fund_code))
+    let a_ok = meets_liquidity_threshold(a);
+    let b_ok = meets_liquidity_threshold(b);
+    b_ok.cmp(&a_ok).then_with(|| {
+        if a_ok {
+            let fee_cmp = if (a.total_fee_pct() - b.total_fee_pct()).abs() <= 1e-9 {
+                Ordering::Equal
+            } else {
+                a.total_fee_pct()
+                    .partial_cmp(&b.total_fee_pct())
+                    .unwrap_or(Ordering::Equal)
+            };
+            fee_cmp
+                .then_with(|| {
+                    cmp_opt_asc(
+                        non_negative(a.tracking_error_annualized),
+                        non_negative(b.tracking_error_annualized),
+                    )
+                })
+                .then_with(|| cmp_opt_desc(positive(a.scale_yi), positive(b.scale_yi)))
+                .then_with(|| {
+                    cmp_opt_desc(positive(a.turnover_20d_yi), positive(b.turnover_20d_yi))
+                })
+                .then_with(|| a.fund_code.cmp(&b.fund_code))
+        } else {
+            cmp_opt_desc(positive(a.scale_yi), positive(b.scale_yi))
+                .then_with(|| {
+                    cmp_opt_desc(positive(a.turnover_20d_yi), positive(b.turnover_20d_yi))
+                })
+                .then_with(|| {
+                    a.total_fee_pct()
+                        .partial_cmp(&b.total_fee_pct())
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| {
+                    cmp_opt_asc(
+                        non_negative(a.tracking_error_annualized),
+                        non_negative(b.tracking_error_annualized),
+                    )
+                })
+                .then_with(|| a.fund_code.cmp(&b.fund_code))
+        }
+    })
 }
 
 /// 确定性代表 ETF 选择。只接受已核验候选；未核验一律不参与。
@@ -544,10 +590,12 @@ pub fn select_representative(candidates: &[EtfCandidateView]) -> EtfSelection {
         };
     }
     let representative = eligible[0].clone();
-    let criterion = if positive(representative.scale_yi).is_some() {
-        "净资产规模"
+    let criterion = if meets_liquidity_threshold(&representative) {
+        "流动性达标后低费率与低跟踪误差优先"
+    } else if positive(representative.scale_yi).is_some() {
+        "未达门槛，按净资产规模兜底"
     } else {
-        "20 日成交额"
+        "未达门槛，按 20 日成交额兜底"
     };
     let alternatives: Vec<EtfCandidateView> = eligible[1..].iter().map(|c| (*c).clone()).collect();
     EtfSelection {
@@ -1011,10 +1059,10 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     )
     .license(LICENSE_CSINDEX)
     .fallback("none（无同口径备用源）")
-    .sample("近 5 自然年、≥500 有效样本（沿用 valuation 参数）")
+    .sample("近 10 自然年、≥500 有效样本（优先长周期历史）")
     .tradable(TradableBasis::IndexAttribution)
     .detail(format!(
-        "窗口 {} 年；只用评估日前可得历史，禁止未来数据。",
+        "窗口 {} 年（不足 10 年则用全部可用历史，≥500 样本）；只用评估日前可得历史，禁止未来数据。",
         PE_PERCENTILE_WINDOW_YEARS
     ));
     let pe_pct = capability_row(
@@ -1028,6 +1076,37 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
             ""
         },
     );
+
+    let dy_spread = RowDraft::new(
+        "index_dy_spread",
+        "valuation",
+        "csindex + 国债",
+        "IndexDividend/Bond10",
+        "股息率 − 10Y（百分点）",
+        "daily",
+    )
+    .license(LICENSE_CSINDEX)
+    .fallback("none（禁止跨指数股息率代替）")
+    .sample("同日股息率与 10Y 国债收益率对齐")
+    .tradable(TradableBasis::IndexAttribution)
+    .detail(if spec.dividend == Capability::Missing {
+        "缺少同口径股息率，股息率利差无法计算。".to_string()
+    } else {
+        "同日股息率 − 10Y 国债收益率，作为高股息/核心宽基绝对回报锚。".to_string()
+    });
+    let dy_spread = capability_row(
+        dy_spread,
+        spec.dividend,
+        R_NO_DIVIDEND_SOURCE,
+        "none（缺少股息率）",
+        "",
+    );
+
+    let pb_pct = RowDraft::new("index_pb_percentile", "valuation", "—", "—", "—", "—")
+        .missing(R_NO_PB_SERIES, "none（预留 PB 历史分位接口，禁止以 PE 倒推）")
+        .sample("—")
+        .detail("预留 PB 历史分位接口；待接入同口径 PB 历史序列后自动启用辅助校验。")
+        .build();
 
     let mut price_detail = format!(
         "窗口 {} 个交易日（约 10 年）；只用评估日前收盘，点位分位只作价格背景，不充当估值证据。",
@@ -1070,7 +1149,7 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
             .build(),
     };
 
-    vec![pe, pb, dividend, erp, pe_pct, price_pct]
+    vec![pe, pb, dividend, erp, dy_spread, pe_pct, pb_pct, price_pct]
 }
 
 fn technical_rows(spec: &IndexSpec) -> Vec<MetricRow> {
@@ -1377,6 +1456,54 @@ fn fund_rows(_spec: &IndexSpec) -> Vec<MetricRow> {
         .sample("—")
         .detail("单只 ETF 的融资余额/两融数据不在当前数据集；保持 missing。")
         .build();
+    let margin_pct = RowDraft::new(
+        "margin_pct_float",
+        "funds",
+        "eastmoney",
+        "Margin",
+        "pct_float",
+        "daily",
+    )
+    .license(LICENSE_EASTMONEY)
+    .fallback("none（市场级两融占比）")
+    .sample("最新交易日")
+    .tradable(TradableBasis::MarketContext)
+    .detail("融资余额占流通市值比（%）；参考杠杆水位，不作单只 ETF 融资依据。")
+    .available(Pipeline::Wired)
+    .runtime_as_of()
+    .build();
+    let ah_premium = RowDraft::new(
+        "ah_premium",
+        "funds",
+        "eastmoney",
+        "AhPremium",
+        "HSAHP",
+        "daily",
+    )
+    .license(LICENSE_EASTMONEY)
+    .fallback("none（恒生 AH 溢价指数）")
+    .sample("近 1500 交易日")
+    .tradable(TradableBasis::MarketContext)
+    .detail("恒生沪深港通 AH 股溢价指数及历史分位；逆向跨市场温差参考锚。")
+    .available(Pipeline::SourceReady)
+    .runtime_as_of()
+    .build();
+    let valuation_scissors = RowDraft::new(
+        "valuation_scissors",
+        "funds",
+        "csindex",
+        "IndexPe",
+        "style_pe / core_pe",
+        "daily",
+    )
+    .license(LICENSE_CSINDEX)
+    .fallback("none（同源核心宽基与风格 PE 比值）")
+    .sample("同日交集历史")
+    .tradable(TradableBasis::MarketContext)
+    .detail("核心宽基（沪深300/上证50）与中小创风格指数 PE 比值及历史分位；衡量核心资产相对估值剪刀差。")
+    .available(Pipeline::SourceReady)
+    .runtime_as_of()
+    .build();
     let breadth = RowDraft::new(
         "market_advance_decline",
         "breadth",
@@ -1393,7 +1520,7 @@ fn fund_rows(_spec: &IndexSpec) -> Vec<MetricRow> {
     .available(Pipeline::Wired)
     .runtime_as_of()
     .build();
-    vec![margin, etf_margin, breadth]
+    vec![margin, margin_pct, ah_premium, valuation_scissors, etf_margin, breadth]
 }
 
 fn unavailable_rows() -> Vec<MetricRow> {
@@ -1453,8 +1580,20 @@ fn bar_key(date: NaiveDate, period: BarPeriod) -> String {
     }
 }
 
+/// 周期起始日（含）：周线为 ISO 周周一，月线为自然月 1 日。
+pub(crate) fn period_start_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
+    match period {
+        BarPeriod::Weekly => {
+            let days_from_monday = date.weekday().num_days_from_monday() as i64;
+            date - chrono::Duration::days(days_from_monday)
+        }
+        BarPeriod::Monthly => {
+            NaiveDate::from_ymd_opt(date.year(), date.month(), 1).expect("每月 1 日必须有效")
+        }
+    }
+}
+
 /// 周期结束日（含）：周线为 ISO 周周日，月线为自然月最后一天。
-/// 完成判定只看它，不看组内最后一条数据日。
 pub(crate) fn period_end_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
     match period {
         BarPeriod::Weekly => {
@@ -1471,6 +1610,37 @@ pub(crate) fn period_end_date(date: NaiveDate, period: BarPeriod) -> NaiveDate {
                 - chrono::Duration::days(1)
         }
     }
+}
+
+pub(crate) fn default_bar_calendar() -> &'static TradingCalendar {
+    static CAL: OnceLock<TradingCalendar> = OnceLock::new();
+    CAL.get_or_init(TradingCalendar::builtin)
+}
+
+/// 计算某根聚合 bar 从哪个评估日起视作「已完成」（`as_of >= complete_from`）：
+/// - 若存在已验证交易日历且区间 `[period_start, period_end]` 的最后一个交易日 `last_td` 已知：
+///   - 当 `bar_end == last_td`（标准交易日序列已覆盖当期最后交易日），自 `last_td` 收盘当日起即完结，
+///     彻底消除每周五收盘、月末最后交易日及长假前复盘的整周/整月滞后；
+///   - 若 `bar_end > last_td`（例如含周六/周日点的全自然日合成测试序列），则自 `bar_end + 1 天` 起完结，
+///     防止周末测试点提前泄露到周五；
+/// - 若尚未覆盖 `last_td` 或遇到未加载官方日历的历史年份，则回退到自然周期结束次日（`period_end + 1 天`）。
+pub(crate) fn bar_complete_from_date(
+    bar_end: NaiveDate,
+    period: BarPeriod,
+    calendar: Option<&TradingCalendar>,
+) -> NaiveDate {
+    let p_start = period_start_date(bar_end, period);
+    let p_end = period_end_date(bar_end, period);
+    if let Some(cal) = calendar {
+        if let Some(last_td) = cal.last_trading_day_in_range(p_start, p_end) {
+            if bar_end == last_td {
+                return last_td;
+            } else if bar_end > last_td {
+                return bar_end.succ_opt().unwrap_or(bar_end);
+            }
+        }
+    }
+    p_end.succ_opt().unwrap_or(p_end)
 }
 
 fn validate_point(p: &IndexPoint) -> Result<(), String> {
@@ -1501,14 +1671,21 @@ fn validate_point(p: &IndexPoint) -> Result<(), String> {
 /// - 周线按 ISO 周聚合，月线按自然月；open=首点 open（缺则 close），
 ///   high/low=组内极值（缺则 close），close=末点 close，volume=求和，
 ///   amount=组内全部有值才求和，否则 None。
-/// - `end < as_of` 的旧口径不采用；改为**周期结束日严格早于 as_of**：
-///   周线取 ISO 周周日、月线取自然月最后一天。当前周期即使已有周一到周三
-///   数据，也保持未完成；收盘后当前周期可完成的语义需另加显式参数，默认关闭。
-///   MACD 默认只用完成 bar。
+/// - 完结判定接入交易日历（内置 2026 官方休市日历）：若当期已覆盖该周期最后一个交易日，
+///   自该最后交易日收盘日起即完结；未覆盖日历的年份或尚缺末日数据时安全退回自然周期结束次日。
 pub fn build_bars(
     points: &[IndexPoint],
     period: BarPeriod,
     as_of: &str,
+) -> Result<Vec<Bar>, String> {
+    build_bars_with_calendar(points, period, as_of, Some(default_bar_calendar()))
+}
+
+pub fn build_bars_with_calendar(
+    points: &[IndexPoint],
+    period: BarPeriod,
+    as_of: &str,
+    calendar: Option<&TradingCalendar>,
 ) -> Result<Vec<Bar>, String> {
     let as_of_date = parse_ymd(as_of)?;
     let mut by_date: BTreeMap<NaiveDate, (String, &IndexPoint)> = BTreeMap::new();
@@ -1555,7 +1732,7 @@ pub fn build_bars(
     }
     for bar in &mut bars {
         let end_date = parse_ymd(&bar.end)?;
-        bar.complete = period_end_date(end_date, period) < as_of_date;
+        bar.complete = bar_complete_from_date(end_date, period, calendar) <= as_of_date;
     }
     Ok(bars)
 }
@@ -1633,7 +1810,16 @@ pub fn macd_from_bars(bars: &[Bar]) -> MacdOutcome {
 }
 
 pub fn macd(points: &[IndexPoint], period: BarPeriod, as_of: &str) -> Result<MacdOutcome, String> {
-    let bars = build_bars(points, period, as_of)?;
+    macd_with_calendar(points, period, as_of, Some(default_bar_calendar()))
+}
+
+pub fn macd_with_calendar(
+    points: &[IndexPoint],
+    period: BarPeriod,
+    as_of: &str,
+    calendar: Option<&TradingCalendar>,
+) -> Result<MacdOutcome, String> {
+    let bars = build_bars_with_calendar(points, period, as_of, calendar)?;
     Ok(macd_from_bars(&bars))
 }
 
@@ -1862,14 +2048,61 @@ mod tests {
 
         let at_month_end = build_bars(&month, BarPeriod::Monthly, "2026-12-31").unwrap();
         assert!(
-            !at_month_end[0].complete,
-            "自然月末等于 as_of 时仍不完成（必须严格早于）"
+            at_month_end[0].complete,
+            "2026-12-31 为该月最后交易日且数据已覆盖，月末收盘当日应立即完结"
+        );
+
+        let oct_month = [
+            point("2026-10-08", 100.0),
+            point("2026-10-30", 104.0),
+        ];
+        assert!(
+            build_bars(&oct_month, BarPeriod::Monthly, "2026-10-30").unwrap()[0].complete,
+            "2026-10 月最后交易日为 10-30（周五），当日收盘即完结"
         );
 
         let after_month = build_bars(&month, BarPeriod::Monthly, "2027-01-04").unwrap();
         assert!(
             after_month[0].complete,
             "自然月末 12-31 严格早于 2027-01-04，前月应完成"
+        );
+
+        let full_week = [
+            point("2026-11-30", 101.0),
+            point("2026-12-01", 102.0),
+            point("2026-12-02", 103.0),
+            point("2026-12-03", 104.0),
+            point("2026-12-04", 105.0),
+        ];
+        let at_friday = build_bars(&full_week, BarPeriod::Weekly, "2026-12-04").unwrap();
+        assert!(
+            at_friday[0].complete,
+            "周五收盘且无周末溢出点时，周五当晚即应完结"
+        );
+        let at_saturday = build_bars(&full_week, BarPeriod::Weekly, "2026-12-05").unwrap();
+        assert!(at_saturday[0].complete, "周六复盘本周周线应立即完结");
+        let at_sunday = build_bars(&full_week, BarPeriod::Weekly, "2026-12-06").unwrap();
+        assert!(at_sunday[0].complete, "周日复盘本周周线应立即完结，不再滞后到下周一");
+
+        // 节前最后交易周（2026-09-28..30，10-01..10-07 休市）周三收盘当日即立即完结
+        let pre_holiday_week = [
+            point("2026-09-28", 100.0),
+            point("2026-09-29", 101.0),
+            point("2026-09-30", 102.0),
+        ];
+        let at_sep30 = build_bars(&pre_holiday_week, BarPeriod::Weekly, "2026-09-30").unwrap();
+        assert!(at_sep30[0].complete, "节前最后交易日收盘当日周线即应完结");
+
+        // 无日历覆盖的历史年份（2020）安全退回自然周期结束次日口径
+        let hist_week = [
+            point("2020-11-30", 100.0),
+            point("2020-12-04", 104.0),
+        ];
+        assert!(
+            !build_bars(&hist_week, BarPeriod::Weekly, "2020-12-05").unwrap()[0].complete
+        );
+        assert!(
+            build_bars(&hist_week, BarPeriod::Weekly, "2020-12-07").unwrap()[0].complete
         );
 
         assert_eq!(
@@ -2056,43 +2289,52 @@ mod tests {
     }
 
     #[test]
-    fn selection_is_deterministic_by_scale_then_liquidity_fee_tracking_code() {
-        let low_scale = candidate("510300", Some(100.0), Some(10.0), 0.20, None, true);
-        let high_scale = candidate("159919", Some(200.0), None, 0.30, None, true);
-        let sel = select_representative(&[low_scale.clone(), high_scale.clone()]);
+    fn selection_is_deterministic_by_threshold_then_fee_tracking_scale_code() {
+        // 均达标（≥10亿且成交达标）：低费率优先于更大规模
+        let large_expensive = candidate("512890", Some(312.87), Some(5.0), 0.60, Some(0.02), true);
+        let adequate_cheap = candidate("563020", Some(124.48), Some(2.0), 0.20, Some(0.02), true);
+        let sel = select_representative(&[large_expensive, adequate_cheap]);
         assert_eq!(sel.status, Status::Available);
-        assert_eq!(sel.representative.unwrap().fund_code, "159919");
+        assert_eq!(
+            sel.representative.unwrap().fund_code,
+            "563020",
+            "规模/流动性达标后低费率应压过更高规模的高费率基金"
+        );
         assert_eq!(sel.alternatives.len(), 1);
 
-        let no_scale_high_turnover = candidate("510500", None, Some(999.0), 0.10, None, true);
-        let scale_low = candidate("159922", Some(1.0), None, 0.10, None, true);
-        let sel = select_representative(&[no_scale_high_turnover, scale_low]);
+        // 未达标小规模低费率不得压过已达标基金
+        let tiny_cheap = candidate("159922", Some(2.0), Some(0.1), 0.05, None, true);
+        let adequate_mid = candidate("510500", Some(100.0), Some(10.0), 0.20, None, true);
+        let sel = select_representative(&[tiny_cheap, adequate_mid]);
         assert_eq!(
             sel.representative.unwrap().fund_code,
-            "159922",
-            "规模优先于成交额"
+            "510500",
+            "未达标候选不得因低费率排在已达标候选之前"
         );
 
-        let a = candidate("000001", Some(100.0), Some(10.0), 0.20, Some(0.02), true);
-        let b = candidate("000002", Some(100.0), Some(10.0), 0.10, Some(0.02), true);
-        let sel = select_representative(&[a, b]);
-        assert_eq!(
-            sel.representative.unwrap().fund_code,
-            "000002",
-            "同规模低费率优先"
-        );
-
-        let c = candidate("000003", Some(100.0), Some(10.0), 0.10, Some(0.01), true);
-        let d = candidate("000004", Some(100.0), Some(10.0), 0.10, Some(0.02), true);
-        let sel = select_representative(&[c, d]);
+        // 同为达标且同费率：低跟踪误差优先
+        let c = candidate("000003", Some(100.0), Some(10.0), 0.20, Some(0.01), true);
+        let d = candidate("000004", Some(200.0), Some(10.0), 0.20, Some(0.02), true);
+        let sel = select_representative(&[d, c]);
         assert_eq!(
             sel.representative.unwrap().fund_code,
             "000003",
             "同费率低跟踪误差优先"
         );
 
-        let e = candidate("000006", Some(100.0), Some(10.0), 0.10, None, true);
-        let f = candidate("000005", Some(100.0), Some(10.0), 0.10, None, true);
+        // 达标、同费率、误差都缺失：更大规模优先
+        let small_ok = candidate("000001", Some(50.0), Some(10.0), 0.20, None, true);
+        let big_ok = candidate("000002", Some(150.0), Some(10.0), 0.20, None, true);
+        let sel = select_representative(&[small_ok, big_ok]);
+        assert_eq!(
+            sel.representative.unwrap().fund_code,
+            "000002",
+            "同费率同误差条件下更大规模优先"
+        );
+
+        // 全部打平按代码升序
+        let e = candidate("000006", Some(100.0), Some(10.0), 0.20, None, true);
+        let f = candidate("000005", Some(100.0), Some(10.0), 0.20, None, true);
         let sel = select_representative(&[e, f]);
         assert_eq!(
             sel.representative.unwrap().fund_code,
@@ -2141,7 +2383,7 @@ mod tests {
             ("000905", "510500"),
             ("399006", "159915"),
             ("000688", "588000"),
-            ("H30269", "512890"),
+            ("H30269", "563020"),
         ];
         for (code, rep) in expected {
             let index = matrix
@@ -2168,7 +2410,7 @@ mod tests {
             .selection
             .alternatives
             .iter()
-            .any(|c| c.fund_code == "563020"));
+            .any(|c| c.fund_code == "512890"));
         assert!(h30269
             .selection
             .alternatives
@@ -2187,7 +2429,9 @@ mod tests {
             "index_pb",
             "index_dividend_yield",
             "index_erp",
+            "index_dy_spread",
             "index_pe_percentile",
+            "index_pb_percentile",
             "price_percentile",
             "ma200",
             "macd_weekly",
@@ -2206,6 +2450,9 @@ mod tests {
             "etf_shares_outstanding",
             "etf_net_subscription",
             "margin_market_balance",
+            "margin_pct_float",
+            "ah_premium",
+            "valuation_scissors",
             "margin_etf_balance",
             "index_weighted_roe",
             "index_earnings_growth",

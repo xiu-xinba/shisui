@@ -23,7 +23,8 @@ use crate::core::valuation::{Status, PE_MIN_SAMPLES};
 
 use super::super::{BarPeriod, PRICE_PERCENTILE_BARS};
 use super::walk_forward::{
-    walk_forward, BacktestAssumptions, WalkForwardConfig, WalkForwardResult,
+    walk_forward, BacktestAssumptions, SamplingMode, WalkForwardConfig, WalkForwardResult,
+    WF_MIN_NON_OVERLAPPING_OOS,
 };
 use super::*;
 
@@ -31,7 +32,7 @@ pub const REAL_INDEX_CODES: [&str; 6] =
     ["000300", "000016", "000905", "399006", "000688", "H30269"];
 pub const REAL_HISTORY_LEN: u32 = 2500;
 pub const REAL_WF_HORIZON: usize = 20;
-pub const REAL_WF_MIN_OOS: usize = 60;
+pub const REAL_WF_MIN_OOS: usize = WF_MIN_NON_OVERLAPPING_OOS;
 pub const REAL_WF_SPLIT_NUM: usize = 3;
 pub const REAL_WF_SPLIT_DEN: usize = 4;
 
@@ -58,6 +59,9 @@ const R_ETF_TRACKING_NOT_ASSEMBLED: &str = "ETF_TRACKING_NOT_ASSEMBLED";
 type SnapshotSeries = Option<(String, f64)>;
 type ContextFetch = (
     Vec<(String, f64)>,
+    SnapshotSeries,
+    SnapshotSeries,
+    SnapshotSeries,
     SnapshotSeries,
     SnapshotSeries,
     Vec<String>,
@@ -150,6 +154,9 @@ pub struct IndexParts {
     pub bond: Vec<(String, f64)>,
     pub etf: Option<EtfEvidence>,
     pub margin: Option<(String, f64)>,
+    pub margin_pct_float: Option<(String, f64)>,
+    pub ah_premium: Option<(String, f64)>,
+    pub valuation_scissors: Option<(String, f64)>,
     pub breadth: Option<(String, f64)>,
     pub gaps: Vec<String>,
 }
@@ -295,7 +302,12 @@ fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
             reason: Some(R_PE_HISTORY_MISSING),
         };
     };
-    let start = years_before(eval, 5).format("%Y-%m-%d").to_string();
+    let start = years_before(
+        eval,
+        crate::core::compass::PE_PERCENTILE_WINDOW_YEARS as i32,
+    )
+    .format("%Y-%m-%d")
+    .to_string();
     let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for (raw_date, value) in series {
         let Some(day) = normalize_date(raw_date) else {
@@ -660,6 +672,65 @@ fn erp_feature(
     erp_from_common(common, date)
 }
 
+fn dy_spread_from_common(
+    common: Option<(String, f64, f64)>,
+    date: &str,
+) -> Feature<f64> {
+    let Some((common_date, dy_value, bond_value)) = common else {
+        return Feature::missing("index_dy_spread", R_NO_COMMON_DATE, "—");
+    };
+    let aligned = match (parse_date(&common_date), parse_date(date)) {
+        (Ok(common_day), Ok(eval_day)) => {
+            (eval_day - common_day).num_days().abs() <= ERP_MAX_LAG_DAYS
+        }
+        _ => false,
+    };
+    if !aligned {
+        return Feature::missing("index_dy_spread", R_HISTORICAL_SNAPSHOT, "csindex + 国债");
+    }
+    if !(dy_value.is_finite() && dy_value > 0.0 && dy_value <= crate::core::valuation::YIELD_MAX)
+        || !(bond_value > 0.0 && bond_value <= crate::core::valuation::YIELD_MAX)
+    {
+        return Feature::missing("index_dy_spread", R_INVALID_VALUE, "csindex + 国债");
+    }
+    let value = dy_value - bond_value;
+    if !value.is_finite() {
+        return Feature::missing("index_dy_spread", R_INVALID_VALUE, "—");
+    }
+    Feature::available("index_dy_spread", value, common_date, "csindex + 国债")
+}
+
+fn dy_spread_preflight(parts: &IndexParts) -> Option<Feature<f64>> {
+    if parts.index_code == "399006" {
+        return Some(Feature::missing("index_dy_spread", "NO_DIVIDEND_SOURCE", "—"));
+    }
+    if parts.dividend.is_empty() {
+        return Some(Feature::missing(
+            "index_dy_spread",
+            R_DIVIDEND_HISTORY_MISSING,
+            "—",
+        ));
+    }
+    if parts.bond.is_empty() {
+        return Some(Feature::missing("index_dy_spread", R_BOND10_UNAVAILABLE, "—"));
+    }
+    None
+}
+
+fn dy_spread_feature(parts: &IndexParts, date: &str) -> Feature<f64> {
+    if let Some(early) = dy_spread_preflight(parts) {
+        return early;
+    }
+    let div_map = value_map(&parts.dividend, date);
+    let bond_map = value_map(&parts.bond, date);
+    let common = div_map
+        .keys()
+        .rev()
+        .find(|day| bond_map.contains_key(*day))
+        .map(|day| (day.clone(), div_map[day], bond_map[day]));
+    dy_spread_from_common(common, date)
+}
+
 fn snapshot_feature(
     metric: &'static str,
     snapshot: &Option<(String, f64)>,
@@ -721,7 +792,7 @@ struct PrecomputedPeDay {
 }
 
 struct PrecomputedMacd {
-    ends: Vec<NaiveDate>,
+    complete_from: Vec<NaiveDate>,
     as_ofs: Vec<String>,
     dif: Vec<f64>,
     dea: Vec<f64>,
@@ -729,13 +800,18 @@ struct PrecomputedMacd {
 
 impl PrecomputedMacd {
     fn from_points(points: &[IndexPoint], period: BarPeriod, max_date: &str) -> Result<Self, String> {
-        let bars = crate::core::compass::build_bars(points, period, max_date)?;
-        let mut ends = Vec::with_capacity(bars.len());
+        let cal = crate::core::compass::default_bar_calendar();
+        let bars = crate::core::compass::build_bars_with_calendar(points, period, max_date, Some(cal))?;
+        let mut complete_from = Vec::with_capacity(bars.len());
         let mut as_ofs = Vec::with_capacity(bars.len());
         let mut closes = Vec::with_capacity(bars.len());
         for bar in &bars {
             let end_date = parse_date(&bar.end)?;
-            ends.push(crate::core::compass::period_end_date(end_date, period));
+            complete_from.push(crate::core::compass::bar_complete_from_date(
+                end_date,
+                period,
+                Some(cal),
+            ));
             as_ofs.push(bar.end.clone());
             closes.push(bar.close);
         }
@@ -749,7 +825,7 @@ impl PrecomputedMacd {
             (dif, dea)
         };
         Ok(Self {
-            ends,
+            complete_from,
             as_ofs,
             dif,
             dea,
@@ -761,7 +837,7 @@ impl PrecomputedMacd {
             BarPeriod::Weekly => "macd_weekly",
             BarPeriod::Monthly => "macd_monthly",
         };
-        let completed_count = self.ends.partition_point(|end| *end < eval);
+        let completed_count = self.complete_from.partition_point(|d| *d <= eval);
         let as_of_bar = completed_count
             .checked_sub(1)
             .map(|i| self.as_ofs[i].clone());
@@ -895,7 +971,12 @@ fn pe_outcome_from_slices(pe_days: &[PrecomputedPeDay], date: &str, eval: NaiveD
             reason: Some(R_PE_STALE),
         };
     }
-    let start = years_before(eval, 5).format("%Y-%m-%d").to_string();
+    let start = years_before(
+        eval,
+        crate::core::compass::PE_PERCENTILE_WINDOW_YEARS as i32,
+    )
+    .format("%Y-%m-%d")
+    .to_string();
     let lo = pe_days[..end].partition_point(|e| e.date.as_str() < start.as_str());
     let values: Vec<f64> = pe_days[lo..end]
         .iter()
@@ -953,6 +1034,35 @@ fn erp_from_slices(
     erp_from_common(common, date)
 }
 
+fn dy_spread_from_slices(
+    parts: &IndexParts,
+    date: &str,
+    div_valid: &[(String, f64)],
+    bond_valid: &[(String, f64)],
+) -> Feature<f64> {
+    if let Some(early) = dy_spread_preflight(parts) {
+        return early;
+    }
+    let mut i = div_valid.partition_point(|(d, _)| d.as_str() <= date);
+    let mut j = bond_valid.partition_point(|(d, _)| d.as_str() <= date);
+    let mut common: Option<(String, f64, f64)> = None;
+    while i > 0 && j > 0 {
+        match div_valid[i - 1].0.cmp(&bond_valid[j - 1].0) {
+            std::cmp::Ordering::Equal => {
+                common = Some((
+                    div_valid[i - 1].0.clone(),
+                    div_valid[i - 1].1,
+                    bond_valid[j - 1].1,
+                ));
+                break;
+            }
+            std::cmp::Ordering::Greater => i -= 1,
+            std::cmp::Ordering::Less => j -= 1,
+        }
+    }
+    dy_spread_from_common(common, date)
+}
+
 fn ma200_from_slices(dates: &[String], closes: &[f64], date: &str) -> Feature<Ma200Point> {
     let end = dates.partition_point(|d| d.as_str() <= date);
     let last_date = end.checked_sub(1).map(|i| dates[i].clone());
@@ -988,6 +1098,7 @@ fn assemble_compass_input(
     dividend: Option<(String, f64)>,
     pe_outcome: Option<PeSeriesOutcome>,
     erp: Feature<f64>,
+    dy_spread: Feature<f64>,
     price_pct: PctOutcome,
     volume_pct: PctOutcome,
     ma200: Feature<Ma200Point>,
@@ -1009,6 +1120,7 @@ fn assemble_compass_input(
         Some(outcome) => pe_feature_from_outcome(outcome),
     };
     input.pb = Feature::missing("index_pb", "NO_PB_SERIES", "—");
+    input.pb_percentile = Feature::missing("index_pb_percentile", "NO_PB_SERIES", "—");
     input.dividend_yield = if parts.index_code == "399006" {
         Feature::missing("index_dividend_yield", "NO_DIVIDEND_SOURCE", "—")
     } else {
@@ -1020,6 +1132,7 @@ fn assemble_compass_input(
         }
     };
     input.erp = erp;
+    input.dy_spread = dy_spread;
     input.pe_percentile = if parts.index_code == "399006" {
         Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—")
     } else {
@@ -1039,6 +1152,19 @@ fn assemble_compass_input(
         Feature::missing("etf_tracking_error", R_ETF_TRACKING_NOT_ASSEMBLED, "—");
 
     input.margin = snapshot_feature("margin_market_balance", &parts.margin, date, "eastmoney");
+    input.margin_pct_float = snapshot_feature(
+        "margin_pct_float",
+        &parts.margin_pct_float,
+        date,
+        "eastmoney",
+    );
+    input.ah_premium = snapshot_feature("ah_premium", &parts.ah_premium, date, "eastmoney/HSAHP");
+    input.valuation_scissors = snapshot_feature(
+        "valuation_scissors",
+        &parts.valuation_scissors,
+        date,
+        "csindex",
+    );
     input.breadth = snapshot_feature(
         "market_advance_decline",
         &parts.breadth,
@@ -1082,6 +1208,7 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
 
     let (pe_days, pe_valid) = precompute_pe_days(&parts.pe);
     let bond_valid = precompute_value_series(&parts.bond);
+    let div_valid = precompute_value_series(&parts.dividend);
     let mut div_sorted: Vec<(String, f64)> = parts
         .dividend
         .iter()
@@ -1100,6 +1227,7 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
         let pe_outcome =
             (parts.index_code != "399006").then(|| pe_outcome_from_slices(&pe_days, date, eval));
         let erp = erp_from_slices(parts, date, pe_outcome.as_ref(), &pe_valid, &bond_valid);
+        let dy_spread = dy_spread_from_slices(parts, date, &div_valid, &bond_valid);
         let price_pct = price_percentile_from_slices(&point_dates, &point_closes, date);
         let volume_pct = volume_percentile_from_slices(&point_dates, &point_volumes, date);
         let ma200 = ma200_from_slices(&point_dates, &point_closes, date);
@@ -1112,6 +1240,7 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
             dividend,
             pe_outcome,
             erp,
+            dy_spread,
             price_pct,
             volume_pct,
             ma200,
@@ -1132,6 +1261,7 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
     let pe_outcome = (parts.index_code != "399006")
         .then(|| pe_series_outcome(&parts.pe, date));
     let erp = erp_feature(parts, date, pe_outcome.as_ref());
+    let dy_spread = dy_spread_feature(parts, date);
     let price_pct = price_percentile(&parts.points, date);
     let volume_pct = volume_percentile(&parts.points, date);
     let ma200 = ma200_feature(&parts.points, date)?;
@@ -1143,6 +1273,7 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
         dividend,
         pe_outcome,
         erp,
+        dy_spread,
         price_pct,
         volume_pct,
         ma200,
@@ -1177,8 +1308,10 @@ fn coverage(input: &CompassInput) -> Vec<FeatureCoverage> {
     let mut out = vec![
         coverage_of(&input.pe),
         coverage_of(&input.pb),
+        coverage_of(&input.pb_percentile),
         coverage_of(&input.dividend_yield),
         coverage_of(&input.erp),
+        coverage_of(&input.dy_spread),
         coverage_of(&input.pe_percentile),
         coverage_of(&input.price_percentile),
         coverage_of(&input.ma200),
@@ -1191,6 +1324,9 @@ fn coverage(input: &CompassInput) -> Vec<FeatureCoverage> {
         coverage_of(&input.etf_premium),
         coverage_of(&input.etf_tracking_error),
         coverage_of(&input.margin),
+        coverage_of(&input.margin_pct_float),
+        coverage_of(&input.ah_premium),
+        coverage_of(&input.valuation_scissors),
         coverage_of(&input.breadth),
         coverage_of(&input.quality.roe),
         coverage_of(&input.quality.earnings_growth),
@@ -1253,8 +1389,11 @@ fn fetch_points(source: HistorySource, gaps: &mut Vec<String>) -> Vec<IndexPoint
 fn fetch_parts(
     spec: &RealIndexSpec,
     bond: &[(String, f64)],
-    margin: &Option<(String, f64)>,
-    breadth: &Option<(String, f64)>,
+    margin: &SnapshotSeries,
+    margin_pct_float: &SnapshotSeries,
+    ah_premium: &SnapshotSeries,
+    valuation_scissors: &SnapshotSeries,
+    breadth: &SnapshotSeries,
 ) -> Result<IndexParts, String> {
     let source =
         history_source(spec.code).ok_or_else(|| format!("UNKNOWN_INDEX_SOURCE：{}", spec.code))?;
@@ -1318,6 +1457,9 @@ fn fetch_parts(
         bond: bond.to_vec(),
         etf: representative_for(spec.code),
         margin: margin.clone(),
+        margin_pct_float: margin_pct_float.clone(),
+        ah_premium: ah_premium.clone(),
+        valuation_scissors: valuation_scissors.clone(),
         breadth: breadth.clone(),
         gaps,
     })
@@ -1345,21 +1487,27 @@ fn fetch_context() -> ContextFetch {
             Vec::new()
         }
     };
-    let margin = match data::margin_info() {
+    let (margin, margin_pct_float) = match data::margin_info() {
         Ok(cached) => {
             if cached.stale {
                 gaps.push("MARGIN_CACHE_STALE".into());
             }
-            let as_of = cached.value.as_of.clone();
-            cached
+            let as_of = normalize_date(&cached.value.as_of).unwrap_or(cached.value.as_of.clone());
+            let bal = cached
                 .value
                 .rzye_yi
                 .filter(|v| v.is_finite())
-                .map(|v| (normalize_date(&as_of).unwrap_or(as_of), v))
+                .map(|v| (as_of.clone(), v));
+            let pct_f = cached
+                .value
+                .pct_float
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (as_of, v));
+            (bal, pct_f)
         }
         Err(e) => {
             gaps.push(format!("MARGIN_FETCH_FAILED:{e:#}"));
-            None
+            (None, None)
         }
     };
     let breadth = match data::breadth_current().breadth {
@@ -1378,16 +1526,65 @@ fn fetch_context() -> ContextFetch {
             None
         }
     };
-    (bond, margin, breadth, gaps)
+    let ah_premium = match data::ah_premium_info() {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("AH_PREMIUM_CACHE_STALE".into());
+            }
+            Some((cached.value.as_of, cached.value.value))
+        }
+        Err(e) => {
+            gaps.push(format!("AH_PREMIUM_FETCH_FAILED:{e:#}"));
+            None
+        }
+    };
+    let latest_pe = |code: &str| -> Option<(String, f64)> {
+        let cached = data::csindex_pe_series(code).ok()?;
+        cached
+            .value
+            .iter()
+            .rev()
+            .find(|(_, v)| v.is_finite() && *v > 0.0)
+            .and_then(|(d, v)| normalize_date(d).map(|day| (day, *v)))
+    };
+    let valuation_scissors = match (latest_pe("000300"), latest_pe("000905")) {
+        (Some((d_core, pe_core)), Some((d_style, pe_style))) => {
+            let as_of = if d_core <= d_style { d_core } else { d_style };
+            data::compute_valuation_scissors("000300", pe_core, "000905", pe_style, &as_of)
+                .map(|s| (s.as_of, s.spread))
+        }
+        _ => {
+            gaps.push("VALUATION_SCISSORS_UNAVAILABLE".into());
+            None
+        }
+    };
+    (
+        bond,
+        margin,
+        margin_pct_float,
+        ah_premium,
+        valuation_scissors,
+        breadth,
+        gaps,
+    )
 }
 
 /// 真实数据装配 + 真实历史 walk-forward。只应由隔离 `--data-dir` 的诊断 CLI 调用。
 pub fn run_real_walkforward() -> Result<RealRunReport, String> {
-    let (bond, margin, breadth, global_gaps) = fetch_context();
+    let (bond, margin, margin_pct_float, ah_premium, valuation_scissors, breadth, global_gaps) =
+        fetch_context();
     let mut indices = Vec::new();
     for spec in REAL_INDEXES {
         let mut gaps = global_gaps.clone();
-        let parts = match fetch_parts(spec, &bond, &margin, &breadth) {
+        let parts = match fetch_parts(
+            spec,
+            &bond,
+            &margin,
+            &margin_pct_float,
+            &ah_premium,
+            &valuation_scissors,
+            &breadth,
+        ) {
             Ok(parts) => parts,
             Err(e) => {
                 gaps.push(e);
@@ -1433,6 +1630,9 @@ pub fn run_real_walkforward() -> Result<RealRunReport, String> {
                 let config = WalkForwardConfig {
                     split_index: split,
                     horizon: REAL_WF_HORIZON,
+                    sampling_mode: SamplingMode::NonOverlapping,
+                    sampling_step: REAL_WF_HORIZON,
+                    fold_count: 3,
                     min_oos: REAL_WF_MIN_OOS,
                     min_state_samples: WF_MIN_STATE_SAMPLES,
                     assumptions: BacktestAssumptions::default(),
@@ -1785,9 +1985,18 @@ pub fn assess_current(index_code: &str) -> Result<CompassAssessmentResponse, Str
         .iter()
         .find(|spec| spec.code == index_code)
         .ok_or_else(|| format!("FEATURE_UNKNOWN_INDEX：{index_code}"))?;
-    let (bond, margin, breadth, context_gaps) = fetch_context();
-    let parts = fetch_parts(spec, &bond, &margin, &breadth)
-        .map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
+    let (bond, margin, margin_pct_float, ah_premium, valuation_scissors, breadth, context_gaps) =
+        fetch_context();
+    let parts = fetch_parts(
+        spec,
+        &bond,
+        &margin,
+        &margin_pct_float,
+        &ah_premium,
+        &valuation_scissors,
+        &breadth,
+    )
+    .map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
     // 独立评估截止：当前交易日，而不是供应商末行。
     let eval_date = data::current_kline_target().format("%Y-%m-%d").to_string();
     let mut response = assess_from_parts(&parts, &eval_date)?;
@@ -1800,6 +2009,7 @@ pub fn assess_current(index_code: &str) -> Result<CompassAssessmentResponse, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Weekday;
 
     fn point(date: &str, close: f64) -> IndexPoint {
         IndexPoint {
@@ -1811,19 +2021,22 @@ mod tests {
     }
 
     fn synthetic_parts(code: &'static str, days: usize) -> IndexParts {
-        let base = NaiveDate::from_ymd_opt(2019, 11, 1).unwrap();
-        let mut points = Vec::new();
-        let mut pe = Vec::new();
-        let mut dividend = Vec::new();
-        let mut bond = Vec::new();
-        for i in 0..days {
-            let date = (base + chrono::Duration::days(i as i64))
-                .format("%Y-%m-%d")
-                .to_string();
-            points.push(point(&date, 100.0 + (i as f64 * 0.01)));
-            pe.push((date.clone(), 10.0 + (i % 100) as f64 * 0.01));
-            dividend.push((date.clone(), 3.0));
-            bond.push((date, 2.0));
+        let mut cur = NaiveDate::from_ymd_opt(2016, 12, 19).unwrap();
+        let mut points = Vec::with_capacity(days);
+        let mut pe = Vec::with_capacity(days);
+        let mut dividend = Vec::with_capacity(days);
+        let mut bond = Vec::with_capacity(days);
+        let mut i = 0usize;
+        while points.len() < days {
+            if !matches!(cur.weekday(), Weekday::Sat | Weekday::Sun) {
+                let date = cur.format("%Y-%m-%d").to_string();
+                points.push(point(&date, 100.0 + (i as f64 * 0.01)));
+                pe.push((date.clone(), 10.0 + (i % 100) as f64 * 0.01));
+                dividend.push((date.clone(), 3.0));
+                bond.push((date, 2.0));
+                i += 1;
+            }
+            cur += chrono::Duration::days(1);
         }
         let snapshot_date = points.last().map(|p| p.date.clone()).unwrap_or_default();
         IndexParts {
@@ -1843,6 +2056,9 @@ mod tests {
                 verified_at: "2026-12-03".into(),
             }),
             margin: Some((snapshot_date.clone(), 15000.0)),
+            margin_pct_float: Some((snapshot_date.clone(), 2.4)),
+            ah_premium: Some((snapshot_date.clone(), 132.0)),
+            valuation_scissors: Some((snapshot_date.clone(), 12.5)),
             breadth: Some((snapshot_date, 0.55)),
             gaps: Vec::new(),
         }
@@ -1968,6 +2184,9 @@ mod tests {
         let config = WalkForwardConfig {
             split_index: split,
             horizon: REAL_WF_HORIZON,
+            sampling_mode: SamplingMode::NonOverlapping,
+            sampling_step: REAL_WF_HORIZON,
+            fold_count: 3,
             min_oos: REAL_WF_MIN_OOS,
             min_state_samples: WF_MIN_STATE_SAMPLES,
             assumptions: BacktestAssumptions::default(),
@@ -2187,7 +2406,7 @@ mod tests {
         let response = assess_from_parts(&chinext, &eval).unwrap();
         assert_eq!(
             response.assessment.valuation.state,
-            ValuationState::InsufficientEvidence
+            ValuationState::InsufficientData
         );
         assert!(response
             .gaps
@@ -2241,7 +2460,7 @@ mod tests {
                     "status": "available",
                     "oos_count": 575,
                     "priced_oos": 555,
-                    "by_state": [{"state": "fair_hold", "samples": 251, "status": "available"}],
+                    "by_state": [{"state": "fair", "samples": 251, "status": "available"}],
                     "conclusion_blockers": ["PRICE_ONLY_UNADJUSTED_NO_DIVIDENDS"],
                     "gaps": [{"as_of": "2026-11-09", "reason": "FORWARD_WINDOW_INCOMPLETE"}]
                 }
@@ -2300,7 +2519,7 @@ mod tests {
         assert!(summary.indices.is_empty());
 
         let mut wrong_rule = report.clone();
-        wrong_rule["rule_version"] = serde_json::json!("shisui-compass-analysis/0");
+        wrong_rule["rule_version"] = serde_json::json!("shisui-compass-analysis/1");
         std::fs::write(
             dir.join("compass_walkforward_report.json"),
             serde_json::to_vec(&wrong_rule).unwrap(),

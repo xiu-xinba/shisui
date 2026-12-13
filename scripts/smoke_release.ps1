@@ -301,6 +301,11 @@ try {
 
     [IO.File]::WriteAllText($reportPath, '{"rule_version":"shisui-compass-analysis/1","price_basis":"unadjusted_price_only_no_dividends","indices":[]}', (New-Object Text.UTF8Encoding($false)))
     $state = (Invoke-ServeApi "get_compass_walkforward_report").status
+    if ($state -ne "invalid") { Fail "罗盘报告旧 rule_version 应为 invalid，实际 $state" }
+    Write-Output "COMPASS_LEGACY_INVALID_OK"
+
+    [IO.File]::WriteAllText($reportPath, '{"rule_version":"shisui-compass-analysis/2","price_basis":"unadjusted_price_only_no_dividends","indices":[]}', (New-Object Text.UTF8Encoding($false)))
+    $state = (Invoke-ServeApi "get_compass_walkforward_report").status
     if ($state -ne "valid") { Fail "罗盘报告有效态应为 valid，实际 $state" }
     Write-Output "COMPASS_VALID_OK"
 

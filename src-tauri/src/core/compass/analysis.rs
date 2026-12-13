@@ -21,17 +21,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use chrono::NaiveDate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::data::IndexPoint;
-use crate::core::valuation::{Status, BAND_HIGH, BAND_LOW, PE_MIN_SAMPLES};
+use crate::core::valuation::{Status, PE_MIN_SAMPLES};
 
-use super::{readiness, CompassReadiness, IndexReadiness, Pipeline, MIN_MACD_BARS};
+use super::{
+    default_bar_calendar, period_end_date, period_start_date, readiness, BarPeriod,
+    CompassReadiness, IndexReadiness, Pipeline, MIN_MACD_BARS,
+};
 
 pub mod real_data;
 pub mod walk_forward;
 
-pub const ANALYSIS_RULE_VERSION: &str = "shisui-compass-analysis/1";
+pub const ANALYSIS_RULE_VERSION: &str = "shisui-compass-analysis/2";
+/// 相对与绝对估值联合定档阈值（v2 预注册具名常量）。
+pub const PE_DEEP_UNDERVALUED_PCT: f64 = 0.20;
+pub const PE_UNDERVALUED_PCT: f64 = 0.30;
+pub const PE_ABS_UNDERVALUED_PCT: f64 = 0.40;
+pub const PE_OVERVALUED_PCT: f64 = 0.70;
+pub const ERP_UNDERVALUED_MIN: f64 = 5.0;
+pub const ERP_OVERVALUED_MAX: f64 = 1.5;
+pub const DY_SPREAD_UNDERVALUED_MIN: f64 = 1.0;
+pub const DY_SPREAD_OVERVALUED_MAX: f64 = -1.0;
+/// Tier 2 巴菲特指数警戒线预留（120% / 130% / 150%）。
+pub const BUFFETT_WARN_1: f64 = 120.0;
+pub const BUFFETT_WARN_2: f64 = 130.0;
+pub const BUFFETT_WARN_3: f64 = 150.0;
 /// 量能分位低/高阈值（实验参数，预注册）。
 pub const VOLUME_LOW_BAND: f64 = 0.20;
 pub const VOLUME_HIGH_BAND: f64 = 0.80;
@@ -183,8 +199,10 @@ pub struct CompassInput {
     pub as_of: String,
     pub pe: Feature<f64>,
     pub pb: Feature<f64>,
+    pub pb_percentile: Feature<Percentile>,
     pub dividend_yield: Feature<f64>,
     pub erp: Feature<f64>,
+    pub dy_spread: Feature<f64>,
     pub pe_percentile: Feature<Percentile>,
     pub price_percentile: Feature<Percentile>,
     pub ma200: Feature<Ma200Point>,
@@ -197,6 +215,9 @@ pub struct CompassInput {
     pub etf_premium: Feature<f64>,
     pub etf_tracking_error: Feature<f64>,
     pub margin: Feature<f64>,
+    pub margin_pct_float: Feature<f64>,
+    pub ah_premium: Feature<f64>,
+    pub valuation_scissors: Feature<f64>,
     pub breadth: Feature<f64>,
     pub quality: QualityFeatures,
     pub discipline: DisciplinePlan,
@@ -209,8 +230,10 @@ impl CompassInput {
             as_of: as_of.into(),
             pe: Feature::missing("index_pe", R_NOT_PROVIDED, "—"),
             pb: Feature::missing("index_pb", R_NOT_PROVIDED, "—"),
+            pb_percentile: Feature::missing("index_pb_percentile", R_NOT_PROVIDED, "—"),
             dividend_yield: Feature::missing("index_dividend_yield", R_NOT_PROVIDED, "—"),
             erp: Feature::missing("index_erp", R_NOT_PROVIDED, "—"),
+            dy_spread: Feature::missing("index_dy_spread", R_NOT_PROVIDED, "—"),
             pe_percentile: Feature::missing("index_pe_percentile", R_NOT_PROVIDED, "—"),
             price_percentile: Feature::missing("price_percentile", R_NOT_PROVIDED, "—"),
             ma200: Feature::missing("ma200", R_NOT_PROVIDED, "—"),
@@ -223,6 +246,9 @@ impl CompassInput {
             etf_premium: Feature::missing("etf_premium_discount", R_NOT_PROVIDED, "—"),
             etf_tracking_error: Feature::missing("etf_tracking_error", R_NOT_PROVIDED, "—"),
             margin: Feature::missing("margin_market_balance", R_NOT_PROVIDED, "—"),
+            margin_pct_float: Feature::missing("margin_pct_float", R_NOT_PROVIDED, "—"),
+            ah_premium: Feature::missing("ah_premium", R_NOT_PROVIDED, "—"),
+            valuation_scissors: Feature::missing("valuation_scissors", R_NOT_PROVIDED, "—"),
             breadth: Feature::missing("market_advance_decline", R_NOT_PROVIDED, "—"),
             quality: QualityFeatures::empty(),
             discipline: DisciplinePlan::empty(),
@@ -233,8 +259,10 @@ impl CompassInput {
     fn sanitize(&mut self, index: &IndexReadiness) {
         sanitize_feature(&mut self.pe, index);
         sanitize_feature(&mut self.pb, index);
+        sanitize_feature(&mut self.pb_percentile, index);
         sanitize_feature(&mut self.dividend_yield, index);
         sanitize_feature(&mut self.erp, index);
+        sanitize_feature(&mut self.dy_spread, index);
         sanitize_feature(&mut self.pe_percentile, index);
         sanitize_feature(&mut self.price_percentile, index);
         sanitize_feature(&mut self.ma200, index);
@@ -247,6 +275,9 @@ impl CompassInput {
         sanitize_feature(&mut self.etf_premium, index);
         sanitize_feature(&mut self.etf_tracking_error, index);
         sanitize_feature(&mut self.margin, index);
+        sanitize_feature(&mut self.margin_pct_float, index);
+        sanitize_feature(&mut self.ah_premium, index);
+        sanitize_feature(&mut self.valuation_scissors, index);
         sanitize_feature(&mut self.breadth, index);
         sanitize_feature(&mut self.quality.roe, index);
         sanitize_feature(&mut self.quality.earnings_growth, index);
@@ -296,21 +327,21 @@ fn sanitize_feature<T>(feature: &mut Feature<T>, index: &IndexReadiness) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValuationState {
-    UndervaluedUnconfirmed,
-    UndervaluedConfirmed,
-    FairHold,
-    OvervaluedTighten,
-    InsufficientEvidence,
+    DeepUndervalued,
+    Undervalued,
+    Fair,
+    Overvalued,
+    InsufficientData,
 }
 
 impl ValuationState {
     pub fn label(self) -> &'static str {
         match self {
-            ValuationState::UndervaluedUnconfirmed => "低估未确认",
-            ValuationState::UndervaluedConfirmed => "低估确认",
-            ValuationState::FairHold => "合理持有",
-            ValuationState::OvervaluedTighten => "高估收紧",
-            ValuationState::InsufficientEvidence => "证据不足",
+            ValuationState::DeepUndervalued => "深度低估",
+            ValuationState::Undervalued => "低估",
+            ValuationState::Fair => "合理",
+            ValuationState::Overvalued => "高估",
+            ValuationState::InsufficientData => "证据不足",
         }
     }
 }
@@ -339,19 +370,25 @@ impl TrendState {
 #[serde(rename_all = "snake_case")]
 pub enum QualityState {
     AvailableEvidenceOnly,
-    EvidenceInsufficient,
+    InsufficientData,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ImpliedRoeProxy {
+    pub value: f64,
+    pub is_proxy: bool,
+    pub note: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioId {
-    UndervaluedUnconfirmed,
-    UndervaluedConfirmed,
-    FairUptrend,
-    FairMixed,
-    FairDowntrend,
-    OvervaluedTighten,
-    EvidenceInsufficient,
+    DeepUndervalued,
+    Undervalued,
+    Fair,
+    Overvalued,
+    OvervaluedHighVolume,
+    InsufficientData,
 }
 
 pub struct ScenarioRule {
@@ -362,52 +399,45 @@ pub struct ScenarioRule {
     pub counterfactual: &'static str,
 }
 
-/// 预注册情景表：只写观测条件与失效条件，不含买卖指令/目标价/收益承诺。
+/// 预注册情景表：只写客观观测条件与失效条件，彻底剥离右侧技术门控，不含买卖指令/目标价/收益承诺。
 pub const SCENARIO_RULES: &[ScenarioRule] = &[
     ScenarioRule {
-        id: ScenarioId::UndervaluedUnconfirmed,
-        label: "低估未确认",
-        entry: "PE 分位 ≤ 30%，且趋势确认未成立（未同时满足收盘 > MA200、周线 MACD 柱 > 0）",
-        exit: "趋势确认成立 → 低估确认；或 PE 分位 > 30% → 合理持有",
-        counterfactual: "若 PE 分位升破 30%，或趋势继续走弱，低估值判断失效。",
+        id: ScenarioId::DeepUndervalued,
+        label: "深度低估",
+        entry: "PE 分位 ≤ 20% 且（ERP ≥ 5.0% 或股息率差 ≥ 1.0%）",
+        exit: "PE 分位升破 20% 或绝对回报安全垫收窄 → 低估/合理",
+        counterfactual: "若估值折价收窄或绝对回报回落，深度低估观测失效。",
     },
     ScenarioRule {
-        id: ScenarioId::UndervaluedConfirmed,
-        label: "低估确认",
-        entry: "PE 分位 ≤ 30%，且收盘 > MA200、周线 MACD 柱 > 0",
-        exit: "趋势确认消失 → 低估未确认；或 PE 分位 > 30% → 合理持有",
-        counterfactual: "若 PE 分位升破 30%，或趋势确认消失，低估确认失效。",
+        id: ScenarioId::Undervalued,
+        label: "低估",
+        entry: "PE 分位 ≤ 30%（且绝对锚未恶化），或 PE 分位 ≤ 40% 且绝对回报安全垫充足",
+        exit: "PE 分位升破对应区间 → 合理；或符合深度低估双条件 → 深度低估",
+        counterfactual: "若 PE 分位继续抬升且绝对回报下降，低估值观测失效。",
     },
     ScenarioRule {
-        id: ScenarioId::FairUptrend,
-        label: "合理持有·趋势上行",
-        entry: "30% < PE 分位 < 70%，且趋势上行为主",
-        exit: "PE 分位 ≤ 30% → 低估；或 ≥ 70% → 高估收紧；或趋势转为混合/下行",
-        counterfactual: "若 PE 分位越过 30%/70% 阈值，或趋势方向改变，情景观测改变。",
+        id: ScenarioId::Fair,
+        label: "合理",
+        entry: "满足最小样本要求，处于中间估值区间且绝对回报未恶化（趋势仅作背景观察）",
+        exit: "PE 分位/绝对回报跨入低估或高估阈值",
+        counterfactual: "若相对分位或股债性价比越过预注册边界，合理情景失效。",
     },
     ScenarioRule {
-        id: ScenarioId::FairMixed,
-        label: "合理持有·趋势混合",
-        entry: "30% < PE 分位 < 70%，且趋势信号混合或不足",
-        exit: "PE 分位越过 30%/70%，或趋势转为单边",
-        counterfactual: "若趋势信号转为一致上行/下行，情景观测改变。",
+        id: ScenarioId::Overvalued,
+        label: "高估",
+        entry: "PE 分位 ≥ 70%，或 ERP ≤ 1.5% / 股息率差 ≤ -1.0%",
+        exit: "PE 分位回落至 70% 以下且绝对回报脱离恶化区间 → 合理",
+        counterfactual: "若估值或无风险利率差修复脱离高估区间，高估情景失效。",
     },
     ScenarioRule {
-        id: ScenarioId::FairDowntrend,
-        label: "合理持有·趋势下行",
-        entry: "30% < PE 分位 < 70%，且趋势下行为主",
-        exit: "PE 分位 ≤ 30% → 低估；或 ≥ 70% → 高估收紧；或趋势转为上行/混合",
-        counterfactual: "若 PE 分位越过阈值，或趋势方向改变，情景观测改变。",
+        id: ScenarioId::OvervaluedHighVolume,
+        label: "高估·高位放量波动",
+        entry: "高估区间同时伴随量能分位 ≥ 80% 与短期动量转弱",
+        exit: "估值回落至高估阈值之下或量能脱离极端高位",
+        counterfactual: "若估值回落或量能均值回归，高位放量观测失效。",
     },
     ScenarioRule {
-        id: ScenarioId::OvervaluedTighten,
-        label: "高估收紧",
-        entry: "PE 分位 ≥ 70%",
-        exit: "PE 分位 < 70% → 合理持有",
-        counterfactual: "若 PE 分位回落至 70% 以下，高估收紧情景失效。",
-    },
-    ScenarioRule {
-        id: ScenarioId::EvidenceInsufficient,
+        id: ScenarioId::InsufficientData,
         label: "证据不足",
         entry: "PE 分位缺失、过期或样本 < 500；不判定估值状态",
         exit: "PE 分位恢复可用后，按当前阈值重算",
@@ -423,8 +453,10 @@ pub struct ValuationAnswer {
     pub as_of: String,
     pub pe: Option<f64>,
     pub pb: Option<f64>,
+    pub pb_percentile: Option<Percentile>,
     pub dividend_yield: Option<f64>,
     pub erp: Option<f64>,
+    pub dy_spread: Option<f64>,
     pub pe_percentile: Option<Percentile>,
     pub price_percentile: Option<Percentile>,
     pub confirmation: Option<bool>,
@@ -449,6 +481,7 @@ pub struct QualityAnswer {
     pub status: Status,
     pub as_of: String,
     pub available: Vec<QualityItem>,
+    pub implied_roe_proxy: Option<ImpliedRoeProxy>,
     pub evidence_ids: Vec<String>,
     pub missing: Vec<MissingEvidence>,
     pub detail: String,
@@ -460,6 +493,8 @@ pub struct TrendAnswer {
     pub label: &'static str,
     pub status: Status,
     pub as_of: String,
+    pub role_note: &'static str,
+    pub stagnation_warning: Option<String>,
     pub ma200: Option<Ma200Point>,
     pub ma200_position: Option<&'static str>,
     pub macd_weekly: Option<MacdPoint>,
@@ -502,12 +537,35 @@ pub struct ProductAnswer {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuffettIndexReserve {
+    pub market_cap_to_gdp: Option<f64>,
+    pub warn_thresholds: [f64; 3],
+    pub gdp_published_at: Option<String>,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupplyDemandReserve {
+    pub net_inflow_yi: Option<f64>,
+    pub as_of: Option<String>,
+    pub status: Status,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ContextAnswer {
     pub status: Status,
     pub as_of: String,
     pub margin_balance: Option<f64>,
+    pub margin_pct_float: Option<f64>,
+    pub margin_level: Option<&'static str>,
+    pub ah_premium: Option<f64>,
+    pub valuation_scissors: Option<f64>,
     pub advance_decline: Option<f64>,
+    #[serde(default)]
+    pub buffett_index: Option<BuffettIndexReserve>,
+    #[serde(default)]
+    pub supply_demand: Option<SupplyDemandReserve>,
     pub evidence_ids: Vec<String>,
     pub missing: Vec<MissingEvidence>,
     pub detail: String,
@@ -573,9 +631,9 @@ pub struct CompassAssessment {
 }
 
 const NOTES: &[&str] = &[
-    "阈值预注册：PE 分位 30%/70% 且样本≥500；量能分位 20%/80%；不做事后调参。",
+    "阈值预注册（v2）：PE 相对分位 20%/30%/70% 联合 ERP（5.0%/1.5%）与股息率差（+1.0%/-1.0%）定档；彻底剥离右侧技术门控，趋势仅作背景观察。",
     "价格口径为未复权、不含分红；没有总收益/复权序列，不出策略净收益或 ETF 可交易收益。",
-    "质量无同口径数据时明确“质量证据不足”，不编分数。",
+    "质量只展示可用证据；指数无同口径成份股财报时保持 insufficient_data，PB/PE 隐含 ROE 仅作代理参考，不参与评分。",
     "缺失/过期一律保持 missing，不补 0、不找第三方冒充。",
     "情景只是观测组合与失效条件，不是买卖指令、目标价或收益承诺。",
     "纪律字段由用户填写，系统不代填，不输出系统仓位比例。",
@@ -686,16 +744,33 @@ fn check_feature_as_of<T>(feature: &Feature<T>, eval: NaiveDate) -> Result<(), S
     Ok(())
 }
 
-/// 周/月 MACD 只能来自已完成周期：as_of（最后完成 bar 的结束日）必须严格早于 eval。
-fn check_completed_macd(feature: &Feature<MacdPoint>, eval: NaiveDate) -> Result<(), String> {
+/// 周/月 MACD 只能来自已完成周期：当 `date == eval` 时，只有经交易日历确认
+/// 当日确为该周期最后一个交易日（如周五收盘、节前或月末最后交易日）才放行，否则判未完成。
+fn check_completed_macd(
+    feature: &Feature<MacdPoint>,
+    period: BarPeriod,
+    eval: NaiveDate,
+) -> Result<(), String> {
     if feature.usable() {
         let raw = feature.as_of.as_ref().expect("usable 必有 as_of");
         let date = parse_date(raw)?;
-        if date >= eval {
+        if date > eval {
             return Err(format!(
-                "{}：{} 的 as_of {} 不早于评估日 {}（未完成周期不得使用）",
-                R_FEATURE_BAR_INCOMPLETE, feature.metric, raw, eval
+                "{}：{} 的 as_of {} 晚于评估日 {}",
+                R_FEATURE_AS_OF_FUTURE, feature.metric, raw, eval
             ));
+        }
+        if date == eval {
+            let cal = default_bar_calendar();
+            let p_start = period_start_date(date, period);
+            let p_end = period_end_date(date, period);
+            let is_period_last_td = cal.last_trading_day_in_range(p_start, p_end) == Some(date);
+            if !is_period_last_td {
+                return Err(format!(
+                    "{}：{} 的 as_of {} 不早于评估日 {}（未完成周期不得使用）",
+                    R_FEATURE_BAR_INCOMPLETE, feature.metric, raw, eval
+                ));
+            }
         }
     }
     Ok(())
@@ -704,15 +779,17 @@ fn check_completed_macd(feature: &Feature<MacdPoint>, eval: NaiveDate) -> Result
 fn validate_dates(input: &CompassInput, eval: NaiveDate) -> Result<(), String> {
     check_feature_as_of(&input.pe, eval)?;
     check_feature_as_of(&input.pb, eval)?;
+    check_feature_as_of(&input.pb_percentile, eval)?;
     check_feature_as_of(&input.dividend_yield, eval)?;
     check_feature_as_of(&input.erp, eval)?;
+    check_feature_as_of(&input.dy_spread, eval)?;
     check_feature_as_of(&input.pe_percentile, eval)?;
     check_feature_as_of(&input.price_percentile, eval)?;
     check_feature_as_of(&input.ma200, eval)?;
     check_feature_as_of(&input.macd_weekly, eval)?;
     check_feature_as_of(&input.macd_monthly, eval)?;
-    check_completed_macd(&input.macd_weekly, eval)?;
-    check_completed_macd(&input.macd_monthly, eval)?;
+    check_completed_macd(&input.macd_weekly, BarPeriod::Weekly, eval)?;
+    check_completed_macd(&input.macd_monthly, BarPeriod::Monthly, eval)?;
     check_feature_as_of(&input.volume_percentile, eval)?;
     check_feature_as_of(&input.etf_fee, eval)?;
     check_feature_as_of(&input.etf_scale, eval)?;
@@ -720,6 +797,9 @@ fn validate_dates(input: &CompassInput, eval: NaiveDate) -> Result<(), String> {
     check_feature_as_of(&input.etf_premium, eval)?;
     check_feature_as_of(&input.etf_tracking_error, eval)?;
     check_feature_as_of(&input.margin, eval)?;
+    check_feature_as_of(&input.margin_pct_float, eval)?;
+    check_feature_as_of(&input.ah_premium, eval)?;
+    check_feature_as_of(&input.valuation_scissors, eval)?;
     check_feature_as_of(&input.breadth, eval)?;
     check_feature_as_of(&input.quality.roe, eval)?;
     check_feature_as_of(&input.quality.earnings_growth, eval)?;
@@ -812,20 +892,25 @@ pub fn macd_feature(
 
 // ---------- 四问 ----------
 
-/// 预注册的低估确认：收盘>MA200 且周线 MACD 柱>0；月线与综合趋势不参与。
-fn undervalued_confirmed(trend: &TrendAnswer) -> bool {
-    trend.ma200_position == Some("above")
-        && trend
-            .macd_weekly
-            .as_ref()
-            .is_some_and(|macd| macd.hist > 0.0)
+fn eval_margin_level(pct_float: f64) -> &'static str {
+    if pct_float < 2.0 {
+        "低杠杆 (<2.0%)"
+    } else if pct_float < 3.0 {
+        "中性 (2.0%-3.0%)"
+    } else if pct_float < 4.0 {
+        "偏高 (3.0%-4.0%)"
+    } else {
+        "极高 (>=4.0%)"
+    }
 }
 
-fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) -> ValuationAnswer {
+fn build_valuation(input: &CompassInput, index_code: &str) -> ValuationAnswer {
     let pe = f64_state(&input.pe);
     let pb = f64_state(&input.pb);
+    let pb_pct = percentile_state(&input.pb_percentile, PE_MIN_SAMPLES);
     let dividend = f64_state(&input.dividend_yield);
     let erp = f64_state(&input.erp);
+    let dy_spread = f64_state(&input.dy_spread);
     let pe_pct = percentile_state(&input.pe_percentile, PE_MIN_SAMPLES);
     let price_pct = percentile_state(&input.price_percentile, MIN_PRICE_PCT_SAMPLES);
 
@@ -833,8 +918,10 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
     for (result, metric) in [
         (pe.err(), input.pe.metric),
         (pb.err(), input.pb.metric),
+        (pb_pct.err(), input.pb_percentile.metric),
         (dividend.err(), input.dividend_yield.metric),
         (erp.err(), input.erp.metric),
+        (dy_spread.err(), input.dy_spread.metric),
         (pe_pct.err(), input.pe_percentile.metric),
         (price_pct.err(), input.price_percentile.metric),
     ] {
@@ -847,8 +934,10 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
     for (result, metric) in [
         (pe.is_ok(), input.pe.metric),
         (pb.is_ok(), input.pb.metric),
+        (pb_pct.is_ok(), input.pb_percentile.metric),
         (dividend.is_ok(), input.dividend_yield.metric),
         (erp.is_ok(), input.erp.metric),
+        (dy_spread.is_ok(), input.dy_spread.metric),
         (pe_pct.is_ok(), input.pe_percentile.metric),
         (price_pct.is_ok(), input.price_percentile.metric),
     ] {
@@ -856,6 +945,14 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
             evidence_ids.push(evidence_id(index_code, metric));
         }
     }
+
+    let erp_val = erp.ok();
+    let dy_spread_val = dy_spread.ok();
+    let abs_good = erp_val.is_some_and(|v| v >= ERP_UNDERVALUED_MIN)
+        || dy_spread_val.is_some_and(|v| v >= DY_SPREAD_UNDERVALUED_MIN);
+    let abs_bad = erp_val.is_some_and(|v| v <= ERP_OVERVALUED_MAX)
+        || dy_spread_val.is_some_and(|v| v <= DY_SPREAD_OVERVALUED_MAX);
+    let abs_missing = erp_val.is_none() && dy_spread_val.is_none();
 
     let (state, status, confirmation, confirmation_detail, detail) = match pe_pct {
         Err(reason) => {
@@ -869,67 +966,66 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
                 input.pe_percentile.status
             };
             (
-                ValuationState::InsufficientEvidence,
+                ValuationState::InsufficientData,
                 status,
                 None,
-                "无可用 PE 分位，不能确认估值。".to_string(),
+                "无可用 PE 分位，无法判定估值状态（右侧趋势仅作背景观察）。".to_string(),
                 "PE 分位缺失、过期或样本不足；估值状态保持证据不足，不用点位分位代替。".to_string(),
             )
         }
         Ok(p) => {
-            let confirmed = undervalued_confirmed(trend);
-            let state = if p.pct <= BAND_LOW {
-                if confirmed {
-                    ValuationState::UndervaluedConfirmed
-                } else {
-                    ValuationState::UndervaluedUnconfirmed
-                }
-            } else if p.pct >= BAND_HIGH {
-                ValuationState::OvervaluedTighten
+            let state = if p.pct >= PE_OVERVALUED_PCT || abs_bad {
+                ValuationState::Overvalued
+            } else if p.pct <= PE_DEEP_UNDERVALUED_PCT && abs_good {
+                ValuationState::DeepUndervalued
+            } else if p.pct <= PE_UNDERVALUED_PCT || (p.pct <= PE_ABS_UNDERVALUED_PCT && abs_good) {
+                ValuationState::Undervalued
             } else {
-                ValuationState::FairHold
+                ValuationState::Fair
             };
-            let confirmation = if matches!(
-                state,
-                ValuationState::UndervaluedUnconfirmed | ValuationState::UndervaluedConfirmed
-            ) {
-                Some(confirmed)
-            } else {
-                None
+            let confirmation = match state {
+                ValuationState::DeepUndervalued => Some(true),
+                ValuationState::Undervalued => Some(abs_good),
+                ValuationState::Fair
+                | ValuationState::Overvalued
+                | ValuationState::InsufficientData => None,
             };
-            let confirmation_detail = match (state, confirmed) {
-                (ValuationState::UndervaluedConfirmed, true) => {
-                    "低估确认成立：收盘>MA200 且周线 MACD 柱>0。".to_string()
+            let confirmation_detail = match state {
+                ValuationState::DeepUndervalued => {
+                    "PE 分位 ≤20% 且绝对回报安全垫充足（ERP ≥5.0% 或股息率差 ≥1.0%），联合定档深度低估；已剥离右侧趋势门控。".to_string()
                 }
-                (ValuationState::UndervaluedUnconfirmed, false) => {
-                    match (
-                        trend.ma200_position,
-                        trend.macd_weekly.as_ref().map(|m| m.hist),
-                    ) {
-                        (Some("above"), Some(hist)) if hist <= 0.0 => {
-                            "周线 MACD 柱未转正，低估值未确认。".to_string()
-                        }
-                        (Some("above"), None) => {
-                            "周线 MACD 柱缺失，低估值未确认。".to_string()
-                        }
-                        (None, _) => "收盘未站上 MA200，低估值未确认。".to_string(),
-                        _ => "趋势确认条件未同时成立，低估值未确认。".to_string(),
+                ValuationState::Undervalued => {
+                    if p.pct <= PE_DEEP_UNDERVALUED_PCT && abs_missing {
+                        "PE 分位 ≤20%，但绝对锚（ERP/股息率差）缺失，按保守规则封顶为低估。".to_string()
+                    } else if p.pct <= PE_UNDERVALUED_PCT {
+                        "PE 分位 ≤30% 且绝对锚未恶化，定档低估；右侧趋势仅作背景观察。".to_string()
+                    } else {
+                        "PE 分位 ≤40% 且绝对回报安全垫充足，联合定档低估。".to_string()
                     }
                 }
-                _ => "趋势确认不适用于当前估值状态。".to_string(),
+                ValuationState::Fair => {
+                    "处于合理估值区间且绝对回报未恶化；右侧趋势仅作背景观察。".to_string()
+                }
+                ValuationState::Overvalued => {
+                    if abs_bad && p.pct < PE_OVERVALUED_PCT {
+                        "ERP ≤1.5% 或股息率差 ≤-1.0%，绝对回报进入高估边界；不输出卖出指令。".to_string()
+                    } else {
+                        "PE 分位 ≥70%；进入高估观测区间，不输出卖出指令。".to_string()
+                    }
+                }
+                ValuationState::InsufficientData => "证据不足。".to_string(),
             };
             let detail = match state {
-                ValuationState::UndervaluedConfirmed => {
-                    "PE 分位 ≤30% 且趋势确认成立；仅是观测状态，不是买入指令。"
+                ValuationState::DeepUndervalued => {
+                    "PE 分位 ≤20% 且绝对回报安全垫充足（深度低估）。"
                 }
-                ValuationState::UndervaluedUnconfirmed => {
-                    "PE 分位 ≤30%，但趋势确认未成立；不把低估值单独当确认。"
+                ValuationState::Undervalued => {
+                    "处于低估联合观测区间（相对分位与绝对回报边界匹配）。"
                 }
-                ValuationState::FairHold => "30% < PE 分位 < 70%，估值处于中间区间。",
-                ValuationState::OvervaluedTighten => "PE 分位 ≥70%；情景为收紧，不输出卖出指令。",
-                ValuationState::InsufficientEvidence => "证据不足。",
-            }
-            .to_string();
+                ValuationState::Fair => "30% < PE 分位 < 70%（或 30%-40% 无绝对加成），处于合理区间。",
+                ValuationState::Overvalued => "PE 分位 ≥70% 或绝对回报安全垫恶化，估值处于高估区间。",
+                ValuationState::InsufficientData => "证据不足。",
+            };
             (
                 state,
                 Status::Available,
@@ -947,8 +1043,10 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
         as_of: input.as_of.clone(),
         pe: pe.ok(),
         pb: pb.ok(),
+        pb_percentile: pb_pct.ok().cloned(),
         dividend_yield: dividend.ok(),
-        erp: erp.ok(),
+        erp: erp_val,
+        dy_spread: dy_spread_val,
         pe_percentile: pe_pct.ok().cloned(),
         price_percentile: price_pct.ok().cloned(),
         confirmation,
@@ -959,7 +1057,7 @@ fn build_valuation(input: &CompassInput, trend: &TrendAnswer, index_code: &str) 
     }
 }
 
-fn build_quality(input: &CompassInput, index_code: &str) -> QualityAnswer {
+fn build_quality(input: &CompassInput, valuation: &ValuationAnswer, index_code: &str) -> QualityAnswer {
     let mut available = Vec::new();
     let mut missing_items = Vec::new();
     let mut statuses = Vec::new();
@@ -980,8 +1078,18 @@ fn build_quality(input: &CompassInput, index_code: &str) -> QualityAnswer {
             Err(reason) => missing_items.push(missing(index_code, feature.metric, reason)),
         }
     }
+    let implied_roe_proxy = match (valuation.pb, valuation.pe) {
+        (Some(pb), Some(pe)) if pb.is_finite() && pe.is_finite() && pb > 0.0 && pe > 0.0 => {
+            Some(ImpliedRoeProxy {
+                value: pb / pe,
+                is_proxy: true,
+                note: "隐含 ROE（PB/PE 推算，仅供参考，不参与质量评分）",
+            })
+        }
+        _ => None,
+    };
     let state = if available.is_empty() {
-        QualityState::EvidenceInsufficient
+        QualityState::InsufficientData
     } else {
         QualityState::AvailableEvidenceOnly
     };
@@ -995,7 +1103,7 @@ fn build_quality(input: &CompassInput, index_code: &str) -> QualityAnswer {
         Status::Available
     };
     let detail = if available.is_empty() {
-        "质量证据不足：ROE/盈利增速/分红率均无可用同口径数据；不编分数。"
+        "质量证据不足：ROE/盈利增速/分红率均无可用同口径数据；不编分数（PB/PE 隐含 ROE 仅作代理参考）。"
     } else {
         "只展示可用质量证据，不合成评分；缺失项保持 missing。"
     };
@@ -1005,6 +1113,7 @@ fn build_quality(input: &CompassInput, index_code: &str) -> QualityAnswer {
         as_of: input.as_of.clone(),
         evidence_ids: available.iter().map(|q| q.evidence_id.clone()).collect(),
         available,
+        implied_roe_proxy,
         missing: missing_items,
         detail: detail.to_string(),
     }
@@ -1027,7 +1136,13 @@ fn build_trend(input: &CompassInput, index_code: &str) -> TrendAnswer {
         }
     }
 
-    let above = ma.ok().map(|m| m.close > m.ma200);
+    let above = ma.ok().and_then(|m| {
+        if (m.close - m.ma200).abs() <= 1e-12 {
+            None
+        } else {
+            Some(m.close > m.ma200)
+        }
+    });
     let weekly_signal = weekly.ok().and_then(|m| {
         if m.hist > 0.0 {
             Some(true)
@@ -1083,7 +1198,15 @@ fn build_trend(input: &CompassInput, index_code: &str) -> TrendAnswer {
             "中"
         }
     });
-    let ma200_position = above.map(|v| if v { "above" } else { "below" });
+    let ma200_position = ma.ok().map(|m| {
+        if (m.close - m.ma200).abs() <= 1e-12 {
+            "at"
+        } else if m.close > m.ma200 {
+            "above"
+        } else {
+            "below"
+        }
+    });
     let mut evidence_ids = Vec::new();
     for (ok, metric) in [
         (ma.is_ok(), input.ma200.metric),
@@ -1109,6 +1232,8 @@ fn build_trend(input: &CompassInput, index_code: &str) -> TrendAnswer {
         label: state.label(),
         status,
         as_of: input.as_of.clone(),
+        role_note: "仅作背景观察，不参与估值定档",
+        stagnation_warning: None,
         ma200: ma.ok().cloned(),
         ma200_position,
         macd_weekly: weekly.ok().cloned(),
@@ -1248,7 +1373,13 @@ fn build_product(input: &CompassInput, index_code: &str) -> ProductAnswer {
 fn build_context(input: &CompassInput, index_code: &str) -> ContextAnswer {
     let mut missing_items = Vec::new();
     let mut evidence_ids = Vec::new();
-    for feature in [&input.margin, &input.breadth] {
+    for feature in [
+        &input.margin,
+        &input.margin_pct_float,
+        &input.ah_premium,
+        &input.valuation_scissors,
+        &input.breadth,
+    ] {
         match f64_state(feature) {
             Ok(_) => evidence_ids.push(evidence_id(index_code, feature.metric)),
             Err(reason) => missing_items.push(missing(index_code, feature.metric, reason)),
@@ -1259,28 +1390,38 @@ fn build_context(input: &CompassInput, index_code: &str) -> ContextAnswer {
     } else {
         Status::Available
     };
+    let margin_pct_float = f64_state(&input.margin_pct_float).ok();
+    let margin_level = margin_pct_float.map(eval_margin_level);
     ContextAnswer {
         status,
         as_of: input.as_of.clone(),
         margin_balance: f64_state(&input.margin).ok(),
+        margin_pct_float,
+        margin_level,
+        ah_premium: f64_state(&input.ah_premium).ok(),
+        valuation_scissors: f64_state(&input.valuation_scissors).ok(),
         advance_decline: f64_state(&input.breadth).ok(),
+        buffett_index: None,
+        supply_demand: None,
         evidence_ids,
         missing: missing_items,
-        detail: "两融为市场级余额，涨跌家数为市场宽度；都不是单只 ETF/指数的资金证据。".to_string(),
+        detail: "两融余额与流通市值占比、AH溢价、估值剪刀差与涨跌家数为市场级结构观测；均不构成单只 ETF 买卖信号，Tier 2 巴菲特指数/供需口径暂作结构预留。".to_string(),
     }
 }
 
-fn scenario_for(valuation: ValuationState, trend: TrendState) -> ScenarioId {
+fn scenario_for(valuation: ValuationState, trend: &TrendAnswer) -> ScenarioId {
     match valuation {
-        ValuationState::InsufficientEvidence => ScenarioId::EvidenceInsufficient,
-        ValuationState::UndervaluedUnconfirmed => ScenarioId::UndervaluedUnconfirmed,
-        ValuationState::UndervaluedConfirmed => ScenarioId::UndervaluedConfirmed,
-        ValuationState::OvervaluedTighten => ScenarioId::OvervaluedTighten,
-        ValuationState::FairHold => match trend {
-            TrendState::Uptrend => ScenarioId::FairUptrend,
-            TrendState::Downtrend => ScenarioId::FairDowntrend,
-            TrendState::Mixed | TrendState::InsufficientEvidence => ScenarioId::FairMixed,
-        },
+        ValuationState::InsufficientData => ScenarioId::InsufficientData,
+        ValuationState::DeepUndervalued => ScenarioId::DeepUndervalued,
+        ValuationState::Undervalued => ScenarioId::Undervalued,
+        ValuationState::Fair => ScenarioId::Fair,
+        ValuationState::Overvalued => {
+            if trend.stagnation_warning.is_some() {
+                ScenarioId::OvervaluedHighVolume
+            } else {
+                ScenarioId::Overvalued
+            }
+        }
     }
 }
 
@@ -1292,7 +1433,7 @@ fn build_scenario(
     quality: &QualityAnswer,
     discipline: &DisciplineAnswer,
 ) -> ScenarioView {
-    let id = scenario_for(valuation.state, trend.state);
+    let id = scenario_for(valuation.state, trend);
     let rule = SCENARIO_RULES
         .iter()
         .find(|r| r.id == id)
@@ -1333,27 +1474,23 @@ fn build_scenario(
 fn transition_view(from: ValuationState, to: ValuationState) -> TransitionView {
     let (rule, allowed) = match (from, to) {
         _ if from == to => ("状态未变；继续按同一阈值判定", true),
-        (ValuationState::InsufficientEvidence, _) | (_, ValuationState::InsufficientEvidence) => {
+        (ValuationState::InsufficientData, _) | (_, ValuationState::InsufficientData) => {
             ("证据缺失/恢复可随时切换；不保留旧状态", true)
         }
-        (ValuationState::UndervaluedUnconfirmed, ValuationState::UndervaluedConfirmed)
-        | (ValuationState::UndervaluedConfirmed, ValuationState::UndervaluedUnconfirmed) => {
-            ("趋势确认（收盘>MA200 且周线 MACD 柱>0）翻转", true)
+        (ValuationState::DeepUndervalued, ValuationState::Undervalued)
+        | (ValuationState::Undervalued, ValuationState::DeepUndervalued) => {
+            ("PE 分位跨 20% 边界或绝对回报安全垫变化", true)
         }
-        (
-            ValuationState::UndervaluedUnconfirmed | ValuationState::UndervaluedConfirmed,
-            ValuationState::FairHold,
-        )
-        | (
-            ValuationState::FairHold,
-            ValuationState::UndervaluedUnconfirmed | ValuationState::UndervaluedConfirmed,
-        ) => ("PE 分位跨 30% 阈值", true),
-        (ValuationState::FairHold, ValuationState::OvervaluedTighten)
-        | (ValuationState::OvervaluedTighten, ValuationState::FairHold) => {
-            ("PE 分位跨 70% 阈值", true)
+        (ValuationState::Undervalued, ValuationState::Fair)
+        | (ValuationState::Fair, ValuationState::Undervalued) => {
+            ("PE 分位跨 30%/40% 边界或绝对回报安全垫变化", true)
+        }
+        (ValuationState::Fair, ValuationState::Overvalued)
+        | (ValuationState::Overvalued, ValuationState::Fair) => {
+            ("PE 分位跨 70% 边界或绝对回报安全垫落入高估阈值", true)
         }
         _ => (
-            "阈值跳变允许；按当前 PE 分位/趋势重算，不依赖历史状态",
+            "阈值跳变允许；按当前 PE 分位与绝对回报联合边界重算，不依赖右侧趋势与历史状态",
             true,
         ),
     };
@@ -1412,9 +1549,25 @@ pub fn assess_with_previous(
             source_url: c.source_url.clone(),
         });
 
-    let trend = build_trend(&work, &work.index_code);
-    let valuation = build_valuation(&work, &trend, &work.index_code);
-    let quality = build_quality(&work, &work.index_code);
+    let mut trend = build_trend(&work, &work.index_code);
+    let valuation = build_valuation(&work, &work.index_code);
+    let momentum_weakening = trend.ma200_position == Some("below")
+        || trend.macd_weekly.as_ref().is_some_and(|m| m.hist <= 0.0)
+        || trend.macd_monthly.as_ref().is_some_and(|m| m.hist <= 0.0)
+        || matches!(trend.state, TrendState::Downtrend | TrendState::Mixed);
+    if valuation.state == ValuationState::Overvalued
+        && trend
+            .volume_percentile
+            .as_ref()
+            .is_some_and(|p| p.pct >= VOLUME_HIGH_BAND)
+        && momentum_weakening
+    {
+        trend.stagnation_warning = Some(
+            "高估区间叠加量能分位 ≥80% 且动量转弱（高位放量波动风险观测，仅作背景提示）。"
+                .to_string(),
+        );
+    }
+    let quality = build_quality(&work, &valuation, &work.index_code);
     let discipline = build_discipline(&work.discipline, &work.index_code, &work.as_of);
     let product = build_product(&work, &work.index_code);
     let context = build_context(&work, &work.index_code);
@@ -1573,7 +1726,7 @@ mod tests {
                 "000905" => "510500",
                 "399006" => "159915",
                 "000688" => "588000",
-                "H30269" => "512890",
+                "H30269" => "563020",
                 _ => unreachable!(),
             };
             assert_eq!(
@@ -1592,34 +1745,35 @@ mod tests {
                 .missing
                 .iter()
                 .any(|m| m.metric == "etf_liquidity_20d" && m.reason == "NO_ETF_AMOUNT_HISTORY"));
-            assert_eq!(a.quality.state, QualityState::EvidenceInsufficient);
-            assert!(a.quality.available.is_empty());
-            assert_eq!(a.quality.as_of, AS_OF);
-            assert_eq!(a.product.etf_fee, Some(0.2));
-            assert_eq!(a.product.etf_scale, Some(1000.0));
-            assert_eq!(a.product.etf_premium, Some(0.1));
-            assert_eq!(a.product.etf_tracking_error, Some(0.2));
-            assert!(a.context.margin_balance.is_some());
-            assert!(a.context.advance_decline.is_some());
-            assert_eq!(a.discipline.status, Status::Available);
-            if code == "399006" {
-                assert_eq!(a.valuation.state, ValuationState::InsufficientEvidence);
-                assert!(a
-                    .valuation
-                    .missing
-                    .iter()
-                    .any(|m| { m.metric == "index_pe_percentile" && m.reason == "NO_PE_SOURCE" }));
-            } else {
-                assert_eq!(a.valuation.state, ValuationState::UndervaluedConfirmed);
-            }
-            if code == "000688" {
-                assert!(a.valuation.price_percentile.is_none());
-                assert!(a.valuation.missing.iter().any(|m| {
-                    m.metric == "price_percentile" && m.reason == "HISTORY_UNDER_10Y"
-                }));
-            }
+        assert_eq!(a.quality.state, QualityState::InsufficientData);
+        assert!(a.quality.available.is_empty());
+        assert!(a.quality.implied_roe_proxy.is_none());
+        assert_eq!(a.quality.as_of, AS_OF);
+        assert_eq!(a.product.etf_fee, Some(0.2));
+        assert_eq!(a.product.etf_scale, Some(1000.0));
+        assert_eq!(a.product.etf_premium, Some(0.1));
+        assert_eq!(a.product.etf_tracking_error, Some(0.2));
+        assert!(a.context.margin_balance.is_some());
+        assert!(a.context.advance_decline.is_some());
+        assert_eq!(a.discipline.status, Status::Available);
+        if code == "399006" {
+            assert_eq!(a.valuation.state, ValuationState::InsufficientData);
+            assert!(a
+                .valuation
+                .missing
+                .iter()
+                .any(|m| { m.metric == "index_pe_percentile" && m.reason == "NO_PE_SOURCE" }));
+        } else {
+            assert_eq!(a.valuation.state, ValuationState::Undervalued);
+        }
+        if code == "000688" {
+            assert!(a.valuation.price_percentile.is_none());
+            assert!(a.valuation.missing.iter().any(|m| {
+                m.metric == "price_percentile" && m.reason == "HISTORY_UNDER_10Y"
+            }));
         }
     }
+}
 
     #[test]
     fn trend_feature_adapters_respect_completed_bar_rules() {
@@ -1672,30 +1826,70 @@ mod tests {
     }
 
     #[test]
-    fn valuation_thresholds_and_confirmation_are_pre_registered() {
+    fn valuation_thresholds_and_trend_orthogonality_follow_v2_matrix() {
+        // 1. 仅 PE 分位 + 默认中性绝对锚（erp = 2.0, dy_spread = missing）
         for (p, expected) in [
-            (0.30, ValuationState::UndervaluedConfirmed),
-            (0.3000001, ValuationState::FairHold),
-            (0.70, ValuationState::OvervaluedTighten),
-            (0.6999999, ValuationState::FairHold),
+            (0.20, ValuationState::Undervalued),
+            (0.30, ValuationState::Undervalued),
+            (0.3000001, ValuationState::Fair),
+            (0.6999999, ValuationState::Fair),
+            (0.70, ValuationState::Overvalued),
         ] {
             let a = assess(&full_input("000300", AS_OF, p, true)).unwrap();
             assert_eq!(a.valuation.state, expected, "pct={p}");
         }
 
-        let mut mixed = full_input("000300", AS_OF, 0.20, true);
-        set_trend(&mut mixed, true, -1.0, -1.0);
-        let a = assess(&mixed).unwrap();
-        assert_eq!(a.valuation.state, ValuationState::UndervaluedUnconfirmed);
-        assert_eq!(a.valuation.confirmation, Some(false));
-        assert!(a.valuation.confirmation_detail.contains("未确认"));
+        // 2. 深度低估需要 PE<=20% 且（ERP>=5.0% 或 股息率差>=1.0%）
+        let mut deep_erp = full_input("000300", AS_OF, 0.20, false);
+        deep_erp.erp = available("index_erp", 5.0, AS_OF);
+        let a_deep = assess(&deep_erp).unwrap();
+        assert_eq!(a_deep.valuation.state, ValuationState::DeepUndervalued);
+        assert_eq!(a_deep.scenario.id, ScenarioId::DeepUndervalued);
 
+        let mut deep_dy = full_input("000300", AS_OF, 0.18, false);
+        deep_dy.erp = Feature::missing("index_erp", R_NOT_PROVIDED, "—");
+        deep_dy.dy_spread = available("index_dy_spread", 1.0, AS_OF);
+        let a_deep_dy = assess(&deep_dy).unwrap();
+        assert_eq!(a_deep_dy.valuation.state, ValuationState::DeepUndervalued);
+
+        // 3. PE<=20% 但绝对锚全缺失 -> 封顶为 Undervalued，不得升为 DeepUndervalued
+        let mut abs_missing = full_input("000300", AS_OF, 0.15, true);
+        abs_missing.erp = Feature::missing("index_erp", R_NOT_PROVIDED, "—");
+        abs_missing.dy_spread = Feature::missing("index_dy_spread", R_NOT_PROVIDED, "—");
+        let a_capped = assess(&abs_missing).unwrap();
+        assert_eq!(a_capped.valuation.state, ValuationState::Undervalued);
+        assert!(a_capped.valuation.confirmation_detail.contains("封顶"));
+
+        // 4. PE<=40% + 绝对回报安全垫充足 -> Undervalued；否则 Fair
+        let mut mild_with_abs = full_input("000300", AS_OF, 0.40, false);
+        mild_with_abs.erp = available("index_erp", 5.2, AS_OF);
+        assert_eq!(assess(&mild_with_abs).unwrap().valuation.state, ValuationState::Undervalued);
+        let mild_neutral = full_input("000300", AS_OF, 0.40, true);
+        assert_eq!(assess(&mild_neutral).unwrap().valuation.state, ValuationState::Fair);
+
+        // 5. 绝对锚恶化（ERP<=1.5% 或 dy_spread<=-1.0%）覆盖偏低相对分位 -> Overvalued
+        let mut erp_bad = full_input("000300", AS_OF, 0.25, true);
+        erp_bad.erp = available("index_erp", 1.5, AS_OF);
+        assert_eq!(assess(&erp_bad).unwrap().valuation.state, ValuationState::Overvalued);
+        let mut dy_bad = full_input("000300", AS_OF, 0.25, true);
+        dy_bad.dy_spread = available("index_dy_spread", -1.0, AS_OF);
+        assert_eq!(assess(&dy_bad).unwrap().valuation.state, ValuationState::Overvalued);
+
+        // 6. 右侧趋势彻底正交：翻转 MA200/MACD 不影响估值定档
+        let mut down_trend = full_input("000300", AS_OF, 0.20, false);
+        down_trend.erp = available("index_erp", 5.5, AS_OF);
+        let a_down = assess(&down_trend).unwrap();
+        assert_eq!(a_down.trend.state, TrendState::Downtrend);
+        assert_eq!(a_down.trend.role_note, "仅作背景观察，不参与估值定档");
+        assert_eq!(a_down.valuation.state, ValuationState::DeepUndervalued);
+
+        // 7. 样本不足 < 500 -> InsufficientData
         let mut short = full_input("000300", AS_OF, 0.20, true);
         short.pe_percentile = available("index_pe_percentile", pct(0.20, 499), AS_OF);
-        let a = assess(&short).unwrap();
-        assert_eq!(a.valuation.state, ValuationState::InsufficientEvidence);
-        assert_eq!(a.valuation.status, Status::InsufficientSample);
-        assert!(a
+        let a_short = assess(&short).unwrap();
+        assert_eq!(a_short.valuation.state, ValuationState::InsufficientData);
+        assert_eq!(a_short.valuation.status, Status::InsufficientSample);
+        assert!(a_short
             .valuation
             .missing
             .iter()
@@ -1703,54 +1897,46 @@ mod tests {
     }
 
     #[test]
-    fn undervalued_confirmation_uses_only_ma200_and_weekly_macd() {
-        let mut weekly_positive_monthly_negative = full_input("000300", AS_OF, 0.25, true);
-        set_trend(&mut weekly_positive_monthly_negative, true, 1.0, -1.0);
-        let a = assess(&weekly_positive_monthly_negative).unwrap();
-        assert_eq!(
-            a.valuation.state,
-            ValuationState::UndervaluedConfirmed,
-            "周线转正且收盘>MA200 即确认，月线不参与"
-        );
-        assert_eq!(a.valuation.confirmation, Some(true));
+    fn overvalued_high_volume_weakening_triggers_stagnation_warning_and_implied_roe_proxy() {
+        let mut ov_warn = full_input("000300", AS_OF, 0.78, false);
+        ov_warn.volume_percentile = available("volume_percentile", pct(0.85, 260), AS_OF);
+        let a_warn = assess(&ov_warn).unwrap();
+        assert_eq!(a_warn.valuation.state, ValuationState::Overvalued);
+        assert!(a_warn.trend.stagnation_warning.is_some());
+        assert_eq!(a_warn.scenario.id, ScenarioId::OvervaluedHighVolume);
 
-        let mut weekly_missing = full_input("000300", AS_OF, 0.25, true);
-        weekly_missing.macd_weekly =
-            Feature::missing("macd_weekly", R_NOT_PROVIDED, "—");
-        let a = assess(&weekly_missing).unwrap();
-        assert_eq!(
-            a.valuation.state,
-            ValuationState::UndervaluedUnconfirmed,
-            "周线缺失不得由月线正柱补确认"
-        );
-        assert_eq!(a.valuation.confirmation, Some(false));
+        // 量能未达 80% 时不触发
+        let mut ov_calm = full_input("000300", AS_OF, 0.78, false);
+        ov_calm.volume_percentile = available("volume_percentile", pct(0.79, 260), AS_OF);
+        let a_calm = assess(&ov_calm).unwrap();
+        assert!(a_calm.trend.stagnation_warning.is_none());
+        assert_eq!(a_calm.scenario.id, ScenarioId::Overvalued);
 
-        let mut weekly_zero = full_input("000300", AS_OF, 0.25, true);
-        weekly_zero.macd_weekly = available(
-            "macd_weekly",
-            MacdPoint {
-                dif: 0.0,
-                dea: 0.0,
-                hist: 0.0,
-                bars_used: 60,
-            },
-            &previous_day(AS_OF),
-        );
-        let a = assess(&weekly_zero).unwrap();
-        assert_eq!(
-            a.valuation.state,
-            ValuationState::UndervaluedUnconfirmed,
-            "周柱为 0 不算确认"
-        );
-        assert_eq!(a.valuation.confirmation, Some(false));
+        // PB/PE 隐含 ROE 代理计算
+        let mut val_with_pb = a_calm.valuation.clone();
+        val_with_pb.pb = Some(1.5);
+        val_with_pb.pe = Some(10.0);
+        let q = build_quality(&CompassInput::empty("000300", AS_OF), &val_with_pb, "000300");
+        assert_eq!(q.state, QualityState::InsufficientData);
+        let proxy = q.implied_roe_proxy.expect("正 pb/pe 应产出隐含 ROE 代理");
+        assert!((proxy.value - 0.15).abs() < 1e-12);
+        assert!(proxy.is_proxy);
+        assert!(proxy.note.contains("不参与质量评分"));
     }
 
     #[test]
-    fn eval_date_rejects_incomplete_weekly_bar() {
-        let mut input = full_input("000300", AS_OF, 0.20, true);
-        input.macd_weekly = available("macd_weekly", macd(1.0), AS_OF);
-        let err = assess(&input).unwrap_err();
+    fn eval_date_rejects_incomplete_weekly_bar_and_allows_friday_close() {
+        // 2026-12-03 为周四：当周未完成，macd_weekly as_of == eval 必须拦截
+        let thursday = "2026-12-03";
+        let mut incomplete = full_input("000300", thursday, 0.20, true);
+        incomplete.macd_weekly = available("macd_weekly", macd(1.0), thursday);
+        let err = assess(&incomplete).unwrap_err();
         assert!(err.contains(R_FEATURE_BAR_INCOMPLETE), "{err}");
+
+        // 2026-12-04 为周五收盘：日历确认为该周最后交易日，允许当周完成 MACD
+        let mut friday_close = full_input("000300", AS_OF, 0.20, true);
+        friday_close.macd_weekly = available("macd_weekly", macd(1.0), AS_OF);
+        assert!(assess(&friday_close).is_ok());
     }
 
     #[test]
@@ -1764,21 +1950,21 @@ mod tests {
     #[test]
     fn empty_or_invalid_values_stay_missing_not_zero() {
         let a = assess(&CompassInput::empty("000300", AS_OF)).unwrap();
-        assert_eq!(a.valuation.state, ValuationState::InsufficientEvidence);
+        assert_eq!(a.valuation.state, ValuationState::InsufficientData);
         assert!(a.valuation.pe.is_none());
         assert!(a.valuation.pe_percentile.is_none());
         assert_eq!(a.trend.state, TrendState::InsufficientEvidence);
         assert!(a.trend.ma200.is_none());
-        assert_eq!(a.quality.state, QualityState::EvidenceInsufficient);
+        assert_eq!(a.quality.state, QualityState::InsufficientData);
         assert_eq!(a.discipline.status, Status::Missing);
-        assert_eq!(a.scenario.id, ScenarioId::EvidenceInsufficient);
+        assert_eq!(a.scenario.id, ScenarioId::InsufficientData);
         assert!(a.missing.iter().any(|m| m.metric == "index_pb"));
         assert!(a.missing.iter().any(|m| m.reason == R_NOT_PROVIDED));
 
         let mut bad = full_input("000300", AS_OF, 0.20, true);
         bad.pe_percentile = available("index_pe_percentile", pct(1.5, 600), AS_OF);
         let a = assess(&bad).unwrap();
-        assert_eq!(a.valuation.state, ValuationState::InsufficientEvidence);
+        assert_eq!(a.valuation.state, ValuationState::InsufficientData);
         assert!(a.valuation.pe_percentile.is_none());
         assert!(a
             .valuation
@@ -1818,37 +2004,31 @@ mod tests {
 
     #[test]
     fn continuous_state_changes_follow_pre_registered_thresholds() {
+        let mut deep = full_input("000300", AS_OF, 0.18, true);
+        deep.erp = available("index_erp", 5.5, AS_OF);
+        let a_deep = assess_with_previous(&deep, None).unwrap();
+        assert_eq!(a_deep.valuation.state, ValuationState::DeepUndervalued);
+        assert!(a_deep.transition.is_none());
+
         let cases = [
-            (0.25, ValuationState::UndervaluedConfirmed),
-            (0.29, ValuationState::UndervaluedConfirmed),
-            (0.31, ValuationState::FairHold),
-            (0.69, ValuationState::FairHold),
-            (0.71, ValuationState::OvervaluedTighten),
+            (0.25, ValuationState::Undervalued),
+            (0.29, ValuationState::Undervalued),
+            (0.31, ValuationState::Fair),
+            (0.69, ValuationState::Fair),
+            (0.71, ValuationState::Overvalued),
         ];
-        let mut previous = None;
-        for (i, (p, expected)) in cases.iter().enumerate() {
-            let a = assess_with_previous(&full_input("000300", AS_OF, *p, true), previous).unwrap();
-            assert_eq!(a.valuation.state, *expected, "pct={p}");
-            if i == 0 {
-                assert!(a.transition.is_none());
-            } else {
-                let transition = a.transition.as_ref().unwrap();
-                assert!(transition.allowed);
-                assert!(!transition.rule.is_empty());
-                if *p == 0.71 {
-                    assert!(transition.rule.contains("70%"));
-                }
+        let mut previous = Some(a_deep.valuation.state);
+        for (p, expected) in cases {
+            let a = assess_with_previous(&full_input("000300", AS_OF, p, true), previous).unwrap();
+            assert_eq!(a.valuation.state, expected, "pct={p}");
+            let transition = a.transition.as_ref().unwrap();
+            assert!(transition.allowed);
+            assert!(!transition.rule.is_empty());
+            if (p - 0.71).abs() < 1e-12 {
+                assert!(transition.rule.contains("70%"));
             }
             previous = Some(a.valuation.state);
         }
-
-        let up = assess(&full_input("000300", AS_OF, 0.25, true)).unwrap();
-        assert_eq!(up.valuation.state, ValuationState::UndervaluedConfirmed);
-        let mut mixed = full_input("000300", AS_OF, 0.25, true);
-        set_trend(&mut mixed, true, -1.0, -1.0);
-        let a = assess_with_previous(&mixed, Some(up.valuation.state)).unwrap();
-        assert_eq!(a.valuation.state, ValuationState::UndervaluedUnconfirmed);
-        assert!(a.transition.unwrap().rule.contains("趋势"));
     }
 
     #[test]
@@ -1870,9 +2050,27 @@ mod tests {
         assert_eq!(a.discipline.status, Status::Available);
         assert_eq!(a.discipline.planned_batches, Some(3));
         assert_eq!(a.scenario.risk_budget.as_deref(), Some("用户自定 5%"));
-        assert_eq!(a.scenario.id, ScenarioId::UndervaluedConfirmed);
+        assert_eq!(a.scenario.id, ScenarioId::Undervalued);
         assert!(a.scenario.entry_condition.contains("PE 分位"));
-        assert!(a.scenario.exit_condition.contains("趋势"));
+        assert!(a.scenario.exit_condition.contains("合理"));
         assert!(a.scenario.counterfactual.contains("失效"));
+    }
+
+    #[test]
+    fn ma200_exact_equality_maps_to_at_and_does_not_block_undervalued() {
+        let mut input = full_input("000300", AS_OF, 0.20, true);
+        input.ma200 = available(
+            "ma200",
+            Ma200Point {
+                close: 3800.0,
+                ma200: 3800.0,
+                samples: MIN_MA200_SAMPLES,
+            },
+            AS_OF,
+        );
+        let a = assess(&input).unwrap();
+        assert_eq!(a.trend.ma200_position, Some("at"));
+        assert_eq!(a.trend.state, TrendState::Uptrend);
+        assert_eq!(a.valuation.state, ValuationState::Undervalued);
     }
 }

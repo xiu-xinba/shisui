@@ -13,6 +13,7 @@ pub enum DatasetId {
     IndexDividend,
     Bond10,
     Margin,
+    AhPremium,
     EtfDaily,
     EtfNav,
 }
@@ -27,6 +28,7 @@ impl DatasetId {
             DatasetId::IndexDividend => "IndexDividend",
             DatasetId::Bond10 => "Bond10",
             DatasetId::Margin => "Margin",
+            DatasetId::AhPremium => "AhPremium",
             DatasetId::EtfDaily => "EtfDaily",
             DatasetId::EtfNav => "EtfNav",
         }
@@ -42,6 +44,7 @@ impl DatasetId {
             DatasetId::IndexDividend,
             DatasetId::Bond10,
             DatasetId::Margin,
+            DatasetId::AhPremium,
             DatasetId::EtfDaily,
             DatasetId::EtfNav,
         ]
@@ -101,6 +104,7 @@ pub static SOURCES: &[SourceSpec] = &[
             dp(DatasetId::Breadth, 0),
             dp(DatasetId::Bond10, 0),
             dp(DatasetId::Margin, 0),
+            dp(DatasetId::AhPremium, 0),
         ],
         cadence: "日频",
         license_url: None,

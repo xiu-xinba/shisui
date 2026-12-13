@@ -144,6 +144,12 @@ pub struct MarketReview {
     pub badge: String,
     /// 事实摘要（不含加减仓/仓位比例）。
     pub summary: String,
+    /// Tier 2 巴菲特指数结构预留。
+    #[serde(default)]
+    pub buffett_index: Option<crate::core::compass::analysis::BuffettIndexReserve>,
+    /// Tier 2 资金供需结构预留。
+    #[serde(default)]
+    pub supply_demand: Option<crate::core::compass::analysis::SupplyDemandReserve>,
 }
 
 impl Default for MarketReview {
@@ -158,6 +164,8 @@ impl Default for MarketReview {
             conflicts: Vec::new(),
             badge: "证据模块未运行".into(),
             summary: "价值研判模块未运行，本快照无市场观察。".into(),
+            buffett_index: None,
+            supply_demand: None,
         }
     }
 }
@@ -753,6 +761,12 @@ pub struct ReviewInput<'a> {
     pub spread20: Option<f64>,
     /// 沪深300 点位分位（价格背景；None=不可用）
     pub hs300_price_pct: Option<f64>,
+    /// Tier 1：融资余额占流通市值（%）及日期
+    pub margin_pct_float: Option<(f64, String)>,
+    /// Tier 1：AH 股溢价指数及日期
+    pub ah_premium: Option<(f64, String)>,
+    /// Tier 1：风格 vs 核心 PE 估值剪刀差及日期
+    pub valuation_scissors: Option<(f64, String)>,
 }
 
 /// 依据输入产出完整市场观察（规则版本/状态/原因码齐全，确定性可复现）。
@@ -801,7 +815,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
                 value: Some(format!("{:.1}", temperature)),
                 as_of: None,
                 band: None,
-                detail: "温度=0.4×上涨占比+0.3×量能分位+0.3×MA60 相对位（拾穗实验参数，反向指标）。"
+                detail: "温度=0.4×上涨占比+0.3×量能分位+0.3×MA60 偏离连续分（±15% 映射 0–100，拾穗实验参数，反向指标）。"
                     .into(),
                 source: "exp:shisui".to_string(),
                 reason: "OK".to_string(),
@@ -950,22 +964,145 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
             reason: "SPREAD20_UNAVAILABLE".to_string(),
         }),
     }
+    // Tier 1 宏观与杠杆观测
+    match &input.margin_pct_float {
+        Some((pct, as_of)) if pct.is_finite() && *pct >= 0.0 => {
+            let band = if *pct < 2.0 {
+                "低杠杆 (<2.0%)"
+            } else if *pct < 3.0 {
+                "中性 (2.0%-3.0%)"
+            } else if *pct < 4.0 {
+                "偏高 (3.0%-4.0%)"
+            } else {
+                "极高 (>=4.0%)"
+            };
+            market.push(Observation {
+                key: "macro:margin_pct_float".into(),
+                label: format!("两融占流通市值 {pct:.2}%：{band}"),
+                status: Status::Available,
+                value: Some(format!("{pct:.2}%")),
+                as_of: (!as_of.is_empty()).then(|| as_of.clone()),
+                band: Some(band.into()),
+                detail: "全市场融资余额占 A 股流通市值比重（四档杠杆阈值 2%/3%/4%，仅作杠杆水平观测）。".into(),
+                source: "eastmoney".to_string(),
+                reason: "OK".to_string(),
+            });
+        }
+        _ => market.push(Observation {
+            key: "macro:margin_pct_float".into(),
+            label: "两融占流通市值：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "两融占流通市值占比缺失，不补 0。".into(),
+            source: "eastmoney".to_string(),
+            reason: "MARGIN_PCT_FLOAT_UNAVAILABLE".to_string(),
+        }),
+    }
+    match &input.ah_premium {
+        Some((val, as_of)) if val.is_finite() && *val > 0.0 => {
+            let band = if *val >= 145.0 {
+                "AH溢价偏高"
+            } else if *val <= 115.0 {
+                "AH溢价偏低"
+            } else {
+                "AH溢价常态"
+            };
+            market.push(Observation {
+                key: "macro:ah_premium".into(),
+                label: format!("AH 股溢价指数 {val:.2}：{band}"),
+                status: Status::Available,
+                value: Some(format!("{val:.2}")),
+                as_of: (!as_of.is_empty()).then(|| as_of.clone()),
+                band: Some(band.into()),
+                detail: "恒生沪深港通 AH 股溢价指数（HSAHP）当日收盘观测。".into(),
+                source: "eastmoney/HSAHP".to_string(),
+                reason: "OK".to_string(),
+            });
+        }
+        _ => market.push(Observation {
+            key: "macro:ah_premium".into(),
+            label: "AH 股溢价指数：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "HSAHP 数据未获取或非正，不补 0。".into(),
+            source: "eastmoney/HSAHP".to_string(),
+            reason: "AH_PREMIUM_UNAVAILABLE".to_string(),
+        }),
+    }
+    match &input.valuation_scissors {
+        Some((spread, as_of)) if spread.is_finite() => {
+            let band = if *spread >= 15.0 {
+                "风格估值剪刀差偏阔"
+            } else if *spread <= 3.0 {
+                "风格估值剪刀差偏窄"
+            } else {
+                "估值剪刀差常态"
+            };
+            market.push(Observation {
+                key: "macro:valuation_scissors".into(),
+                label: format!("估值剪刀差 {spread:+.2}：{band}"),
+                status: Status::Available,
+                value: Some(format!("{spread:+.2}")),
+                as_of: (!as_of.is_empty()).then(|| as_of.clone()),
+                band: Some(band.into()),
+                detail: "中盘风格(000905) PE 减核心宽基(000300) PE 差值，只陈述结构分化。".into(),
+                source: "csindex".to_string(),
+                reason: "OK".to_string(),
+            });
+        }
+        _ => market.push(Observation {
+            key: "macro:valuation_scissors".into(),
+            label: "估值剪刀差：数据不可用".into(),
+            status: Status::Missing,
+            value: None,
+            as_of: None,
+            band: None,
+            detail: "核心与风格指数 PE 尚未同时就绪，剪刀差保持缺失。".into(),
+            source: "csindex".to_string(),
+            reason: "VALUATION_SCISSORS_UNAVAILABLE".to_string(),
+        }),
+    }
 
-    // 冲突：估值分档与情绪并存时两条事实都保留（不互相改写）。
+    // 冲突：全市场温度与估值冲突优先依据核心宽基指数判定，避免单一风格指数极值误报；
+    // 若输入中没有任何可用核心宽基，则退回全部可用指数以保持单指数测试兼容。
+    const CORE_BROAD_INDEX_CODES: &[&str] = &["000300", "000016", "000905", "000852"];
     let mut conflicts: Vec<String> = Vec::new();
-    let pe_low = pe.iter().any(|p| p.band.as_deref() == Some("历史低位"));
-    let pe_high = pe.iter().any(|p| p.band.as_deref() == Some("历史高位"));
+    let core_pe: Vec<&PeAssess> = pe
+        .iter()
+        .filter(|p| p.band.is_some() && CORE_BROAD_INDEX_CODES.contains(&p.index_code.as_str()))
+        .collect();
+    let conflict_scope: Vec<&PeAssess> = if core_pe.is_empty() {
+        pe.iter().filter(|p| p.band.is_some()).collect()
+    } else {
+        core_pe
+    };
+    let low_names: Vec<&str> = conflict_scope
+        .iter()
+        .filter(|p| p.band.as_deref() == Some("历史低位"))
+        .map(|p| p.name.as_str())
+        .collect();
+    let high_names: Vec<&str> = conflict_scope
+        .iter()
+        .filter(|p| p.band.as_deref() == Some("历史高位"))
+        .map(|p| p.name.as_str())
+        .collect();
     if let Some(temperature) = input.temperature {
         if !input.temperature_stale {
-            if temperature > 70.0 && pe_low {
-                conflicts.push(
-                    "情绪偏热与 PE 历史低位并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。".into(),
-                );
+            if temperature > 70.0 && !low_names.is_empty() {
+                conflicts.push(format!(
+                    "情绪偏热与 PE 历史低位（{}）并存：两者为不同维度的事实，均保留；估值不因情绪改判，情绪不因估值改判。",
+                    low_names.join("、")
+                ));
             }
-            if temperature < 30.0 && pe_high {
-                conflicts.push(
-                    "情绪冰点与 PE 历史高位并存：两者为不同维度的事实，均保留。".into(),
-                );
+            if temperature < 30.0 && !high_names.is_empty() {
+                conflicts.push(format!(
+                    "情绪冰点与 PE 历史高位（{}）并存：两者为不同维度的事实，均保留。",
+                    high_names.join("、")
+                ));
             }
         }
     }
@@ -1088,6 +1225,8 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
         conflicts,
         badge,
         summary,
+        buffett_index: None,
+        supply_demand: None,
     }
 }
 
@@ -1311,6 +1450,9 @@ mod tests {
             breadth_stale: false,
             spread20: Some(0.03),
             hs300_price_pct: Some(0.10),
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         assert!(!review.conflicts.is_empty(), "冰点+高位应记录冲突");
         assert!(review.badge.contains("冰点"));
@@ -1338,6 +1480,9 @@ mod tests {
             breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         assert!(!review2.conflicts.is_empty());
         assert_eq!(review2.pe[0].band.as_deref(), Some("历史低位"));
@@ -1360,6 +1505,9 @@ mod tests {
             breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         for (key, reason) in [
             ("sentiment:temperature", "TEMPERATURE_INPUT_MISSING"),
@@ -1398,6 +1546,9 @@ mod tests {
             breadth_stale: true,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         for (key, reason) in [
             ("sentiment:temperature", "TEMPERATURE_INPUT_STALE"),
@@ -1435,6 +1586,9 @@ mod tests {
             breadth_stale: true,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         let volume = review
             .market
@@ -1468,6 +1622,9 @@ mod tests {
             breadth_stale: false,
             spread20: None,
             hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
         });
         assert_eq!(review.pe[0].status, Status::Missing);
         assert!(review.pe[0].pct.is_none());
@@ -1714,4 +1871,125 @@ mod tests {
         assert_eq!(parse_ymd("20261118导出"), Some(date(2026, 11, 18)));
     }
 
+    #[test]
+    fn conflicts_distinguish_core_broad_indices_from_style_indices() {
+        let div: Vec<(String, f64)> = series_asc(300, 3.0, EVAL)
+            .into_iter()
+            .map(|(d, _)| (d, 3.0f64))
+            .collect();
+        let bond: Vec<(String, f64)> = series_asc(300, 2.5, EVAL)
+            .into_iter()
+            .map(|(d, _)| (d, 2.5f64))
+            .collect();
+        // 沪深300 处于历史中段（当前 PE 为中位数）
+        let mut mid_pe = series_asc(600, 10.0, EVAL);
+        let mid_val = mid_pe[300].1;
+        mid_pe.last_mut().unwrap().1 = mid_val;
+        // 仅风格指数创业板50处于历史高位
+        let high_style_pe = series_asc(600, 20.0, EVAL);
+
+        let no_market_conflict = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![
+                ("000300", "沪深300", Some(&mid_pe[..])),
+                ("399673", "创业板50", Some(&high_style_pe[..])),
+            ],
+            dividend_rows: &div,
+            bond: &bond,
+            temperature: Some(20.0),
+            temperature_stale: false,
+            vol_pct: Some(0.2),
+            vol_stale: false,
+            adv: Some(1000),
+            dec: Some(2000),
+            breadth_stale: false,
+            spread20: Some(0.03),
+            hs300_price_pct: Some(0.50),
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
+        });
+        assert!(
+            no_market_conflict.conflicts.is_empty(),
+            "核心宽基未极端时单一风格指数不得触发全市场冲突：{:?}",
+            no_market_conflict.conflicts
+        );
+
+        let core_conflict = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![
+                ("000300", "沪深300", Some(&high_style_pe[..])),
+                ("399673", "创业板50", Some(&mid_pe[..])),
+            ],
+            dividend_rows: &div,
+            bond: &bond,
+            temperature: Some(20.0),
+            temperature_stale: false,
+            vol_pct: Some(0.2),
+            vol_stale: false,
+            adv: Some(1000),
+            dec: Some(2000),
+            breadth_stale: false,
+            spread20: Some(0.03),
+            hs300_price_pct: Some(0.90),
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
+        });
+        assert!(
+            core_conflict.conflicts.iter().any(|c| c.contains("沪深300")),
+            "核心宽基高位与冰点并存应点名具体宽基：{:?}",
+            core_conflict.conflicts
+        );
+    }
+
+    #[test]
+    fn macro_tier1_observations_emit_all_four_margin_bands_and_scissors() {
+        for (pct, expected_band) in [
+            (1.8, "低杠杆 (<2.0%)"),
+            (2.5, "中性 (2.0%-3.0%)"),
+            (3.4, "偏高 (3.0%-4.0%)"),
+            (4.2, "极高 (>=4.0%)"),
+        ] {
+            let review = build_review(&ReviewInput {
+                eval: EVAL,
+                pe_series: vec![("000300", "沪深300", None)],
+                dividend_rows: &[],
+                bond: &[],
+                temperature: None,
+                temperature_stale: false,
+                vol_pct: None,
+                vol_stale: false,
+                adv: None,
+                dec: None,
+                breadth_stale: false,
+                spread20: None,
+                hs300_price_pct: None,
+                margin_pct_float: Some((pct, "2026-11-18".into())),
+                ah_premium: Some((134.5, "2026-11-18".into())),
+                valuation_scissors: Some((16.2, "2026-11-18".into())),
+            });
+            let margin = review
+                .market
+                .iter()
+                .find(|o| o.key == "macro:margin_pct_float")
+                .unwrap();
+            assert_eq!(margin.band.as_deref(), Some(expected_band));
+            let ah = review
+                .market
+                .iter()
+                .find(|o| o.key == "macro:ah_premium")
+                .unwrap();
+            assert_eq!(ah.status, Status::Available);
+            assert_eq!(ah.value.as_deref(), Some("134.50"));
+            let sci = review
+                .market
+                .iter()
+                .find(|o| o.key == "macro:valuation_scissors")
+                .unwrap();
+            assert_eq!(sci.band.as_deref(), Some("风格估值剪刀差偏阔"));
+            assert!(review.buffett_index.is_none());
+            assert!(review.supply_demand.is_none());
+        }
+    }
 }

@@ -118,6 +118,24 @@ pub struct DividendInfo {
     pub date: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AhPremiumInfo {
+    pub value: f64,
+    pub as_of: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValuationScissorsInfo {
+    pub core_code: String,
+    pub style_code: String,
+    pub core_pe: f64,
+    pub style_pe: f64,
+    pub spread: f64,
+    pub ratio: f64,
+    pub as_of: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ErpInfo {
     pub erp: f64, // 盈利收益率(1/PE) − 10Y 国债收益率（百分点）
@@ -236,6 +254,10 @@ pub struct MarketSnapshot {
     /// 旧版本缓存反序列化时缺省为「模块未运行」。
     #[serde(default)]
     pub review: crate::core::valuation::MarketReview,
+    #[serde(default)]
+    pub ah_premium: Option<AhPremiumInfo>,
+    #[serde(default)]
+    pub valuation_scissors: Option<ValuationScissorsInfo>,
 }
 
 /// 受限读取并转 UTF-8 字符串（基金档案 JS 接口用）。
@@ -1739,6 +1761,68 @@ fn margin_info_uncached() -> Result<MarginInfo> {
     parse_margin(&v)
 }
 
+/// 纯解析 Eastmoney push2his 日K最后一条有效 `(YYYY-MM-DD, close)`（HSAHP 等指数使用）。
+pub fn parse_eastmoney_kline_close(body: &str) -> Option<(String, f64)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let klines = v.pointer("/data/klines").and_then(|x| x.as_array())?;
+    for row in klines.iter().rev() {
+        let Some(line) = row.as_str() else { continue };
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let date = normalize_date(parts[0]);
+        if date.len() != 10 {
+            continue;
+        }
+        if let Ok(close) = parts[2].trim().parse::<f64>() {
+            if close.is_finite() && close > 0.0 {
+                return Some((date, close));
+            }
+        }
+    }
+    None
+}
+
+fn ah_premium_info_uncached() -> Result<AhPremiumInfo> {
+    let url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSAHP&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=0&end=20500101&lmt=5";
+    let text = http_text(
+        url,
+        Some("https://quote.eastmoney.com/"),
+        "eastmoney",
+        crate::core::source_registry::DatasetId::AhPremium,
+    )?;
+    let (as_of, value) =
+        parse_eastmoney_kline_close(&text).ok_or_else(|| anyhow!("AH_PREMIUM_PARSE_FAILED"))?;
+    Ok(AhPremiumInfo {
+        value,
+        as_of,
+        source: "东方财富 HSAHP".into(),
+    })
+}
+
+/// 沪深300 核心资产 PE 与成长/中盘风格指数 PE 的估值剪刀差（纯计算，缺失不补 0）。
+pub fn compute_valuation_scissors(
+    core_code: &str,
+    core_pe: f64,
+    style_code: &str,
+    style_pe: f64,
+    as_of: &str,
+) -> Option<ValuationScissorsInfo> {
+    if !core_pe.is_finite() || core_pe <= 0.0 || !style_pe.is_finite() || style_pe <= 0.0 {
+        return None;
+    }
+    Some(ValuationScissorsInfo {
+        core_code: core_code.to_string(),
+        style_code: style_code.to_string(),
+        core_pe,
+        style_pe,
+        spread: style_pe - core_pe,
+        ratio: style_pe / core_pe,
+        as_of: as_of.to_string(),
+    })
+}
+
 /// 价格直方图：把序列按 min..max 分成 bins 档，返回各档计数与区间。
 pub fn histogram(values: &[f64], bins: usize) -> (Vec<u32>, f64, f64) {
     if values.is_empty() {
@@ -1798,6 +1882,24 @@ fn annual_vol(series: &[f64], window: usize) -> f64 {
     var.sqrt() * 242.0_f64.sqrt()
 }
 
+pub fn compute_market_temperature(
+    adv_ratio: f64,
+    vol_pct: f64,
+    last_price: f64,
+    ma60: Option<f64>,
+) -> f64 {
+    let adv_score = adv_ratio.clamp(0.0, 1.0) * 100.0;
+    let vol_score = vol_pct.clamp(0.0, 1.0) * 100.0;
+    let ma60_score = match ma60 {
+        Some(m) if m.is_finite() && m > 0.0 && last_price.is_finite() => {
+            50.0 + 50.0 * ((last_price / m - 1.0) / 0.15).clamp(-1.0, 1.0)
+        }
+        _ => 50.0,
+    };
+    let raw = (0.4 * adv_score + 0.3 * vol_score + 0.3 * ma60_score).clamp(0.0, 100.0);
+    (raw * 10.0).round() / 10.0
+}
+
 pub fn temp_band(t: f64) -> &'static str {
     if t > 70.0 {
         "过热"
@@ -1808,16 +1910,41 @@ pub fn temp_band(t: f64) -> &'static str {
     }
 }
 
-fn build_risks(close: &[f64]) -> Vec<RiskItem> {
+#[derive(Clone, Copy, Debug)]
+pub struct RiskProfile {
+    pub day_drop_limit: f64,
+    pub ann_vol_limit: f64,
+}
+
+impl RiskProfile {
+    pub fn for_index(code: &str) -> Self {
+        match code.trim() {
+            "399006" | "399673" | "000688" => Self {
+                day_drop_limit: -0.045,
+                ann_vol_limit: 0.42,
+            },
+            "H30269" | "000922" => Self {
+                day_drop_limit: -0.025,
+                ann_vol_limit: 0.22,
+            },
+            _ => Self {
+                day_drop_limit: -0.03,
+                ann_vol_limit: 0.30,
+            },
+        }
+    }
+}
+
+pub fn build_risks_with_profile(close: &[f64], profile: RiskProfile) -> Vec<RiskItem> {
     let mut items = Vec::new();
     if close.len() < 70 {
         return items;
     }
     let day_ret = close[close.len() - 1] / close[close.len() - 2] - 1.0;
-    if day_ret <= -0.03 {
+    if day_ret <= profile.day_drop_limit {
         items.push(RiskItem {
             level: "警示",
-            text: format!("指数单日大跌 {:.1}%，出现急跌行情，注意控制仓位", day_ret * 100.0),
+            text: format!("指数单日大跌 {:.1}%，短期波动显著放大（仅作事实风险提示）", day_ret * 100.0),
         });
     }
     if let Some(ma20) = sma_last(close, 20) {
@@ -1833,13 +1960,17 @@ fn build_risks(close: &[f64]) -> Vec<RiskItem> {
         }
     }
     let vol = annual_vol(close, 20);
-    if vol > 0.30 {
+    if vol > profile.ann_vol_limit {
         items.push(RiskItem {
             level: "关注",
             text: format!("近 20 日年化波动率 {:.0}%，波动显著放大", vol * 100.0),
         });
     }
     items
+}
+
+fn build_risks(close: &[f64]) -> Vec<RiskItem> {
+    build_risks_with_profile(close, RiskProfile::for_index("000300"))
 }
 
 // ---------- 汇总抓取 ----------
@@ -2393,6 +2524,7 @@ struct OnlineMarketData {
     pe_results: Vec<PeFetchResult>,
     bond_result: Result<Cached<Vec<(String, f64)>>>,
     margin_result: Result<Cached<MarginInfo>>,
+    ah_premium_result: Result<Cached<AhPremiumInfo>>,
     dividend_result: Result<Cached<Vec<(String, f64, f64)>>>,
     etf_result: Result<Cached<Vec<IndexPoint>>>,
     spread_a_result: Result<Cached<Vec<IndexPoint>>>,
@@ -2466,6 +2598,7 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
         pe_results,
         bond_result,
         margin_result,
+        ah_premium_result,
         dividend_result,
         etf_result,
         spread_a_result,
@@ -2489,6 +2622,7 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
         .collect();
         let bond_handle = s.spawn(move || bond10_series_with(force));
         let margin_handle = s.spawn(move || margin_info_with(force));
+        let ah_handle = s.spawn(move || ah_premium_info_with(force));
         let dividend_handle = s.spawn(move || csindex_indicator_with("000300", force));
         let etf_handle = s.spawn(move || sina_kline_with("sh510300", 60, force));
         let spread_a = s.spawn(move || sina_kline_with("sh000016", 30, force));
@@ -2504,6 +2638,7 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
                 .collect::<Vec<_>>(),
             join_fetch_result(bond_handle, "国债收益率"),
             join_fetch_result(margin_handle, "两融余额"),
+            join_fetch_result(ah_handle, "AH股溢价"),
             join_fetch_result(dividend_handle, "沪深300股息"),
             join_fetch_result(etf_handle, "510300日线"),
             join_fetch_result(spread_a, "上证50日线"),
@@ -2520,6 +2655,7 @@ fn fetch_online_market(force: bool) -> OnlineMarketData {
         pe_results,
         bond_result,
         margin_result,
+        ah_premium_result,
         dividend_result,
         etf_result,
         spread_a_result,
@@ -2547,6 +2683,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         pe_results,
         bond_result,
         margin_result,
+        ah_premium_result,
         dividend_result,
         etf_result,
         spread_a_result,
@@ -3059,6 +3196,26 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         }
     }
     let margin = margin_c.map(|c| c.value);
+    let ah_err = ah_premium_result.as_ref().err().map(|e| format!("{e:#}"));
+    let ah_c = ah_premium_result.ok();
+    if let Some(c) = &ah_c {
+        note_stale(c, &mut stale_dates);
+        sources.push(source_status(
+            "ah_premium",
+            "AH股溢价指数",
+            c.value.as_of.clone(),
+            c,
+            "东方财富",
+        ));
+    } else if let Some(e) = &ah_err {
+        sources.push(failed_source(
+            "ah_premium",
+            "AH股溢价指数",
+            "东方财富",
+            &format!("AH_PREMIUM_FETCH_FAILED: {e}"),
+        ));
+    }
+    let ah_premium = ah_c.map(|c| c.value);
     let dividend_err = dividend_result.as_ref().err().map(|e| format!("{e:#}"));
     let dividend_c = dividend_result.ok();
     let dividend_rows_all: Vec<(String, f64, f64)> = dividend_c
@@ -3121,7 +3278,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         0.0
     };
     let closes: Vec<f64> = hs300.iter().map(|p| p.close).collect();
-    let above_ma60 = sma_last(&closes, 60).map(|m| last_price > m).unwrap_or(false);
+    let ma60 = sma_last(&closes, 60);
     let mut temperature_reasons: Vec<&str> = Vec::new();
     let mut temperature_stale_reasons: Vec<&str> = Vec::new();
     if price_missing {
@@ -3144,10 +3301,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
     let temperature = if temperature_missing || temperature_stale {
         0.0
     } else {
-        let value = 0.4 * adv_ratio * 100.0
-            + 0.3 * vol_pct * 100.0
-            + 0.3 * if above_ma60 { 65.0 } else { 35.0 };
-        (value * 10.0).round() / 10.0
+        compute_market_temperature(adv_ratio, vol_pct, last_price, ma60)
     };
     let temperature_reason = temperature_reasons
         .iter()
@@ -3169,6 +3323,25 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         .iter()
         .find(|v| v.name == "沪深300")
         .and_then(|v| v.pct);
+    let latest_pe_point = |target_code: &str| -> Option<(String, f64)> {
+        let series = pe_inputs
+            .iter()
+            .find(|(code, _, _)| *code == target_code)
+            .and_then(|(_, _, s)| s.as_ref())?;
+        series
+            .iter()
+            .rev()
+            .find(|(_, v)| v.is_finite() && *v > 0.0)
+            .map(|(d, v)| (normalize_date(d), *v))
+            .filter(|(d, _)| !d.is_empty())
+    };
+    let valuation_scissors = match (latest_pe_point("000300"), latest_pe_point("000905")) {
+        (Some((d_core, pe_core)), Some((d_style, pe_style))) => {
+            let common_as_of = if d_core <= d_style { d_core } else { d_style };
+            compute_valuation_scissors("000300", pe_core, "000905", pe_style, &common_as_of)
+        }
+        _ => None,
+    };
     let review = valuation::build_review(&valuation::ReviewInput {
         eval: eval_date,
         pe_series: pe_inputs
@@ -3198,6 +3371,15 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         breadth_stale,
         spread20,
         hs300_price_pct,
+        margin_pct_float: margin
+            .as_ref()
+            .and_then(|m| m.pct_float.map(|v| (v, normalize_date(&m.as_of)))),
+        ah_premium: ah_premium
+            .as_ref()
+            .map(|a| (a.value, a.as_of.clone())),
+        valuation_scissors: valuation_scissors
+            .as_ref()
+            .map(|s| (s.spread, s.as_of.clone())),
     });
     // 兼容展示列：PE 现值/截至日与分位均来自模块（单一口径，不再各自计算）。
     let pe_rows: Vec<PeRow> = review
@@ -3304,6 +3486,8 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         stale,
         sources,
         review,
+        ah_premium,
+        valuation_scissors,
     })
 }
 
@@ -3419,6 +3603,14 @@ pub fn margin_info() -> Result<Cached<MarginInfo>> {
 
 pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
     cached_json_with("margin2", force, margin_info_uncached)
+}
+
+pub fn ah_premium_info() -> Result<Cached<AhPremiumInfo>> {
+    ah_premium_info_with(false)
+}
+
+pub fn ah_premium_info_with(force: bool) -> Result<Cached<AhPremiumInfo>> {
+    cached_json_with("ah_premium", force, ah_premium_info_uncached)
 }
 
 pub fn csindex_indicator(code: &str) -> Result<Cached<Vec<(String, f64, f64)>>> {
@@ -4593,6 +4785,7 @@ mod tests {
             pe_results,
             bond_result: bond,
             margin_result: margin,
+            ah_premium_result: Err(anyhow!("offline fixture")),
             dividend_result: dividend,
             etf_result: etf,
             spread_a_result: spread_a,
@@ -5484,6 +5677,51 @@ mod cache_tests {
         let rows = parse_csindex_pe_payload(&String::from_utf8_lossy(&raw)).expect("归档内容应可解析");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, 12.3);
+    }
+
+    #[test]
+    fn market_temperature_is_continuous_around_ma60_and_spans_full_range() {
+        let low = compute_market_temperature(0.5, 0.5, 99.99, Some(100.0));
+        let high = compute_market_temperature(0.5, 0.5, 100.01, Some(100.0));
+        assert!(
+            (high - low).abs() <= 0.2,
+            "MA60 附近不得存在阶跃跳变：low={low}, high={high}"
+        );
+        assert_eq!(compute_market_temperature(0.0, 0.0, 80.0, Some(100.0)), 0.0);
+        assert_eq!(compute_market_temperature(1.0, 1.0, 120.0, Some(100.0)), 100.0);
+        assert_eq!(compute_market_temperature(0.5, 0.5, 100.0, None), 50.0);
+    }
+
+    #[test]
+    fn risks_omit_position_advice_and_respect_index_profiles() {
+        let mut close = vec![100.0; 70];
+        close[69] = 96.5; // 单日 -3.5%
+        let hs300_risks = build_risks(&close);
+        assert!(!hs300_risks.is_empty(), "沪深300 -3.5% 应触发急跌提示");
+        for r in &hs300_risks {
+            assert!(!r.text.contains("控制仓位"), "{}", r.text);
+            assert!(!r.text.contains("加仓"), "{}", r.text);
+            assert!(!r.text.contains("减仓"), "{}", r.text);
+        }
+        let growth_risks = build_risks_with_profile(&close, RiskProfile::for_index("399006"));
+        assert!(growth_risks.is_empty(), "创业板 -3.5% 未达 -4.5% 阈值不应误报：{growth_risks:?}");
+        let div_risks = build_risks_with_profile(&close, RiskProfile::for_index("H30269"));
+        assert!(!div_risks.is_empty(), "红利低波 -3.5% 超过 -2.5% 阈值应提示");
+    }
+
+    #[test]
+    fn ah_premium_parser_and_valuation_scissors_work_offline() {
+        let payload = r#"{"data":{"klines":["2026-12-03,131.50,132.10,132.5,131.0,1000","2026-12-04,132.00,134.25,134.9,131.8,1200"]}}"#;
+        let parsed = parse_eastmoney_kline_close(payload).expect("HSAHP K 线应可解析");
+        assert_eq!(parsed.0, "2026-12-04");
+        assert!((parsed.1 - 134.25).abs() < 1e-9);
+        assert!(parse_eastmoney_kline_close(r#"{"data":{"klines":["bad,-1,-2"]}}"#).is_none());
+
+        let scissors = compute_valuation_scissors("000300", 12.0, "000905", 24.0, "2026-12-04")
+            .expect("正 PE 应算出剪刀差");
+        assert!((scissors.spread - 12.0).abs() < 1e-9);
+        assert!((scissors.ratio - 2.0).abs() < 1e-9);
+        assert!(compute_valuation_scissors("000300", 0.0, "000905", 24.0, "2026-12-04").is_none());
     }
 }
 

@@ -4,9 +4,9 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SNAPSHOT_VERSION: &str = "shisui-research-snapshot/1";
+pub const SNAPSHOT_VERSION: &str = "shisui-research-snapshot/2";
 pub const REPORT_VERSION: &str = "shisui-research-report/1";
-pub const FINANCIAL_VERSION: &str = "shisui-financial/1";
+pub const FINANCIAL_VERSION: &str = "shisui-financial/2";
 pub const RULE_VERSION: &str = "shisui-market-review/1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,8 +74,128 @@ pub struct FinancialReport {
     /// true 表示 fields.value 已归一为元；再次导入不得重复乘单位。
     #[serde(default)]
     pub normalized: bool,
+    pub industry: Option<String>,
+    pub is_financial_sector: Option<bool>,
+    pub roe: Option<f64>,
+    pub dividend_cash: Option<f64>,
+    pub total_shares: Option<f64>,
     pub fields: std::collections::BTreeMap<String, FinancialValue>,
     pub notes: Vec<String>,
+}
+
+/// 金融行业（银行/保险/券商等）豁免经营现金流/自由现金流折现失真判定。
+pub fn is_financial_industry(industry: Option<&str>, explicit_flag: Option<bool>) -> bool {
+    if let Some(flag) = explicit_flag {
+        return flag;
+    }
+    let Some(raw) = industry else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "银行",
+        "保险",
+        "证券",
+        "券商",
+        "多元金融",
+        "信托",
+        "期货",
+        "bank",
+        "insurance",
+        "broker",
+    ];
+    KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FinancialSeries {
+    pub code: String,
+    pub name: String,
+    pub industry: Option<String>,
+    pub is_financial_sector: Option<bool>,
+    pub reports: Vec<FinancialReport>,
+}
+
+impl FinancialSeries {
+    /// 严格时间点过滤：`disclosed_at > eval_date` 硬剔除；缺失 `disclosed_at` 在严格回测模式下禁用。
+    pub fn filter_as_of(
+        &self,
+        eval_date: &str,
+        strict_backtest: bool,
+    ) -> (Vec<FinancialReport>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let eval = match chrono::NaiveDate::parse_from_str(eval_date.trim(), "%Y-%m-%d") {
+            Ok(d) => Some(d),
+            Err(_) => {
+                if !eval_date.trim().is_empty() {
+                    warnings.push(format!("INVALID_EVAL_DATE:{eval_date}"));
+                    return (Vec::new(), warnings);
+                }
+                None
+            }
+        };
+        let mut by_period: std::collections::BTreeMap<String, FinancialReport> =
+            std::collections::BTreeMap::new();
+        for report in &self.reports {
+            let disc_raw = report.disclosed_at.trim();
+            if disc_raw.is_empty() {
+                if strict_backtest {
+                    warnings.push(format!("MISSING_DISCLOSED_AT_EXCLUDED:{}", report.period));
+                    continue;
+                }
+                warnings.push(format!(
+                    "MISSING_DISCLOSED_AT_LIVE_WARNING:{}",
+                    report.period
+                ));
+            } else {
+                let Ok(disc) = chrono::NaiveDate::parse_from_str(disc_raw, "%Y-%m-%d") else {
+                    warnings.push(format!("INVALID_DISCLOSED_AT_EXCLUDED:{}", report.period));
+                    continue;
+                };
+                if let Some(eval_d) = eval {
+                    if disc > eval_d {
+                        warnings.push(format!(
+                            "LOOKAHEAD_DISCLOSED_AT_EXCLUDED:{}:{disc_raw}>{eval_date}",
+                            report.period
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let replace = match by_period.get(&report.period) {
+                Some(prev) => report.disclosed_at >= prev.disclosed_at,
+                None => true,
+            };
+            if replace {
+                by_period.insert(report.period.clone(), report.clone());
+            }
+        }
+        (by_period.into_values().collect(), warnings)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct MultiPeriodQualityMetrics {
+    pub periods_used: usize,
+    pub is_financial_sector: bool,
+    pub oe_proxy_latest: Option<f64>,
+    pub cum_oe: Option<f64>,
+    pub cum_net_profit: Option<f64>,
+    pub cum_oe_ratio: Option<f64>,
+    pub roe_median: Option<f64>,
+    pub roe_min: Option<f64>,
+    pub roe_std: Option<f64>,
+    pub consecutive_roe_ge_15: usize,
+    pub high_leverage_roe_warning: bool,
+    pub dividend_years: usize,
+    pub dividend_continuity: Option<f64>,
+    pub net_share_change: Option<f64>,
+    pub warnings: Vec<String>,
+    pub metric_reasons: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -86,6 +206,21 @@ pub struct FinancialMetrics {
     pub cash_profit_ratio: Option<f64>,
     pub free_cash_flow_proxy: Option<f64>,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub metric_reasons: std::collections::BTreeMap<String, String>,
+}
+
+impl FinancialMetrics {
+    fn set_reason(&mut self, key: &str, msg: String) {
+        self.metric_reasons.insert(key.to_string(), msg.clone());
+        if !self.reasons.contains(&msg) {
+            self.reasons.push(msg);
+        }
+    }
+
+    pub fn reason_for(&self, key: &str) -> Option<&str> {
+        self.metric_reasons.get(key).map(String::as_str)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,6 +421,7 @@ pub fn build_snapshot(
     if scope == "portfolio" { build_holding_items(&holdings, &mut items, &mut gaps); }
     if scope == "stock" {
         let f = financial.ok_or_else(|| "个股研报需要先导入财报".to_string())?;
+        let is_fin = is_financial_industry(f.industry.as_deref(), f.is_financial_sector);
         let metrics = compute_financials(&f);
         for (key, label) in [
             ("revenue", "营业收入"), ("net_profit", "归母净利润"), ("operating_cash_flow", "经营活动现金流量净额"),
@@ -297,21 +433,74 @@ pub fn build_snapshot(
                     "交易所/巨潮资讯", if v.value.is_some() { "available" } else { "missing" }, ""));
             } else { gaps.push(format!("缺少字段：{label}")); }
         }
-        for (key, label) in [("revenue_yoy", "营收同比"), ("profit_yoy", "归母净利同比"), ("debt_ratio", "负债率"), ("cash_profit_ratio", "现金利润匹配")] {
-            let v = match key {
-                "revenue_yoy" => metrics.revenue_yoy, "profit_yoy" => metrics.profit_yoy,
-                "debt_ratio" => metrics.debt_ratio, _ => metrics.cash_profit_ratio,
-            };
-            let (value, unit) = if key == "cash_profit_ratio" {
-                (v.map(|x| format!("{x:.2}")), "times")
+        for (key, label) in [
+            ("revenue_yoy", "营收同比"),
+            ("profit_yoy", "归母净利同比"),
+            ("debt_ratio", "负债率"),
+            ("cash_profit_ratio", "现金利润匹配"),
+            ("free_cash_flow_proxy", "自由现金流近似"),
+            ("oe_proxy", "所有者盈余近似(OE)"),
+        ] {
+            let fin_exempt = is_fin && matches!(key, "free_cash_flow_proxy" | "oe_proxy");
+            let v = if fin_exempt {
+                None
             } else {
-                (v.map(|x| format!("{x:+.2}%")), "percent")
+                match key {
+                    "revenue_yoy" => metrics.revenue_yoy,
+                    "profit_yoy" => metrics.profit_yoy,
+                    "debt_ratio" => metrics.debt_ratio,
+                    "cash_profit_ratio" => metrics.cash_profit_ratio,
+                    _ => metrics.free_cash_flow_proxy,
+                }
             };
-            items.push(item(&format!("fin:{key}"), "financial", format!("{} {}", f.company, label),
-                value, unit, Some(f.period.clone()), "本地计算", if v.is_some() { "available" } else { "missing" },
-                metrics.reasons.first().map(|s| s.as_str()).unwrap_or("")));
+            let (value, unit) = match key {
+                "cash_profit_ratio" => (v.map(|x| format!("{x:.2}")), "times"),
+                "free_cash_flow_proxy" | "oe_proxy" => (v.map(|x| format!("{x:.2}")), "CNY"),
+                _ => (v.map(|x| format!("{x:+.2}%")), "percent"),
+            };
+            let status = if fin_exempt {
+                "not_applicable"
+            } else if v.is_some() {
+                "available"
+            } else {
+                "missing"
+            };
+            let reason = if fin_exempt {
+                "FINANCIAL_SECTOR_EXEMPT"
+            } else if v.is_some() {
+                ""
+            } else {
+                metrics
+                    .reason_for(if key == "oe_proxy" {
+                        "free_cash_flow_proxy"
+                    } else {
+                        key
+                    })
+                    .unwrap_or("")
+            };
+            items.push(item(
+                &format!("fin:{key}"),
+                "financial",
+                format!("{} {}", f.company, label),
+                value,
+                unit,
+                Some(f.period.clone()),
+                "本地计算",
+                status,
+                reason,
+            ));
         }
-        gaps.extend(metrics.reasons.clone());
+        if is_fin {
+            gaps.extend(
+                metrics
+                    .reasons
+                    .iter()
+                    .filter(|r| !r.contains("自由现金流近似"))
+                    .cloned(),
+            );
+        } else {
+            gaps.extend(metrics.reasons.clone());
+        }
     }
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(&items).map_err(|e| e.to_string())?);
@@ -334,23 +523,430 @@ pub fn compute_financials(f: &FinancialReport) -> FinancialMetrics {
     let get = |k: &str| f.fields.get(k).and_then(|v| v.value);
     // 各指标独立计算：缺营收不应阻断已有资产的负债率。
     if let (Some(rev), Some(prev)) = (get("revenue"), get("prev_revenue")) {
-        if prev > 0.0 { out.revenue_yoy = Some((rev / prev - 1.0) * 100.0); }
-        else { out.reasons.push("上期营收为零或负，同比不适用".into()); }
-    } else { out.reasons.push("缺少营收或上期营收，营收同比不计算".into()); }
+        if prev > 0.0 {
+            out.revenue_yoy = Some((rev / prev - 1.0) * 100.0);
+        } else {
+            out.set_reason("revenue_yoy", "上期营收为零或负，同比不适用".into());
+        }
+    } else {
+        out.set_reason("revenue_yoy", "缺少营收或上期营收，营收同比不计算".into());
+    }
     if let (Some(profit), Some(prev)) = (get("net_profit"), get("prev_net_profit")) {
-        if prev > 0.0 { out.profit_yoy = Some((profit / prev - 1.0) * 100.0); }
-        else { out.reasons.push("上期归母净利为零或负，同比不适用".into()); }
-    } else { out.reasons.push("缺少归母净利或上期归母净利，净利同比不计算".into()); }
+        if prev > 0.0 {
+            out.profit_yoy = Some((profit / prev - 1.0) * 100.0);
+        } else {
+            out.set_reason("profit_yoy", "上期归母净利为零或负，同比不适用".into());
+        }
+    } else {
+        out.set_reason("profit_yoy", "缺少归母净利或上期归母净利，净利同比不计算".into());
+    }
     if let (Some(a), Some(l)) = (get("total_assets"), get("total_liabilities")) {
-        if a > 0.0 { out.debt_ratio = Some(l / a * 100.0); } else { out.reasons.push("总资产为零，负债率不适用".into()); }
+        if a > 0.0 {
+            out.debt_ratio = Some(l / a * 100.0);
+        } else {
+            out.set_reason("debt_ratio", "总资产为零或负，负债率不适用".into());
+        }
+    } else {
+        out.set_reason("debt_ratio", "缺少总资产或总负债，负债率不计算".into());
     }
     if let (Some(cf), Some(p)) = (get("operating_cash_flow"), get("net_profit")) {
-        if p != 0.0 { out.cash_profit_ratio = Some(cf / p); } else { out.reasons.push("归母净利为零，现金利润匹配不适用".into()); }
+        if p > 0.0 {
+            out.cash_profit_ratio = Some(cf / p);
+        } else {
+            out.set_reason("cash_profit_ratio", "归母净利为零或负，现金利润匹配不适用".into());
+        }
+    } else {
+        out.set_reason("cash_profit_ratio", "缺少经营现金流或归母净利，现金利润匹配不计算".into());
     }
-    if let Some(cf) = get("operating_cash_flow") {
-        if let Some(capex) = get("capex") { out.free_cash_flow_proxy = Some(cf - capex); }
+    if let (Some(cf), Some(capex)) = (get("operating_cash_flow"), get("capex")) {
+        if cf.is_finite() && capex.is_finite() {
+            // 无论资本开支在原始报表中记为正数还是负数，均按现金流出绝对值扣减。
+            out.free_cash_flow_proxy = Some(cf - capex.abs());
+        } else {
+            out.set_reason("free_cash_flow_proxy", "经营现金流或资本开支非有限值，自由现金流近似不计算".into());
+        }
+    } else {
+        out.set_reason("free_cash_flow_proxy", "缺少经营现金流或资本开支，自由现金流近似不计算".into());
     }
     out
+}
+
+fn report_field(f: &FinancialReport, key: &str) -> Option<f64> {
+    f.fields
+        .get(key)
+        .and_then(|v| v.value)
+        .filter(|v| v.is_finite())
+}
+
+fn report_roe_pct(f: &FinancialReport) -> Option<f64> {
+    if let Some(roe) = f.roe.filter(|v| v.is_finite()) {
+        return Some(roe);
+    }
+    match (report_field(f, "net_profit"), report_field(f, "equity")) {
+        (Some(np), Some(eq)) if eq > 0.0 => Some(np / eq * 100.0),
+        _ => None,
+    }
+}
+
+fn report_oe_proxy(f: &FinancialReport) -> Option<f64> {
+    match (
+        report_field(f, "operating_cash_flow"),
+        report_field(f, "capex"),
+    ) {
+        (Some(cf), Some(capex)) => Some(cf - capex.abs()),
+        _ => None,
+    }
+}
+
+/// 3–5 年多期财务质量评估（含防未来函数与金融行业豁免）。
+pub fn compute_multi_period_quality(
+    series: &FinancialSeries,
+    eval_date: &str,
+    strict_backtest: bool,
+) -> MultiPeriodQualityMetrics {
+    let mut out = MultiPeriodQualityMetrics::default();
+    let (filtered, filter_warnings) = series.filter_as_of(eval_date, strict_backtest);
+    out.warnings.extend(filter_warnings);
+
+    let window: &[FinancialReport] = if filtered.len() > 5 {
+        &filtered[filtered.len() - 5..]
+    } else {
+        &filtered
+    };
+    out.periods_used = window.len();
+
+    let latest_flag = window.last().and_then(|r| r.is_financial_sector);
+    let latest_ind = window.last().and_then(|r| r.industry.as_deref());
+    let is_fin = is_financial_industry(
+        series.industry.as_deref().or(latest_ind),
+        series.is_financial_sector.or(latest_flag),
+    );
+    out.is_financial_sector = is_fin;
+
+    if window.is_empty() {
+        out.metric_reasons
+            .insert("multi_period".into(), "NO_REPORTS_AS_OF".into());
+        return out;
+    }
+
+    if is_fin {
+        out.metric_reasons
+            .insert("oe_proxy".into(), "FINANCIAL_SECTOR_EXEMPT".into());
+        out.metric_reasons
+            .insert("cum_oe_ratio".into(), "FINANCIAL_SECTOR_EXEMPT".into());
+        out.metric_reasons.insert(
+            "high_leverage_roe_warning".into(),
+            "FINANCIAL_SECTOR_EXEMPT".into(),
+        );
+    } else {
+        let latest = window.last().expect("非空窗口");
+        out.oe_proxy_latest = report_oe_proxy(latest);
+        if out.oe_proxy_latest.is_none() {
+            out.metric_reasons
+                .insert("oe_proxy".into(), "MISSING_OCF_OR_CAPEX".into());
+        }
+        let mut oe_np_pairs = Vec::new();
+        for r in window {
+            if let (Some(oe), Some(np)) = (report_oe_proxy(r), report_field(r, "net_profit")) {
+                oe_np_pairs.push((oe, np));
+            }
+        }
+        if oe_np_pairs.len() >= 3 {
+            let sum_oe: f64 = oe_np_pairs.iter().map(|(oe, _)| *oe).sum();
+            let sum_np: f64 = oe_np_pairs.iter().map(|(_, np)| *np).sum();
+            out.cum_oe = Some(sum_oe);
+            out.cum_net_profit = Some(sum_np);
+            if sum_np <= 0.0 {
+                out.cum_oe_ratio = None;
+                out.metric_reasons
+                    .insert("cum_oe_ratio".into(), "CUM_NET_PROFIT_NON_POSITIVE".into());
+                out.warnings.push(
+                    "3-5年累计归母净利非正，累计 OE/净利比不适用（双负防护）".into(),
+                );
+            } else {
+                out.cum_oe_ratio = Some(sum_oe / sum_np);
+            }
+        } else {
+            out.metric_reasons
+                .insert("cum_oe_ratio".into(), "MULTI_PERIOD_SAMPLE_UNDER_3".into());
+        }
+
+        let latest_m = compute_financials(latest);
+        if let (Some(roe), Some(debt)) = (report_roe_pct(latest), latest_m.debt_ratio) {
+            if roe >= 15.0 && debt >= 70.0 {
+                out.high_leverage_roe_warning = true;
+                out.warnings
+                    .push("非金融企业高 ROE 伴随高资产负债率(>=70%)风险观测".into());
+            }
+        }
+    }
+
+    let roes: Vec<f64> = window.iter().filter_map(report_roe_pct).collect();
+    if !roes.is_empty() {
+        let mut sorted = roes.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mid = sorted.len() / 2;
+        let median = if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        };
+        let min_v = sorted[0];
+        let mean = roes.iter().sum::<f64>() / roes.len() as f64;
+        let var = roes.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / roes.len() as f64;
+        out.roe_median = Some(median);
+        out.roe_min = Some(min_v);
+        out.roe_std = Some(var.sqrt());
+    } else {
+        out.metric_reasons
+            .insert("roe_stability".into(), "MISSING_ROE_SERIES".into());
+    }
+    out.consecutive_roe_ge_15 = window
+        .iter()
+        .rev()
+        .take_while(|r| report_roe_pct(r).is_some_and(|v| v >= 15.0))
+        .count();
+
+    let mut has_div_field = false;
+    let mut div_years = 0usize;
+    for r in window {
+        let d = r
+            .dividend_cash
+            .filter(|v| v.is_finite())
+            .or_else(|| report_field(r, "dividend_cash"))
+            .or_else(|| report_field(r, "dividend_yield"));
+        if let Some(val) = d {
+            has_div_field = true;
+            if val > 0.0 {
+                div_years += 1;
+            }
+        }
+    }
+    out.dividend_years = div_years;
+    if has_div_field {
+        out.dividend_continuity = Some(div_years as f64 / window.len() as f64);
+    } else {
+        out.metric_reasons
+            .insert("dividend_continuity".into(), "MISSING_DIVIDEND_DATA".into());
+    }
+
+    let shares: Vec<f64> = window
+        .iter()
+        .filter_map(|r| {
+            r.total_shares
+                .or_else(|| report_field(r, "total_shares"))
+                .filter(|s| s.is_finite() && *s > 0.0)
+        })
+        .collect();
+    if shares.len() >= 2 {
+        let first = shares[0];
+        let last = *shares.last().unwrap();
+        out.net_share_change = Some((last - first) / first);
+    } else {
+        out.metric_reasons
+            .insert("net_share_change".into(), "INSUFFICIENT_SHARE_SERIES".into());
+    }
+
+    out
+}
+
+/// 基于多期财报序列与防未来函数门槛构建个股证据快照。
+pub fn build_stock_series_snapshot(
+    series: &FinancialSeries,
+    eval_date: &str,
+    strict_backtest: bool,
+    quote: Option<&serde_json::Value>,
+) -> Result<EvidenceSnapshot, String> {
+    let (filtered, _) = series.filter_as_of(eval_date, strict_backtest);
+    let q = compute_multi_period_quality(series, eval_date, strict_backtest);
+    let latest_report = filtered.last().cloned();
+    let market_payload = quote.map(|v| serde_json::json!({ "date": eval_date, "quote": v }));
+
+    let mut items = Vec::new();
+    let mut gaps = q.warnings.clone();
+    if let Some(ref latest) = latest_report {
+        let base_snap = build_snapshot("stock", market_payload, vec![], Some(latest.clone()))?;
+        items.extend(base_snap.items);
+        gaps.extend(base_snap.gaps);
+    } else {
+        gaps.push("NO_REPORTS_AS_OF".into());
+    }
+
+    let period_tag = latest_report.as_ref().map(|r| r.period.clone());
+    let company = if !series.name.is_empty() {
+        series.name.as_str()
+    } else {
+        latest_report
+            .as_ref()
+            .map(|r| r.company.as_str())
+            .unwrap_or(&series.code)
+    };
+
+    let push_series_metric = |items: &mut Vec<EvidenceItem>,
+                              id: &str,
+                              label: &str,
+                              val: Option<String>,
+                              unit: &str,
+                              exempt: bool,
+                              reason_key: &str| {
+        if let Some(existing) = items.iter_mut().find(|it| it.id == id) {
+            *existing = item(
+                id,
+                "financial",
+                format!("{company} {label}"),
+                val,
+                unit,
+                period_tag.clone(),
+                "本地多期计算",
+                if exempt {
+                    "not_applicable"
+                } else if val_exists(&existing.value) {
+                    "available"
+                } else {
+                    "missing"
+                },
+                "",
+            );
+            let _ = reason_key;
+            return;
+        }
+        let status = if exempt {
+            "not_applicable"
+        } else if val.is_some() {
+            "available"
+        } else {
+            "missing"
+        };
+        let reason = if exempt {
+            "FINANCIAL_SECTOR_EXEMPT".to_string()
+        } else if val.is_some() {
+            String::new()
+        } else {
+            q.metric_reasons
+                .get(reason_key)
+                .cloned()
+                .unwrap_or_else(|| "UNAVAILABLE".into())
+        };
+        items.push(item(
+            id,
+            "financial",
+            format!("{company} {label}"),
+            val,
+            unit,
+            period_tag.clone(),
+            "本地多期计算",
+            status,
+            &reason,
+        ));
+    };
+
+    fn val_exists(v: &Option<String>) -> bool {
+        v.is_some()
+    }
+
+    // 只写非金融行业的所有者盈余和多期比率，避免覆盖单期快照中已有的相同项时逻辑冲突
+    items.retain(|it| it.id != "fin:oe_proxy");
+    push_series_metric(
+        &mut items,
+        "fin:oe_proxy",
+        "所有者盈余近似(OE)",
+        q.oe_proxy_latest.map(|v| format!("{v:.2}")),
+        "CNY",
+        q.is_financial_sector,
+        "oe_proxy",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:cum_oe_ratio",
+        "累计 OE/净利比",
+        q.cum_oe_ratio.map(|v| format!("{v:.2}")),
+        "times",
+        q.is_financial_sector,
+        "cum_oe_ratio",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:roe_median",
+        "ROE 中位数(3-5年)",
+        q.roe_median.map(|v| format!("{v:.2}%")),
+        "percent",
+        false,
+        "roe_stability",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:roe_min",
+        "ROE 最低值(3-5年)",
+        q.roe_min.map(|v| format!("{v:.2}%")),
+        "percent",
+        false,
+        "roe_stability",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:roe_std",
+        "ROE 标准差(3-5年)",
+        q.roe_std.map(|v| format!("{v:.2}%")),
+        "percent",
+        false,
+        "roe_stability",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:consecutive_roe_ge_15",
+        "连续 ROE>=15% 期数",
+        if q.roe_median.is_some() {
+            Some(q.consecutive_roe_ge_15.to_string())
+        } else {
+            None
+        },
+        "periods",
+        false,
+        "roe_stability",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:dividend_continuity",
+        "分红连续性",
+        q.dividend_continuity.map(|v| format!("{:.2}%", v * 100.0)),
+        "percent",
+        false,
+        "dividend_continuity",
+    );
+    push_series_metric(
+        &mut items,
+        "fin:net_share_change",
+        "净股本变化率",
+        q.net_share_change.map(|v| format!("{:+.2}%", v * 100.0)),
+        "percent",
+        false,
+        "net_share_change",
+    );
+
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_vec(&items).map_err(|e| e.to_string())?);
+    hasher.update(b"stock_series");
+    let id = format!("{:x}", hasher.finalize());
+    let coverage = Coverage {
+        available: items.iter().filter(|i| i.status == "available").count(),
+        stale: items.iter().filter(|i| i.status == "stale").count(),
+        missing: items.iter().filter(|i| i.status == "missing").count(),
+        insufficient: items
+            .iter()
+            .filter(|i| i.status == "insufficient_sample")
+            .count(),
+    };
+    Ok(EvidenceSnapshot {
+        id: id[..16].to_string(),
+        structure_version: SNAPSHOT_VERSION.into(),
+        rule_version: RULE_VERSION.into(),
+        eval_date: eval_date.to_string(),
+        scope: "stock".into(),
+        created_at: now(),
+        coverage,
+        items,
+        gaps,
+    })
 }
 
 pub fn deterministic_report(s: &EvidenceSnapshot) -> ResearchReport {
@@ -372,6 +968,52 @@ pub fn deterministic_report(s: &EvidenceSnapshot) -> ResearchReport {
         validation_errors: vec![],
         degradation_reason: None,
     }
+}
+
+fn is_clause_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '；' | '！' | '？' | '：' | ',' | '.' | ';' | '!' | '?' | ':' | '(' | '（' | '\n' | '\r'
+    )
+}
+
+fn contains_unnegated_banned(text: &str, term: &str) -> bool {
+    const NEG_PREFIXES: &[&str] = &[
+        "不构成", "并非", "绝非", "不提供", "未提供", "不给出", "未给出", "不做", "不作", "未做",
+        "未作", "不含", "不包含", "不输出", "不产生", "暂无", "没有", "不承诺", "无",
+    ];
+    const OPTIONAL_MODIFIERS: &[&str] = &["任何", "具体", "明确", "个股", "直接"];
+    const ADVICE_SUFFIXES: &[&str] = &["建议", "指令", "信号", "结论", "推荐", "提示"];
+
+    for (idx, _) in text.match_indices(term) {
+        let prefix_full = &text[..idx];
+        let clause_start = prefix_full
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| is_clause_separator(*ch))
+            .map(|(pos, ch)| pos + ch.len_utf8())
+            .unwrap_or(0);
+        let mut before = prefix_full[clause_start..].trim_end();
+        loop {
+            let trimmed = before.trim_end();
+            if let Some(m) = OPTIONAL_MODIFIERS.iter().find(|m| trimmed.ends_with(*m)) {
+                before = trimmed[..trimmed.len() - m.len()].trim_end();
+            } else {
+                before = trimmed;
+                break;
+            }
+        }
+        let after = text[idx + term.len()..].trim_start();
+        let exempted_general = NEG_PREFIXES.iter().any(|p| before.ends_with(p));
+        let exempted_guarantee =
+            term == "保证收益" && ["不", "无法", "不能"].iter().any(|p| before.ends_with(p));
+        let exempted_non_advice =
+            before.ends_with("非") && ADVICE_SUFFIXES.iter().any(|s| after.starts_with(s));
+        if !(exempted_general || exempted_guarantee || exempted_non_advice) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 研报唯一校验入口。
@@ -456,7 +1098,7 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
         markdown_text.push(' ');
     }
     for b in banned {
-        if markdown_text.contains(b) {
+        if contains_unnegated_banned(&markdown_text, b) {
             errs.push(format!("包含禁止表述：{b}"));
         }
     }
@@ -744,5 +1386,211 @@ mod tests {
         assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
         let md = report_markdown(&r, &s);
         assert!(md.contains("降级原因：AI 请求失败：timeout"));
+    }
+
+    #[test]
+    fn financial_cash_profit_rejects_negative_profit_and_isolates_reasons() {
+        let neg_both = r#"{"code":"600002","market":"SH","company":"示例","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"operating_cash_flow":{"value":-50},"net_profit":{"value":-100},"total_assets":{"value":500},"total_liabilities":{"value":200}}}"#;
+        let f = parse_financial_json(neg_both).unwrap();
+        let m = compute_financials(&f);
+        assert!(m.cash_profit_ratio.is_none(), "净利与现金流双负不得算出正匹配比");
+        assert!(
+            m.reason_for("cash_profit_ratio")
+                .is_some_and(|r| r.contains("为零或负")),
+            "{:?}",
+            m.metric_reasons
+        );
+
+        let s = build_snapshot("stock", None, vec![], Some(f)).unwrap();
+        let debt = s.items.iter().find(|i| i.id == "fin:debt_ratio").unwrap();
+        assert_eq!(debt.status, "available");
+        assert_eq!(debt.reason, "", "可用指标不得携带其他指标的原因");
+        let cash = s.items.iter().find(|i| i.id == "fin:cash_profit_ratio").unwrap();
+        assert_eq!(cash.status, "missing");
+        assert!(cash.reason.contains("归母净利为零或负"), "{}", cash.reason);
+        let profit_yoy = s.items.iter().find(|i| i.id == "fin:profit_yoy").unwrap();
+        assert!(profit_yoy.reason.contains("净利同比"), "原因不得串台：{}", profit_yoy.reason);
+    }
+
+    #[test]
+    fn financial_fcf_proxy_normalizes_capex_sign_and_enters_snapshot() {
+        let pos_capex = r#"{"code":"600003","market":"SH","company":"示例","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"operating_cash_flow":{"value":200},"capex":{"value":60}}}"#;
+        let neg_capex = r#"{"code":"600003","market":"SH","company":"示例","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"operating_cash_flow":{"value":200},"capex":{"value":-60}}}"#;
+        let f_pos = parse_financial_json(pos_capex).unwrap();
+        let f_neg = parse_financial_json(neg_capex).unwrap();
+        let m_pos = compute_financials(&f_pos);
+        let m_neg = compute_financials(&f_neg);
+        assert_eq!(m_pos.free_cash_flow_proxy, Some(1_400_000.0));
+        assert_eq!(m_neg.free_cash_flow_proxy, Some(1_400_000.0));
+
+        let s = build_snapshot("stock", None, vec![], Some(f_pos)).unwrap();
+        let fcf = s.items.iter().find(|i| i.id == "fin:free_cash_flow_proxy").unwrap();
+        assert_eq!(fcf.status, "available");
+        assert_eq!(fcf.unit, "CNY");
+        assert_eq!(fcf.value.as_deref(), Some("1400000.00"));
+    }
+
+    #[test]
+    fn validation_allows_negated_disclaimer_but_still_blocks_advice() {
+        let s = snap();
+        let mut ok_report = deterministic_report(&s);
+        ok_report.overview = "本综述仅整理公开指标，不构成买入建议，未提供目标价，不做收益预测，不保证收益，亦非卖出指令。".into();
+        validate_report(&mut ok_report, &s);
+        assert!(ok_report.validation_errors.is_empty(), "{:?}", ok_report.validation_errors);
+
+        for bad in [
+            "不要错过买入窗口",
+            "不构成买入建议，但建议买入",
+            "不买入高估品种",
+            "目标价 4000",
+        ] {
+            let mut r = deterministic_report(&s);
+            r.overview = bad.into();
+            validate_report(&mut r, &s);
+            assert!(
+                r.validation_errors.iter().any(|e| e.contains("包含禁止表述")),
+                "应当拦截 {bad:?}：{:?}",
+                r.validation_errors
+            );
+        }
+    }
+
+    fn make_annual_report(
+        period: &str,
+        disclosed_at: &str,
+        np: f64,
+        eq: f64,
+        ocf: f64,
+        capex: f64,
+    ) -> FinancialReport {
+        let mut fields = std::collections::BTreeMap::new();
+        for (k, v) in [
+            ("net_profit", np),
+            ("equity", eq),
+            ("operating_cash_flow", ocf),
+            ("capex", capex),
+            ("total_assets", eq * 2.0),
+            ("total_liabilities", eq),
+        ] {
+            fields.insert(
+                k.to_string(),
+                FinancialValue {
+                    value: Some(v),
+                    raw: v.to_string(),
+                    page: None,
+                },
+            );
+        }
+        FinancialReport {
+            version: FINANCIAL_VERSION.into(),
+            code: "600519".into(),
+            market: "SH".into(),
+            company: "示例公司".into(),
+            period: period.into(),
+            disclosed_at: disclosed_at.into(),
+            currency: "CNY".into(),
+            unit: "元".into(),
+            scope: "consolidated".into(),
+            normalized: true,
+            dividend_cash: Some(np * 0.5),
+            total_shares: Some(1_000_000.0),
+            fields,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn multi_period_oe_proxy_normalizes_capex_and_blocks_double_negative() {
+        let r1 = make_annual_report("2022-12-31", "2023-04-01", 100.0, 500.0, 120.0, 20.0);
+        let r2 = make_annual_report("2023-12-31", "2024-04-01", 110.0, 550.0, 140.0, -30.0);
+        let r3 = make_annual_report("2024-12-31", "2025-04-01", 120.0, 600.0, 150.0, 40.0);
+        let series = FinancialSeries {
+            code: "600519".into(),
+            name: "示例公司".into(),
+            industry: Some("食品饮料".into()),
+            is_financial_sector: None,
+            reports: vec![r1, r2, r3],
+        };
+        let q = compute_multi_period_quality(&series, "2025-05-01", true);
+        assert_eq!(q.periods_used, 3);
+        assert!(!q.is_financial_sector);
+        // r3: 150 - 40 = 110; cum OE = (120-20) + (140-30) + (150-40) = 100 + 110 + 110 = 320
+        // cum NP = 100 + 110 + 120 = 330 => ratio = 320 / 330
+        assert!((q.oe_proxy_latest.unwrap() - 110.0).abs() < 1e-9);
+        assert!((q.cum_oe_ratio.unwrap() - (320.0 / 330.0)).abs() < 1e-9);
+        assert_eq!(q.consecutive_roe_ge_15, 3);
+        assert!((q.dividend_continuity.unwrap() - 1.0).abs() < 1e-9);
+
+        // 双负防护：sum(net_profit) <= 0 时即使 OE 也为负也不得算出正比值
+        let mut neg = series.clone();
+        for r in &mut neg.reports {
+            r.fields.get_mut("net_profit").unwrap().value = Some(-100.0);
+            r.fields.get_mut("operating_cash_flow").unwrap().value = Some(-50.0);
+        }
+        let q_neg = compute_multi_period_quality(&neg, "2025-05-01", true);
+        assert!(q_neg.cum_oe_ratio.is_none());
+        assert_eq!(
+            q_neg.metric_reasons.get("cum_oe_ratio").map(String::as_str),
+            Some("CUM_NET_PROFIT_NON_POSITIVE")
+        );
+    }
+
+    #[test]
+    fn financial_sector_exempts_oe_and_fcf_distortions() {
+        let mut r1 = make_annual_report("2022-12-31", "2023-03-30", 100.0, 800.0, -500.0, 50.0);
+        let mut r2 = make_annual_report("2023-12-31", "2024-03-30", 110.0, 850.0, -600.0, 50.0);
+        let mut r3 = make_annual_report("2024-12-31", "2025-03-30", 120.0, 900.0, -700.0, 50.0);
+        for r in [&mut r1, &mut r2, &mut r3] {
+            r.industry = Some("银行业".into());
+            r.fields.get_mut("total_assets").unwrap().value = Some(10_000.0);
+            r.fields.get_mut("total_liabilities").unwrap().value = Some(9_100.0);
+        }
+        let series = FinancialSeries {
+            code: "600036".into(),
+            name: "示例银行".into(),
+            industry: Some("商业银行".into()),
+            is_financial_sector: None,
+            reports: vec![r1, r2, r3],
+        };
+        let q = compute_multi_period_quality(&series, "2025-05-01", true);
+        assert!(q.is_financial_sector);
+        assert!(q.oe_proxy_latest.is_none());
+        assert!(q.cum_oe_ratio.is_none());
+        assert!(!q.high_leverage_roe_warning);
+        assert_eq!(
+            q.metric_reasons.get("oe_proxy").map(String::as_str),
+            Some("FINANCIAL_SECTOR_EXEMPT")
+        );
+        let snap = build_stock_series_snapshot(&series, "2025-05-01", true, None).unwrap();
+        assert_eq!(snap.structure_version, SNAPSHOT_VERSION);
+        let oe_item = snap.items.iter().find(|i| i.id == "fin:oe_proxy").unwrap();
+        assert_eq!(oe_item.status, "not_applicable");
+        assert_eq!(oe_item.reason, "FINANCIAL_SECTOR_EXEMPT");
+    }
+
+    #[test]
+    fn disclosed_at_gate_prevents_lookahead_and_strict_mode_bans_missing() {
+        let r1 = make_annual_report("2022-12-31", "2023-04-01", 100.0, 500.0, 120.0, 20.0);
+        let r2 = make_annual_report("2023-12-31", "", 110.0, 550.0, 140.0, 20.0);
+        let r3 = make_annual_report("2024-12-31", "2025-04-20", 120.0, 600.0, 150.0, 20.0);
+        let series = FinancialSeries {
+            code: "600519".into(),
+            name: "示例公司".into(),
+            industry: Some("食品饮料".into()),
+            is_financial_sector: None,
+            reports: vec![r1, r2, r3],
+        };
+        // eval_date=2025-04-01 必须排除 2025-04-20 才披露的 r3；strict_backtest=true 同时排除无披露日的 r2
+        let (strict_list, strict_warns) = series.filter_as_of("2025-04-01", true);
+        assert_eq!(strict_list.len(), 1);
+        assert_eq!(strict_list[0].period, "2022-12-31");
+        assert!(strict_warns.iter().any(|w| w.contains("MISSING_DISCLOSED_AT_EXCLUDED")));
+        assert!(strict_warns.iter().any(|w| w.contains("LOOKAHEAD_DISCLOSED_AT_EXCLUDED")));
+
+        // 实盘展示 strict_backtest=false 仍剔除未来披露的 r3，保留 r2 但附带明确警告
+        let (live_list, live_warns) = series.filter_as_of("2025-04-01", false);
+        assert_eq!(live_list.len(), 2);
+        assert!(live_warns.iter().any(|w| w.contains("MISSING_DISCLOSED_AT_LIVE_WARNING")));
+        assert!(live_warns.iter().any(|w| w.contains("LOOKAHEAD_DISCLOSED_AT_EXCLUDED")));
     }
 }

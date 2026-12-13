@@ -94,6 +94,24 @@ pub fn build_research_snapshot(
     holdings: Option<Vec<Value>>,
     financial: Option<R::FinancialReport>,
 ) -> Result<R::EvidenceSnapshot, String> {
+    if scope == "stock" {
+        if let Some(ref f) = financial {
+            if let Ok(mut series) = load_financial_series(&f.code) {
+                if !series.reports.iter().any(|r| r.period == f.period) {
+                    series.reports.push(f.clone());
+                }
+                if series.reports.len() >= 2 {
+                    let eval_date = market
+                        .as_ref()
+                        .and_then(|m| m.pointer("/review/eval_date").or_else(|| m.get("date")))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(&f.disclosed_at);
+                    let quote = market.as_ref().and_then(|m| m.get("quote"));
+                    return R::build_stock_series_snapshot(&series, eval_date, false, quote);
+                }
+            }
+        }
+    }
     R::build_snapshot(&scope, market, holdings.unwrap_or_default(), financial)
 }
 
@@ -353,6 +371,43 @@ pub fn list_financial_reports() -> Result<Vec<R::FinancialReport>, String> {
     }
     out.sort_by(|a, b| b.period.cmp(&a.period));
     Ok(out)
+}
+
+/// 按股票代码加载并聚合全部已保存的多期财报序列（按 period 升序）。
+pub fn load_financial_series_in(
+    dir: &std::path::Path,
+    code: &str,
+) -> Result<R::FinancialSeries, String> {
+    validate_path_id(code)?;
+    let mut reports = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(f) = serde_json::from_str::<R::FinancialReport>(&text) {
+                    if f.code == code {
+                        reports.push(f);
+                    }
+                }
+            }
+        }
+    }
+    reports.sort_by(|a, b| a.period.cmp(&b.period));
+    let latest = reports.last();
+    Ok(R::FinancialSeries {
+        code: code.to_string(),
+        name: latest.map(|r| r.company.clone()).unwrap_or_default(),
+        industry: latest.and_then(|r| r.industry.clone()),
+        is_financial_sector: latest.and_then(|r| r.is_financial_sector),
+        reports,
+    })
+}
+
+pub fn load_financial_series(code: &str) -> Result<R::FinancialSeries, String> {
+    load_financial_series_in(&financials_dir(), code)
 }
 
 #[cfg(test)]
@@ -809,6 +864,23 @@ mod tests {
             .canonicalize()
             .unwrap()
             .starts_with(dir.canonicalize().unwrap()));
+
+        let mut prev = R::parse_financial_json(
+            r#"{"code":"600000","market":"SH","company":"示例","period":"2024-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"revenue":{"value":80}}}"#,
+        )
+        .expect("上年财报");
+        save_financial_report_in(&dir, &mut prev).expect("上年财报保存成功");
+        let mut other = R::parse_financial_json(
+            r#"{"code":"000001","market":"SZ","company":"他股","period":"2025-12-31","currency":"CNY","unit":"万元","scope":"consolidated","fields":{"revenue":{"value":50}}}"#,
+        )
+        .expect("他股财报");
+        save_financial_report_in(&dir, &mut other).expect("他股财报保存成功");
+
+        let series = load_financial_series_in(&dir, "600000").expect("多期序列加载");
+        assert_eq!(series.code, "600000");
+        assert_eq!(series.reports.len(), 2);
+        assert_eq!(series.reports[0].period, "2024-12-31");
+        assert_eq!(series.reports[1].period, "2025-12-31");
         let _ = std::fs::remove_dir_all(&parent);
     }
 }
