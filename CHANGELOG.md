@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.5.0.1] - 2026-12-14
+
 ### Added
 
 - **本地 SQLite 增量底座**（`<data_dir>/shisui.db`，WAL + 幂等迁移）：`index_daily` / `index_valuation` / `macro_series` / `etf_daily_nav` / `stock_financials` / `sync_watermark` / `portfolio_ledger` 七张表；Pack v1 → SQLite 事务化幂等导入（空库启动自动播种 + 设置页手动触发）；缺失值一律保留 `NULL`，财报查询严格 `disclosed_at <= eval_date`。
