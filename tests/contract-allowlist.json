@@ -1,0 +1,8 @@
+{
+  "desktop_only": [
+    "list_research_reports",
+    "load_research_bundle",
+    "list_financial_reports"
+  ],
+  "demo_gaps_allowed": []
+}

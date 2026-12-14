@@ -407,11 +407,11 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 > 来源：2026-12-14 对开发方式的评审（单 `dispatch` 双宿主、`--serve` 纵深安全、IIFE 双导出、三会话分工为既定优点）。
 > 原则：**不引入前端框架/构建链（React/Vue/Vite/Webpack）；不更换 SQLite；不做大拆分与跨平台**；每项独立提交、门禁通过后进入下一步。
 
-### T1. 前后端契约静态互检（待开始，优先）
+### T1. 前后端契约静态互检（已完成 2026-12-14）
 
-- 新增 `tests/contract-sync.test.js` + `tests/contract-allowlist.json`：扫描 `src/` 的 `inv("...")`、`commands.rs` 的 `dispatch` 分支（含 `|` 分组）、`wrapper!` 列表与 `web-adapter.js` 的 demo 分支，断言集合包含关系；并断言 `src/index.html` 的脚本加载顺序。
+- 新增 `tests/contract-sync.test.js` + `tests/contract-allowlist.json`：扫描 `src/` 的 `inv("...")`、`commands.rs` 的 `dispatch` 分支（含 `|` 分组）、`wrapper!` 列表、`generate_handler!` 与 `web-adapter.js` 的 demo 分支，断言集合包含关系；并断言 `src/index.html` 的脚本加载顺序。
 - allowlist 只允许声明「demo/serve 有意不支持」的命令（桌面专有），不得隐藏拼写错误。
-- 验收：故意把一条 `inv("...")` 改成错误命令时测试变红；`node --test` 全绿；不改生产代码。
+- 验收：故意把一条 `inv("...")` 改成错误命令时测试变红（已验证 2 项失败）；`node --test` 172/172 全绿；不改生产代码。
 
 ### T2. `cli.rs` 抽取（待开始，优先）
 

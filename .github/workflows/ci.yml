@@ -174,3 +174,7 @@ jobs:
       - name: Update UI tests
         shell: pwsh
         run: node --test tests/update-ui.test.js
+
+      - name: Contract sync tests
+        shell: pwsh
+        run: node --test tests/contract-sync.test.js

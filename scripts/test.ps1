@@ -49,7 +49,8 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\web-import-model.test.js"),
     (Join-Path $repoRoot "tests\layout-model.test.js"),
     (Join-Path $repoRoot "tests\bridge.test.js"),
-    (Join-Path $repoRoot "tests\update-ui.test.js")
+    (Join-Path $repoRoot "tests\update-ui.test.js"),
+    (Join-Path $repoRoot "tests\contract-sync.test.js")
 )
 
 function Stop-WithError([string]$Message) {
