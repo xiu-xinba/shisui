@@ -1,17 +1,16 @@
 # 拾穗 · 交付计划
 
-> 最后更新：2026-11-25
+> 最后更新：2026-12-14
 > 本文件是交付顺序与范围的单一来源；设计细节见 `docs/design/`、`docs/rules/`、`docs/acceptance/`。
 > 状态：`进行中` / `待开始` / `条件触发` / `顺延` / `不做` / `已完成`。
 > 计划变更需在对话中确认后更新本文件；每项改动仍按独立提交、复核后进入下一步。
 
 ## 0. 当前基线
 
-- 已发布版本：**1.3.14.1**（四段 bug-fix；本机更新源 + `main`，未建 tag）；上一版 1.3.14。
-- 1.3.14.1 构建：提交 `15a4f56`，SETUP 25,094,083 B，SHA256 `b6beb44a014c6d36fa34329132b63ec8f44b4fb1b80ea7be13ed93bdeb75e983`；运行期版本已验证 1.3.14.1。
-- 代码基线：P1a `--serve` 落地于 `2905aaf`；P1b 已完成并复核于 `da231f5`（bridge/adapter）+ `0b3d00f`（shell），HEAD `0b3d00f`。
-- 版本策略：功能轮升三段位并归零 `installer/version.4th`；微内容轮只升四段；四段版本不建 tag/Release，只 push `main`。
-- 当前不 bump 版本；是否发布在对应阶段验收后由总部署决定。
+- 已发布版本：**1.5.0.1**（2026-12-14，四段；本机更新源 + GitHub Release `v1.5.0.1` Latest）；上一版 1.5.0（2026-12-13）。
+- 1.5.0.1 构建：提交 `8643e12`，SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；`main`=`origin/main`=`8643e12`，windows-latest CI 成功（run 49260413170）。
+- 代码基线：1.5.0 = `4aaebf7`（投资内核 v2）；1.5.0.1 = 数据层 `2e6e62b` + 发布准备 `8643e12`；轨道上另有本地未合并的 `recover/qoder-floating-ui`（待评审）。
+- 版本策略：功能轮升三段位并归零 `installer/version.4th`；微内容轮只升四段；四段版本默认只 push `main`，GitHub Release 仅在用户明确要求时（v1.4.0.11 / v1.4.0.12 / v1.5.0.1 为例外）。
 - 安装包不随包分发市场数据；数据目录 `%APPDATA%\ashare-quant` 升级不删。
 
 ## 1. 当前阶段
@@ -403,7 +402,49 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 5. S7–S9 全绿后再进 **1.5.0 上证50**；未清空前不启动新功能轮。每批同样要求独立提交、反例测试、真实入口验证与 `NOT_RUN` 明示。
    **当前：四批的独立提交与反例测试已完成（`scripts/test.ps1` TEST_OK，Rust 419→447、node 125→132）；P1-01 演示端双标签页已实测通过，其余真实入口仍为 `NOT_RUN`，因此 1.5.0 暂不启动。**
 
-## 12. 变更记录
+## 12. 2026-12-14 架构优化任务（评审后，逐步执行）
+
+> 来源：2026-12-14 对开发方式的评审（单 `dispatch` 双宿主、`--serve` 纵深安全、IIFE 双导出、三会话分工为既定优点）。
+> 原则：**不引入前端框架/构建链（React/Vue/Vite/Webpack）；不更换 SQLite；不做大拆分与跨平台**；每项独立提交、门禁通过后进入下一步。
+
+### T1. 前后端契约静态互检（待开始，优先）
+
+- 新增 `tests/contract-sync.test.js` + `tests/contract-allowlist.json`：扫描 `src/` 的 `inv("...")`、`commands.rs` 的 `dispatch` 分支（含 `|` 分组）、`wrapper!` 列表与 `web-adapter.js` 的 demo 分支，断言集合包含关系；并断言 `src/index.html` 的脚本加载顺序。
+- allowlist 只允许声明「demo/serve 有意不支持」的命令（桌面专有），不得隐藏拼写错误。
+- 验收：故意把一条 `inv("...")` 改成错误命令时测试变红；`node --test` 全绿；不改生产代码。
+
+### T2. `cli.rs` 抽取（待开始，优先）
+
+- 把 `main.rs` 中 `--serve` / `--report` / `--compass-walkforward` / `--ai-test` / `--quota-test` / `--version-info` 的参数解析与分支集中到 `src-tauri/src/cli.rs`。
+- 纯移动、不改行为；`main.rs` 只保留调用入口与 Tauri 装配。
+- 验收：`scripts/test.ps1 -Smoke` TEST_OK；`--version-info`/`--serve` 冒烟通过；无版本号变更。
+
+### T3. 渲染边界硬规则（待开始）
+
+- 在 `docs/rules/` 写入规则：只读展示区与表单编辑区物理分离；后台刷新只允许重绘只读容器，禁止覆盖活动表单。
+- 先在持仓编辑抽屉、AI 设置表单、纪律勾选三处落实。
+- 验收：草稿保留、焦点保持、加载中按钮不失焦的人工复核 + 现有 node 测试。
+
+### T4. 前端拆分 `app.js`（条件触发：1.6.0 后独立 worktree）
+
+- 三批 move-only：`app-state.js`（状态/工具/路由）→ 只读页（overview/compass/report）→ 表单页（holdings/research/settings）。
+- 不得与功能轮并行；验收：`node --check` + node 测试 + 深浅两套截图对比，行为不变。
+
+### T5. `core/data.rs` 目录化（待开始，跟随下一次数据源改动）
+
+- 目标结构：`core/data/{mod,http,kline,macro_feeds,cache}.rs`；纯移动 + 可见性调整。
+- 验收：`cargo test` / clippy 全绿，`--serve` 冒烟无变化。
+
+### T6. `shisui-core` workspace 评估（条件触发，不排期）
+
+- 触发条件：量化「改一行 `core/` 后 `cargo test` 总耗时（含链接）」；若持续 >2–3 分钟且影响日常开发，再单独设计。
+- 只抽纯域（db/data/source_registry/compass/research/financial）；`ocr`/`window_state`/`update`/serve 校验留在壳内；不做 Linux/跨平台 CI（2.0 前不重新评估）。
+
+### 明确不做
+
+- 前端框架与构建链（React/Vue/Vite/Webpack）；数据库替换（SQLite 保留，见 2026-12-14 数据库评审）；大拆分/typed router/代码签名/跨平台。
+
+## 13. 变更记录
 
 - **2026-11-25**：建立本计划；批准 P1b、P1a.1、数据层 2.0（P0 语义 → P1 数据包 → P2 官方源），原 P2 上传/OCR/SSE 顺延；确定 JSONL、无种子市场数据、CSIndex 日线优先、独立数据密钥后置、官方源 spike-first。
 - **2026-11-25**：P1b 复核通过（`da231f5` + `0b3d00f`）；确认 `--data-dir` 未隔离行情缓存（P0.1 优先），普通 http demo 状态与 serve 报告卡文案列为 P3。
@@ -420,3 +461,7 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - **2026-12-08**：第三轮只读复检（基线 1.4.0.6 / `c177560`）`CHANGES_REQUIRED`：S6-3 serve 身份方向错误（`6a93fb4` 修复）、更新版本竞态（W4 `210a5ba`）、额度自动查询/外发文案（W4）、额度在途竞态（`14314e6`）；1.4.0.7 已构建发布（`86f973b`，SETUP 25,477,526B SHA256 `34c7e341…`，push main，四段无 tag）。剩余 P1-01/02/05/06/07/09 按 **S7a/S7b → S8 → S9** 继续，清空后再进 1.5.0。
 - **2026-12-11**：S7a/S7b/S8/S9 四批与两轮复检修复完成并本地合并；`scripts/test.ps1` TEST_OK（Rust 419→447 passed/1 ignored、node 125→132）；初版 1.4.0.8 本地构建（`9edf5e9`，SETUP 25,496,258B）因演示端跨标签页 CAS 仍存在窗口而未对外发布；随后合入 `4ac306b` / `75e6988` 补齐跨渲染进程存储屏障并通过 5/5 双标签页实测，最终于 `75e6988` 重新构建并发布 `1.4.0.8`（见 §11.1.1，`latest.json` 已指向 `1.4.0.8`）。**P1-01/02/05/06/07/09 的其余真实入口验证仍为 `NOT_RUN`**，缺口未关闭，1.5.0 暂不启动；验收记录见 `docs/acceptance/shisui/s7-s9-remediation/report.md`。
 - **2026-12-11（后续）**：版本号经 `1.4.0.9`（设置页宽屏居中）推进至当前开发基线 `1.4.0.10`（设置页分组导航与卡片工作区），并在此基线上于 `feat/audit-remediation-polish` 分支开展安全加固、前后端并发/口径对齐、视觉打磨与 CI/安装器自检加固（本地未发布安装产物，版本保持 `1.4.0.10`）。
+- **2026-12-14**：1.5.0.1 发布：`8643e12`（CHANGELOG/setup.nsi 回退值/version.4th 1→1），SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；门禁 TEST_OK（Rust 499/165 node）、release smoke SMOKE_OK；本地更新源已签名并独立验证；`main`/tag `v1.5.0.1` 已推，GitHub Release `v1.5.0.1`（Latest），CI run 49260413170 成功。
+- **2026-12-14**：数据库选型评审结论：保留 SQLite（`rusqlite` bundled），不把 DuckDB/Parquet 引入运行时；已核实 SQL 全参数绑定（`params![]`）、`WAL`/`synchronous=NORMAL`/`foreign_keys=ON`/`busy_timeout=5000`；`financial_fetch.rs:334` 小修补与 Windows CI 复核列为后续。
+- **2026-12-14**：建立 §12 架构优化任务（T1 契约互检、T2 `cli.rs` 抽取为优先；T4 前端拆分/T5 `data.rs` 目录化为条件重构；T6 评估不排期）；明确不做前端框架/构建链与数据库替换。
+- **2026-12-14**：仓库体积清理：删除可重新生成的构建产物与一次性诊断目录（`src-tauri/target/`、根 `target/`、`src-tauri/target/ci-diag/`）及旧安装包副本；保留 `dist/archive` 与源码/文档。
