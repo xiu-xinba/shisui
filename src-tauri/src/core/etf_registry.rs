@@ -132,11 +132,13 @@ pub fn registry() -> &'static [EtfEntry] {
     TABLE.get_or_init(|| vec![
         entry!("510300", "沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.88 元（14 次）"),
         entry!("159919", "嘉实沪深300ETF", "000300", "沪深300指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.41 元（5 次）"),
+        entry!("510050", "上证50ETF", "000016", "上证50指数", DomesticEquityIndex, "0.15%", "0.05%", "每份累计 0.85 元（19 次）"),
         entry!("510500", "中证500ETF", "000905", "中证500指数", DomesticEquityIndex, "0.15%", "0.05%", "成立来每份累计 0.39 元（4 次）"),
         entry!("510880", "红利ETF", "000015", "上证红利指数", DomesticEquityIndex, "0.50%", "0.10%", "成立来每份累计 1.58 元（19 次）"),
         entry!("159915", "创业板ETF", "399006", "创业板指数（价格）", DomesticEquityIndex, "0.15%", "0.05%", "成立以来未分红"),
         entry!("512880", "证券ETF", "399975", "中证全指证券公司指数", DomesticEquityIndex, "0.50%", "0.10%", "成立以来未分红"),
         entry!("588000", "科创50ETF", "000688", "上证科创板50成份指数", DomesticEquityIndex, "0.15%", "0.05%", "成立以来未分红"),
+        entry!("563020", "红利低波ETF", "H30269", "中证红利低波动指数", DomesticEquityIndex, "0.15%", "0.05%", "按季分红机制（每份累计见基金公告）"),
         entry!("513100", "纳指ETF", "", "纳斯达克100指数", CrossBorder, "0.60%", "0.20%", "成立以来未分红"),
         entry!("518880", "黄金ETF", "", "黄金现货 Au99.99（跟踪标的为现货合约，非指数）", Commodity, "0.50%", "0.10%", "成立以来未分红"),
         entry!("511260", "十年国债ETF", "", "上证10年期国债指数", Bond, "0.15%", "0.05%", "成立来每份累计 5.41 元（5 次）"),
@@ -217,8 +219,12 @@ fn identity_fields(fund_code: &str, index_code: &str) -> (String, String, String
     let exchange = quote_symbol.chars().take(2).collect::<String>();
     let index_quote_symbol = if index_code.trim().is_empty() {
         String::new()
+    } else if let Some(s) = super::store::index_symbol(index_code) {
+        s
+    } else if super::data::valid_csindex_code(index_code) {
+        index_code.trim().to_ascii_uppercase()
     } else {
-        super::store::index_symbol(index_code).unwrap_or_default()
+        String::new()
     };
     (exchange, quote_symbol, index_quote_symbol)
 }
@@ -429,9 +435,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} 应能映射行情符号", e.fund_code));
             assert!(sym.ends_with(&e.fund_code), "{sym} 应包含基金代码");
             if !e.index_code.is_empty() && e.asset_class == AssetClass::DomesticEquityIndex {
-                let isym = crate::core::store::index_symbol(&e.index_code)
-                    .unwrap_or_else(|| panic!("指数 {} 应能映射行情符号", e.index_code));
-                assert!(isym.ends_with(&e.index_code), "{isym} 应包含指数代码");
+                if let Some(isym) = crate::core::store::index_symbol(&e.index_code) {
+                    assert!(isym.ends_with(&e.index_code), "{isym} 应包含指数代码");
+                } else {
+                    assert!(
+                        crate::core::data::valid_csindex_code(&e.index_code),
+                        "指数 {} 应能映射行情符号或合法 CSIndex 代码",
+                        e.index_code
+                    );
+                }
             }
             assert!(!e.verification_channel.is_empty(), "{} 缺核验渠道标注", e.fund_code);
         }

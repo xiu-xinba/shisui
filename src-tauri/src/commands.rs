@@ -171,6 +171,26 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         ),
         "update_pack" => out(crate::core::pack_cmd::update_pack().await?),
         "rollback_pack" => out(crate::core::pack_cmd::rollback_pack()?),
+        "import_pack_to_db" => {
+            let pack_dir: Option<String> = opt(&args, &["pack_dir", "packDir"], "pack_dir")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::pack_cmd::import_pack_to_db(pack_dir)
+            })
+            .await
+            .map_err(|e| format!("PACK_IMPORT_THREAD_FAILED：{e}"))?;
+            out(result?)
+        }
+        "fetch_stock_financials" => {
+            let code: String = req(&args, &["code"], "code")?;
+            let years: Option<u8> = opt(&args, &["years"], "years")?;
+            crate::core::research_cmd::fetch_stock_financials(code, years).await
+        }
+        "get_data_source_tokens" => out(crate::core::app_prefs::data_tokens_view()),
+        "set_data_source_token" => {
+            let provider: String = req(&args, &["provider"], "provider")?;
+            let token: String = req(&args, &["token"], "token")?;
+            out(crate::core::app_prefs::set_data_token(&provider, &token)?)
+        }
         "check_update" => out(crate::check_update().await?),
         "run_report_now" => out(crate::run_report_now().await?),
         "set_daily_task" => {
@@ -257,6 +277,10 @@ wrapper!(get_compass_assessment, index_code: String);
 wrapper!(get_compass_walkforward_report);
 wrapper!(update_pack);
 wrapper!(rollback_pack);
+wrapper!(import_pack_to_db, pack_dir: Option<String>);
+wrapper!(fetch_stock_financials, code: String, years: Option<u8>);
+wrapper!(get_data_source_tokens);
+wrapper!(set_data_source_token, provider: String, token: String);
 wrapper!(check_update);
 wrapper!(run_report_now);
 wrapper!(set_daily_task, enabled: bool);

@@ -118,11 +118,15 @@ pub struct DividendInfo {
     pub date: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AhPremiumInfo {
     pub value: f64,
     pub as_of: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ah_premium_pct: Option<f64>,
+    #[serde(default)]
+    pub sample_days: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,6 +262,8 @@ pub struct MarketSnapshot {
     pub ah_premium: Option<AhPremiumInfo>,
     #[serde(default)]
     pub valuation_scissors: Option<ValuationScissorsInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_note: Option<String>,
 }
 
 /// 受限读取并转 UTF-8 字符串（基金档案 JS 接口用）。
@@ -284,13 +290,45 @@ fn archive_http(source: &str, dataset: crate::core::source_registry::DatasetId, 
     crate::core::raw_archive::archive_bytes_best_effort(source, dataset.as_str(), url, content_type, raw);
 }
 
-fn http_text(
+/// 在线源全失败、回退 SQLite 时持久化失败水位（连续失败计数 + last_error），
+/// 供数据健康面板在熔断尚未触发时也能展示"已降级"。
+fn record_stale_route<T>(
+    dataset: &str,
+    symbol: &str,
+    outcome: &crate::core::source_registry::RouteOutcome<T>,
+) {
+    if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+        let err = outcome
+            .degraded_note
+            .as_deref()
+            .or(outcome.fallback_reason.as_deref())
+            .unwrap_or("ALL_ONLINE_SOURCES_FAILED");
+        let _ = db.record_sync_failure(dataset, symbol, &outcome.active_source, err);
+    }
+}
+
+/// 数据抓取出站请求统一走 DataResolver：连接层拒绝本机/环回/私有/保留地址（SSRF 防护），
+/// 放行代理 fake-ip 段；全进程复用同一个 Agent 以保留连接池。
+fn guarded_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .resolver(crate::core::ai_endpoint::DataResolver)
+                .build()
+        })
+        .clone()
+}
+
+pub fn http_text(
     url: &str,
     referer: Option<&str>,
     source: &str,
     dataset: crate::core::source_registry::DatasetId,
 ) -> Result<String> {
-    let mut req = ureq::get(url)
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let mut req = guarded_agent()
+        .get(url)
         .set("User-Agent", UA)
         .timeout(Duration::from_secs(15));
     if let Some(r) = referer {
@@ -310,7 +348,9 @@ fn http_text_gbk(
     source: &str,
     dataset: crate::core::source_registry::DatasetId,
 ) -> Result<String> {
-    let mut req = ureq::get(url)
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let mut req = guarded_agent()
+        .get(url)
         .set("User-Agent", UA)
         .timeout(Duration::from_secs(15));
     if let Some(r) = referer {
@@ -337,7 +377,7 @@ fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
 }
 
 /// CSIndex 代码白名单：只允许字母数字，挡住路径/查询注入；H30269 合法。
-fn valid_csindex_code(code: &str) -> bool {
+pub fn valid_csindex_code(code: &str) -> bool {
     !code.is_empty()
         && code.len() <= 16
         && code.chars().all(|c| c.is_ascii_alphanumeric())
@@ -354,8 +394,11 @@ fn csindex_index_code(symbol: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 type KlineFetch<'a> = Box<dyn FnOnce() -> Result<Vec<IndexPoint>> + 'a>;
+#[cfg(test)]
 type KlineAttempt<'a> = (&'static str, KlineFetch<'a>);
+#[cfg(test)]
 type IncompleteKline = (
     i64,
     bool,
@@ -366,6 +409,7 @@ type IncompleteKline = (
     chrono::NaiveDate,
 );
 
+#[cfg(test)]
 fn kline_latest_date(points: &[IndexPoint]) -> Option<chrono::NaiveDate> {
     points
         .iter()
@@ -501,6 +545,7 @@ fn run_kline_chain(attempts: Vec<KlineAttempt<'_>>) -> Result<Vec<IndexPoint>> {
 /// 目标日之后的盘中行先截断，不算不完整。
 /// 完整但短于 `want_len` 的源不会立刻返回：主源短序列不得挡住更长历史的备源。
 /// 全部不完整时采用最接近目标的可用序列，并把缺口写到 last.fallback_reason。
+#[cfg(test)]
 fn run_kline_chain_at(
     attempts: Vec<KlineAttempt<'_>>,
     target: Option<chrono::NaiveDate>,
@@ -587,36 +632,293 @@ fn run_kline_chain_at(
     Err(anyhow!("全部 K 线源失败：{}", errors.join("；")))
 }
 
-/// 指数日线路由：CSIndex 覆盖的四个指数按 CSIndex → 新浪 → 腾讯；
-/// 其他指数与 ETF 保持 新浪 → 腾讯。
+/// 指数/ETF 映射到东财 `secid`（`1.<code >` 沪市，`0.<code>` 深/京市）。
+pub fn eastmoney_secid(symbol: &str) -> Option<String> {
+    let s = symbol.trim().to_ascii_lowercase();
+    if let Some(code) = s.strip_prefix("sh") {
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("1.{code}"));
+        }
+    } else if let Some(code) = s.strip_prefix("sz").or_else(|| s.strip_prefix("bj")) {
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("0.{code}"));
+        }
+    } else if s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()) {
+        if s.starts_with("51") || s.starts_with("56") || s.starts_with("58") || s.starts_with("60") || s.starts_with("68") {
+            return Some(format!("1.{s}"));
+        }
+        return Some(format!("0.{s}"));
+    }
+    None
+}
+
+/// 指数代码映射到蛋卷估值代码。
+pub fn danjuan_symbol(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "000300" => Some("SH000300"),
+        "000016" => Some("SH000016"),
+        "000905" => Some("SH000905"),
+        "399006" => Some("SZ399006"),
+        "000688" => Some("SH000688"),
+        "H30269" => Some("CSIH30269"),
+        "000922" => Some("SH000922"),
+        _ => None,
+    }
+}
+
+/// 解析东方财富 push2his 日 K 线（`f51,f52,f53,f54,f55,f56,f57`），含真实成交额（`amount_yi = f57 / 1e8`）。
+pub fn parse_eastmoney_kline_points(text: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let v: Value = serde_json::from_str(text)?;
+    let klines = v
+        .pointer("/data/klines")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("eastmoney kline 无 data.klines 数组"))?;
+    let mut by_date: BTreeMap<String, IndexPoint> = BTreeMap::new();
+    for row in klines {
+        let Some(line) = row.as_str() else { continue };
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let date = normalize_date(parts[0]);
+        if date.len() != 10 {
+            continue;
+        }
+        let parse_pos = |i: usize| -> Option<f64> {
+            parts.get(i)?.trim().parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0)
+        };
+        let Some(close) = parse_pos(2) else { continue };
+        let volume_lots = parts.get(5).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let volume = if volume_lots.is_finite() && volume_lots >= 0.0 {
+            volume_lots * 100.0
+        } else {
+            0.0
+        };
+        let amount_yi = parts
+            .get(6)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|a| a.is_finite() && *a >= 0.0)
+            .map(|yuan| yuan / 1e8);
+        by_date.insert(
+            date.clone(),
+            IndexPoint {
+                date,
+                close,
+                volume,
+                open: parse_pos(1),
+                high: parse_pos(3),
+                low: parse_pos(4),
+                change_pct: None,
+                amount_yi,
+                provider: Some("eastmoney".to_string()),
+                fallback_reason: None,
+            },
+        );
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("eastmoney kline 返回空数据"));
+    }
+    let mut out: Vec<IndexPoint> = by_date.into_values().collect();
+    if datalen > 0 && out.len() > datalen as usize {
+        out = out.split_off(out.len() - datalen as usize);
+    }
+    Ok(out)
+}
+
+fn eastmoney_kline_uncached(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let secid = eastmoney_secid(symbol).ok_or_else(|| anyhow!("无法映射东财 secid：{symbol}"))?;
+    let lmt = datalen.max(1);
+    let url = format!(
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=0&end=20500101&lmt={lmt}"
+    );
+    let text = http_text(
+        &url,
+        Some("https://quote.eastmoney.com/"),
+        "eastmoney",
+        kline_dataset(symbol),
+    )?;
+    parse_eastmoney_kline_points(&text, datalen)
+}
+
+/// 国证指数日线解析（`hq.cnindex.com.cn/market/market/getIndexDailyData`）。
+pub fn parse_cnindex_kline_payload(text: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let v: Value = serde_json::from_str(text)?;
+    let rows = v
+        .pointer("/data/data")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("cnindex kline 无 data.data 数组"))?;
+    let mut by_date: BTreeMap<String, IndexPoint> = BTreeMap::new();
+    for row in rows {
+        let Some(arr) = row.as_array() else { continue };
+        let date = match arr.first() {
+            Some(Value::String(s)) => normalize_date(s),
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|dt| dt.with_timezone(&cst_offset()).format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if date.len() != 10 {
+            continue;
+        }
+        let f = |idx: usize| -> Option<f64> {
+            arr.get(idx).and_then(|x| x.as_f64()).filter(|v| v.is_finite())
+        };
+        let Some(close) = f(5).or_else(|| f(1)).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let volume = f(9).filter(|v| *v >= 0.0).unwrap_or(0.0);
+        let amount_yi = f(8).filter(|v| *v >= 0.0).map(|yuan| yuan / 1e8);
+        by_date.insert(
+            date.clone(),
+            IndexPoint {
+                date,
+                close,
+                volume,
+                open: f(3).filter(|v| *v > 0.0),
+                high: f(2).filter(|v| *v > 0.0),
+                low: f(4).filter(|v| *v > 0.0),
+                change_pct: f(7).map(|p| p * 100.0),
+                amount_yi,
+                provider: Some("cnindex".to_string()),
+                fallback_reason: None,
+            },
+        );
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("cnindex kline 返回空数据"));
+    }
+    let mut out: Vec<IndexPoint> = by_date.into_values().collect();
+    if datalen > 0 && out.len() > datalen as usize {
+        out = out.split_off(out.len() - datalen as usize);
+    }
+    Ok(out)
+}
+
+fn cnindex_kline_uncached(code: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
+    let end = now_cst().format("%Y-%m-%d").to_string();
+    let url = format!(
+        "https://hq.cnindex.com.cn/market/market/getIndexDailyData?indexCode={code}&startDate=2015-01-01&endDate={end}"
+    );
+    let text = http_text(
+        &url,
+        Some("https://www.cnindex.com.cn/"),
+        "cnindex",
+        crate::core::source_registry::DatasetId::IndexDaily,
+    )?;
+    parse_cnindex_kline_payload(&text, datalen)
+}
+
+/// 指数日线路由：借助 `SourceRouter` + 熔断跳过；全源失败自动回退 SQLite `index_daily`。
 fn routed_kline_uncached(
     symbol: &str,
     datalen: u32,
     target: Option<chrono::NaiveDate>,
 ) -> Result<Vec<IndexPoint>> {
-    let Some(code) = csindex_index_code(symbol) else {
-        return sina_kline_uncached(symbol, datalen, target);
+    let cs_code = csindex_index_code(symbol);
+    let pure_code = symbol.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+    let router = crate::core::source_registry::SourceRouter::global();
+    let preferred: Option<&[&str]> = if cs_code.is_some() {
+        Some(&["csindex", "sina", "tencent"])
+    } else if pure_code == "399006" {
+        Some(&["sina", "tencent", "cnindex"])
+    } else {
+        Some(&["sina", "tencent"])
     };
-    let symbol_sina = symbol.to_string();
-    let symbol_tencent = symbol.to_string();
-    run_kline_chain_at(
-        vec![
-            (
-                "csindex",
-                Box::new(move || csindex_kline_uncached(code, datalen)),
-            ),
-            (
-                "sina",
-                Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
-            ),
-            (
-                "tencent",
-                Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
-            ),
-        ],
-        target,
-        datalen as usize,
-    )
+
+    let mut incomplete_best: Option<(Vec<IndexPoint>, String)> = None;
+    let route_res = router.route(
+        kline_dataset(symbol),
+        symbol,
+        preferred,
+        |src| {
+            let mut points = match src {
+                "csindex" => {
+                    let Some(c) = cs_code else {
+                        return Err("csindex 未覆盖该代码".to_string());
+                    };
+                    csindex_kline_uncached(c, datalen).map_err(|e| format!("{e:#}"))?
+                }
+                "sina" => sina_kline_primary(symbol, datalen).map_err(|e| format!("{e:#}"))?,
+                "tencent" => tencent_kline_uncached(symbol, datalen).map_err(|e| format!("{e:#}"))?,
+                "cnindex" => cnindex_kline_uncached(pure_code, datalen).map_err(|e| format!("{e:#}"))?,
+                other => return Err(format!("未知 K 线源：{other}")),
+            };
+            if points.is_empty() {
+                return Err("空数据".to_string());
+            }
+            if let Some(tgt) = target {
+                truncate_to_target(&mut points, tgt);
+                if points.is_empty() {
+                    return Err("截断到目标日后无数据".to_string());
+                }
+                if let Some(reason) = kline_incomplete_reason(&points, tgt) {
+                    if incomplete_best.is_none() {
+                        incomplete_best = Some((points, format!("{src}: {reason}")));
+                    }
+                    return Err(reason);
+                }
+            }
+            let src_static: &'static str = match src {
+                "csindex" => "csindex",
+                "sina" => "sina",
+                "tencent" => "tencent",
+                "cnindex" => "cnindex",
+                _ => "online",
+            };
+            mark_kline_last(&mut points, src_static, None);
+            Ok(points)
+        },
+        || {
+            let db = crate::core::db::ShisuiDb::open()?;
+            let mut rows = db.query_index_daily(symbol, Some(datalen as usize))?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let last_date = rows.last().map(|r| r.date.clone()).unwrap_or_default();
+            mark_kline_last(&mut rows, "sqlite_local", Some("ALL_ONLINE_SOURCES_FAILED".to_string()));
+            Ok(Some((rows, last_date)))
+        },
+    );
+
+    match route_res {
+        Ok(mut outcome) => {
+            if !outcome.stale {
+                if let Some(reason) = outcome.fallback_reason.clone() {
+                    if let Some(last) = outcome.value.last_mut() {
+                        last.fallback_reason = Some(reason);
+                    }
+                }
+                if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                    let _ = db.upsert_index_daily(
+                        symbol,
+                        &outcome.value,
+                        Some("unadjusted_price_only_no_dividends"),
+                        &outcome.active_source,
+                    );
+                    let last_date = outcome.value.last().map(|p| p.date.as_str());
+                    let _ = db.record_sync_success(
+                        kline_dataset(symbol).as_str(),
+                        symbol,
+                        last_date,
+                        &outcome.active_source,
+                    );
+                }
+            } else {
+                record_stale_route(kline_dataset(symbol).as_str(), symbol, &outcome);
+            }
+            Ok(outcome.value)
+        }
+        Err(e) => {
+            if let Some((mut pts, reason)) = incomplete_best {
+                mark_kline_last(&mut pts, "incomplete", Some(reason));
+                Ok(pts)
+            } else {
+                Err(anyhow!("{e}"))
+            }
+        }
+    }
 }
 
 // ---------- 新浪：K线 ----------
@@ -656,30 +958,6 @@ fn parse_tencent_kline(text: &str, symbol: &str) -> Result<Vec<IndexPoint>> {
     }
     if out.is_empty() { return Err(anyhow!("tencent kline 返回空数据")); }
     Ok(out)
-}
-
-/// symbol 形如 sh000300 / sh510300；新浪失败时尝试腾讯同口径不复权日线。
-fn sina_kline_uncached(
-    symbol: &str,
-    datalen: u32,
-    target: Option<chrono::NaiveDate>,
-) -> Result<Vec<IndexPoint>> {
-    let symbol_sina = symbol.to_string();
-    let symbol_tencent = symbol.to_string();
-    run_kline_chain_at(
-        vec![
-            (
-                "sina",
-                Box::new(move || sina_kline_primary(&symbol_sina, datalen)),
-            ),
-            (
-                "tencent",
-                Box::new(move || tencent_kline_uncached(&symbol_tencent, datalen)),
-            ),
-        ],
-        target,
-        datalen as usize,
-    )
 }
 
 fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
@@ -894,7 +1172,7 @@ fn bond_display(series: &[(String, f64)], eval: &str) -> Option<(String, f64)> {
 /// - `2026-11-12 00:00:00` -> `2026-11-12`
 /// - `2026-11-11` 保持不变
 /// - 空或无法识别时原样返回，避免伪造日期。
-fn normalize_date(raw: &str) -> String {
+pub fn normalize_date(raw: &str) -> String {
     let s = raw.trim();
     if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y%m%d") {
@@ -968,12 +1246,65 @@ pub fn breadth_legu() -> Result<Breadth> {
 }
 
 fn breadth_online() -> Result<(Breadth, String)> {
-    match breadth_em() {
-        Ok(b) => Ok((b, "东财".to_string())),
-        Err(e1) => breadth_legu()
-            .map(|b| (b, "乐咕".to_string()))
-            .with_context(|| format!("涨跌家数双源均失败：东财 {e1:#}；乐咕失败")),
+    use crate::core::source_registry::{DatasetId, SourceRouter};
+    let router = SourceRouter::global();
+    let outcome = router
+        .route(
+            DatasetId::Breadth,
+            "cn",
+            None,
+            |src| match src {
+                "eastmoney" => breadth_em()
+                    .map(|b| (b, "东财".to_string()))
+                    .map_err(|e| format!("{e:#}")),
+                "legu" => breadth_legu()
+                    .map(|b| (b, "乐咕".to_string()))
+                    .map_err(|e| format!("{e:#}")),
+                other => Err(format!("未知涨跌家数源：{other}")),
+            },
+            || {
+                let db = crate::core::db::ShisuiDb::open()?;
+                let rows = db.query_macro_series("breadth_adv_ratio", None)?;
+                let Some(last) = rows.last() else {
+                    return Ok(None);
+                };
+                if let Some(meta) = last.meta_json.as_deref() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(meta) {
+                        let adv = v.get("adv").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let dec = v.get("dec").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let flat = v.get("flat").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let b = Breadth {
+                            adv,
+                            dec,
+                            flat,
+                            date: last.trade_date.clone(),
+                        };
+                        if breadth_counts_ok(&b) {
+                            return Ok(Some(((b, "sqlite_local".to_string()), last.trade_date.clone())));
+                        }
+                    }
+                }
+                Ok(None)
+            },
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+    if !outcome.stale {
+        let (ref b, ref src_label) = outcome.value;
+        if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+            let total = b.adv.saturating_add(b.dec) as f64;
+            let ratio = (total > 0.0).then_some(b.adv as f64 / total);
+            let meta = serde_json::json!({ "adv": b.adv, "dec": b.dec, "flat": b.flat }).to_string();
+            let _ = db.upsert_macro_series(
+                "breadth_adv_ratio",
+                &[(b.date.as_str(), ratio, None, Some(meta.as_str()))],
+                src_label,
+            );
+            let _ = db.record_sync_success("Breadth", "cn", Some(&b.date), &outcome.active_source);
+        }
+    } else {
+        record_stale_route("Breadth", "cn", &outcome);
     }
+    Ok(outcome.value)
 }
 
 /// 在线失败时读取最后有效 breadth 缓存；坏缓存跳过，无缓存返回 None。
@@ -1541,11 +1872,11 @@ fn csindex_kline_uncached(code: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
     parse_csindex_kline_payload(&text, datalen)
 }
 
-/// 中证指数日线 PE 序列（2011 年起）：date(YYYYMMDD), PE
-fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
+/// 中证指数日线 PE 序列（2011 年起；增量同步时从水位回退 14 天起拉取）：date(YYYYMMDD), PE
+fn csindex_pe_series_with_start(code: &str, start_yyyymmdd: &str) -> Result<Vec<(String, f64)>> {
     let end = today_yyyymmdd();
     let url = format!(
-        "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate=20050101&endDate={end}"
+        "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate={start_yyyymmdd}&endDate={end}"
     );
     let text = http_text(
         &url,
@@ -1554,6 +1885,17 @@ fn csindex_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
         crate::core::source_registry::DatasetId::IndexPe,
     )?;
     parse_csindex_pe_payload(&text)
+}
+
+fn incremental_start_yyyymmdd(last_trade_date: Option<&str>, default_start: &str) -> String {
+    let Some(raw) = last_trade_date else {
+        return default_start.to_string();
+    };
+    let Ok(d) = chrono::NaiveDate::parse_from_str(&normalize_date(raw), "%Y-%m-%d") else {
+        return default_start.to_string();
+    };
+    let since = d - chrono::Duration::days(14);
+    since.format("%Y%m%d").to_string()
 }
 
 /// 10 年期国债收益率解析：实际数据源为东方财富 RPTA_WEB_TREASURYYIELD（生产入口与测试共用）。
@@ -1762,6 +2104,7 @@ fn margin_info_uncached() -> Result<MarginInfo> {
 }
 
 /// 纯解析 Eastmoney push2his 日K最后一条有效 `(YYYY-MM-DD, close)`（HSAHP 等指数使用）。
+#[cfg(test)]
 pub fn parse_eastmoney_kline_close(body: &str) -> Option<(String, f64)> {
     let v: Value = serde_json::from_str(body).ok()?;
     let klines = v.pointer("/data/klines").and_then(|x| x.as_array())?;
@@ -1784,21 +2127,731 @@ pub fn parse_eastmoney_kline_close(body: &str) -> Option<(String, f64)> {
     None
 }
 
-fn ah_premium_info_uncached() -> Result<AhPremiumInfo> {
-    let url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSAHP&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=0&end=20500101&lmt=5";
-    let text = http_text(
-        url,
-        Some("https://quote.eastmoney.com/"),
-        "eastmoney",
-        crate::core::source_registry::DatasetId::AhPremium,
+/// 解析东财 `f10/lsjz` 净值分页 JSON 为 `NavRow` 列表（`eastmoney_fund` 备源）。
+pub fn parse_lsjz_nav_rows(text: &str) -> Result<Vec<crate::core::etf_metrics::NavRow>> {
+    let v: Value = serde_json::from_str(text)?;
+    let rows = v
+        .pointer("/Data/LSJZList")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("lsjz 无 Data.LSJZList"))?;
+    let mut by_date: BTreeMap<chrono::NaiveDate, (f64, bool)> = BTreeMap::new();
+    for r in rows {
+        let Some(date_str) = r.get("FSRQ").and_then(|x| x.as_str()).map(normalize_date) else {
+            continue;
+        };
+        let Ok(d) = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") else {
+            continue;
+        };
+        let nav = r
+            .get("DWJZ")
+            .and_then(|x| {
+                x.as_f64()
+                    .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|n| n.is_finite() && *n >= crate::core::etf_metrics::MIN_NAV);
+        let Some(nav_val) = nav else { continue };
+        let fhsp = r.get("FHSP").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let is_div = !fhsp.is_empty();
+        by_date.insert(d, (nav_val, is_div));
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("lsjz 无有效净值记录"));
+    }
+    Ok(by_date
+        .into_iter()
+        .map(|(d, (nav, is_div))| (d, nav, is_div))
+        .collect())
+}
+
+/// ETF 带真实成交额（`amount_yi`）的日线序列（优先东财日 K，备选新浪/腾讯，全失败回退 SQLite）。
+pub fn etf_daily_with_amount(fund_code: &str, datalen: u32) -> Result<Cached<Vec<IndexPoint>>> {
+    let code = fund_code.trim();
+    let sym = crate::core::store::sina_symbol(code)
+        .ok_or_else(|| anyhow!("无效 ETF 代码：{fund_code}"))?;
+    let key = format!("etf_daily_amt_{code}_{datalen}");
+    cached_json_with(&key, false, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let outcome = router
+            .route(
+                DatasetId::EtfDaily,
+                code,
+                Some(&["eastmoney", "sina", "tencent"]),
+                |src| match src {
+                    "eastmoney" => eastmoney_kline_uncached(&sym, datalen).map_err(|e| format!("{e:#}")),
+                    "sina" => sina_kline_primary(&sym, datalen).map_err(|e| format!("{e:#}")),
+                    "tencent" => tencent_kline_uncached(&sym, datalen).map_err(|e| format!("{e:#}")),
+                    other => Err(format!("未知 ETF 日线源：{other}")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_etf_daily_nav(code)?;
+                    let pts: Vec<IndexPoint> = rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            let close = r.close.filter(|c| c.is_finite() && *c > 0.0)?;
+                            Some(IndexPoint {
+                                date: r.trade_date,
+                                close,
+                                volume: 0.0,
+                                amount_yi: r.amount_yi,
+                                provider: Some("sqlite_local".to_string()),
+                                ..Default::default()
+                            })
+                        })
+                        .collect();
+                    if pts.is_empty() {
+                        return Ok(None);
+                    }
+                    let last = pts.last().map(|p| p.date.clone()).unwrap_or_default();
+                    Ok(Some((pts, last)))
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        if !outcome.stale {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let db_rows: Vec<crate::core::db::EtfDailyNavRow> = outcome
+                    .value
+                    .iter()
+                    .map(|p| crate::core::db::EtfDailyNavRow {
+                        fund_code: code.to_string(),
+                        trade_date: p.date.clone(),
+                        close: Some(p.close),
+                        amount_yi: p.amount_yi,
+                        unit_nav: None,
+                        acc_nav: None,
+                        is_dividend_day: None,
+                        premium_pct: None,
+                        source: outcome.active_source.clone(),
+                        fetched_at: String::new(),
+                    })
+                    .collect();
+                let _ = db.upsert_etf_daily_nav(code, &db_rows, &outcome.active_source);
+                let _ = db.record_sync_success(
+                    DatasetId::EtfDaily.as_str(),
+                    code,
+                    outcome.value.last().map(|p| p.date.as_str()),
+                    &outcome.active_source,
+                );
+            }
+        } else {
+            record_stale_route(DatasetId::EtfDaily.as_str(), code, &outcome);
+        }
+        Ok(outcome.value)
+    })
+}
+
+/// 统一获取 ETF 原始 `pingzhongdata/{code}.js`（保留供 `get_etf_metrics` 兼容调用，同时写 SQLite）。
+pub fn etf_nav_raw(fund_code: &str, eval: chrono::NaiveDate) -> Result<Cached<String>> {
+    let code = fund_code.trim().to_string();
+    let nav_key = format!("nav_{code}");
+    let nav_url = format!("https://fund.eastmoney.com/pingzhongdata/{code}.js");
+    let res = cached_json_checked(
+        &nav_key,
+        |text: &String| {
+            crate::core::etf_metrics::validate_nav_response(text, &code, eval)
+                .map(|_| ())
+                .map_err(|e| anyhow!("{e}"))
+        },
+        || {
+            let text = http_text(
+                &nav_url,
+                Some("https://fund.eastmoney.com/"),
+                "eastmoney_fund",
+                crate::core::source_registry::DatasetId::EtfNav,
+            )?;
+            if let Ok(rows) = crate::core::etf_metrics::validate_nav_response(&text, &code, eval) {
+                let div_set: std::collections::HashSet<chrono::NaiveDate> =
+                    crate::core::etf_metrics::parse_dividend_dates(&text)
+                        .into_iter()
+                        .collect();
+                if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                    let db_rows: Vec<crate::core::db::EtfDailyNavRow> = rows
+                        .iter()
+                        .map(|(d, nav, is_div)| crate::core::db::EtfDailyNavRow {
+                            fund_code: code.clone(),
+                            trade_date: d.format("%Y-%m-%d").to_string(),
+                            close: None,
+                            amount_yi: None,
+                            unit_nav: Some(*nav),
+                            acc_nav: None,
+                            is_dividend_day: Some(*is_div || div_set.contains(d)),
+                            premium_pct: None,
+                            source: "eastmoney_fund".to_string(),
+                            fetched_at: String::new(),
+                        })
+                        .collect();
+                    let _ = db.upsert_etf_daily_nav(&code, &db_rows, "eastmoney_fund");
+                    let _ = db.record_sync_success(
+                        crate::core::source_registry::DatasetId::EtfNav.as_str(),
+                        &code,
+                        db_rows.last().map(|r| r.trade_date.as_str()),
+                        "eastmoney_fund",
+                    );
+                }
+            }
+            Ok(text)
+        },
+    );
+    res
+}
+
+/// 解析后的 ETF 净值与分红日（路由：`eastmoney_fund` → `tiantian` `lsjz` → SQLite `etf_daily_nav`）。
+pub fn etf_nav_rows(
+    fund_code: &str,
+    eval: chrono::NaiveDate,
+) -> Result<(Vec<crate::core::etf_metrics::NavRow>, Vec<chrono::NaiveDate>, bool)> {
+    let code = fund_code.trim();
+    if let Ok(cached) = etf_nav_raw(code, eval) {
+        if let Ok(rows) = crate::core::etf_metrics::parse_nav_response(&cached.value, code) {
+            let divs = crate::core::etf_metrics::parse_dividend_dates(&cached.value);
+            return Ok((rows, divs, cached.stale));
+        }
+    }
+    // 主源失败时走 SourceRouter（tiantian 备源 + SQLite 兜底）
+    use crate::core::source_registry::{DatasetId, SourceRouter};
+    let router = SourceRouter::global();
+    let outcome = router
+        .route(
+            DatasetId::EtfNav,
+            code,
+            Some(&["tiantian"]),
+            |src| match src {
+                "tiantian" => {
+                    let url = format!(
+                        "https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=120"
+                    );
+                    let text = http_text(
+                        &url,
+                        Some("https://fundf10.eastmoney.com/"),
+                        "tiantian",
+                        DatasetId::EtfNav,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    let rows = parse_lsjz_nav_rows(&text).map_err(|e| format!("{e:#}"))?;
+                    let divs = rows
+                        .iter()
+                        .filter(|(_, _, is_div)| *is_div)
+                        .map(|(d, _, _)| *d)
+                        .collect();
+                    Ok((rows, divs))
+                }
+                _ => Err("主源已由 etf_nav_raw 尝试".to_string()),
+            },
+            || {
+                let db = crate::core::db::ShisuiDb::open()?;
+                let db_rows = db.query_etf_daily_nav(code)?;
+                let mut rows = Vec::new();
+                let mut divs = Vec::new();
+                for r in db_rows {
+                    let Ok(d) = chrono::NaiveDate::parse_from_str(&r.trade_date, "%Y-%m-%d") else {
+                        continue;
+                    };
+                    let is_div = r.is_dividend_day.unwrap_or(false);
+                    if is_div {
+                        divs.push(d);
+                    }
+                    if let Some(nav) = r.unit_nav.filter(|n| n.is_finite() && *n >= crate::core::etf_metrics::MIN_NAV) {
+                        rows.push((d, nav, is_div));
+                    }
+                }
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                let last = rows.last().map(|(d, _, _)| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+                Ok(Some(((rows, divs), last)))
+            },
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+    let (rows, divs) = outcome.value;
+    Ok((rows, divs, outcome.stale))
+}
+
+/// 纯解析蛋卷单个指数估值快照：`(YYYY-MM-DD, pe, pb, dividend_yield_pct)`。
+pub fn parse_danjuan_detail(
+    text: &str,
+) -> Result<crate::core::db::IndexValuationPoint> {
+    let v: Value = serde_json::from_str(text)?;
+    let d = v
+        .get("data")
+        .ok_or_else(|| anyhow!("danjuan detail 无 data 对象"))?;
+    let ts_ms = d
+        .get("ts")
+        .and_then(|x| x.as_i64())
+        .ok_or_else(|| anyhow!("danjuan detail 缺 ts"))?;
+    let dt = chrono::DateTime::from_timestamp_millis(ts_ms)
+        .ok_or_else(|| anyhow!("danjuan ts 非法：{ts_ms}"))?;
+    let date = dt.with_timezone(&cst_offset()).format("%Y-%m-%d").to_string();
+    let pos = |k: &str| d.get(k).and_then(|x| x.as_f64()).filter(|val| val.is_finite() && *val > 0.0);
+    let pe = pos("pe");
+    let pb = pos("pb");
+    // 蛋卷 yeild 字段为小数（如 0.0138 表示 1.38%），统一转换为百分点。
+    let dy_pct = d
+        .get("yeild")
+        .and_then(|x| x.as_f64())
+        .filter(|val| val.is_finite() && *val >= 0.0)
+        .map(|y| y * 100.0);
+    Ok((date, pe, pb, dy_pct))
+}
+
+/// 纯解析蛋卷历史估值序列（`index_eva_pe_growths` / `index_eva_pb_growths`）。
+pub fn parse_danjuan_history(
+    text: &str,
+    array_key: &str,
+    value_key: &str,
+) -> Result<Vec<(String, f64)>> {
+    let v: Value = serde_json::from_str(text)?;
+    let rows = v
+        .pointer(&format!("/data/{array_key}"))
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("danjuan 无 /data/{array_key}"))?;
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+    for r in rows {
+        let Some(ts_ms) = r.get("ts").and_then(|x| x.as_i64()) else { continue };
+        let Some(dt) = chrono::DateTime::from_timestamp_millis(ts_ms) else { continue };
+        let Some(val) = r.get(value_key).and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x > 0.0) else {
+            continue;
+        };
+        let date = dt.with_timezone(&cst_offset()).format("%Y-%m-%d").to_string();
+        by_date.insert(date, val);
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("danjuan {array_key} 空序列"));
+    }
+    Ok(by_date.into_iter().collect())
+}
+
+fn danjuan_pe_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
+    let dj = danjuan_symbol(code).ok_or_else(|| anyhow!("蛋卷不支持指数：{code}"))?;
+    let hist_url = format!("https://danjuanfunds.com/djapi/index_eva/pe_history/{dj}?day=all");
+    let hist_text = http_text(
+        &hist_url,
+        Some("https://danjuanfunds.com/"),
+        "danjuan",
+        crate::core::source_registry::DatasetId::IndexPe,
     )?;
-    let (as_of, value) =
-        parse_eastmoney_kline_close(&text).ok_or_else(|| anyhow!("AH_PREMIUM_PARSE_FAILED"))?;
+    let mut by_date: BTreeMap<String, f64> = parse_danjuan_history(&hist_text, "index_eva_pe_growths", "pe")?
+        .into_iter()
+        .collect();
+    let detail_url = format!("https://danjuanfunds.com/djapi/index_eva/detail/{dj}");
+    if let Ok(detail_text) = http_text(
+        &detail_url,
+        Some("https://danjuanfunds.com/"),
+        "danjuan",
+        crate::core::source_registry::DatasetId::IndexPe,
+    ) {
+        if let Ok((date, Some(pe), _, _)) = parse_danjuan_detail(&detail_text) {
+            by_date.insert(date, pe);
+        }
+    }
+    Ok(by_date.into_iter().collect())
+}
+
+fn danjuan_pb_series_uncached(code: &str) -> Result<Vec<(String, f64)>> {
+    let dj = danjuan_symbol(code).ok_or_else(|| anyhow!("蛋卷不支持指数：{code}"))?;
+    let hist_url = format!("https://danjuanfunds.com/djapi/index_eva/pb_history/{dj}?day=all");
+    let hist_text = http_text(
+        &hist_url,
+        Some("https://danjuanfunds.com/"),
+        "danjuan",
+        crate::core::source_registry::DatasetId::IndexPb,
+    )?;
+    let mut by_date: BTreeMap<String, f64> = parse_danjuan_history(&hist_text, "index_eva_pb_growths", "pb")?
+        .into_iter()
+        .collect();
+    let detail_url = format!("https://danjuanfunds.com/djapi/index_eva/detail/{dj}");
+    if let Ok(detail_text) = http_text(
+        &detail_url,
+        Some("https://danjuanfunds.com/"),
+        "danjuan",
+        crate::core::source_registry::DatasetId::IndexPb,
+    ) {
+        if let Ok((date, _, Some(pb), _)) = parse_danjuan_detail(&detail_text) {
+            by_date.insert(date, pb);
+        }
+    }
+    Ok(by_date.into_iter().collect())
+}
+
+fn danjuan_dividend_uncached(code: &str) -> Result<Vec<(String, f64)>> {
+    let dj = danjuan_symbol(code).ok_or_else(|| anyhow!("蛋卷不支持指数：{code}"))?;
+    let detail_url = format!("https://danjuanfunds.com/djapi/index_eva/detail/{dj}");
+    let detail_text = http_text(
+        &detail_url,
+        Some("https://danjuanfunds.com/"),
+        "danjuan",
+        crate::core::source_registry::DatasetId::IndexDividend,
+    )?;
+    let (date, _, _, dy) = parse_danjuan_detail(&detail_text)?;
+    let val = dy.ok_or_else(|| anyhow!("danjuan {code} 缺少股息率"))?;
+    Ok(vec![(date, val)])
+}
+
+/// 统一获取指数 PE 序列（按指数代码路由：399006 走 danjuan；其余 csindex → danjuan；合并 SQLite 持久化历史并支持断网降级）。
+pub fn index_pe_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
+    cached_json_with(&format!("pe_{code}"), false, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let preferred: &[&str] = if code == "399006" {
+            &["danjuan", "cnindex"]
+        } else {
+            &["csindex", "danjuan"]
+        };
+        let mut merged: BTreeMap<String, f64> = BTreeMap::new();
+        let mut pe_watermark_date: Option<String> = None;
+        if let Ok(db_read) = crate::core::db::ShisuiDb::open() {
+            if let Ok(Some(wm)) = db_read.get_watermark(DatasetId::IndexPe.as_str(), code) {
+                pe_watermark_date = wm.last_trade_date;
+            }
+            if let Ok(existing) = db_read.query_index_valuation(code) {
+                for r in existing {
+                    if let Some(pe) = r.pe {
+                        merged.insert(r.trade_date, pe);
+                    }
+                }
+            }
+        }
+        let cs_start = if merged.len() >= 120 {
+            incremental_start_yyyymmdd(pe_watermark_date.as_deref(), "20050101")
+        } else {
+            "20050101".to_string()
+        };
+        let outcome = router
+            .route(
+                DatasetId::IndexPe,
+                code,
+                Some(preferred),
+                |src| match src {
+                    "csindex" => csindex_pe_series_with_start(code, &cs_start).map_err(|e| format!("{e:#}")),
+                    "danjuan" => danjuan_pe_series_uncached(code).map_err(|e| format!("{e:#}")),
+                    other => Err(format!("{other} 暂不支持 {code} PE 序列")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_index_valuation(code)?;
+                    let series: Vec<(String, f64)> = rows
+                        .into_iter()
+                        .filter_map(|r| r.pe.map(|pe| (r.trade_date, pe)))
+                        .collect();
+                    if series.is_empty() {
+                        return Ok(None);
+                    }
+                    let last = series.last().map(|r| r.0.clone()).unwrap_or_default();
+                    Ok(Some((series, last)))
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+
+        for (raw_d, v) in &outcome.value {
+            let d = normalize_date(raw_d);
+            if d.len() == 10 {
+                merged.insert(d, *v);
+            }
+        }
+        if !outcome.stale {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
+                    .value
+                    .iter()
+                    .filter_map(|(raw_d, pe)| {
+                        let d = normalize_date(raw_d);
+                        (d.len() == 10 && *pe > 0.0).then_some((d, Some(*pe), None, None))
+                    })
+                    .collect();
+                let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
+                let _ = db.record_sync_success(
+                    DatasetId::IndexPe.as_str(),
+                    code,
+                    merged.keys().next_back().map(String::as_str),
+                    &outcome.active_source,
+                );
+            }
+        } else {
+            record_stale_route(DatasetId::IndexPe.as_str(), code, &outcome);
+        }
+        Ok(merged.into_iter().collect())
+    })
+}
+
+/// 统一获取指数 PB 序列（danjuan 历史+快照，写入/读取 SQLite `index_valuation` 增量库）。
+pub fn index_pb_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
+    cached_json_with(&format!("pb_{code}"), false, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let outcome = router
+            .route(
+                DatasetId::IndexPb,
+                code,
+                Some(&["danjuan", "cnindex"]),
+                |src| match src {
+                    "danjuan" => danjuan_pb_series_uncached(code).map_err(|e| format!("{e:#}")),
+                    other => Err(format!("{other} 暂不支持 {code} PB 序列")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_index_valuation(code)?;
+                    let series: Vec<(String, f64)> = rows
+                        .into_iter()
+                        .filter_map(|r| r.pb.map(|pb| (r.trade_date, pb)))
+                        .collect();
+                    if series.is_empty() {
+                        return Ok(None);
+                    }
+                    let last = series.last().map(|r| r.0.clone()).unwrap_or_default();
+                    Ok(Some((series, last)))
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let mut merged: BTreeMap<String, f64> = BTreeMap::new();
+        if let Ok(db_read) = crate::core::db::ShisuiDb::open() {
+            if let Ok(existing) = db_read.query_index_valuation(code) {
+                for r in existing {
+                    if let Some(pb) = r.pb {
+                        merged.insert(r.trade_date, pb);
+                    }
+                }
+            }
+        }
+        for (raw_d, v) in &outcome.value {
+            let d = normalize_date(raw_d);
+            if d.len() == 10 {
+                merged.insert(d, *v);
+            }
+        }
+        if !outcome.stale {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
+                    .value
+                    .iter()
+                    .filter_map(|(raw_d, pb)| {
+                        let d = normalize_date(raw_d);
+                        (d.len() == 10 && *pb > 0.0).then_some((d, None, Some(*pb), None))
+                    })
+                    .collect();
+                let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
+                let _ = db.record_sync_success(
+                    DatasetId::IndexPb.as_str(),
+                    code,
+                    merged.keys().next_back().map(String::as_str),
+                    &outcome.active_source,
+                );
+            }
+        } else {
+            record_stale_route(DatasetId::IndexPb.as_str(), code, &outcome);
+        }
+        Ok(merged.into_iter().collect())
+    })
+}
+
+/// 统一获取指数股息率序列（csindex indicator.xls / danjuan 备源 + SQLite 持久化与降级）。
+pub fn index_dividend_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
+    cached_json_with(&format!("div_series_{code}"), false, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let preferred: &[&str] = if code == "399006" {
+            &["danjuan"]
+        } else {
+            &["csindex", "danjuan"]
+        };
+        let outcome = router
+            .route(
+                DatasetId::IndexDividend,
+                code,
+                Some(preferred),
+                |src| match src {
+                    "csindex" => csindex_indicator_uncached(code)
+                        .map(|rows| {
+                            rows.into_iter()
+                                .filter(|(_, _, dy)| dy.is_finite() && *dy >= 0.0)
+                                .map(|(d, _, dy)| (normalize_date(&d), dy))
+                                .filter(|(d, _)| d.len() == 10)
+                                .collect()
+                        })
+                        .map_err(|e| format!("{e:#}")),
+                    "danjuan" => danjuan_dividend_uncached(code).map_err(|e| format!("{e:#}")),
+                    other => Err(format!("{other} 暂不支持 {code} 股息率")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_index_valuation(code)?;
+                    let series: Vec<(String, f64)> = rows
+                        .into_iter()
+                        .filter_map(|r| r.dividend_yield.map(|dy| (r.trade_date, dy)))
+                        .collect();
+                    if series.is_empty() {
+                        return Ok(None);
+                    }
+                    let last = series.last().map(|r| r.0.clone()).unwrap_or_default();
+                    Ok(Some((series, last)))
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let mut merged: BTreeMap<String, f64> = BTreeMap::new();
+        if let Ok(db_read) = crate::core::db::ShisuiDb::open() {
+            if let Ok(existing) = db_read.query_index_valuation(code) {
+                for r in existing {
+                    if let Some(dy) = r.dividend_yield {
+                        merged.insert(r.trade_date, dy);
+                    }
+                }
+            }
+        }
+        for (raw_d, v) in &outcome.value {
+            let d = normalize_date(raw_d);
+            if d.len() == 10 {
+                merged.insert(d, *v);
+            }
+        }
+        if !outcome.stale {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
+                    .value
+                    .iter()
+                    .filter_map(|(raw_d, dy)| {
+                        let d = normalize_date(raw_d);
+                        (d.len() == 10 && *dy >= 0.0).then_some((d, None, None, Some(*dy)))
+                    })
+                    .collect();
+                let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
+                let _ = db.record_sync_success(
+                    DatasetId::IndexDividend.as_str(),
+                    code,
+                    merged.keys().next_back().map(String::as_str),
+                    &outcome.active_source,
+                );
+            }
+        } else {
+            record_stale_route(DatasetId::IndexDividend.as_str(), code, &outcome);
+        }
+        Ok(merged.into_iter().collect())
+    })
+}
+
+/// 纯解析 Eastmoney push2his 日 K 序列为升序 `(YYYY-MM-DD, close)`（HSAHP 5 年历史使用）。
+pub fn parse_eastmoney_kline_series(body: &str) -> Result<Vec<(String, f64)>> {
+    let v: Value = serde_json::from_str(body)?;
+    let klines = v
+        .pointer("/data/klines")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("EASTMONEY_KLINE_EMPTY"))?;
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+    for row in klines {
+        let Some(line) = row.as_str() else { continue };
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let date = normalize_date(parts[0]);
+        if date.len() != 10 {
+            continue;
+        }
+        if let Ok(close) = parts[2].trim().parse::<f64>() {
+            if close.is_finite() && close > 0.0 {
+                by_date.insert(date, close);
+            }
+        }
+    }
+    if by_date.is_empty() {
+        return Err(anyhow!("AH_PREMIUM_PARSE_FAILED"));
+    }
+    Ok(by_date.into_iter().collect())
+}
+
+pub fn ah_premium_from_series(series: &[(String, f64)]) -> Result<AhPremiumInfo> {
+    let (as_of, value) = series
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow!("AH_PREMIUM_PARSE_FAILED"))?;
+    let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
+    let ah_premium_pct = if vals.len() >= 250 {
+        let less_or_eq = vals.iter().filter(|&&v| v <= value).count();
+        Some((less_or_eq as f64) / (vals.len() as f64))
+    } else {
+        None
+    };
     Ok(AhPremiumInfo {
         value,
         as_of,
         source: "东方财富 HSAHP".into(),
+        ah_premium_pct,
+        sample_days: vals.len(),
     })
+}
+
+fn ah_premium_info_uncached() -> Result<AhPremiumInfo> {
+    let url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSAHP&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=0&end=20500101&lmt=1250";
+    use crate::core::source_registry::{DatasetId, SourceRouter};
+    let router = SourceRouter::global();
+    let outcome = router
+        .route(
+            DatasetId::AhPremium,
+            "HSAHP",
+            None,
+            |_| {
+                let text = http_text(
+                    url,
+                    Some("https://quote.eastmoney.com/"),
+                    "eastmoney",
+                    DatasetId::AhPremium,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                parse_eastmoney_kline_series(&text).map_err(|e| format!("{e:#}"))
+            },
+            || {
+                let db = crate::core::db::ShisuiDb::open()?;
+                let rows = db.query_macro_series("ah_premium", None)?;
+                let series: Vec<(String, f64)> = rows
+                    .into_iter()
+                    .filter_map(|r| r.value.map(|v| (r.trade_date, v)))
+                    .collect();
+                if series.is_empty() {
+                    return Ok(None);
+                }
+                let last = series.last().map(|r| r.0.clone()).unwrap_or_default();
+                Ok(Some((series, last)))
+            },
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let mut merged: BTreeMap<String, f64> = BTreeMap::new();
+    if let Ok(db_read) = crate::core::db::ShisuiDb::open() {
+        if let Ok(existing) = db_read.query_macro_series("ah_premium", None) {
+            for r in existing {
+                if let Some(v) = r.value {
+                    merged.insert(r.trade_date, v);
+                }
+            }
+        }
+    }
+    for (d, v) in &outcome.value {
+        merged.insert(d.clone(), *v);
+    }
+    let full_series: Vec<(String, f64)> = merged.into_iter().collect();
+    if !outcome.stale {
+        if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+            let db_rows: Vec<crate::core::db::MacroPointInput<'_>> = outcome
+                .value
+                .iter()
+                .map(|(d, v)| (d.as_str(), Some(*v), Some(d.as_str()), None))
+                .collect();
+            let _ = db.upsert_macro_series("ah_premium", &db_rows, &outcome.active_source);
+            let _ = db.record_sync_success(
+                DatasetId::AhPremium.as_str(),
+                "HSAHP",
+                full_series.last().map(|r| r.0.as_str()),
+                &outcome.active_source,
+            );
+        }
+    } else {
+        record_stale_route(DatasetId::AhPremium.as_str(), "HSAHP", &outcome);
+    }
+    let mut info = ah_premium_from_series(&full_series)?;
+    if outcome.stale {
+        info.source = "本地 SQLite（HSAHP）".into();
+    }
+    Ok(info)
 }
 
 /// 沪深300 核心资产 PE 与成长/中盘风格指数 PE 的估值剪刀差（纯计算，缺失不补 0）。
@@ -3342,7 +4395,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         }
         _ => None,
     };
-    let review = valuation::build_review(&valuation::ReviewInput {
+    let mut review = valuation::build_review(&valuation::ReviewInput {
         eval: eval_date,
         pe_series: pe_inputs
             .iter()
@@ -3381,6 +4434,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
             .as_ref()
             .map(|s| (s.spread, s.as_of.clone())),
     });
+    review.apply_ah_premium_pct(ah_premium.as_ref().and_then(|a| a.ah_premium_pct));
     // 兼容展示列：PE 现值/截至日与分位均来自模块（单一口径，不再各自计算）。
     let pe_rows: Vec<PeRow> = review
         .pe
@@ -3488,6 +4542,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         review,
         ah_premium,
         valuation_scissors,
+        degraded_note: None,
     })
 }
 
@@ -3585,7 +4640,7 @@ pub fn csindex_pe_series_with(
     force: bool,
 ) -> Result<Cached<Vec<(String, f64)>>> {
     cached_json_with(&format!("pe_{code}"), force, || {
-        csindex_pe_series_uncached(code)
+        csindex_pe_series_with_start(code, "20050101")
     })
 }
 
@@ -3594,7 +4649,59 @@ pub fn bond10_series() -> Result<Cached<Vec<(String, f64)>>> {
 }
 
 pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with("bond10", force, bond10_series_uncached)
+    cached_json_with("bond10", force, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let outcome = router
+            .route(
+                DatasetId::Bond10,
+                "10y",
+                None,
+                |src| match src {
+                    "eastmoney" => bond10_series_uncached().map_err(|e| format!("{e:#}")),
+                    other => Err(format!("{other} 备源暂需手动更新")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_macro_series("bond_10y", None)?;
+                    let series: Vec<(String, f64)> = rows
+                        .into_iter()
+                        .filter_map(|r| r.value.map(|v| (r.trade_date, v)))
+                        .collect();
+                    if series.is_empty() {
+                        return Ok(None);
+                    }
+                    let last = series.last().map(|r| r.0.clone()).unwrap_or_default();
+                    Ok(Some((series, last)))
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        if !outcome.stale {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let db_rows: Vec<(String, Option<f64>)> = outcome
+                    .value
+                    .iter()
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .map(|(d, v)| (normalize_date(d), Some(*v)))
+                    .filter(|(d, _)| d.len() == 10)
+                    .collect();
+                let refs: Vec<crate::core::db::MacroPointInput<'_>> = db_rows
+                    .iter()
+                    .map(|(d, v)| (d.as_str(), *v, None, None))
+                    .collect();
+                let _ = db.upsert_macro_series("bond_10y", &refs, &outcome.active_source);
+                let _ = db.record_sync_success(
+                    DatasetId::Bond10.as_str(),
+                    "10y",
+                    db_rows.last().map(|r| r.0.as_str()),
+                    &outcome.active_source,
+                );
+            }
+        } else {
+            record_stale_route(DatasetId::Bond10.as_str(), "10y", &outcome);
+        }
+        Ok(outcome.value)
+    })
 }
 
 pub fn margin_info() -> Result<Cached<MarginInfo>> {
@@ -3602,7 +4709,57 @@ pub fn margin_info() -> Result<Cached<MarginInfo>> {
 }
 
 pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
-    cached_json_with("margin2", force, margin_info_uncached)
+    cached_json_with("margin2", force, || {
+        use crate::core::source_registry::{DatasetId, SourceRouter};
+        let router = SourceRouter::global();
+        let outcome = router
+            .route(
+                DatasetId::Margin,
+                "cn",
+                None,
+                |src| match src {
+                    "eastmoney" => margin_info_uncached().map_err(|e| format!("{e:#}")),
+                    other => Err(format!("未知两融源：{other}")),
+                },
+                || {
+                    let db = crate::core::db::ShisuiDb::open()?;
+                    let rows = db.query_macro_series("margin_pct_float", None)?;
+                    let Some(last) = rows.last() else {
+                        return Ok(None);
+                    };
+                    if let Some(meta) = last.meta_json.as_deref() {
+                        if let Ok(info) = serde_json::from_str::<MarginInfo>(meta) {
+                            return Ok(Some((info, last.trade_date.clone())));
+                        }
+                    }
+                    Ok(None)
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
+        if !outcome.stale {
+            let info = &outcome.value;
+            let date = normalize_date(&info.as_of);
+            if date.len() == 10 {
+                if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                    let meta = serde_json::to_string(info).ok();
+                    let _ = db.upsert_macro_series(
+                        "margin_pct_float",
+                        &[(date.as_str(), info.pct_float, Some(date.as_str()), meta.as_deref())],
+                        &outcome.active_source,
+                    );
+                    let _ = db.record_sync_success(
+                        DatasetId::Margin.as_str(),
+                        "cn",
+                        Some(&date),
+                        &outcome.active_source,
+                    );
+                }
+            }
+        } else {
+            record_stale_route(DatasetId::Margin.as_str(), "cn", &outcome);
+        }
+        Ok(outcome.value)
+    })
 }
 
 pub fn ah_premium_info() -> Result<Cached<AhPremiumInfo>> {
@@ -3611,10 +4768,6 @@ pub fn ah_premium_info() -> Result<Cached<AhPremiumInfo>> {
 
 pub fn ah_premium_info_with(force: bool) -> Result<Cached<AhPremiumInfo>> {
     cached_json_with("ah_premium", force, ah_premium_info_uncached)
-}
-
-pub fn csindex_indicator(code: &str) -> Result<Cached<Vec<(String, f64, f64)>>> {
-    csindex_indicator_with(code, false)
 }
 
 pub fn csindex_indicator_with(
@@ -5722,6 +6875,44 @@ mod cache_tests {
         assert!((scissors.spread - 12.0).abs() < 1e-9);
         assert!((scissors.ratio - 2.0).abs() < 1e-9);
         assert!(compute_valuation_scissors("000300", 0.0, "000905", 24.0, "2026-12-04").is_none());
+
+        // 5 年 AH 溢价分位计算（≥250 日产出分位，<250 日为 None）。
+        let long_series: Vec<(String, f64)> = (0..300)
+            .map(|i| (format!("2025-01-{:02}", (i % 28) + 1), 120.0 + (i % 30) as f64))
+            .collect();
+        let ah_long = ah_premium_from_series(&long_series).unwrap();
+        assert_eq!(ah_long.sample_days, 300);
+        assert!(ah_long.ah_premium_pct.is_some());
+        let short_series: Vec<(String, f64)> = (0..50)
+            .map(|i| (format!("2026-01-{:02}", (i % 28) + 1), 130.0))
+            .collect();
+        let ah_short = ah_premium_from_series(&short_series).unwrap();
+        assert!(ah_short.ah_premium_pct.is_none());
+    }
+
+    #[test]
+    fn danjuan_and_eastmoney_etf_and_lsjz_parsers_work_offline() {
+        let em_kline = r#"{"data":{"klines":["2026-12-10,4.076,4.093,4.135,4.069,8300363,3404481007.000","2026-12-11,4.060,4.067,4.075,4.025,10973909,4444856259.000"]}}"#;
+        let pts = parse_eastmoney_kline_points(em_kline, 10).unwrap();
+        assert_eq!(pts.len(), 2);
+        assert!((pts[1].amount_yi.unwrap() - 44.44856259).abs() < 1e-6);
+
+        let dj_detail = r#"{"data":{"index_code":"SZ399006","pe":26.17,"pb":3.70,"yeild":0.0138,"ts":1796918400000}}"#;
+        let (dt, pe, pb, dy) = parse_danjuan_detail(dj_detail).unwrap();
+        assert_eq!(dt.len(), 10);
+        assert!((pe.unwrap() - 26.17).abs() < 1e-6);
+        assert!((pb.unwrap() - 3.70).abs() < 1e-6);
+        assert!((dy.unwrap() - 1.38).abs() < 1e-6);
+
+        let dj_hist = r#"{"data":{"index_eva_pb_growths":[{"pb":3.5,"ts":1702224000000},{"pb":3.7,"ts":1796918400000}]}}"#;
+        let pb_rows = parse_danjuan_history(dj_hist, "index_eva_pb_growths", "pb").unwrap();
+        assert_eq!(pb_rows.len(), 2);
+
+        let lsjz = r#"{"Data":{"LSJZList":[{"FSRQ":"2026-12-11","DWJZ":"4.0640","FHSP":""},{"FSRQ":"2026-12-10","DWJZ":"4.0932","FHSP":"每份派0.05"}]}}"#;
+        let navs = parse_lsjz_nav_rows(lsjz).unwrap();
+        assert_eq!(navs.len(), 2);
+        assert!(navs[0].2);
+        assert!(!navs[1].2);
     }
 }
 

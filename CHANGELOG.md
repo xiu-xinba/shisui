@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- **本地 SQLite 增量底座**（`<data_dir>/shisui.db`，WAL + 幂等迁移）：`index_daily` / `index_valuation` / `macro_series` / `etf_daily_nav` / `stock_financials` / `sync_watermark` / `portfolio_ledger` 七张表；Pack v1 → SQLite 事务化幂等导入（空库启动自动播种 + 设置页手动触发）；缺失值一律保留 `NULL`，财报查询严格 `disclosed_at <= eval_date`。
+- **可执行数据源路由 `SourceRouter`**：多源优先级故障切换、熔断（10 分钟内连续失败 ≥3 次冷却 5 分钟），全源失败时降级读本地库并标 `stale = true`；预留 `tushare` / `lixinger` Token（脱敏展示，未配置时自动跳过）。
+- **数据补齐**：创业板指 PE/股息率、六大核心指数 PB 与 PB 分位（激活 `implied_roe_proxy`）；个股 3–5 年多期财报自动抓取（东财 F10，银行等金融股自动豁免 OE 类指标）；AH 溢价 5 年历史分位。
+- **罗盘 ETF 产品层**：20 日平均成交额、当日折溢价、60 日除息跟踪误差接入真实数据。
+- 设置页数据健康新增逐数据集当前来源、本地库最新日期与降级/熔断状态。
+
+### Fixed
+
+- 宽基/成长指数不再因股息率差 ≤ -1.0% 被判为高估（仅红利类指数使用该绝对锚）；MA200 收盘持平时显示「持平 MA200」。
+- ETF 规模快照日期晚于评估日时不再注入未来数据。
+- 行情抓取的连接层 SSRF 防护放行代理 fake-ip 段（198.18.0.0/15），避免开启 TUN/fake-ip 的用户全部行情失败；抓取 Agent 复用连接池。
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

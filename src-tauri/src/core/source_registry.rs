@@ -1,8 +1,15 @@
-//! P1.1 数据源注册表（静态登记，不改变现有抓取行为）。
+//! Phase 3 可执行多源路由层（`SourceRouter` + 10 分钟/3 次失败/5 分钟冷却熔断器）。
 //!
-//! 每个数据集登记若干源，每条登记带该数据集内的 priority（0 最小/最高优先）。
-//! 本模块只提供查询；抓取顺序仍由 data.rs 现有代码决定，尚未接线 SourceStatus。
-//! 许可信息未核实的源必须 `license_url = None` + `license_note`，不得伪造链接。
+//! 按 `priority` 顺序调度主源与备源，支持指定首选源序列（如 399006 优先走 CNIndex/Danjuan）、
+//! 短时熔断跳过，以及全源失败时的本地 SQLite 优雅降级。
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const BREAKER_WINDOW_SECS: i64 = 600;
+pub const BREAKER_FAILURE_THRESHOLD: u32 = 3;
+pub const BREAKER_COOLDOWN_SECS: i64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DatasetId {
@@ -10,12 +17,14 @@ pub enum DatasetId {
     Quotes,
     Breadth,
     IndexPe,
+    IndexPb,
     IndexDividend,
     Bond10,
     Margin,
     AhPremium,
     EtfDaily,
     EtfNav,
+    StockFinancials,
 }
 
 impl DatasetId {
@@ -25,28 +34,48 @@ impl DatasetId {
             DatasetId::Quotes => "Quotes",
             DatasetId::Breadth => "Breadth",
             DatasetId::IndexPe => "IndexPe",
+            DatasetId::IndexPb => "IndexPb",
             DatasetId::IndexDividend => "IndexDividend",
             DatasetId::Bond10 => "Bond10",
             DatasetId::Margin => "Margin",
             DatasetId::AhPremium => "AhPremium",
             DatasetId::EtfDaily => "EtfDaily",
             DatasetId::EtfNav => "EtfNav",
+            DatasetId::StockFinancials => "StockFinancials",
         }
     }
 
-    #[allow(dead_code)] // 测试与后续接线使用。
+    pub fn label(self) -> &'static str {
+        match self {
+            DatasetId::IndexDaily => "指数日线",
+            DatasetId::Quotes => "实时报价",
+            DatasetId::Breadth => "市场涨跌家数",
+            DatasetId::IndexPe => "指数 PE",
+            DatasetId::IndexPb => "指数 PB",
+            DatasetId::IndexDividend => "指数股息率",
+            DatasetId::Bond10 => "10Y 国债收益率",
+            DatasetId::Margin => "两融数据",
+            DatasetId::AhPremium => "AH 股溢价",
+            DatasetId::EtfDaily => "ETF 日线成交额",
+            DatasetId::EtfNav => "ETF 净值与分红",
+            DatasetId::StockFinancials => "个股多期财报",
+        }
+    }
+
     pub fn all() -> &'static [DatasetId] {
         &[
             DatasetId::IndexDaily,
             DatasetId::Quotes,
             DatasetId::Breadth,
             DatasetId::IndexPe,
+            DatasetId::IndexPb,
             DatasetId::IndexDividend,
             DatasetId::Bond10,
             DatasetId::Margin,
             DatasetId::AhPremium,
             DatasetId::EtfDaily,
             DatasetId::EtfNav,
+            DatasetId::StockFinancials,
         ]
     }
 }
@@ -62,19 +91,30 @@ const fn dp(dataset: DatasetId, priority: u8) -> DatasetPriority {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // P1.1 登记结构；抓取顺序接线前仅测试读取。
 pub struct SourceSpec {
     pub id: &'static str,
     /// 同一 source 对不同 dataset 可有不同优先级（0 最高）。
     pub datasets: &'static [DatasetPriority],
+    #[allow(dead_code)]
     pub cadence: &'static str,
     pub license_url: Option<&'static str>,
     pub license_note: &'static str,
     pub enabled: bool,
 }
 
-#[allow(dead_code)] // P1.1 静态登记；抓取顺序接线前仅测试读取。
 pub static SOURCES: &[SourceSpec] = &[
+    SourceSpec {
+        id: "csindex",
+        datasets: &[
+            dp(DatasetId::IndexDaily, 0),
+            dp(DatasetId::IndexPe, 0),
+            dp(DatasetId::IndexDividend, 0),
+        ],
+        cadence: "日频",
+        license_url: None,
+        license_note: "需逐源核对",
+        enabled: true,
+    },
     SourceSpec {
         id: "sina",
         datasets: &[
@@ -99,12 +139,38 @@ pub static SOURCES: &[SourceSpec] = &[
         enabled: true,
     },
     SourceSpec {
+        id: "cnindex",
+        datasets: &[
+            dp(DatasetId::IndexDaily, 3),
+            dp(DatasetId::IndexPe, 1),
+            dp(DatasetId::IndexPb, 1),
+            dp(DatasetId::IndexDividend, 2),
+        ],
+        cadence: "日频",
+        license_url: None,
+        license_note: "深证/国证指数公开接口，需逐源核对",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "danjuan",
+        datasets: &[
+            dp(DatasetId::IndexPe, 2),
+            dp(DatasetId::IndexPb, 0),
+            dp(DatasetId::IndexDividend, 1),
+        ],
+        cadence: "周频+日快照",
+        license_url: None,
+        license_note: "公开估值聚合接口，需逐源核对",
+        enabled: true,
+    },
+    SourceSpec {
         id: "eastmoney",
         datasets: &[
             dp(DatasetId::Breadth, 0),
             dp(DatasetId::Bond10, 0),
             dp(DatasetId::Margin, 0),
             dp(DatasetId::AhPremium, 0),
+            dp(DatasetId::EtfDaily, 2),
         ],
         cadence: "日频",
         license_url: None,
@@ -120,15 +186,11 @@ pub static SOURCES: &[SourceSpec] = &[
         enabled: true,
     },
     SourceSpec {
-        id: "csindex",
-        datasets: &[
-            dp(DatasetId::IndexDaily, 0),
-            dp(DatasetId::IndexPe, 0),
-            dp(DatasetId::IndexDividend, 0),
-        ],
+        id: "chinabond",
+        datasets: &[dp(DatasetId::Bond10, 1)],
         cadence: "日频",
         license_url: None,
-        license_note: "需逐源核对",
+        license_note: "中债公开收益率备源，需逐源核对",
         enabled: true,
     },
     SourceSpec {
@@ -139,10 +201,33 @@ pub static SOURCES: &[SourceSpec] = &[
         license_note: "需逐源核对",
         enabled: true,
     },
+    SourceSpec {
+        id: "tiantian",
+        datasets: &[dp(DatasetId::EtfNav, 1)],
+        cadence: "日频-T+1",
+        license_url: None,
+        license_note: "天天基金/东财F10净值备源，需逐源核对",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "eastmoney_f10",
+        datasets: &[dp(DatasetId::StockFinancials, 0)],
+        cadence: "季度/年度",
+        license_url: None,
+        license_note: "东方财富 F10 公开财报数据，需逐源核对",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "cninfo",
+        datasets: &[dp(DatasetId::StockFinancials, 1)],
+        cadence: "季度/年度",
+        license_url: None,
+        license_note: "巨潮资讯公开公告/财报备源，需逐源核对",
+        enabled: true,
+    },
 ];
 
 /// 某数据集内启用的源，按 priority 升序（0 最高优先）。
-#[allow(dead_code)] // 抓取顺序接线前仅测试读取。
 pub fn sources_for(dataset: DatasetId) -> Vec<&'static SourceSpec> {
     let mut list: Vec<(&'static SourceSpec, u8)> = SOURCES
         .iter()
@@ -158,19 +243,252 @@ pub fn sources_for(dataset: DatasetId) -> Vec<&'static SourceSpec> {
     list.into_iter().map(|(s, _)| s).collect()
 }
 
-/// 某源对指定数据集的优先级；未登记返回 None。
-#[allow(dead_code)] // P1.4 路由/测试查询使用。
-pub fn priority_for(source: &SourceSpec, dataset: DatasetId) -> Option<u8> {
-    source
-        .datasets
-        .iter()
-        .find(|d| d.dataset == dataset)
-        .map(|d| d.priority)
-}
-
-#[allow(dead_code)] // P1.1 静态登记，抓取顺序接线前仅测试读取。
 pub fn find_source(id: &str) -> Option<&'static SourceSpec> {
     SOURCES.iter().find(|s| s.id == id)
+}
+
+#[derive(Clone, Debug, Default)]
+struct BreakerEntry {
+    failures: u32,
+    window_start_secs: i64,
+    cooldown_until_secs: Option<i64>,
+}
+
+/// 外部数据源短时熔断器：同一源 10 分钟内连续失败 ≥3 次，冷却 5 分钟。
+#[derive(Debug, Default)]
+pub struct CircuitBreaker {
+    state: Mutex<HashMap<String, BreakerEntry>>,
+}
+
+impl CircuitBreaker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self, source_id: &str, now_secs: i64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(source_id) else {
+            return false;
+        };
+        if let Some(until) = entry.cooldown_until_secs {
+            if now_secs < until {
+                return true;
+            }
+            // 冷却期结束，重置计数进入半开试探。
+            entry.cooldown_until_secs = None;
+            entry.failures = 0;
+            entry.window_start_secs = now_secs;
+        }
+        false
+    }
+
+    pub fn record_success(&self, source_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(source_id);
+    }
+
+    pub fn record_failure(&self, source_id: &str, now_secs: i64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(source_id.to_string()).or_default();
+        if entry.failures == 0 || now_secs - entry.window_start_secs > BREAKER_WINDOW_SECS {
+            entry.failures = 1;
+            entry.window_start_secs = now_secs;
+            entry.cooldown_until_secs = None;
+            return false;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= BREAKER_FAILURE_THRESHOLD {
+            entry.cooldown_until_secs = Some(now_secs + BREAKER_COOLDOWN_SECS);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteAttempt {
+    pub source_id: String,
+    #[allow(dead_code)]
+    pub ok: bool,
+    #[allow(dead_code)]
+    pub skipped_circuit_open: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteOutcome<T> {
+    pub value: T,
+    pub active_source: String,
+    pub stale: bool,
+    pub fallback_reason: Option<String>,
+    pub degraded_note: Option<String>,
+    #[allow(dead_code)]
+    pub attempts: Vec<RouteAttempt>,
+}
+
+/// 可执行数据源路由器：按登记顺序/首选列表调度，自动熔断与 SQLite 降级。
+pub struct SourceRouter {
+    breaker: CircuitBreaker,
+}
+
+impl SourceRouter {
+    pub fn new() -> Self {
+        Self {
+            breaker: CircuitBreaker::new(),
+        }
+    }
+
+    pub fn global() -> &'static SourceRouter {
+        static ROUTER: OnceLock<SourceRouter> = OnceLock::new();
+        ROUTER.get_or_init(SourceRouter::new)
+    }
+
+    pub fn is_source_open(&self, source_id: &str) -> bool {
+        self.breaker.is_open(source_id, now_unix_secs())
+    }
+
+    pub fn ordered_sources(&self, dataset: DatasetId, preferred: Option<&[&str]>) -> Vec<&'static str> {
+        let registered: Vec<&'static str> = sources_for(dataset).into_iter().map(|s| s.id).collect();
+        let Some(pref) = preferred else {
+            return registered;
+        };
+        let mut out = Vec::with_capacity(registered.len());
+        for id in pref {
+            if let Some(found) = registered.iter().copied().find(|r| r == id) {
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+        for r in registered {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    pub fn route<T, F, D>(
+        &self,
+        dataset: DatasetId,
+        _symbol: &str,
+        preferred: Option<&[&str]>,
+        try_source: F,
+        db_fallback: D,
+    ) -> Result<RouteOutcome<T>, String>
+    where
+        F: FnMut(&str) -> Result<T, String>,
+        D: FnOnce() -> Result<Option<(T, String)>, String>,
+    {
+        self.route_at(dataset, now_unix_secs(), preferred, try_source, db_fallback)
+    }
+
+    pub fn route_at<T, F, D>(
+        &self,
+        dataset: DatasetId,
+        now_secs: i64,
+        preferred: Option<&[&str]>,
+        mut try_source: F,
+        db_fallback: D,
+    ) -> Result<RouteOutcome<T>, String>
+    where
+        F: FnMut(&str) -> Result<T, String>,
+        D: FnOnce() -> Result<Option<(T, String)>, String>,
+    {
+        let candidates = self.ordered_sources(dataset, preferred);
+        let mut attempts = Vec::new();
+        let mut primary_err: Option<String> = None;
+
+        for source_id in candidates {
+            if matches!(source_id, "tushare" | "lixinger")
+                && crate::core::app_prefs::raw_data_token(source_id).is_none()
+            {
+                attempts.push(RouteAttempt {
+                    source_id: source_id.to_string(),
+                    ok: false,
+                    skipped_circuit_open: false,
+                    message: "PRO_TOKEN_NOT_CONFIGURED".to_string(),
+                });
+                continue;
+            }
+            if self.breaker.is_open(source_id, now_secs) {
+                attempts.push(RouteAttempt {
+                    source_id: source_id.to_string(),
+                    ok: false,
+                    skipped_circuit_open: true,
+                    message: "CIRCUIT_OPEN".to_string(),
+                });
+                if primary_err.is_none() {
+                    primary_err = Some(format!("{source_id}: 熔断冷却中"));
+                }
+                continue;
+            }
+            match try_source(source_id) {
+                Ok(value) => {
+                    self.breaker.record_success(source_id);
+                    attempts.push(RouteAttempt {
+                        source_id: source_id.to_string(),
+                        ok: true,
+                        skipped_circuit_open: false,
+                        message: "OK".to_string(),
+                    });
+                    return Ok(RouteOutcome {
+                        value,
+                        active_source: source_id.to_string(),
+                        stale: false,
+                        fallback_reason: primary_err,
+                        degraded_note: None,
+                        attempts,
+                    });
+                }
+                Err(err) => {
+                    self.breaker.record_failure(source_id, now_secs);
+                    if primary_err.is_none() {
+                        primary_err = Some(format!("{source_id}: {err}"));
+                    }
+                    attempts.push(RouteAttempt {
+                        source_id: source_id.to_string(),
+                        ok: false,
+                        skipped_circuit_open: false,
+                        message: err,
+                    });
+                }
+            }
+        }
+
+        if let Ok(Some((value, latest_date))) = db_fallback() {
+            return Ok(RouteOutcome {
+                value,
+                active_source: "sqlite_local".to_string(),
+                stale: true,
+                fallback_reason: Some("ALL_ONLINE_SOURCES_FAILED".to_string()),
+                degraded_note: Some(format!(
+                    "在线源暂不可用，当前展示本地库截至 {latest_date} 数据"
+                )),
+                attempts,
+            });
+        }
+
+        let summary = attempts
+            .iter()
+            .map(|a| format!("{}: {}", a.source_id, a.message))
+            .collect::<Vec<_>>()
+            .join("；");
+        Err(format!("{} 全部在线源失败且无可用本地库：{summary}", dataset.as_str()))
+    }
+}
+
+impl Default for SourceRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -190,9 +508,9 @@ mod tests {
     fn every_dataset_has_enabled_source() {
         for d in DatasetId::all() {
             assert!(
-                SOURCES.iter().any(|s| {
-                    s.enabled && s.datasets.iter().any(|entry| entry.dataset == *d)
-                }),
+                SOURCES
+                    .iter()
+                    .any(|s| s.enabled && s.datasets.iter().any(|entry| entry.dataset == *d)),
                 "{} 没有启用的源",
                 d.as_str()
             );
@@ -233,31 +551,24 @@ mod tests {
         let daily = sources_for(DatasetId::IndexDaily);
         assert_eq!(
             daily.iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec!["csindex", "sina", "tencent"]
+            vec!["csindex", "sina", "tencent", "cnindex"]
         );
         assert_eq!(
-            daily.iter()
-                .map(|s| priority_for(s, DatasetId::IndexDaily))
-                .collect::<Vec<_>>(),
-            vec![Some(0), Some(1), Some(2)]
+            sources_for(DatasetId::Breadth).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney", "legu"]
         );
-
-        let breadth = sources_for(DatasetId::Breadth);
-        assert_eq!(breadth.iter().map(|s| s.id).collect::<Vec<_>>(), vec!["eastmoney", "legu"]);
-        assert_eq!(sources_for(DatasetId::EtfDaily).iter().map(|s| s.id).collect::<Vec<_>>(), vec!["sina", "tencent"]);
-        assert_eq!(sources_for(DatasetId::IndexPe).iter().map(|s| s.id).collect::<Vec<_>>(), vec!["csindex"]);
-        assert_eq!(sources_for(DatasetId::EtfNav).first().map(|s| s.id), Some("eastmoney_fund"));
-    }
-
-    #[test]
-    fn same_source_can_have_dataset_specific_priorities() {
-        let sina = find_source("sina").expect("sina");
-        assert_eq!(priority_for(sina, DatasetId::IndexDaily), Some(1));
-        assert_eq!(priority_for(sina, DatasetId::EtfDaily), Some(0));
-        let csindex = find_source("csindex").expect("csindex");
-        assert_eq!(priority_for(csindex, DatasetId::IndexDaily), Some(0));
-        assert_eq!(priority_for(csindex, DatasetId::IndexPe), Some(0));
-        assert_eq!(priority_for(csindex, DatasetId::EtfDaily), None);
+        assert_eq!(
+            sources_for(DatasetId::EtfDaily).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["sina", "tencent", "eastmoney"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::EtfNav).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney_fund", "tiantian"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::StockFinancials).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney_f10", "cninfo"]
+        );
     }
 
     #[test]
@@ -268,5 +579,72 @@ mod tests {
             }
             assert!(!s.license_note.is_empty(), "{} 缺许可说明", s.id);
         }
+    }
+
+    #[test]
+    fn source_router_failover_and_circuit_breaker_and_sqlite_degradation() {
+        let router = SourceRouter::new();
+        let mut calls = Vec::new();
+        // 1. 主源失败自动切备源（第 1、2、3 次失败于 10 分钟窗口内，第 3 次触发熔断）。
+        for step in 0..3 {
+            let t = 10_000 + step * 30;
+            let outcome = router
+                .route_at(
+                    DatasetId::Breadth,
+                    t,
+                    None,
+                    |src| {
+                        calls.push((t, src.to_string()));
+                        if src == "eastmoney" {
+                            Err("HTTP 429".into())
+                        } else {
+                            Ok("legu_ok")
+                        }
+                    },
+                    || Ok(None),
+                )
+                .expect("备源应兜底成功");
+            assert_eq!(outcome.value, "legu_ok");
+            assert_eq!(outcome.active_source, "legu");
+            assert!(!outcome.stale);
+            assert!(outcome.fallback_reason.as_deref().unwrap().contains("eastmoney"));
+        }
+
+        // 2. 冷却期内（+60s < 300s）直接跳过 eastmoney，不触发实际调用。
+        let t_cool = 10_060 + 60;
+        let outcome = router
+            .route_at(
+                DatasetId::Breadth,
+                t_cool,
+                None,
+                |src| {
+                    calls.push((t_cool, src.to_string()));
+                    assert_ne!(src, "eastmoney", "熔断冷却期内应直接跳过");
+                    Ok("legu_direct")
+                },
+                || Ok(None),
+            )
+            .unwrap();
+        assert_eq!(outcome.value, "legu_direct");
+        assert!(outcome.attempts.iter().any(|a| a.source_id == "eastmoney" && a.skipped_circuit_open));
+
+        // 3. 全部在线源失败时，优雅降级读本地 SQLite 并标 stale = true。
+        let degraded = router
+            .route_at(
+                DatasetId::Breadth,
+                10_500,
+                None,
+                |_src| Err("network offline".into()),
+                || Ok(Some(("db_cached_breadth", "2026-12-11".to_string()))),
+            )
+            .expect("本地 SQLite 兜底应成功");
+        assert_eq!(degraded.value, "db_cached_breadth");
+        assert!(degraded.stale);
+        assert_eq!(degraded.active_source, "sqlite_local");
+        assert!(degraded
+            .degraded_note
+            .as_deref()
+            .unwrap()
+            .contains("2026-12-11"));
     }
 }

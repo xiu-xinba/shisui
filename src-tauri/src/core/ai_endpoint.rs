@@ -110,6 +110,32 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
     Ok(base)
 }
 
+/// 数据抓取等内部出站请求的通用校验：只允许 http/https，拒绝本机/环回/私有/保留 host。
+/// 与 [`validate_base_url`] 不同，这里允许查询参数与片段（行情 URL 均为固定公网主机）。
+pub fn validate_outbound_url(raw: &str) -> Result<(), String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("请求地址不得包含控制字符".to_string());
+    }
+    let Some((_scheme, host, _port)) = url_parts(raw) else {
+        return Err("请求地址必须以 http:// 或 https:// 开头".to_string());
+    };
+    if host.is_empty() {
+        return Err("请求地址缺少主机名".to_string());
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err(blocked());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if blocked_ip(ip) {
+            return Err(blocked());
+        }
+    } else if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        // 2130706433、0177.0.0.1 之类的纯数字主机变体一律拒绝。
+        return Err(blocked());
+    }
+    Ok(())
+}
+
 /// 携带 API Key 时必须使用 HTTPS；无 Key 时允许公网 HTTP。
 pub fn validate_ai_target(raw: &str, has_key: bool) -> Result<String, String> {
     let base = validate_base_url(raw)?;
@@ -136,6 +162,49 @@ impl ureq::Resolver for SafeResolver {
             ));
         }
         if addrs.iter().any(|addr| blocked_ip(addr.ip())) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                blocked(),
+            ));
+        }
+        Ok(addrs)
+    }
+}
+
+/// 198.18.0.0/15：RFC 2544 基准测试段，Clash/Surge 等代理的 fake-ip DNS 模式会把公网域名解析到这里。
+fn is_fake_ip_range(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_fake_ip_range(IpAddr::V4(v4))),
+    }
+}
+
+/// 行情/财报抓取的连接层校验：与 [`SafeResolver`] 相同地拒绝本机/内网/保留段，
+/// 但放行 fake-ip 段（198.18.0.0/15），否则开启代理 TUN/fake-ip 模式的用户会丢失全部行情。
+/// 抓取主机均为代码内固定的公网域名，fake-ip 地址只会由本机代理接管转发。
+pub struct DataResolver;
+
+impl ureq::Resolver for DataResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = netloc
+            .to_socket_addrs()
+            .map_err(std::io::Error::other)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "域名没有可用地址",
+            ));
+        }
+        if addrs
+            .iter()
+            .any(|addr| blocked_ip(addr.ip()) && !is_fake_ip_range(addr.ip()))
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 blocked(),
@@ -350,6 +419,38 @@ mod tests {
     }
 
     #[test]
+    fn outbound_url_validation_handles_query_strings_and_private_hosts() {
+        // 行情/财报接口带查询参数，必须放行公网主机。
+        assert!(validate_outbound_url(
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DMSK_FN_INCOME&pageSize=5"
+        )
+        .is_ok());
+        assert!(validate_outbound_url("http://push2his.eastmoney.com/api/qt/stock/kline/get?lmt=1250").is_ok());
+        for bad in [
+            "http://localhost:8080/api",
+            "http://api.localhost/api",
+            "http://127.0.0.1:8000/api",
+            "http://10.0.0.5/api",
+            "http://172.16.3.9/api",
+            "http://192.168.1.2/api",
+            "http://169.254.1.1/api",
+            "http://100.64.0.1/api",
+            "http://198.18.0.1/api",
+            "http://0.0.0.0/api",
+            "http://[::1]:9000/api",
+            "http://[fe80::1]/api",
+            "http://[fd00::1]/api",
+            "http://2130706433/api",
+            "ftp://example.com/api",
+            "file:///etc/passwd",
+            "example.com/api",
+            "https://example.com/api\nX-Test: 1",
+        ] {
+            assert!(validate_outbound_url(bad).is_err(), "应拒绝：{bad}");
+        }
+    }
+
+    #[test]
     fn normalizes_trailing_slash() {
         assert_eq!(
             validate_base_url("https://example.com/v1///").unwrap(),
@@ -372,6 +473,14 @@ mod tests {
         assert!(SafeResolver.resolve("10.0.0.1:80").is_err());
         assert!(SafeResolver.resolve("169.254.1.1:80").is_err());
         assert!(SafeResolver.resolve("1.1.1.1:443").is_ok());
+        // SafeResolver（AI 用户自填地址）仍拒绝 fake-ip 段；DataResolver（固定行情主机）放行。
+        assert!(SafeResolver.resolve("198.18.0.7:443").is_err());
+        assert!(DataResolver.resolve("198.18.0.7:443").is_ok());
+        assert!(DataResolver.resolve("198.19.255.1:443").is_ok());
+        assert!(DataResolver.resolve("1.1.1.1:443").is_ok());
+        for bad in ["localhost:80", "127.0.0.1:80", "10.0.0.1:80", "192.168.1.1:80", "169.254.1.1:80", "100.64.0.1:80"] {
+            assert!(DataResolver.resolve(bad).is_err(), "DataResolver 应拒绝：{bad}");
+        }
     }
 
     #[test]

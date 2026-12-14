@@ -336,7 +336,19 @@ pub fn parse_financial_text(text: String, format: String) -> Result<Value, Strin
 pub fn save_financial_report(mut report: R::FinancialReport) -> Result<String, String> {
     let dir = financials_dir();
     let path = save_financial_report_in(&dir, &mut report)?;
+    if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+        let _ = db.upsert_stock_financials(&[report], "manual_import");
+    }
     Ok(path.to_string_lossy().to_string())
+}
+
+pub async fn fetch_stock_financials(code: String, years: Option<u8>) -> Result<Value, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        crate::core::financial_fetch::fetch_stock_financials(&code, years)
+    })
+    .await
+    .map_err(|e| format!("财报拉取线程异常退出：{e}"))??;
+    serde_json::to_value(res).map_err(|e| format!("序列化财报响应失败：{e}"))
 }
 
 fn save_financial_report_in(
@@ -407,7 +419,34 @@ pub fn load_financial_series_in(
 }
 
 pub fn load_financial_series(code: &str) -> Result<R::FinancialSeries, String> {
-    load_financial_series_in(&financials_dir(), code)
+    let mut file_series = load_financial_series_in(&financials_dir(), code)?;
+    if let Ok(db) = crate::core::db::ShisuiDb::open() {
+        if let Ok(db_series) = db.query_stock_financials(code, None) {
+            if !db_series.reports.is_empty() {
+                let mut by_period: std::collections::BTreeMap<String, R::FinancialReport> =
+                    std::collections::BTreeMap::new();
+                for r in db_series.reports {
+                    by_period.insert(r.period.clone(), r);
+                }
+                for r in file_series.reports {
+                    by_period.insert(r.period.clone(), r);
+                }
+                file_series.reports = by_period.into_values().collect();
+                if let Some(last) = file_series.reports.last() {
+                    if file_series.name.is_empty() {
+                        file_series.name = last.company.clone();
+                    }
+                    if file_series.industry.is_none() {
+                        file_series.industry = last.industry.clone();
+                    }
+                    if file_series.is_financial_sector.is_none() {
+                        file_series.is_financial_sector = last.is_financial_sector;
+                    }
+                }
+            }
+        }
+    }
+    Ok(file_series)
 }
 
 #[cfg(test)]

@@ -3230,6 +3230,11 @@ function researchWorkbenchHtml() {
           <select id="rw-fin-format"><option value="json"${w.financialFormat === "json" ? " selected" : ""}>JSON</option><option value="csv"${w.financialFormat === "csv" ? " selected" : ""}>CSV</option></select>
         </label>
       </div>
+      <div class="workbench-actions">
+        <label class="sr-only" for="rw-fin-code">股票代码</label>
+        <input id="rw-fin-code" type="text" inputmode="numeric" maxlength="6" placeholder="股票代码（如 600519）" value="${esc(w.stockCode || "")}">
+        <button type="button" class="btn btn-ghost btn-sm" id="rw-fin-fetch"${busyAttr}>自动拉取近 5 年财报</button>
+      </div>
       <label class="sr-only" for="rw-fin-text">财报文本</label>
       <textarea id="rw-fin-text" spellcheck="false" placeholder="粘贴财报文本，保留报告期、币种和单位。">${esc(w.financialText)}</textarea>
       <details class="workbench-example"><summary>查看输入示例</summary>
@@ -3427,7 +3432,7 @@ function wireResearchWorkbench() {
         control.removeAttribute("aria-busy");
       }
     });
-    ["#rw-import", "#rw-fin-parse"].forEach((selector) => {
+    ["#rw-import", "#rw-fin-parse", "#rw-fin-fetch"].forEach((selector) => {
       const control = $(selector);
       if (control) setBusyButton(control, false);
     });
@@ -3438,6 +3443,27 @@ function wireResearchWorkbench() {
   format?.addEventListener("change", () => {
     draftChanged();
     $("#rw-fin-example").textContent = financialExample(format.value);
+  });
+  $("#rw-fin-code")?.addEventListener("input", (event) => {
+    w.stockCode = event.target.value;
+  });
+  $("#rw-fin-fetch")?.addEventListener("click", () => {
+    const code = String($("#rw-fin-code")?.value || w.stockCode || "").trim();
+    w.stockCode = code;
+    if (!code) { changeStatus("请先输入 6 位股票代码。", true); return; }
+    run("正在拉取多期财报…",
+      () => inv("fetch_stock_financials", { code, years: 5 }), (result) => {
+        w.financial = result?.latest_report || null;
+        w.metrics = result?.metrics || null;
+        if (w.financial) {
+          w.financialFormat = "json";
+          w.financialText = JSON.stringify(w.financial, null, 2);
+        }
+        discardSnapshot();
+        const cnt = Array.isArray(result?.series?.reports) ? result.series.reports.length : 0;
+        const staleTag = result?.stale ? "（已降级读取本地库）" : "";
+        changeStatus(`已拉取 ${code} 共 ${cnt} 期财报${staleTag}，可构建证据快照。`);
+      });
   });
   $("#rw-fin-parse")?.addEventListener("click", () => run("正在解析财报…",
     () => inv("parse_financial_text", { text: w.financialText, format: w.financialFormat }), (result) => {
@@ -5534,6 +5560,7 @@ function compassAssessmentHtml() {
   const valuationRows = [
     compassKv("PE", val.pe != null ? esc(RM.compassFixed(val.pe, 2)) : "—", val.pe == null ? compassMissReason(val.missing, "index_pe") : ""),
     compassKv("PB", val.pb != null ? esc(RM.compassFixed(val.pb, 2)) : "—", val.pb == null ? compassMissReason(val.missing, "index_pb") : ""),
+    compassKv("PB 分位", val.pbPercentile ? `${esc(RM.compassPct01(val.pbPercentile.pct))}（样本 ${val.pbPercentile.sample}）` : "—", val.pbPercentile ? "" : compassMissReason(val.missing, "index_pb_percentile")),
     compassKv("股息率", val.dividendYield != null ? `${esc(RM.compassFixed(val.dividendYield, 2))}%` : "—", val.dividendYield == null ? compassMissReason(val.missing, "index_dividend_yield") : ""),
     compassKv("ERP", val.erp != null ? esc(RM.compassFixed(val.erp, 2)) : "—", val.erp == null ? compassMissReason(val.missing, "index_erp") : ""),
     compassKv("股息率差", val.dySpread != null ? `${esc(RM.compassFixed(val.dySpread, 2))}%` : "—", val.dySpread == null ? compassMissReason(val.missing, "index_dy_spread") : ""),
@@ -5553,12 +5580,17 @@ function compassAssessmentHtml() {
     ? compassKv("隐含 ROE (代理)", esc(RM.compassPct01(quality.impliedRoeProxy.value)), quality.impliedRoeProxy.note)
     : "");
 
+  const ma200PosText = trend.ma200Position === "below"
+    ? "收盘低于 MA200"
+    : trend.ma200Position === "above"
+      ? "收盘高于 MA200"
+      : "持平 MA200";
   const trendRows = [
     compassKv("角色定位", esc(trend.roleNote || "仅作背景观察，不参与估值定档")),
     trend.stagnationWarning ? compassKv("高位放量观测", esc(trend.stagnationWarning)) : "",
     compassKv(
       "收盘 / MA200",
-      trend.ma200 ? `${esc(RM.compassFixed(trend.ma200.close, 2))} / ${esc(RM.compassFixed(trend.ma200.ma200, 2))}（收盘${trend.ma200Position === "below" ? "低于" : trend.ma200Position === "above" ? "高于" : "—"} MA200，样本 ${trend.ma200.samples}）` : "—",
+      trend.ma200 ? `${esc(RM.compassFixed(trend.ma200.close, 2))} / ${esc(RM.compassFixed(trend.ma200.ma200, 2))}（${ma200PosText}，样本 ${trend.ma200.samples}）` : "—",
       trend.ma200 ? "" : compassMissReason(trend.missing, "ma200")
     ),
     compassKv("周线 MACD 柱", trend.macdWeekly ? `${esc(RM.compassFixed(trend.macdWeekly.hist, 4))}（${trend.macdWeekly.barsUsed} bar）` : "—", trend.macdWeekly ? "" : compassMissReason(trend.missing, "macd_weekly")),
@@ -5611,7 +5643,7 @@ function compassAssessmentHtml() {
   const ctx = v.context || {};
   const ctxSummary = [
     ctx.marginPctFloat != null ? `两融占流通 ${esc(RM.compassFixed(ctx.marginPctFloat, 2))}%${ctx.marginLevel ? `（${esc(ctx.marginLevel)}）` : ""}` : "两融占比 —",
-    ctx.ahPremium != null ? `AH 溢价 ${esc(RM.compassFixed(ctx.ahPremium, 2))}` : "AH 溢价 —",
+    ctx.ahPremium != null ? `AH 溢价 ${esc(RM.compassFixed(ctx.ahPremium, 2))}${ctx.ahPremiumPct != null ? `（5年分位 ${esc(RM.compassPct01(ctx.ahPremiumPct))}）` : ""}` : "AH 溢价 —",
     ctx.valuationScissors != null ? `估值剪刀差 ${esc(RM.compassFixed(ctx.valuationScissors, 2))}` : "估值剪刀差 —",
   ].join(" · ");
   return `<div class="rs-card cp-verdict" role="note">
@@ -6269,10 +6301,14 @@ function packHealthHtml(health, error = "") {
   const view = RM.packHealthView(health);
   const available = view.sources.filter((s) => s.status === "available").length;
   const summary = `${view.modeLabel} · 来源 ${view.sources.length} 项（可用 ${available}）${view.gaps.length ? ` · 缺口 ${view.gaps.length} 项` : ""}${view.packId ? ` · Pack ${view.packId}${view.packAsOf ? `（as_of ${view.packAsOf}）` : ""}` : ""}`;
+  const dbRowsHtml = view.dbDatasets.length
+    ? `<div class="report-status">${view.dbDatasets.map((d) => `<div class="rs-kv"><span class="k">${esc(d.label || d.dataset)}</span><span class="v">主源 ${esc(d.activeSource)} · 本地库 ${esc(d.latestDate || "暂无")} · ${d.degraded ? "已降级" : "正常"}${d.circuitOpen ? "（熔断冷却）" : ""}</span></div>`).join("")}</div>`
+    : "";
   return `<div class="health-summary" role="status">${esc(summary)}</div>
   ${error ? `<div class="settings-status err">${esc(error)}</div>` : ""}
-  <details class="health-details"><summary>逐来源明细（${view.sources.length} 项）</summary>
+  <details class="health-details"><summary>逐来源与本地库明细（${view.sources.length} 项）</summary>
     <div class="report-status">${view.sources.map((s) => `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${esc(RM.statusLabel(s.status) || "未知")} · ${esc(s.originLabel)} · 数据日期 ${esc(s.dataDate || "—")} · ${esc(s.reason || "—")}</span></div>`).join("")}
+    ${dbRowsHtml}
     ${view.gaps.length ? `<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>` : ""}
     </div>
   </details>`;
@@ -6335,7 +6371,8 @@ function renderDataPanel(panel) {
           <div class="setting-actions">
             ${IS_DEMO ? "" : `
               <button class="btn btn-primary btn-sm" id="btn-update-pack">更新 Pack</button>
-              <button class="btn btn-ghost btn-sm" id="btn-rollback-pack">回滚 Pack</button>`}
+              <button class="btn btn-ghost btn-sm" id="btn-rollback-pack">回滚 Pack</button>
+              <button class="btn btn-ghost btn-sm" id="btn-import-pack-db">导入到底库</button>`}
           </div>
           <div class="settings-status" id="pack-msg" role="status" aria-live="polite" aria-atomic="true"></div>
         </section>
@@ -6439,7 +6476,7 @@ function renderDataPanel(panel) {
   } else {
     const setPackBusy = (on) => {
       packBusy = on;
-      ["#btn-update-pack", "#btn-rollback-pack"].forEach((sel) => setBusyButton($(sel), on));
+      ["#btn-update-pack", "#btn-rollback-pack", "#btn-import-pack-db"].forEach((sel) => setBusyButton($(sel), on));
     };
     $("#btn-update-pack")?.addEventListener("click", async () => {
       const btn = $("#btn-update-pack");
@@ -6468,6 +6505,22 @@ function renderDataPanel(panel) {
         await refreshPack();
       } catch (e) {
         setPackMsg("回滚失败：" + e, "settings-status err");
+        await refreshPack();
+      } finally {
+        setPackBusy(false);
+      }
+    });
+    $("#btn-import-pack-db")?.addEventListener("click", async () => {
+      const btn = $("#btn-import-pack-db");
+      if (packBusy || btn?.getAttribute("aria-disabled") === "true") return;
+      setPackBusy(true);
+      setPackMsg("正在导入离线 Pack 至本地 SQLite 底库…");
+      try {
+        const res = await inv("import_pack_to_db", {});
+        setPackMsg(`已导入 ${res.rows_imported} 行至 shisui.db（Pack ${res.pack_id}）`, "settings-status ok");
+        await refreshPack();
+      } catch (e) {
+        setPackMsg("底库导入失败：" + e, "settings-status err");
         await refreshPack();
       } finally {
         setPackBusy(false);

@@ -813,6 +813,7 @@ pub fn run_from_args(raw: &[String]) -> Result<(), String> {
     if !crate::core::store::set_data_dir_override(data_dir) {
         return Err("数据目录覆盖已被设置，不能重复指定".to_string());
     }
+    let _ = crate::core::db::maybe_seed_db_at(&crate::core::store::data_dir());
     let token = random_token()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -618,6 +618,10 @@
     get_data_health: "网页预览不读取本机数据健康",
     update_pack: "网页预览不能更新本机 Pack",
     rollback_pack: "网页预览不能回滚本机 Pack",
+    import_pack_to_db: "网页预览不读写本机 SQLite 底库",
+    fetch_stock_financials: "网页预览不支持在线拉取个股财报",
+    get_data_source_tokens: "网页预览不读写扩展数据源密钥",
+    set_data_source_token: "网页预览不读写扩展数据源密钥",
   };
 
   const HANDLERS = {

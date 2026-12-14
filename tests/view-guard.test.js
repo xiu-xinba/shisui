@@ -1118,6 +1118,40 @@ test("Task 6: Compass renders 3rd disclosure, walkforwardError shows 读取失�
     primary: { label: "重试行情", action: "retry-market" },
   });
   assert.doesNotMatch(idleStatusHtml, /data-retry-market[^>]*aria-busy="true"/);
+
+  st.compass = {
+    selected: "000300",
+    assessment: {
+      index_code: "000300",
+      index_name: "沪深300",
+      rule_version: "shisui-compass-analysis/2",
+      as_of: "2026-12-11",
+      eval_date: "2026-12-11",
+      price_basis: "unadjusted_price_only_no_dividends",
+      conclusion_allowed: false,
+      blockers: [],
+      gaps: [],
+      assessment: {
+        valuation: { state: "fair", status: "available", as_of: "2026-12-11", missing: [] },
+        quality: { state: "insufficient_data", status: "missing", as_of: "2026-12-11", available: [], missing: [] },
+        trend: {
+          state: "uptrend",
+          status: "available",
+          as_of: "2026-12-11",
+          ma200: { close: 3800, ma200: 3800, samples: 200 },
+          ma200_position: null,
+          missing: [],
+        },
+        discipline: { status: "missing", as_of: "2026-12-11", missing_fields: [], invalid_fields: [], missing: [] },
+        product: { status: "missing", as_of: "2026-12-11", missing: [] },
+        context: { status: "missing", as_of: "2026-12-11", missing: [] },
+        missing: [],
+      },
+    },
+  };
+  const tieHtml = ctx.compassAssessmentHtml();
+  assert.match(tieHtml, /持平 MA200/, "close == ma200 时应渲染 持平 MA200");
+  assert.doesNotMatch(tieHtml, /收盘— MA200/, "不得再渲染 收盘— MA200");
 });
 
 test("Task 6: delete holding confirm specifies name, code, and scope; file-mode import hides OCR checkboxes", async () => {

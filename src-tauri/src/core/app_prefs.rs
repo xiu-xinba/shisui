@@ -61,6 +61,22 @@ impl DisciplinePrefs {
     }
 }
 
+/// 可选第三方高稳定数据源 Token（预留：未配置时 100% 走免费多源 + 本地 SQLite 底库）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataSourceTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tushare_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lixinger_token: Option<String>,
+}
+
+/// 面向前端的脱敏视图：绝不向前端或日志透出原始 Token。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataSourceTokensView {
+    pub has_tushare_token: bool,
+    pub has_lixinger_token: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AppPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,6 +86,8 @@ struct AppPrefs {
     /// 启动时最小化到托盘（不弹主窗口）；serde default 保证旧文件缺省为 false。
     #[serde(default)]
     start_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_tokens: Option<DataSourceTokens>,
 }
 
 fn prefs_path() -> PathBuf {
@@ -169,6 +187,74 @@ pub fn set_start_hidden(value: bool) -> Result<(), String> {
     save_to(&prefs_path(), &all)
 }
 
+fn redacted_tokens_view(tokens: Option<&DataSourceTokens>) -> DataSourceTokensView {
+    DataSourceTokensView {
+        has_tushare_token: tokens
+            .and_then(|t| t.tushare_token.as_deref())
+            .is_some_and(|s| !s.trim().is_empty()),
+        has_lixinger_token: tokens
+            .and_then(|t| t.lixinger_token.as_deref())
+            .is_some_and(|s| !s.trim().is_empty()),
+    }
+}
+
+pub fn data_tokens_view_in(path: &Path) -> DataSourceTokensView {
+    let all = load_from(path);
+    redacted_tokens_view(all.data_tokens.as_ref())
+}
+
+pub fn data_tokens_view() -> DataSourceTokensView {
+    data_tokens_view_in(&prefs_path())
+}
+
+pub fn set_data_token_in(
+    path: &Path,
+    provider: &str,
+    token: &str,
+) -> Result<DataSourceTokensView, String> {
+    let _guard = lock_prefs();
+    let mut all = load_from(path);
+    let mut tokens = all.data_tokens.unwrap_or_default();
+    let cleaned = token.trim();
+    let val = (!cleaned.is_empty()).then(|| cleaned.to_string());
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "tushare" => tokens.tushare_token = val,
+        "lixinger" => tokens.lixinger_token = val,
+        other => {
+            return Err(format!(
+                "不支持的数据源 Token 提供商：{other}（仅支持 tushare / lixinger）"
+            ));
+        }
+    }
+    all.data_tokens = if tokens.tushare_token.is_none() && tokens.lixinger_token.is_none() {
+        None
+    } else {
+        Some(tokens)
+    };
+    save_to(path, &all)?;
+    Ok(redacted_tokens_view(all.data_tokens.as_ref()))
+}
+
+pub fn set_data_token(provider: &str, token: &str) -> Result<DataSourceTokensView, String> {
+    set_data_token_in(&prefs_path(), provider, token)
+}
+
+/// 内部路由层读取已配置的可选数据源 Token（不向前端返回）。
+pub(crate) fn raw_data_token_in(path: &Path, provider: &str) -> Option<String> {
+    let tokens = load_from(path).data_tokens?;
+    let val = match provider.trim().to_ascii_lowercase().as_str() {
+        "tushare" => tokens.tushare_token,
+        "lixinger" => tokens.lixinger_token,
+        _ => None,
+    }?;
+    let trimmed = val.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub(crate) fn raw_data_token(provider: &str) -> Option<String> {
+    raw_data_token_in(&prefs_path(), provider)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +308,7 @@ mod tests {
         let prefs = AppPrefs {
             close_action: None,
             start_hidden: false,
+            data_tokens: None,
             discipline: Some(DisciplinePrefs {
                 surplus_confirmed: Some(true),
                 no_leverage: Some(false),
@@ -442,4 +529,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn data_tokens_roundtrip_and_redacted_view_never_leaks_secret() {
+        let path = temp_prefs_path("data-tokens");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(data_tokens_view_in(&path), DataSourceTokensView::default());
+        let view = set_data_token_in(&path, "tushare", "ts-secret-123").unwrap();
+        assert!(view.has_tushare_token);
+        assert!(!view.has_lixinger_token);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("ts-secret-123"));
+        assert_eq!(raw_data_token_in(&path, "tushare").as_deref(), Some("ts-secret-123"));
+
+        let view2 = set_data_token_in(&path, "tushare", "").unwrap();
+        assert!(!view2.has_tushare_token);
+        assert!(raw_data_token_in(&path, "tushare").is_none());
+        let _ = std::fs::remove_file(&path);
+    }
 }

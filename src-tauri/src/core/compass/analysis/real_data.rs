@@ -12,7 +12,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
 use serde::Serialize;
@@ -53,19 +52,23 @@ const ERP_MAX_LAG_DAYS: i64 = 7;
 /// 历史序列未覆盖独立评估截止时的阻断项。
 pub const R_HISTORICAL_SERIES_INCOMPLETE: &str = "HISTORICAL_SERIES_INCOMPLETE";
 const R_SNAPSHOT_UNAVAILABLE: &str = "SNAPSHOT_UNAVAILABLE";
-const R_ETF_PREMIUM_NOT_ASSEMBLED: &str = "ETF_PREMIUM_NOT_ASSEMBLED";
-const R_ETF_TRACKING_NOT_ASSEMBLED: &str = "ETF_TRACKING_NOT_ASSEMBLED";
+const R_PB_HISTORY_MISSING: &str = "NO_PB_SERIES";
+const R_PB_LATEST_INVALID: &str = "PB_LATEST_INVALID";
+const R_PB_STALE: &str = "PB_STALE";
+const R_PB_DATE_CONFLICT: &str = "PB_VALUE_CONFLICT";
+const R_ETF_LIQUIDITY_INSUFFICIENT: &str = "ETF_LIQUIDITY_SAMPLE_INSUFFICIENT";
 
 type SnapshotSeries = Option<(String, f64)>;
-type ContextFetch = (
-    Vec<(String, f64)>,
-    SnapshotSeries,
-    SnapshotSeries,
-    SnapshotSeries,
-    SnapshotSeries,
-    SnapshotSeries,
-    Vec<String>,
-);
+struct ContextFetch {
+    bond: Vec<(String, f64)>,
+    margin: SnapshotSeries,
+    margin_pct_float: SnapshotSeries,
+    ah_premium: SnapshotSeries,
+    ah_premium_pct: SnapshotSeries,
+    valuation_scissors: SnapshotSeries,
+    breadth: SnapshotSeries,
+    gaps: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistorySource {
@@ -150,12 +153,17 @@ pub struct IndexParts {
     pub index_name: &'static str,
     pub points: Vec<IndexPoint>,
     pub pe: Vec<(String, f64)>,
+    pub pb: Vec<(String, f64)>,
     pub dividend: Vec<(String, f64)>,
     pub bond: Vec<(String, f64)>,
     pub etf: Option<EtfEvidence>,
+    pub etf_daily: Vec<IndexPoint>,
+    pub etf_nav: Vec<crate::core::etf_metrics::NavRow>,
+    pub etf_dividend_dates: Vec<NaiveDate>,
     pub margin: Option<(String, f64)>,
     pub margin_pct_float: Option<(String, f64)>,
     pub ah_premium: Option<(String, f64)>,
+    pub ah_premium_pct: Option<(String, f64)>,
     pub valuation_scissors: Option<(String, f64)>,
     pub breadth: Option<(String, f64)>,
     pub gaps: Vec<String>,
@@ -631,10 +639,157 @@ fn erp_from_common(
     Feature::available("index_erp", value, common_date, "csindex + 国债")
 }
 
-fn erp_preflight(parts: &IndexParts, pe_outcome: Option<&PeSeriesOutcome>) -> Option<Feature<f64>> {
-    if parts.index_code == "399006" {
-        return Some(Feature::missing("index_erp", "NO_PE_SOURCE", "—"));
+fn pb_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
+    let Ok(eval) = parse_date(date) else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: None,
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PB_HISTORY_MISSING),
+        };
+    };
+    let (days, _) = precompute_valuation_days(series, 200.0);
+    pb_outcome_from_slices(&days, date, eval)
+}
+
+fn pb_feature_from_outcome(outcome: &PeSeriesOutcome) -> Feature<f64> {
+    match outcome.latest {
+        Some(value) => Feature::available(
+            "index_pb",
+            value,
+            outcome.as_of.clone().unwrap_or_default(),
+            "danjuan + sqlite",
+        ),
+        None => Feature {
+            metric: "index_pb",
+            value: None,
+            status: outcome.status,
+            as_of: outcome.as_of.clone(),
+            missing_reason: outcome.reason,
+            source: "—",
+        },
     }
+}
+
+fn precompute_valuation_days(
+    series: &[(String, f64)],
+    max_val: f64,
+) -> (Vec<PrecomputedPeDay>, Vec<(String, f64)>) {
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_date, value) in series {
+        let Some(day) = normalize_date(raw_date) else {
+            continue;
+        };
+        by_date.entry(day).or_default().push(*value);
+    }
+    let mut days = Vec::with_capacity(by_date.len());
+    let mut valid = Vec::with_capacity(by_date.len());
+    for (date, rows) in by_date {
+        let unique = distinct_positive(&rows);
+        let conflict = unique.len() > 1;
+        let latest_invalid = rows
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0 || *value > max_val);
+        let unique_positive = if unique.len() == 1 {
+            Some(unique[0])
+        } else {
+            None
+        };
+        if let Some(val) = unique_positive {
+            valid.push((date.clone(), val));
+        }
+        days.push(PrecomputedPeDay {
+            date,
+            conflict,
+            latest_invalid,
+            unique_positive,
+        });
+    }
+    (days, valid)
+}
+
+fn pb_outcome_from_slices(days: &[PrecomputedPeDay], date: &str, eval: NaiveDate) -> PeSeriesOutcome {
+    let end = days.partition_point(|e| e.date.as_str() <= date);
+    let Some(last) = end.checked_sub(1).map(|i| &days[i]) else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: None,
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PB_HISTORY_MISSING),
+        };
+    };
+    if last.conflict {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PB_DATE_CONFLICT),
+        };
+    }
+    if last.latest_invalid {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PB_LATEST_INVALID),
+        };
+    }
+    let Some(latest) = last.unique_positive else {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Missing,
+            reason: Some(R_PB_LATEST_INVALID),
+        };
+    };
+    if last.date != date {
+        return PeSeriesOutcome {
+            latest: None,
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::Stale,
+            reason: Some(R_PB_STALE),
+        };
+    }
+    let start = years_before(
+        eval,
+        crate::core::compass::PE_PERCENTILE_WINDOW_YEARS as i32,
+    )
+    .format("%Y-%m-%d")
+    .to_string();
+    let lo = days[..end].partition_point(|e| e.date.as_str() < start.as_str());
+    let values: Vec<f64> = days[lo..end]
+        .iter()
+        .filter(|e| !e.conflict)
+        .filter_map(|e| e.unique_positive)
+        .collect();
+    if values.len() < PE_MIN_SAMPLES {
+        return PeSeriesOutcome {
+            latest: Some(latest),
+            as_of: Some(last.date.clone()),
+            percentile: None,
+            status: Status::InsufficientSample,
+            reason: Some(R_SAMPLE_INSUFFICIENT),
+        };
+    }
+    PeSeriesOutcome {
+        latest: Some(latest),
+        as_of: Some(last.date.clone()),
+        percentile: Some(Percentile {
+            pct: percentile_of(&values, latest),
+            sample: values.len(),
+        }),
+        status: Status::Available,
+        reason: None,
+    }
+}
+
+fn erp_preflight(parts: &IndexParts, pe_outcome: Option<&PeSeriesOutcome>) -> Option<Feature<f64>> {
     let Some(pe_outcome) = pe_outcome else {
         return Some(Feature::missing("index_erp", R_PE_HISTORY_MISSING, "—"));
     };
@@ -645,7 +800,7 @@ fn erp_preflight(parts: &IndexParts, pe_outcome: Option<&PeSeriesOutcome>) -> Op
             status: pe_outcome.status,
             as_of: pe_outcome.as_of.clone(),
             missing_reason: Some(pe_outcome.reason.unwrap_or(R_PE_LATEST_INVALID)),
-            source: "csindex + 国债",
+            source: "valuation + 国债",
         });
     }
     if parts.bond.is_empty() {
@@ -701,9 +856,6 @@ fn dy_spread_from_common(
 }
 
 fn dy_spread_preflight(parts: &IndexParts) -> Option<Feature<f64>> {
-    if parts.index_code == "399006" {
-        return Some(Feature::missing("index_dy_spread", "NO_DIVIDEND_SOURCE", "—"));
-    }
     if parts.dividend.is_empty() {
         return Some(Feature::missing(
             "index_dy_spread",
@@ -770,7 +922,9 @@ fn etf_fee_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
 fn etf_scale_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
     match etf {
         Some(e) => match (&e.scale_yi, &e.scale_as_of) {
-            (Some(scale), Some(scale_as_of)) if date >= e.verified_at.as_str() => {
+            (Some(scale), Some(scale_as_of))
+                if date >= e.verified_at.as_str() && date >= scale_as_of.as_str() =>
+            {
                 Feature::available(
                     "etf_scale",
                     *scale,
@@ -782,6 +936,164 @@ fn etf_scale_feature(etf: &Option<EtfEvidence>, date: &str) -> Feature<f64> {
         },
         None => Feature::missing("etf_scale", R_NO_VERIFIED_ETF, "—"),
     }
+}
+
+fn static_etf_reason(reason: &str) -> &'static str {
+    match reason {
+        "NAV_LAGS_CLOSE" => "NAV_LAGS_CLOSE",
+        "DATA_STALE" => "DATA_STALE",
+        "NO_COMMON_DATE" => "NO_COMMON_DATE",
+        "FUTURE_DATA" => "FUTURE_DATA",
+        "NAV_INVALID" => "NAV_INVALID",
+        "NAV_UNAVAILABLE" => "NAV_UNAVAILABLE",
+        "QUOTE_UNAVAILABLE" => "QUOTE_UNAVAILABLE",
+        "INDEX_UNAVAILABLE" => "INDEX_UNAVAILABLE",
+        "TRACKING_DATE_GAP" => "TRACKING_DATE_GAP",
+        "TRACKING_NOT_ADJACENT" => "TRACKING_NOT_ADJACENT",
+        "TRACKING_DIVIDEND_EVENT" => "TRACKING_DIVIDEND_EVENT",
+        "TRACKING_SAMPLE_INSUFFICIENT" => "TRACKING_SAMPLE_INSUFFICIENT",
+        "TRACKING_NON_FINITE" => "TRACKING_NON_FINITE",
+        _ => R_NOT_PROVIDED,
+    }
+}
+
+fn etf_liquidity_feature(parts: &IndexParts, date: &str) -> Feature<f64> {
+    let Some(e) = &parts.etf else {
+        return Feature::missing("etf_liquidity_20d", R_NO_VERIFIED_ETF, "—");
+    };
+    if date < e.verified_at.as_str() {
+        return Feature::missing("etf_liquidity_20d", R_HISTORICAL_PRODUCT, "—");
+    }
+    let mut amounts: Vec<(String, f64)> = Vec::new();
+    for p in &parts.etf_daily {
+        let Some(d) = normalize_date(&p.date) else { continue };
+        if d.as_str() > date {
+            continue;
+        }
+        if let Some(amt) = p.amount_yi.filter(|a| a.is_finite() && *a > 0.0) {
+            amounts.push((d, amt));
+        }
+    }
+    if amounts.is_empty() {
+        return Feature::missing(
+            "etf_liquidity_20d",
+            crate::core::compass::R_NO_ETF_AMOUNT_HISTORY,
+            "—",
+        );
+    }
+    amounts.sort_by(|a, b| a.0.cmp(&b.0));
+    amounts.dedup_by(|a, b| a.0 == b.0);
+    if amounts.len() < 20 {
+        return Feature {
+            metric: "etf_liquidity_20d",
+            value: None,
+            status: Status::InsufficientSample,
+            as_of: amounts.last().map(|r| r.0.clone()),
+            missing_reason: Some(R_ETF_LIQUIDITY_INSUFFICIENT),
+            source: "eastmoney ETF kline",
+        };
+    }
+    let window = &amounts[amounts.len() - 20..];
+    let avg = window.iter().map(|r| r.1).sum::<f64>() / 20.0;
+    Feature::available(
+        "etf_liquidity_20d",
+        avg,
+        window.last().unwrap().0.clone(),
+        "eastmoney ETF kline",
+    )
+}
+
+fn etf_product_live_features(
+    parts: &IndexParts,
+    date: &str,
+) -> (Feature<f64>, Feature<f64>) {
+    let Some(e) = &parts.etf else {
+        return (
+            Feature::missing("etf_premium_discount", R_NO_VERIFIED_ETF, "—"),
+            Feature::missing("etf_tracking_error", R_NO_VERIFIED_ETF, "—"),
+        );
+    };
+    if date < e.verified_at.as_str() {
+        return (
+            Feature::missing("etf_premium_discount", R_HISTORICAL_PRODUCT, "—"),
+            Feature::missing("etf_tracking_error", R_HISTORICAL_PRODUCT, "—"),
+        );
+    }
+    let Ok(eval) = parse_date(date) else {
+        return (
+            Feature::missing("etf_premium_discount", R_NOT_PROVIDED, "—"),
+            Feature::missing("etf_tracking_error", R_NOT_PROVIDED, "—"),
+        );
+    };
+    if parts.etf_nav.is_empty() {
+        return (
+            Feature::missing("etf_premium_discount", "NAV_UNAVAILABLE", "—"),
+            Feature::missing("etf_tracking_error", "NAV_UNAVAILABLE", "—"),
+        );
+    }
+    let etf_close_series = crate::core::etf_metrics::normalize_close_series(
+        &parts
+            .etf_daily
+            .iter()
+            .map(|p| (p.date.clone(), p.close))
+            .collect::<Vec<_>>(),
+    );
+    let premium = if etf_close_series.is_empty() {
+        Feature::missing("etf_premium_discount", "QUOTE_UNAVAILABLE", "—")
+    } else {
+        let p = crate::core::etf_metrics::premium_assess(&etf_close_series, &parts.etf_nav, eval);
+        match (p.status, p.value) {
+            (Status::Available, Some(v)) => Feature::available(
+                "etf_premium_discount",
+                v,
+                p.as_of.unwrap_or_else(|| date.to_string()),
+                "eastmoney_fund+etf_daily",
+            ),
+            (st, _) => Feature {
+                metric: "etf_premium_discount",
+                value: None,
+                status: st,
+                as_of: p.as_of,
+                missing_reason: Some(static_etf_reason(&p.reason)),
+                source: "eastmoney_fund+etf_daily",
+            },
+        }
+    };
+
+    let idx_close_series = crate::core::etf_metrics::normalize_close_series(
+        &parts
+            .points
+            .iter()
+            .map(|p| (p.date.clone(), p.close))
+            .collect::<Vec<_>>(),
+    );
+    let tracking = if idx_close_series.is_empty() {
+        Feature::missing("etf_tracking_error", "INDEX_UNAVAILABLE", "—")
+    } else {
+        let t = crate::core::etf_metrics::tracking_assess_with_dividends(
+            &parts.etf_nav,
+            &idx_close_series,
+            eval,
+            &parts.etf_dividend_dates,
+        );
+        match (t.status, t.error_annualized) {
+            (Status::Available, Some(err_ann)) => Feature::available(
+                "etf_tracking_error",
+                err_ann,
+                t.end.unwrap_or_else(|| date.to_string()),
+                "eastmoney_fund+IndexDaily",
+            ),
+            (st, _) => Feature {
+                metric: "etf_tracking_error",
+                value: None,
+                status: st,
+                as_of: t.end,
+                missing_reason: Some(static_etf_reason(&t.reason)),
+                source: "eastmoney_fund+IndexDaily",
+            },
+        }
+    };
+    (premium, tracking)
 }
 
 struct PrecomputedPeDay {
@@ -1097,6 +1409,7 @@ fn assemble_compass_input(
     date: &str,
     dividend: Option<(String, f64)>,
     pe_outcome: Option<PeSeriesOutcome>,
+    pb_outcome: Option<PeSeriesOutcome>,
     erp: Feature<f64>,
     dy_spread: Feature<f64>,
     price_pct: PctOutcome,
@@ -1115,29 +1428,48 @@ fn assemble_compass_input(
             status: Status::Missing,
             reason: Some(R_PE_HISTORY_MISSING),
         });
+    let pb_pct = pb_outcome
+        .as_ref()
+        .map(pct_from_pe_outcome)
+        .unwrap_or(PctOutcome {
+            value: None,
+            as_of: None,
+            status: Status::Missing,
+            reason: Some(R_PB_HISTORY_MISSING),
+        });
     input.pe = match pe_outcome.as_ref() {
-        None => Feature::missing("index_pe", "NO_PE_SOURCE", "—"),
+        None => Feature::missing("index_pe", R_PE_HISTORY_MISSING, "—"),
         Some(outcome) => pe_feature_from_outcome(outcome),
     };
-    input.pb = Feature::missing("index_pb", "NO_PB_SERIES", "—");
-    input.pb_percentile = Feature::missing("index_pb_percentile", "NO_PB_SERIES", "—");
-    input.dividend_yield = if parts.index_code == "399006" {
-        Feature::missing("index_dividend_yield", "NO_DIVIDEND_SOURCE", "—")
-    } else {
-        match dividend {
-            Some((as_of, value)) => {
-                Feature::available("index_dividend_yield", value, as_of, "csindex")
-            }
-            None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
-        }
+    input.pb = match pb_outcome.as_ref() {
+        None => Feature::missing("index_pb", R_PB_HISTORY_MISSING, "—"),
+        Some(outcome) => pb_feature_from_outcome(outcome),
+    };
+    input.pb_percentile = pct_feature("index_pb_percentile", pb_pct, "danjuan + sqlite");
+    input.dividend_yield = match dividend {
+        Some((as_of, value)) => Feature::available(
+            "index_dividend_yield",
+            value,
+            as_of,
+            if parts.index_code == "399006" {
+                "danjuan"
+            } else {
+                "csindex"
+            },
+        ),
+        None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
     };
     input.erp = erp;
     input.dy_spread = dy_spread;
-    input.pe_percentile = if parts.index_code == "399006" {
-        Feature::missing("index_pe_percentile", "NO_PE_SOURCE", "—")
-    } else {
-        pct_feature("index_pe_percentile", pe_pct, "csindex")
-    };
+    input.pe_percentile = pct_feature(
+        "index_pe_percentile",
+        pe_pct,
+        if parts.index_code == "399006" {
+            "danjuan"
+        } else {
+            "csindex"
+        },
+    );
     input.price_percentile = pct_feature("price_percentile", price_pct, parts.history_source());
     input.ma200 = ma200;
     input.macd_weekly = macd_weekly;
@@ -1146,10 +1478,10 @@ fn assemble_compass_input(
 
     input.etf_fee = etf_fee_feature(&parts.etf, date);
     input.etf_scale = etf_scale_feature(&parts.etf, date);
-    input.etf_liquidity = Feature::missing("etf_liquidity_20d", "NO_ETF_AMOUNT_HISTORY", "—");
-    input.etf_premium = Feature::missing("etf_premium_discount", R_ETF_PREMIUM_NOT_ASSEMBLED, "—");
-    input.etf_tracking_error =
-        Feature::missing("etf_tracking_error", R_ETF_TRACKING_NOT_ASSEMBLED, "—");
+    input.etf_liquidity = etf_liquidity_feature(parts, date);
+    let (etf_premium, etf_tracking_error) = etf_product_live_features(parts, date);
+    input.etf_premium = etf_premium;
+    input.etf_tracking_error = etf_tracking_error;
 
     input.margin = snapshot_feature("margin_market_balance", &parts.margin, date, "eastmoney");
     input.margin_pct_float = snapshot_feature(
@@ -1159,6 +1491,8 @@ fn assemble_compass_input(
         "eastmoney",
     );
     input.ah_premium = snapshot_feature("ah_premium", &parts.ah_premium, date, "eastmoney/HSAHP");
+    input.ah_premium_pct =
+        snapshot_feature("ah_premium", &parts.ah_premium_pct, date, "eastmoney/HSAHP");
     input.valuation_scissors = snapshot_feature(
         "valuation_scissors",
         &parts.valuation_scissors,
@@ -1207,6 +1541,7 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
     let point_volumes: Vec<f64> = sorted_points.iter().map(|p| p.volume).collect();
 
     let (pe_days, pe_valid) = precompute_pe_days(&parts.pe);
+    let (pb_days, _) = precompute_valuation_days(&parts.pb, 200.0);
     let bond_valid = precompute_value_series(&parts.bond);
     let div_valid = precompute_value_series(&parts.dividend);
     let mut div_sorted: Vec<(String, f64)> = parts
@@ -1224,8 +1559,8 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
 
         let div_end = div_sorted.partition_point(|(d, _)| d.as_str() <= date.as_str());
         let dividend = div_end.checked_sub(1).map(|i| div_sorted[i].clone());
-        let pe_outcome =
-            (parts.index_code != "399006").then(|| pe_outcome_from_slices(&pe_days, date, eval));
+        let pe_outcome = (!parts.pe.is_empty()).then(|| pe_outcome_from_slices(&pe_days, date, eval));
+        let pb_outcome = (!parts.pb.is_empty()).then(|| pb_outcome_from_slices(&pb_days, date, eval));
         let erp = erp_from_slices(parts, date, pe_outcome.as_ref(), &pe_valid, &bond_valid);
         let dy_spread = dy_spread_from_slices(parts, date, &div_valid, &bond_valid);
         let price_pct = price_percentile_from_slices(&point_dates, &point_closes, date);
@@ -1239,6 +1574,7 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
             date,
             dividend,
             pe_outcome,
+            pb_outcome,
             erp,
             dy_spread,
             price_pct,
@@ -1258,8 +1594,8 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
 
 fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
     let dividend = latest_non_negative(&parts.dividend, date);
-    let pe_outcome = (parts.index_code != "399006")
-        .then(|| pe_series_outcome(&parts.pe, date));
+    let pe_outcome = (!parts.pe.is_empty()).then(|| pe_series_outcome(&parts.pe, date));
+    let pb_outcome = (!parts.pb.is_empty()).then(|| pb_series_outcome(&parts.pb, date));
     let erp = erp_feature(parts, date, pe_outcome.as_ref());
     let dy_spread = dy_spread_feature(parts, date);
     let price_pct = price_percentile(&parts.points, date);
@@ -1272,6 +1608,7 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
         date,
         dividend,
         pe_outcome,
+        pb_outcome,
         erp,
         dy_spread,
         price_pct,
@@ -1388,12 +1725,7 @@ fn fetch_points(source: HistorySource, gaps: &mut Vec<String>) -> Vec<IndexPoint
 
 fn fetch_parts(
     spec: &RealIndexSpec,
-    bond: &[(String, f64)],
-    margin: &SnapshotSeries,
-    margin_pct_float: &SnapshotSeries,
-    ah_premium: &SnapshotSeries,
-    valuation_scissors: &SnapshotSeries,
-    breadth: &SnapshotSeries,
+    ctx: &ContextFetch,
 ) -> Result<IndexParts, String> {
     let source =
         history_source(spec.code).ok_or_else(|| format!("UNKNOWN_INDEX_SOURCE：{}", spec.code))?;
@@ -1402,65 +1734,91 @@ fn fetch_parts(
     if points.is_empty() {
         return Err(format!("INDEX_EMPTY：{} 无日线", spec.code));
     }
-    let pe = if spec.code == "399006" {
-        gaps.push("NO_PE_SOURCE".into());
-        Vec::new()
-    } else {
-        let fetched = data::csindex_pe_series(spec.code).or_else(|first| {
-            std::thread::sleep(Duration::from_secs(2));
-            data::csindex_pe_series(spec.code)
-                .map_err(|second| anyhow::anyhow!("首次：{first:#}；重试：{second:#}"))
-        });
-        match fetched {
-            Ok(cached) => {
-                if cached.stale {
-                    gaps.push("PE_CACHE_STALE".into());
-                }
-                normalize_series(cached.value)
+    let pe = match data::index_pe_series_for(spec.code) {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("PE_CACHE_STALE".into());
             }
-            Err(e) => {
-                gaps.push(format!("PE_FETCH_FAILED:{e:#}"));
-                Vec::new()
-            }
+            normalize_series(cached.value)
+        }
+        Err(e) => {
+            gaps.push(format!("PE_FETCH_FAILED:{e:#}"));
+            Vec::new()
         }
     };
-    let dividend = if spec.code == "399006" {
-        gaps.push("NO_DIVIDEND_SOURCE".into());
-        Vec::new()
-    } else {
-        match data::csindex_indicator(spec.code) {
+    let pb = match data::index_pb_series_for(spec.code) {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("PB_CACHE_STALE".into());
+            }
+            normalize_series(cached.value)
+        }
+        Err(e) => {
+            gaps.push(format!("PB_FETCH_FAILED:{e:#}"));
+            Vec::new()
+        }
+    };
+    let dividend = match data::index_dividend_series_for(spec.code) {
+        Ok(cached) => {
+            if cached.stale {
+                gaps.push("DIVIDEND_CACHE_STALE".into());
+            }
+            normalize_series(cached.value)
+        }
+        Err(e) => {
+            gaps.push(format!("DIVIDEND_FETCH_FAILED:{e:#}"));
+            Vec::new()
+        }
+    };
+    let etf = representative_for(spec.code);
+    let eval_date = data::current_kline_target();
+    let (etf_daily, etf_nav, etf_dividend_dates) = if let Some(ref e) = etf {
+        let daily = match data::etf_daily_with_amount(&e.fund_code, 260) {
             Ok(cached) => {
                 if cached.stale {
-                    gaps.push("DIVIDEND_CACHE_STALE".into());
+                    gaps.push("ETF_DAILY_CACHE_STALE".into());
                 }
-                normalize_series(
-                    cached
-                        .value
-                        .into_iter()
-                        .filter(|(_, _, dy)| dy.is_finite() && *dy >= 0.0)
-                        .map(|(date, _, dy)| (date, dy))
-                        .collect(),
-                )
+                cached.value
             }
-            Err(e) => {
-                gaps.push(format!("DIVIDEND_FETCH_FAILED:{e:#}"));
+            Err(err) => {
+                gaps.push(format!("ETF_DAILY_FETCH_FAILED:{err:#}"));
                 Vec::new()
             }
-        }
+        };
+        let (nav, divs) = match data::etf_nav_rows(&e.fund_code, eval_date) {
+            Ok((rows, div_dates, stale)) => {
+                if stale {
+                    gaps.push("ETF_NAV_CACHE_STALE".into());
+                }
+                (rows, div_dates)
+            }
+            Err(err) => {
+                gaps.push(format!("ETF_NAV_FETCH_FAILED:{err:#}"));
+                (Vec::new(), Vec::new())
+            }
+        };
+        (daily, nav, divs)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
     };
     Ok(IndexParts {
         index_code: spec.code,
         index_name: spec.name,
         points,
         pe,
+        pb,
         dividend,
-        bond: bond.to_vec(),
-        etf: representative_for(spec.code),
-        margin: margin.clone(),
-        margin_pct_float: margin_pct_float.clone(),
-        ah_premium: ah_premium.clone(),
-        valuation_scissors: valuation_scissors.clone(),
-        breadth: breadth.clone(),
+        bond: ctx.bond.clone(),
+        etf,
+        etf_daily,
+        etf_nav,
+        etf_dividend_dates,
+        margin: ctx.margin.clone(),
+        margin_pct_float: ctx.margin_pct_float.clone(),
+        ah_premium: ctx.ah_premium.clone(),
+        ah_premium_pct: ctx.ah_premium_pct.clone(),
+        valuation_scissors: ctx.valuation_scissors.clone(),
+        breadth: ctx.breadth.clone(),
         gaps,
     })
 }
@@ -1526,16 +1884,18 @@ fn fetch_context() -> ContextFetch {
             None
         }
     };
-    let ah_premium = match data::ah_premium_info() {
+    let (ah_premium, ah_premium_pct) = match data::ah_premium_info() {
         Ok(cached) => {
             if cached.stale {
                 gaps.push("AH_PREMIUM_CACHE_STALE".into());
             }
-            Some((cached.value.as_of, cached.value.value))
+            let val = Some((cached.value.as_of.clone(), cached.value.value));
+            let pct = cached.value.ah_premium_pct.map(|p| (cached.value.as_of, p));
+            (val, pct)
         }
         Err(e) => {
             gaps.push(format!("AH_PREMIUM_FETCH_FAILED:{e:#}"));
-            None
+            (None, None)
         }
     };
     let latest_pe = |code: &str| -> Option<(String, f64)> {
@@ -1558,33 +1918,26 @@ fn fetch_context() -> ContextFetch {
             None
         }
     };
-    (
+    ContextFetch {
         bond,
         margin,
         margin_pct_float,
         ah_premium,
+        ah_premium_pct,
         valuation_scissors,
         breadth,
         gaps,
-    )
+    }
 }
 
 /// 真实数据装配 + 真实历史 walk-forward。只应由隔离 `--data-dir` 的诊断 CLI 调用。
 pub fn run_real_walkforward() -> Result<RealRunReport, String> {
-    let (bond, margin, margin_pct_float, ah_premium, valuation_scissors, breadth, global_gaps) =
-        fetch_context();
+    let ctx = fetch_context();
+    let global_gaps = ctx.gaps.clone();
     let mut indices = Vec::new();
     for spec in REAL_INDEXES {
         let mut gaps = global_gaps.clone();
-        let parts = match fetch_parts(
-            spec,
-            &bond,
-            &margin,
-            &margin_pct_float,
-            &ah_premium,
-            &valuation_scissors,
-            &breadth,
-        ) {
+        let parts = match fetch_parts(spec, &ctx) {
             Ok(parts) => parts,
             Err(e) => {
                 gaps.push(e);
@@ -1985,22 +2338,12 @@ pub fn assess_current(index_code: &str) -> Result<CompassAssessmentResponse, Str
         .iter()
         .find(|spec| spec.code == index_code)
         .ok_or_else(|| format!("FEATURE_UNKNOWN_INDEX：{index_code}"))?;
-    let (bond, margin, margin_pct_float, ah_premium, valuation_scissors, breadth, context_gaps) =
-        fetch_context();
-    let parts = fetch_parts(
-        spec,
-        &bond,
-        &margin,
-        &margin_pct_float,
-        &ah_premium,
-        &valuation_scissors,
-        &breadth,
-    )
-    .map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
+    let ctx = fetch_context();
+    let parts = fetch_parts(spec, &ctx).map_err(|e| format!("DATA_INDEX_UNAVAILABLE：{e}"))?;
     // 独立评估截止：当前交易日，而不是供应商末行。
     let eval_date = data::current_kline_target().format("%Y-%m-%d").to_string();
     let mut response = assess_from_parts(&parts, &eval_date)?;
-    response.gaps.extend(context_gaps);
+    response.gaps.extend(ctx.gaps);
     response.gaps.sort();
     response.gaps.dedup();
     Ok(response)
@@ -2016,6 +2359,7 @@ mod tests {
             date: date.into(),
             close,
             volume: 1000.0,
+            amount_yi: Some(25.0),
             ..Default::default()
         }
     }
@@ -2024,16 +2368,29 @@ mod tests {
         let mut cur = NaiveDate::from_ymd_opt(2016, 12, 19).unwrap();
         let mut points = Vec::with_capacity(days);
         let mut pe = Vec::with_capacity(days);
+        let mut pb = Vec::with_capacity(days);
         let mut dividend = Vec::with_capacity(days);
         let mut bond = Vec::with_capacity(days);
+        let mut etf_daily = Vec::with_capacity(days);
+        let mut etf_nav = Vec::with_capacity(days);
         let mut i = 0usize;
         while points.len() < days {
             if !matches!(cur.weekday(), Weekday::Sat | Weekday::Sun) {
                 let date = cur.format("%Y-%m-%d").to_string();
-                points.push(point(&date, 100.0 + (i as f64 * 0.01)));
+                let close = 100.0 + (i as f64 * 0.01);
+                points.push(point(&date, close));
                 pe.push((date.clone(), 10.0 + (i % 100) as f64 * 0.01));
+                pb.push((date.clone(), 1.4 + (i % 50) as f64 * 0.01));
                 dividend.push((date.clone(), 3.0));
                 bond.push((date, 2.0));
+                etf_daily.push(IndexPoint {
+                    date: cur.format("%Y-%m-%d").to_string(),
+                    close: close * 0.04,
+                    volume: 5000.0,
+                    amount_yi: Some(18.5),
+                    ..Default::default()
+                });
+                etf_nav.push((cur, close * 0.04, false));
                 i += 1;
             }
             cur += chrono::Duration::days(1);
@@ -2044,6 +2401,7 @@ mod tests {
             index_name: "fixture",
             points,
             pe,
+            pb,
             dividend,
             bond,
             etf: Some(EtfEvidence {
@@ -2052,12 +2410,16 @@ mod tests {
                 management_fee_pct: 0.15,
                 custody_fee_pct: 0.05,
                 scale_yi: Some(1000.0),
-                scale_as_of: Some("2026-09-30".into()),
-                verified_at: "2026-12-03".into(),
+                scale_as_of: Some("2018-01-01".into()),
+                verified_at: "2018-01-01".into(),
             }),
+            etf_daily,
+            etf_nav,
+            etf_dividend_dates: Vec::new(),
             margin: Some((snapshot_date.clone(), 15000.0)),
             margin_pct_float: Some((snapshot_date.clone(), 2.4)),
             ah_premium: Some((snapshot_date.clone(), 132.0)),
+            ah_premium_pct: Some((snapshot_date.clone(), 0.65)),
             valuation_scissors: Some((snapshot_date.clone(), 12.5)),
             breadth: Some((snapshot_date, 0.55)),
             gaps: Vec::new(),
@@ -2110,13 +2472,11 @@ mod tests {
         assert!(last.macd_weekly.value.is_some());
         assert!(last.macd_monthly.value.is_some());
         assert!(last.price_percentile.value.is_some());
-        assert!(last.pb.value.is_none());
-        assert_eq!(last.pb.missing_reason, Some("NO_PB_SERIES"));
-        assert!(last.etf_liquidity.value.is_none());
-        assert_eq!(
-            last.etf_liquidity.missing_reason,
-            Some("NO_ETF_AMOUNT_HISTORY")
-        );
+        assert!(last.pb.value.is_some());
+        assert!(last.pb_percentile.value.is_some());
+        assert!(last.etf_liquidity.value.is_some());
+        assert!(last.etf_premium.value.is_some());
+        assert!(last.etf_tracking_error.value.is_some());
         assert!(last.quality.roe.value.is_none());
         // 最新日才允许当前快照；历史输入不是最后一天时保持 missing。
         assert!(last.margin.value.is_some());
@@ -2132,22 +2492,44 @@ mod tests {
     }
 
     #[test]
-    fn chinext_keeps_pe_and_dividend_missing() {
+    fn chinext_supports_pe_and_explicit_missing_when_empty() {
         let mut parts = synthetic_parts("399006", 600);
+        let inputs_ok = build_inputs(&parts).unwrap();
+        let last_ok = inputs_ok.last().unwrap();
+        assert!(last_ok.pe.value.is_some());
+        assert!(last_ok.pe_percentile.value.is_some());
+        assert!(last_ok.dividend_yield.value.is_some());
+
         parts.pe.clear();
         parts.dividend.clear();
-        parts.gaps.push("NO_PE_SOURCE".into());
-        parts.gaps.push("NO_DIVIDEND_SOURCE".into());
         let inputs = build_inputs(&parts).unwrap();
         let last = inputs.last().unwrap();
         assert!(last.pe.value.is_none());
-        assert_eq!(last.pe.missing_reason, Some("NO_PE_SOURCE"));
+        assert_eq!(last.pe.missing_reason, Some(R_PE_HISTORY_MISSING));
         assert!(last.dividend_yield.value.is_none());
         assert_eq!(
             last.dividend_yield.missing_reason,
-            Some("NO_DIVIDEND_SOURCE")
+            Some(R_DIVIDEND_HISTORY_MISSING)
         );
-        assert_eq!(last.pe_percentile.missing_reason, Some("NO_PE_SOURCE"));
+        assert_eq!(last.pe_percentile.missing_reason, Some(R_PE_HISTORY_MISSING));
+    }
+
+    #[test]
+    fn etf_product_metrics_assemble_cleanly_for_all_indices() {
+        for code in REAL_INDEX_CODES {
+            let parts = synthetic_parts(code, 600);
+            let eval = parts.points.last().unwrap().date.clone();
+            let resp = assess_from_parts(&parts, &eval).unwrap();
+            assert!(!resp
+                .gaps
+                .iter()
+                .any(|g| g.contains("ETF_PREMIUM_NOT_ASSEMBLED") || g.contains("ETF_TRACKING_NOT_ASSEMBLED")));
+            assert!(resp.assessment.product.etf_liquidity.is_some(), "{code}");
+            assert!(resp.assessment.product.etf_premium.is_some(), "{code}");
+            assert!(resp.assessment.product.etf_tracking_error.is_some(), "{code}");
+            assert!(resp.assessment.quality.implied_roe_proxy.is_some(), "{code}");
+            assert!(resp.assessment.context.ah_premium_pct.is_some(), "{code}");
+        }
     }
 
     #[test]
@@ -2166,7 +2548,8 @@ mod tests {
 
     #[test]
     fn historical_product_evidence_is_not_leaked_backwards() {
-        let parts = synthetic_parts("000300", 800);
+        let mut parts = synthetic_parts("000300", 800);
+        parts.etf.as_mut().unwrap().verified_at = "2026-12-03".into();
         let inputs = build_inputs(&parts).unwrap();
         let last = inputs.last().unwrap();
         // 合成数据最后日期 2021 左右，早于 2026 证据：费用/规模必须 missing。
@@ -2391,9 +2774,11 @@ mod tests {
         assert!(response
             .gaps
             .iter()
-            .any(|g| g.contains("index_pb:NO_PB_SERIES")));
+            .any(|g| g.contains("index_weighted_roe:NO_FUNDAMENTAL_WEIGHTS")));
         assert_eq!(response.representative_etf.as_deref(), Some("510300"));
         assert!(response.assessment.valuation.pe.is_some());
+        assert!(response.assessment.valuation.pb.is_some());
+        assert!(response.assessment.quality.implied_roe_proxy.is_some());
         assert!(!response.assessment.notes.is_empty());
     }
 
@@ -2411,7 +2796,7 @@ mod tests {
         assert!(response
             .gaps
             .iter()
-            .any(|g| g == "NO_PE_SOURCE" || g.starts_with("index_pe:")));
+            .any(|g| g.starts_with("index_pe:")));
         assert!(response.assessment.valuation.pe.is_none());
 
         let star = synthetic_parts("000688", 1500);

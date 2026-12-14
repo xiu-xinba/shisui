@@ -150,6 +150,29 @@ pub struct MarketReview {
     /// Tier 2 资金供需结构预留。
     #[serde(default)]
     pub supply_demand: Option<crate::core::compass::analysis::SupplyDemandReserve>,
+    /// 恒生 AH 股溢价近 5 年历史分位（0..1，样本不足 250 日为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ah_premium_pct: Option<f64>,
+}
+
+impl MarketReview {
+    pub fn apply_ah_premium_pct(&mut self, pct: Option<f64>) {
+        let Some(p) = pct.filter(|v| v.is_finite() && (0.0..=1.0).contains(v)) else {
+            self.ah_premium_pct = None;
+            return;
+        };
+        self.ah_premium_pct = Some(p);
+        if let Some(obs) = self
+            .market
+            .iter_mut()
+            .find(|o| o.key == "macro:ah_premium" && o.status == Status::Available)
+        {
+            obs.detail = format!(
+                "恒生沪深港通 AH 股溢价指数（HSAHP）当日收盘观测（近 5 年历史分位 {:.1}%）。",
+                p * 100.0
+            );
+        }
+    }
 }
 
 impl Default for MarketReview {
@@ -166,6 +189,7 @@ impl Default for MarketReview {
             summary: "价值研判模块未运行，本快照无市场观察。".into(),
             buffett_index: None,
             supply_demand: None,
+            ah_premium_pct: None,
         }
     }
 }
@@ -1227,6 +1251,7 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
         summary,
         buffett_index: None,
         supply_demand: None,
+        ah_premium_pct: None,
     }
 }
 

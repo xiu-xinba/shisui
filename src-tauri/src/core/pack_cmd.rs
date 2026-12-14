@@ -47,12 +47,26 @@ pub struct PackHealthSource {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct DbDatasetHealth {
+    pub dataset: String,
+    pub label: String,
+    pub active_source: String,
+    pub latest_date: Option<String>,
+    pub degraded: bool,
+    pub consecutive_failures: i64,
+    pub last_error: Option<String>,
+    pub circuit_open: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct DataHealth {
     pub data_mode: String,
     pub pack_id: Option<String>,
     pub pack_as_of: Option<String>,
     pub sources: Vec<PackHealthSource>,
     pub gaps: Vec<String>,
+    #[serde(default)]
+    pub db_datasets: Vec<DbDatasetHealth>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -499,7 +513,63 @@ pub fn health_from_snapshot(
             })
             .collect(),
         gaps: gaps.into_iter().collect(),
+        db_datasets: Vec::new(),
     }
+}
+
+fn db_datasets_health_at(data_dir: &std::path::Path) -> Vec<DbDatasetHealth> {
+    use crate::core::source_registry::{sources_for, DatasetId, SourceRouter};
+    let watermarks = crate::core::db::ShisuiDb::open_at(data_dir)
+        .and_then(|db| db.list_watermarks())
+        .unwrap_or_default();
+    let router = SourceRouter::global();
+    DatasetId::all()
+        .iter()
+        .filter(|d| **d != DatasetId::Quotes)
+        .map(|&ds| {
+            let key = ds.as_str();
+            let matching: Vec<_> = watermarks.iter().filter(|w| w.dataset == key).collect();
+            let latest_date = matching
+                .iter()
+                .filter_map(|w| w.last_trade_date.as_ref())
+                .max()
+                .cloned();
+            let latest_sync = matching.iter().max_by_key(|w| w.last_sync_at.as_deref());
+            let default_src = sources_for(ds)
+                .first()
+                .map(|s| s.id.to_string())
+                .unwrap_or_else(|| "—".to_string());
+            let active_source = latest_sync
+                .and_then(|w| w.active_source.clone())
+                .unwrap_or(default_src);
+            let consecutive_failures = matching
+                .iter()
+                .map(|w| w.consecutive_failures)
+                .max()
+                .unwrap_or(0);
+            let last_error = matching
+                .iter()
+                .filter_map(|w| w.last_error.clone())
+                .next();
+            let circuit_open = sources_for(ds)
+                .first()
+                .is_some_and(|s| router.is_source_open(s.id));
+            let degraded = active_source == "sqlite_local"
+                || active_source.starts_with("pack:")
+                || circuit_open
+                || consecutive_failures > 0;
+            DbDatasetHealth {
+                dataset: key.to_string(),
+                label: ds.label().to_string(),
+                active_source,
+                latest_date,
+                degraded,
+                consecutive_failures,
+                last_error,
+                circuit_open,
+            }
+        })
+        .collect()
 }
 
 fn get_data_health_blocking() -> Result<DataHealth, String> {
@@ -507,7 +577,19 @@ fn get_data_health_blocking() -> Result<DataHealth, String> {
     let snapshot = data::fetch_market(false)
         .map_err(|e| format!("REQUIRED_DATA_UNAVAILABLE：{e:#}"))?;
     let manifest = pack::load_current(&data_dir).ok();
-    Ok(health_from_snapshot(&snapshot, manifest.as_ref().map(|p| &p.manifest)))
+    let mut health = health_from_snapshot(&snapshot, manifest.as_ref().map(|p| &p.manifest));
+    health.db_datasets = db_datasets_health_at(&data_dir);
+    Ok(health)
+}
+
+pub fn import_pack_to_db(pack_dir: Option<String>) -> Result<crate::core::db::PackImportReport, String> {
+    let data_dir = store::data_dir();
+    let target = match pack_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => data_dir.join("pack"),
+    };
+    let mut db = crate::core::db::ShisuiDb::open_at(&data_dir)?;
+    crate::core::db::import_pack_to_db(&target, &mut db)
 }
 
 pub async fn get_data_health() -> Result<DataHealth, String> {

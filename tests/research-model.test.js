@@ -958,3 +958,48 @@ test("compassReasonLabel covers the historical series blocker", () => {
   // 未知码仍原样透出，不自造语义。
   assert.equal(RM.compassReasonLabel("SOME_UNKNOWN_CODE"), "SOME_UNKNOWN_CODE");
 });
+
+test("packHealthView maps db_datasets and compassAssessmentView maps ah_premium_pct", () => {
+  const health = RM.packHealthView({
+    data_mode: "online",
+    pack_id: "pack-20261211",
+    pack_as_of: "2026-12-11",
+    sources: [],
+    gaps: [],
+    db_datasets: [
+      {
+        dataset: "index_daily",
+        label: "指数日线",
+        active_source: "sqlite_local",
+        latest_date: "2026-12-11",
+        degraded: true,
+        consecutive_failures: 3,
+        last_error: "ALL_ONLINE_SOURCES_FAILED",
+        circuit_open: true,
+      },
+    ],
+  });
+  assert.equal(health.dbDatasets.length, 1);
+  assert.equal(health.dbDatasets[0].dataset, "index_daily");
+  assert.equal(health.dbDatasets[0].activeSource, "sqlite_local");
+  assert.equal(health.dbDatasets[0].latestDate, "2026-12-11");
+  assert.equal(health.dbDatasets[0].degraded, true);
+  assert.equal(health.dbDatasets[0].consecutiveFailures, 3);
+  assert.equal(health.dbDatasets[0].lastError, "ALL_ONLINE_SOURCES_FAILED");
+  assert.equal(health.dbDatasets[0].circuitOpen, true);
+
+  const compass = RM.compassAssessmentView({
+    index_code: "000300",
+    conclusion_allowed: false,
+    assessment: {
+      context: {
+        status: "ready",
+        as_of: "2026-12-11",
+        ah_premium: 138.2,
+        ah_premium_pct: 0.72,
+      },
+    },
+  });
+  assert.equal(compass.context.ahPremium, 138.2);
+  assert.equal(compass.context.ahPremiumPct, 0.72);
+});

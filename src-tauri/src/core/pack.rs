@@ -755,7 +755,11 @@ pub fn load_current(data_dir: &Path) -> Result<LoadedPack, String> {
     if !root_path.is_dir() {
         return Err("PACK_CURRENT_MISSING：缺少 current.json".to_string());
     }
-    let root = canonical_dir(&root_path, "pack 根目录")?;
+    load_from_pack_root(&root_path)
+}
+
+fn load_from_pack_root(root_path: &Path) -> Result<LoadedPack, String> {
+    let root = canonical_dir(root_path, "pack 根目录")?;
     let current = read_current_pointer(&root)?;
     let packs = packs_dir(&root)?;
     let pack_dir = packs.join(&current.pack_id);
@@ -776,6 +780,30 @@ pub fn load_current(data_dir: &Path) -> Result<LoadedPack, String> {
         manifest,
         files,
     })
+}
+
+/// 从任意 pack 目录读取并完整校验（支持单个 `packs/<pack_id>`、`pack` 根目录或含 `pack/` 的 `data_dir`）。
+pub fn load_pack_from_dir(dir: &Path) -> Result<(PackManifest, BTreeMap<String, Vec<PackRow>>), String> {
+    if !dir.is_dir() {
+        return Err(format!("PACK_DIR_MISSING：目录不存在：{}", dir.display()));
+    }
+    if dir.join(MANIFEST_NAME).is_file() {
+        let canonical = canonical_dir(dir, "pack 目录")?;
+        let manifest_bytes = std::fs::read(canonical.join(MANIFEST_NAME))
+            .map_err(|e| format!("manifest 不可读：{e}"))?;
+        let manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| format!("manifest 损坏：{e}"))?;
+        return verify_pack_dir(&canonical, &manifest.pack_id);
+    }
+    if dir.join(CURRENT_NAME).is_file() {
+        let loaded = load_from_pack_root(dir)?;
+        return Ok((loaded.manifest, loaded.files));
+    }
+    if pack_root(dir).join(CURRENT_NAME).is_file() {
+        let loaded = load_current(dir)?;
+        return Ok((loaded.manifest, loaded.files));
+    }
+    Err("PACK_NOT_FOUND：指定目录未找到 manifest.json 或 current.json".to_string())
 }
 
 /// 回滚到最近一个可用且不同于当前的历史 pack。失败时不写 current。

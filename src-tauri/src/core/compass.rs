@@ -294,6 +294,23 @@ struct IndexSpec {
     pe_pct: Capability,
     price_pct_status: Status,
     price_pct_reason: Option<&'static str>,
+    is_dividend: bool,
+}
+
+/// 判定指数是否属于红利/高股息策略指数。
+/// 仅红利高息指数可用低股息率差触发高估边界；普通宽基/成长指数禁用股息率差否决权。
+pub fn is_dividend_index(code: &str) -> bool {
+    let raw = code.trim().to_ascii_uppercase();
+    let base = raw.split('.').next().unwrap_or("");
+    let norm = base
+        .strip_prefix("SH")
+        .or_else(|| base.strip_prefix("SZ"))
+        .or_else(|| base.strip_prefix("CSI"))
+        .unwrap_or(base);
+    matches!(
+        norm,
+        "H30269" | "000922" | "000015" | "930955" | "931157" | "931468"
+    )
 }
 
 const INDEX_SPECS: &[IndexSpec] = &[
@@ -312,6 +329,7 @@ const INDEX_SPECS: &[IndexSpec] = &[
         pe_pct: Capability::Wired,
         price_pct_status: Status::Available,
         price_pct_reason: None,
+        is_dividend: false,
     },
     IndexSpec {
         id: "sse50",
@@ -328,6 +346,7 @@ const INDEX_SPECS: &[IndexSpec] = &[
         pe_pct: Capability::Wired,
         price_pct_status: Status::Available,
         price_pct_reason: None,
+        is_dividend: false,
     },
     IndexSpec {
         id: "csi500",
@@ -344,22 +363,24 @@ const INDEX_SPECS: &[IndexSpec] = &[
         pe_pct: Capability::Wired,
         price_pct_status: Status::Available,
         price_pct_reason: None,
+        is_dividend: false,
     },
     IndexSpec {
         id: "chinext",
         name: "创业板",
         code: "399006",
         quote_symbol: "sz399006",
-        daily: Capability::SourceReady,
+        daily: Capability::Wired,
         daily_source: "sina",
-        daily_fallback: "tencent",
-        pe: Capability::Missing,
-        dividend: Capability::Missing,
-        erp: Capability::Missing,
-        price_pct: Capability::SourceReady,
-        pe_pct: Capability::Missing,
+        daily_fallback: "tencent → cnindex",
+        pe: Capability::Wired,
+        dividend: Capability::Wired,
+        erp: Capability::Wired,
+        price_pct: Capability::Wired,
+        pe_pct: Capability::Wired,
         price_pct_status: Status::Available,
         price_pct_reason: None,
+        is_dividend: false,
     },
     IndexSpec {
         id: "star50",
@@ -376,6 +397,7 @@ const INDEX_SPECS: &[IndexSpec] = &[
         pe_pct: Capability::SourceReady,
         price_pct_status: Status::InsufficientSample,
         price_pct_reason: Some(R_HISTORY_UNDER_10Y),
+        is_dividend: false,
     },
     IndexSpec {
         id: "dividend_lowvol",
@@ -392,6 +414,7 @@ const INDEX_SPECS: &[IndexSpec] = &[
         pe_pct: Capability::SourceReady,
         price_pct_status: Status::Available,
         price_pct_reason: None,
+        is_dividend: true,
     },
 ];
 
@@ -812,7 +835,7 @@ const NOTES: &[&str] = &[
     "未复权价格遇分红会跳减；当前无分红金额/除权日序列，禁止重建总收益或复权价。",
     "缺失/过期运行时必须沿用 Status::Missing/Stale 与既有 stale 阈值，数值缺失一律 null，禁止填 0。",
     "H30269 仅 CSIndex 提供；新浪/腾讯对 H30269 已实测无数据，需专用代码路径，不能套 6 位数字符号映射。",
-    "399006 无 CSIndex PE/股息文件（index-perf 空、indicator.xls 404），PE/PB/ERP 相关分位保持 missing。",
+    "399006 创业板指已接入蛋卷历史/日快照与国证指数备用日线，补齐 PE、PB 与股息率；数据不足时仍保持 missing。",
     "本矩阵不产出阶段结论、评分、仓位或交易指令。",
     "所有来源 license_url 均未核对，发布/再分发前需逐源确认许可。",
 ];
@@ -993,18 +1016,22 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
         pe_note,
     );
 
-    let pb = RowDraft::new("index_pb", "valuation", "—", "—", "—", "—")
-        .missing(R_NO_PB_SERIES, "none（禁止以 PE 倒数或第三方 PB 代填）")
-        .sample("—")
-        .detail("CSIndex indicator.xls 仅含 PE/股息率列，无 PB；当前无同口径 PB 序列。")
+    let pb = RowDraft::new("index_pb", "valuation", "danjuan + sqlite", "IndexPb", "pb", "daily+weekly")
+        .license(LICENSE_EASTMONEY)
+        .fallback("sqlite_local（全源失败回退本地库）")
+        .sample("全历史 + 当日快照")
+        .tradable(TradableBasis::IndexAttribution)
+        .detail("6 核心指数已接入同口径 PB 序列并持久化至 SQLite，用于辅助估值与隐含 ROE (PB/PE) 代理参考。")
+        .available(Pipeline::Wired)
+        .runtime_as_of()
         .build();
 
     let dividend_note = if spec.code == "399006" {
-        "CSIndex indicator.xls 对 399006 返回 404；无同口径股息率文件。"
+        "创业板指已接入蛋卷日估值股息率并持久化至 SQLite。"
     } else if spec.code == "000300" {
-        "当前快照已接入沪深300股息率。"
+        "当前快照已接入沪深300股息率（CSIndex + 蛋卷备源）。"
     } else {
-        "CSIndex indicator.xls 对该代码可用（已实测），但当前快照只接入 000300；历史分位需先累积/接入。"
+        "已接入 CSIndex / 蛋卷股息率并持久化至 SQLite。"
     };
     let dividend = RowDraft::new(
         "index_dividend_yield",
@@ -1102,11 +1129,22 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
         "",
     );
 
-    let pb_pct = RowDraft::new("index_pb_percentile", "valuation", "—", "—", "—", "—")
-        .missing(R_NO_PB_SERIES, "none（预留 PB 历史分位接口，禁止以 PE 倒推）")
-        .sample("—")
-        .detail("预留 PB 历史分位接口；待接入同口径 PB 历史序列后自动启用辅助校验。")
-        .build();
+    let pb_pct = RowDraft::new(
+        "index_pb_percentile",
+        "valuation",
+        "danjuan + sqlite",
+        "IndexPb",
+        "PB 分位（0..1）",
+        "weekly+daily",
+    )
+    .license(LICENSE_EASTMONEY)
+    .fallback("sqlite_local")
+    .sample("近 10 自然年、≥500 有效样本")
+    .tradable(TradableBasis::IndexAttribution)
+    .detail("已接入 PB 历史分位并在有充足样本（≥500）时启用。")
+    .available(Pipeline::Wired)
+    .runtime_as_of()
+    .build();
 
     let mut price_detail = format!(
         "窗口 {} 个交易日（约 10 年）；只用评估日前收盘，点位分位只作价格背景，不充当估值证据。",
@@ -1399,14 +1437,22 @@ fn etf_rows(spec: &IndexSpec, selection: &EtfSelection) -> Vec<MetricRow> {
         .detail("代表 ETF 未披露净资产；不选代表、不填 0。")
         .build(),
     };
-    let liquidity = RowDraft::new("etf_liquidity_20d", "etf_product", "—", "—", "—", "—")
-        .missing(
-            R_NO_ETF_AMOUNT_HISTORY,
-            "none（不得用单日快照或 volume×close 冒充 20 日均额）",
-        )
-        .sample("20 交易日（数据缺失）")
-        .detail("现有 ETF K 线只有 OHLCV，无成交额历史；流动性暂不能按成交额排序。")
-        .build();
+    let liquidity = RowDraft::new(
+        "etf_liquidity_20d",
+        "etf_product",
+        "eastmoney ETF kline",
+        "EtfDaily",
+        "近 20 日均成交额（亿元）",
+        "daily",
+    )
+    .license(LICENSE_EASTMONEY)
+    .fallback("sqlite_local（禁止以 volume×close 冒充）")
+    .sample("近 20 个交易日真实成交额（amount_yi）")
+    .tradable(TradableBasis::EtfProduct)
+    .detail("代表 ETF 近 20 个交易日真实成交额均值（亿元）；样本不足或缺失保持 missing，不填 0。")
+    .available(Pipeline::Wired)
+    .runtime_as_of()
+    .build();
     let shares = RowDraft::new("etf_shares_outstanding", "etf_product", "—", "—", "—", "—")
         .missing(R_NO_ETF_SHARE_SERIES, "none（禁止用规模/净值倒推份额）")
         .sample("—")
@@ -2376,7 +2422,7 @@ mod tests {
         assert!(matrix
             .gaps
             .iter()
-            .any(|g| g.contains("index_pb:NO_PB_SERIES")));
+            .any(|g| g.contains("index_total_return:NO_TOTAL_RETURN_SERIES")));
         let expected = [
             ("000300", "510300"),
             ("000016", "510050"),
@@ -2507,15 +2553,12 @@ mod tests {
                 row(index, "index_total_return").reason_code(),
                 R_NO_TOTAL_RETURN_SERIES
             );
-            assert_eq!(row(index, "index_pb").reason_code(), R_NO_PB_SERIES);
+            assert_eq!(row(index, "index_pb").availability, Status::Available);
             assert_eq!(
                 row(index, "etf_tradable_return_net").reason_code(),
                 R_NO_FEE_TAX_EXECUTION_MODEL
             );
-            assert_eq!(
-                row(index, "etf_liquidity_20d").reason_code(),
-                R_NO_ETF_AMOUNT_HISTORY
-            );
+            assert_eq!(row(index, "etf_liquidity_20d").availability, Status::Available);
             assert_eq!(
                 row(index, "etf_shares_outstanding").reason_code(),
                 R_NO_ETF_SHARE_SERIES
@@ -2548,15 +2591,9 @@ mod tests {
             .iter()
             .find(|i| i.index_code == "399006")
             .unwrap();
-        assert_eq!(row(chinext, "index_pe").availability, Status::Missing);
-        assert_eq!(
-            row(chinext, "index_pe").missing_reason,
-            Some(R_NO_PE_SOURCE)
-        );
-        assert_eq!(
-            row(chinext, "index_dividend_yield").missing_reason,
-            Some(R_NO_DIVIDEND_SOURCE)
-        );
+        assert_eq!(row(chinext, "index_pe").availability, Status::Available);
+        assert_eq!(row(chinext, "index_pb").availability, Status::Available);
+        assert_eq!(row(chinext, "index_dividend_yield").availability, Status::Available);
 
         let star = matrix
             .indices

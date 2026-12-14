@@ -395,6 +395,7 @@
   function packHealthView(health) {
     const mode = String(health?.data_mode ?? "").trim();
     const sources = Array.isArray(health?.sources) ? health.sources : [];
+    const dbDatasets = Array.isArray(health?.db_datasets) ? health.db_datasets : [];
     return {
       mode,
       modeLabel: dataModeLabel(mode),
@@ -408,6 +409,16 @@
         originLabel: originLabel(s?.origin),
         dataDate: String(s?.data_date ?? ""),
         reason: String(s?.reason ?? ""),
+      })),
+      dbDatasets: dbDatasets.map((d) => ({
+        dataset: String(d?.dataset ?? ""),
+        label: String(d?.label ?? d?.dataset ?? ""),
+        activeSource: String(d?.active_source ?? "—"),
+        latestDate: d?.latest_date ? String(d.latest_date) : null,
+        degraded: d?.degraded === true,
+        consecutiveFailures: Number(d?.consecutive_failures) || 0,
+        lastError: d?.last_error ? String(d.last_error) : null,
+        circuitOpen: d?.circuit_open === true,
       })),
       gaps: Array.isArray(health?.gaps) ? health.gaps : [],
     };
@@ -826,6 +837,7 @@
         marginPctFloat: Number.isFinite(context.margin_pct_float) ? context.margin_pct_float : null,
         marginLevel: context.margin_level ? String(context.margin_level) : null,
         ahPremium: Number.isFinite(context.ah_premium) ? context.ah_premium : null,
+        ahPremiumPct: Number.isFinite(context.ah_premium_pct) ? context.ah_premium_pct : null,
         valuationScissors: Number.isFinite(context.valuation_scissors) ? context.valuation_scissors : null,
         advanceDecline: Number.isFinite(context.advance_decline) ? context.advance_decline : null,
         detail: String(context.detail ?? ""),

@@ -6,8 +6,10 @@ pub mod app_prefs;
 #[allow(dead_code)]
 pub mod compass;
 pub mod data;
+pub mod db;
 pub mod etf_metrics;
 pub mod etf_registry;
+pub mod financial_fetch;
 pub mod holdings_import;
 pub mod ocr;
 pub mod pack;

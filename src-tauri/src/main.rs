@@ -550,46 +550,18 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
             return Ok(not_available(detail));
         }
         let index_code = binding.index_code.clone().unwrap();
-        let Some(index_symbol) = core::store::index_symbol(&index_code) else {
+        let index_symbol = core::store::index_symbol(&index_code);
+        if index_symbol.is_none() && !core::data::valid_csindex_code(&index_code) {
             return Ok(not_available(format!("指数代码 {index_code} 无法映射行情符号，跟踪指标不可用。")));
-        };
+        }
         let Some(fund_symbol) = core::store::sina_symbol(&code) else {
             return Ok(not_available("基金代码无效（需 6 位数字）。".to_string()));
         };
         let eval = core::data::now_cst().date_naive();
 
         // 净值：先校验（基金身份/日期/重复冲突/有限正值/结构）再写缓存；
-        // HTTP 200 的错误正文或坏内容不会覆盖已有好缓存。
-        let nav_key = format!("nav_{code}");
-        let nav_url = format!("https://fund.eastmoney.com/pingzhongdata/{code}.js");
-        let nav_cached = core::data::cached_json_checked(
-            &nav_key,
-            |text: &String| {
-                core::etf_metrics::validate_nav_response(text, &code, eval)
-                    .map(|_| ())
-                    .map_err(|e| anyhow::anyhow!(e))
-            },
-            || {
-                let resp = ureq::get(&nav_url)
-                    .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-                    .set("Referer", "https://fund.eastmoney.com/")
-                    .timeout(std::time::Duration::from_secs(15))
-                    .call()
-                    .map_err(|e| anyhow::anyhow!("净值序列拉取失败：{e}"))?;
-                let content_type = resp.header("content-type").unwrap_or("").to_string();
-                let raw = core::data::read_body_limited(resp.into_reader(), 20 * 1024 * 1024)
-                    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                // P1.2：净值原始响应旁路归档（不含任何凭据/请求头）。
-                core::raw_archive::archive_bytes_best_effort(
-                    "eastmoney_fund",
-                    core::source_registry::DatasetId::EtfNav.as_str(),
-                    &nav_url,
-                    &content_type,
-                    &raw,
-                );
-                Ok(String::from_utf8_lossy(&raw).into_owned())
-            },
-        );
+        // HTTP 200 的错误正文或坏内容不会覆盖已有好缓存（复用 data::etf_nav_raw 同步落盘 SQLite）。
+        let nav_cached = core::data::etf_nav_raw(&code, eval).map_err(|e| anyhow::anyhow!("{e:#}"));
         let dividend_dates = match &nav_cached {
             Ok(c) => core::etf_metrics::parse_dividend_dates(&c.value),
             Err(_) => Vec::new(),
@@ -659,7 +631,11 @@ async fn get_etf_metrics(fund_code: String) -> Result<core::etf_metrics::EtfMetr
                 },
             ),
         };
-        let index_kline = core::data::sina_kline(&index_symbol, 120);
+        let index_kline = if let Some(sym) = index_symbol.as_deref() {
+            core::data::sina_kline(sym, 120)
+        } else {
+            core::data::csindex_kline(&index_code, 120)
+        };
         let (index_series, index_source) = match &index_kline {
             Ok(c) => {
                 let series = core::etf_metrics::normalize_close_series(
@@ -1708,6 +1684,8 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
+            // Phase 2：SQLite 冷启动空库自动播种（存在基础 Pack 时一次性导入）。
+            let _ = core::db::maybe_seed_db_at(&core::store::data_dir());
             // P1-02：启动只清更旧预览；至少保留最近两份，避免旧批次/当前选择被提前删除。
             let preview_dir = core::store::data_dir().join("ocr_preview");
             cleanup_old_previews(&preview_dir, &[], PREVIEW_RETAIN);
@@ -1806,6 +1784,10 @@ fn main() {
             commands::get_compass_walkforward_report,
             commands::update_pack,
             commands::rollback_pack,
+            commands::import_pack_to_db,
+            commands::fetch_stock_financials,
+            commands::get_data_source_tokens,
+            commands::set_data_source_token,
             commands::run_report_now,
             commands::set_daily_task,
             commands::open_folder,

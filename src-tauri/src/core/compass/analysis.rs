@@ -217,6 +217,7 @@ pub struct CompassInput {
     pub margin: Feature<f64>,
     pub margin_pct_float: Feature<f64>,
     pub ah_premium: Feature<f64>,
+    pub ah_premium_pct: Feature<f64>,
     pub valuation_scissors: Feature<f64>,
     pub breadth: Feature<f64>,
     pub quality: QualityFeatures,
@@ -248,6 +249,7 @@ impl CompassInput {
             margin: Feature::missing("margin_market_balance", R_NOT_PROVIDED, "—"),
             margin_pct_float: Feature::missing("margin_pct_float", R_NOT_PROVIDED, "—"),
             ah_premium: Feature::missing("ah_premium", R_NOT_PROVIDED, "—"),
+            ah_premium_pct: Feature::missing("ah_premium", R_NOT_PROVIDED, "—"),
             valuation_scissors: Feature::missing("valuation_scissors", R_NOT_PROVIDED, "—"),
             breadth: Feature::missing("market_advance_decline", R_NOT_PROVIDED, "—"),
             quality: QualityFeatures::empty(),
@@ -277,6 +279,7 @@ impl CompassInput {
         sanitize_feature(&mut self.margin, index);
         sanitize_feature(&mut self.margin_pct_float, index);
         sanitize_feature(&mut self.ah_premium, index);
+        sanitize_feature(&mut self.ah_premium_pct, index);
         sanitize_feature(&mut self.valuation_scissors, index);
         sanitize_feature(&mut self.breadth, index);
         sanitize_feature(&mut self.quality.roe, index);
@@ -560,6 +563,8 @@ pub struct ContextAnswer {
     pub margin_pct_float: Option<f64>,
     pub margin_level: Option<&'static str>,
     pub ah_premium: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ah_premium_pct: Option<f64>,
     pub valuation_scissors: Option<f64>,
     pub advance_decline: Option<f64>,
     #[serde(default)]
@@ -799,6 +804,7 @@ fn validate_dates(input: &CompassInput, eval: NaiveDate) -> Result<(), String> {
     check_feature_as_of(&input.margin, eval)?;
     check_feature_as_of(&input.margin_pct_float, eval)?;
     check_feature_as_of(&input.ah_premium, eval)?;
+    check_feature_as_of(&input.ah_premium_pct, eval)?;
     check_feature_as_of(&input.valuation_scissors, eval)?;
     check_feature_as_of(&input.breadth, eval)?;
     check_feature_as_of(&input.quality.roe, eval)?;
@@ -948,10 +954,16 @@ fn build_valuation(input: &CompassInput, index_code: &str) -> ValuationAnswer {
 
     let erp_val = erp.ok();
     let dy_spread_val = dy_spread.ok();
+    let is_dividend = super::is_dividend_index(index_code);
     let abs_good = erp_val.is_some_and(|v| v >= ERP_UNDERVALUED_MIN)
         || dy_spread_val.is_some_and(|v| v >= DY_SPREAD_UNDERVALUED_MIN);
-    let abs_bad = erp_val.is_some_and(|v| v <= ERP_OVERVALUED_MAX)
-        || dy_spread_val.is_some_and(|v| v <= DY_SPREAD_OVERVALUED_MAX);
+    // 仅红利高息指数允许低股息率差独立触发高估；普通宽基/成长指数只认低 ERP。
+    let abs_bad = if is_dividend {
+        erp_val.is_some_and(|v| v <= ERP_OVERVALUED_MAX)
+            || dy_spread_val.is_some_and(|v| v <= DY_SPREAD_OVERVALUED_MAX)
+    } else {
+        erp_val.is_some_and(|v| v <= ERP_OVERVALUED_MAX)
+    };
     let abs_missing = erp_val.is_none() && dy_spread_val.is_none();
 
     let (state, status, confirmation, confirmation_detail, detail) = match pe_pct {
@@ -1008,7 +1020,11 @@ fn build_valuation(input: &CompassInput, index_code: &str) -> ValuationAnswer {
                 }
                 ValuationState::Overvalued => {
                     if abs_bad && p.pct < PE_OVERVALUED_PCT {
-                        "ERP ≤1.5% 或股息率差 ≤-1.0%，绝对回报进入高估边界；不输出卖出指令。".to_string()
+                        if is_dividend {
+                            "ERP ≤1.5% 或股息率差 ≤-1.0%，绝对回报进入高估边界；不输出卖出指令。".to_string()
+                        } else {
+                            "ERP ≤1.5%，绝对回报进入高估边界；不输出卖出指令。".to_string()
+                        }
                     } else {
                         "PE 分位 ≥70%；进入高估观测区间，不输出卖出指令。".to_string()
                     }
@@ -1399,6 +1415,7 @@ fn build_context(input: &CompassInput, index_code: &str) -> ContextAnswer {
         margin_pct_float,
         margin_level,
         ah_premium: f64_state(&input.ah_premium).ok(),
+        ah_premium_pct: f64_state(&input.ah_premium_pct).ok(),
         valuation_scissors: f64_state(&input.valuation_scissors).ok(),
         advance_decline: f64_state(&input.breadth).ok(),
         buffett_index: None,
@@ -1733,39 +1750,25 @@ mod tests {
                 a.representative_etf.as_ref().unwrap().fund_code,
                 expected_rep
             );
-            assert!(a.valuation.pb.is_none(), "{code} PB 必须 missing");
-            assert!(a
-                .valuation
-                .missing
-                .iter()
-                .any(|m| m.metric == "index_pb" && m.reason == "NO_PB_SERIES"));
-            assert!(a.product.etf_liquidity.is_none());
-            assert!(a
-                .product
-                .missing
-                .iter()
-                .any(|m| m.metric == "etf_liquidity_20d" && m.reason == "NO_ETF_AMOUNT_HISTORY"));
-        assert_eq!(a.quality.state, QualityState::InsufficientData);
-        assert!(a.quality.available.is_empty());
-        assert!(a.quality.implied_roe_proxy.is_none());
-        assert_eq!(a.quality.as_of, AS_OF);
-        assert_eq!(a.product.etf_fee, Some(0.2));
-        assert_eq!(a.product.etf_scale, Some(1000.0));
-        assert_eq!(a.product.etf_premium, Some(0.1));
-        assert_eq!(a.product.etf_tracking_error, Some(0.2));
-        assert!(a.context.margin_balance.is_some());
-        assert!(a.context.advance_decline.is_some());
-        assert_eq!(a.discipline.status, Status::Available);
-        if code == "399006" {
-            assert_eq!(a.valuation.state, ValuationState::InsufficientData);
-            assert!(a
-                .valuation
-                .missing
-                .iter()
-                .any(|m| { m.metric == "index_pe_percentile" && m.reason == "NO_PE_SOURCE" }));
-        } else {
-            assert_eq!(a.valuation.state, ValuationState::Undervalued);
-        }
+            assert_eq!(a.valuation.pb, Some(1.5), "{code} PB 已打通");
+            assert_eq!(a.product.etf_liquidity, Some(5.0), "{code} 20日成交额已打通");
+            assert_eq!(a.quality.state, QualityState::InsufficientData);
+            assert!(a.quality.available.is_empty());
+            let proxy = a
+                .quality
+                .implied_roe_proxy
+                .as_ref()
+                .expect("PB 与 PE 可用时应激活隐含 ROE 代理");
+            assert!((proxy.value - (1.5 / 12.0)).abs() < 1e-12);
+            assert_eq!(a.quality.as_of, AS_OF);
+            assert_eq!(a.product.etf_fee, Some(0.2));
+            assert_eq!(a.product.etf_scale, Some(1000.0));
+            assert_eq!(a.product.etf_premium, Some(0.1));
+            assert_eq!(a.product.etf_tracking_error, Some(0.2));
+            assert!(a.context.margin_balance.is_some());
+            assert!(a.context.advance_decline.is_some());
+            assert_eq!(a.discipline.status, Status::Available);
+            assert_eq!(a.valuation.state, ValuationState::Undervalued, "{code} 包括 399006");
         if code == "000688" {
             assert!(a.valuation.price_percentile.is_none());
             assert!(a.valuation.missing.iter().any(|m| {
@@ -1867,13 +1870,16 @@ mod tests {
         let mild_neutral = full_input("000300", AS_OF, 0.40, true);
         assert_eq!(assess(&mild_neutral).unwrap().valuation.state, ValuationState::Fair);
 
-        // 5. 绝对锚恶化（ERP<=1.5% 或 dy_spread<=-1.0%）覆盖偏低相对分位 -> Overvalued
+        // 5. 绝对锚恶化（ERP<=1.5% 或红利指数 dy_spread<=-1.0%）覆盖偏低相对分位 -> Overvalued
         let mut erp_bad = full_input("000300", AS_OF, 0.25, true);
         erp_bad.erp = available("index_erp", 1.5, AS_OF);
         assert_eq!(assess(&erp_bad).unwrap().valuation.state, ValuationState::Overvalued);
-        let mut dy_bad = full_input("000300", AS_OF, 0.25, true);
-        dy_bad.dy_spread = available("index_dy_spread", -1.0, AS_OF);
-        assert_eq!(assess(&dy_bad).unwrap().valuation.state, ValuationState::Overvalued);
+        let mut dy_bad_div = full_input("H30269", AS_OF, 0.25, true);
+        dy_bad_div.dy_spread = available("index_dy_spread", -1.0, AS_OF);
+        assert_eq!(assess(&dy_bad_div).unwrap().valuation.state, ValuationState::Overvalued);
+        let mut dy_bad_broad = full_input("000300", AS_OF, 0.25, true);
+        dy_bad_broad.dy_spread = available("index_dy_spread", -1.0, AS_OF);
+        assert_eq!(assess(&dy_bad_broad).unwrap().valuation.state, ValuationState::Undervalued);
 
         // 6. 右侧趋势彻底正交：翻转 MA200/MACD 不影响估值定档
         let mut down_trend = full_input("000300", AS_OF, 0.20, false);
@@ -1958,6 +1964,8 @@ mod tests {
         assert_eq!(a.quality.state, QualityState::InsufficientData);
         assert_eq!(a.discipline.status, Status::Missing);
         assert_eq!(a.scenario.id, ScenarioId::InsufficientData);
+        assert!(a.quality.implied_roe_proxy.is_none());
+        assert!(a.valuation.pb.is_none());
         assert!(a.missing.iter().any(|m| m.metric == "index_pb"));
         assert!(a.missing.iter().any(|m| m.reason == R_NOT_PROVIDED));
 
@@ -2072,5 +2080,31 @@ mod tests {
         assert_eq!(a.trend.ma200_position, Some("at"));
         assert_eq!(a.trend.state, TrendState::Uptrend);
         assert_eq!(a.valuation.state, ValuationState::Undervalued);
+    }
+
+    #[test]
+    fn broad_growth_low_dy_spread_does_not_trigger_overvalued_while_dividend_index_does() {
+        assert!(crate::core::compass::is_dividend_index("H30269"));
+        assert!(crate::core::compass::is_dividend_index("000922"));
+        assert!(!crate::core::compass::is_dividend_index("000905"));
+        assert!(!crate::core::compass::is_dividend_index("000688"));
+
+        for code in ["000905", "000688"] {
+            let mut input = full_input(code, AS_OF, 0.15, false);
+            input.erp = available("index_erp", 5.5, AS_OF);
+            input.dy_spread = available("index_dy_spread", -1.2, AS_OF);
+            let a = assess(&input).unwrap();
+            assert_eq!(
+                a.valuation.state,
+                ValuationState::DeepUndervalued,
+                "{code} 在低估值高 ERP 下不得被低股息率差误判高估"
+            );
+        }
+
+        let mut div_input = full_input("H30269", AS_OF, 0.15, true);
+        div_input.erp = available("index_erp", 5.5, AS_OF);
+        div_input.dy_spread = available("index_dy_spread", -1.2, AS_OF);
+        let a_div = assess(&div_input).unwrap();
+        assert_eq!(a_div.valuation.state, ValuationState::Overvalued);
     }
 }
