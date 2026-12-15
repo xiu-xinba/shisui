@@ -501,6 +501,19 @@ where
     F: FnMut(&str) -> Result<FinancialSeries, String>,
 {
     let eval_date = crate::core::data::now_cst().format("%Y-%m-%d").to_string();
+    fetch_stock_financials_with_fetcher_eval(data_dir, norm_code, router, &eval_date, try_source)
+}
+
+fn fetch_stock_financials_with_fetcher_eval<F>(
+    data_dir: &std::path::Path,
+    norm_code: &str,
+    router: &SourceRouter,
+    eval_date: &str,
+    try_source: F,
+) -> Result<StockFinancialsFetchResult, String>
+where
+    F: FnMut(&str) -> Result<FinancialSeries, String>,
+{
     let outcome = router.route(
         DatasetId::StockFinancials,
         norm_code,
@@ -508,7 +521,11 @@ where
         try_source,
         || {
             let db = ShisuiDb::open_at(data_dir)?;
-            let series = db.query_stock_financials(norm_code, None)?;
+            let mut series = db.query_stock_financials(norm_code, None)?;
+            // DB 降级仍走与实盘相同的 filter_as_of(eval, false)：未来披露硬剔除，
+            // 缺失披露日在 live 模式下保留（警告）而严格回测由上层再排除。
+            let (visible, _warnings) = series.filter_as_of(eval_date, false);
+            series.reports = visible;
             if series.reports.is_empty() {
                 return Ok(None);
             }
@@ -521,7 +538,12 @@ where
         },
     )?;
 
-    let series = outcome.value;
+    let mut series = outcome.value;
+    // 在线抓取与 DB 回退统一经过 PIT 过滤后再入库/返回；latest_report 与 metrics
+    // 只来自可见报告，绝不从过滤前的 reports.last() 取值。
+    let (visible_reports, _warnings) = series.filter_as_of(eval_date, false);
+    series.reports = visible_reports;
+
     if !outcome.stale {
         if let Ok(mut db) = ShisuiDb::open_at(data_dir) {
             let _ = db.upsert_stock_financials(&series.reports, &outcome.active_source);
@@ -547,10 +569,10 @@ where
         .as_ref()
         .map(compute_financials)
         .unwrap_or_default();
-    let multi_period_metrics = compute_multi_period_quality(&series, &eval_date, false);
+    let multi_period_metrics = compute_multi_period_quality(&series, eval_date, false);
 
     // 验证 build_stock_series_snapshot 也能无缝使用（保持内部一致性）。
-    let _snapshot_check = build_stock_series_snapshot(&series, &eval_date, false, None);
+    let _snapshot_check = build_stock_series_snapshot(&series, eval_date, false, None);
 
     Ok(StockFinancialsFetchResult {
         series,
@@ -714,6 +736,64 @@ mod tests {
             assert!(wm.consecutive_failures >= 1);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_fallback_filters_future_disclosed_and_uses_visible_latest_report() {
+        use std::path::PathBuf;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("fin-pit-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut series = fixture_600519_series();
+        let latest = series
+            .reports
+            .iter_mut()
+            .find(|r| r.period == "2026-09-30")
+            .expect("fixture 最新三季报");
+        latest.disclosed_at = "2099-01-01".into();
+        {
+            let mut db = ShisuiDb::open_at(&dir).expect("open temp db");
+            db.upsert_stock_financials(&series.reports, "eastmoney_f10")
+                .expect("seed stock financials");
+        }
+
+        let router = SourceRouter::new();
+        let res = fetch_stock_financials_with_fetcher(&dir, "600519", &router, |_src| {
+            Err("network timeout".to_string())
+        })
+        .expect("DB fallback should succeed with visible reports");
+        assert!(res.stale);
+        assert_eq!(res.series.reports.len(), 5, "未来披露的 2026Q3 必须被过滤");
+        assert!(!res
+            .series
+            .reports
+            .iter()
+            .any(|r| r.disclosed_at == "2099-01-01"));
+        assert_eq!(
+            res.latest_report.as_ref().map(|r| r.period.as_str()),
+            Some("2025-12-31"),
+            "latest_report 不得取自未过滤的 reports.last()"
+        );
+
+        // 固定 eval_date 的内部入口让过滤边界可重复验证。
+        let router_fixed = SourceRouter::new();
+        let fixed = fetch_stock_financials_with_fetcher_eval(
+            &dir,
+            "600519",
+            &router_fixed,
+            "2026-12-16",
+            |_src| Err("network timeout".to_string()),
+        )
+        .expect("fixed eval date fallback");
+        assert_eq!(fixed.series.reports.len(), 5);
+        assert_eq!(
+            fixed.latest_report.as_ref().map(|r| r.period.as_str()),
+            Some("2025-12-31")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1017,9 +1017,54 @@ fn json_bool(row: &PackRow, key: &str) -> Option<bool> {
     row.data.get(key).and_then(|v| v.as_bool())
 }
 
+fn validate_stock_financial_disclosed_at(row: &PackRow, period_end: &str) -> Result<(), String> {
+    let context = format!(
+        "dataset={} symbol={} period_end={period_end}",
+        row.dataset, row.symbol
+    );
+    let raw = row
+        .data
+        .get("disclosed_at")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        return Err(format!(
+            "PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID: {context} reason=missing"
+        ));
+    };
+    let Ok(disclosed) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") else {
+        return Err(format!(
+            "PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID: {context} disclosed_at={raw:?} reason=invalid_iso_date"
+        ));
+    };
+    let Ok(period) = chrono::NaiveDate::parse_from_str(period_end, "%Y-%m-%d") else {
+        return Err(format!(
+            "PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID: {context} reason=invalid_period_end"
+        ));
+    };
+    if disclosed < period {
+        return Err(format!(
+            "PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID: {context} disclosed_at={raw} reason=earlier_than_period_end"
+        ));
+    }
+    Ok(())
+}
+
 /// Pack v1 → SQLite 离线底库事务导入（全量 UPSERT，重复导入幂等无重复行）。
 pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImportReport, String> {
     let (manifest, files) = pack::load_pack_from_dir(pack_dir)?;
+    // Pack 是不可分割的快照：任一 StockFinancials 的披露日缺失/非法/早于报告期都整包拒绝，
+    // 不开启事务、不回填成报告期末（否则会引入前视偏差）。
+    for rows in files.values() {
+        for row in rows.iter().filter(|r| r.dataset == "StockFinancials") {
+            let date = crate::core::data::normalize_date(&row.date);
+            if date.len() != 10 {
+                continue;
+            }
+            validate_stock_financial_disclosed_at(row, &date)?;
+        }
+    }
     let fetched_at = now_iso();
     let tx = db
         .conn
@@ -1181,7 +1226,13 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                     datasets_set.insert(row.dataset.clone());
                 }
                 "StockFinancials" => {
-                    let disclosed_at = json_str(row, "disclosed_at").unwrap_or_else(|| date.clone());
+                    validate_stock_financial_disclosed_at(row, &date)?;
+                    let disclosed_at = json_str(row, "disclosed_at").ok_or_else(|| {
+                        format!(
+                            "PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID: dataset={} symbol={} period_end={date} reason=missing",
+                            row.dataset, row.symbol
+                        )
+                    })?;
                     let report_type = json_str(row, "report_type")
                         .unwrap_or_else(|| infer_report_type(&date).to_string());
                     let is_fin = json_bool(row, "is_financial_sector").map(|b| if b { 1i64 } else { 0 });
@@ -1499,5 +1550,97 @@ mod tests {
 
         let full = db.query_stock_financials("600519", Some("2026-05-01")).unwrap();
         assert_eq!(full.reports.len(), 2);
+    }
+
+    #[test]
+    fn pack_import_rejects_stock_financials_invalid_disclosed_at() {
+        let make_spec = |disclosed: Option<Value>| -> PackBuildSpec {
+            let mut pairs = vec![("net_profit", json!(100.0))];
+            if let Some(v) = disclosed {
+                pairs.push(("disclosed_at", v));
+            }
+            let mut files = vec![PackFileInput {
+                dataset: "IndexDaily".into(),
+                symbol: "sh000300".into(),
+                source: "csindex".into(),
+                provider: Some("csindex".into()),
+                fallback_reason: None,
+                conflict_checked: false,
+                rows: vec![PackRow {
+                    dataset: "IndexDaily".into(),
+                    symbol: "sh000300".into(),
+                    date: "2026-12-10".into(),
+                    source: "csindex".into(),
+                    as_of: "2026-12-10".into(),
+                    stale: false,
+                    reason: None,
+                    data: row_obj(&[("close", json!(3990.0)), ("volume", json!(1000.0))]),
+                }],
+            }];
+            files.push(PackFileInput {
+                dataset: "StockFinancials".into(),
+                symbol: "600519".into(),
+                source: "eastmoney_f10".into(),
+                provider: Some("eastmoney_f10".into()),
+                fallback_reason: None,
+                conflict_checked: false,
+                rows: vec![PackRow {
+                    dataset: "StockFinancials".into(),
+                    symbol: "600519".into(),
+                    date: "2025-12-31".into(),
+                    source: "eastmoney_f10".into(),
+                    as_of: "2026-04-03".into(),
+                    stale: false,
+                    reason: None,
+                    data: row_obj(&pairs),
+                }],
+            });
+            PackBuildSpec {
+                as_of: "2026-12-11".into(),
+                scope: "core".into(),
+                parent: None,
+                gaps: vec![],
+                files,
+            }
+        };
+
+        for (tag, disclosed) in [
+            ("missing", None),
+            ("invalid", Some(json!("2025-02-30"))),
+            ("early", Some(json!("2025-12-30"))),
+        ] {
+            let dir = TempDir::new(&format!("pack-fin-{tag}"));
+            build_pack(&dir.0, &make_spec(disclosed)).expect("build_pack");
+            let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+            let err = import_pack_to_db(&dir.0, &mut db)
+                .expect_err("非法 disclosed_at 必须整包拒绝");
+            assert!(
+                err.contains("PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID"),
+                "{tag}: {err}"
+            );
+            assert!(err.contains("600519"), "{tag}: {err}");
+            assert!(
+                db.query_index_daily("sh000300", None).unwrap().is_empty(),
+                "{tag}: 整包拒绝时不得导入 IndexDaily"
+            );
+            assert!(
+                db.query_stock_financials("600519", None)
+                    .unwrap()
+                    .reports
+                    .is_empty(),
+                "{tag}: 整包拒绝时不得导入财报"
+            );
+        }
+
+        let dir = TempDir::new("pack-fin-valid");
+        build_pack(&dir.0, &make_spec(Some(json!("2026-04-03")))).expect("build_pack valid");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let report = import_pack_to_db(&dir.0, &mut db).expect("合法 Pack 应导入");
+        assert_eq!(report.rows_imported, 2);
+        let series = db
+            .query_stock_financials("600519", Some("2026-05-01"))
+            .unwrap();
+        assert_eq!(series.reports.len(), 1);
+        assert_eq!(series.reports[0].disclosed_at, "2026-04-03");
     }
 }
