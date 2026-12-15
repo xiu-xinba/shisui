@@ -4,5 +4,7 @@
     "load_research_bundle",
     "list_financial_reports"
   ],
+  "frontend_unregistered_allowed": [],
+  "wrapper_unregistered_allowed": [],
   "demo_gaps_allowed": []
 }
