@@ -1,0 +1,418 @@
+//! 无界面命令行入口：`--serve` / `--report` / `--compass-walkforward` /
+//! `--ai-test` / `--quota-test` / `--version-info`。
+//!
+//! 这些模式在初始化 Tauri/WebView 之前处理；`main` 只保留一个调用点，
+//! 参数解析与分支集中在本模块，行为与拆分前一致。
+
+use crate::core;
+use crate::serve;
+
+/// 计划任务模式与 `--report` 共用的报告状态目录。
+fn reports_dir() -> std::path::PathBuf {
+    core::store::data_dir().join("reports")
+}
+
+/// 成功状态：写 last_run.txt，并删除旧的 last_error.txt。
+/// 状态写入失败只返回 io::Error，由调用方忽略，不掩盖报告本身的错误。
+/// `note` 用于把“日历未知/按工作日兜底”等说明一并写入最近运行记录。
+pub(crate) fn record_report_success_in(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    note: Option<&str>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let run_path = dir.join("last_run.txt");
+    let text = match note {
+        Some(note) => format!("OK {}（{note}）", path.display()),
+        None => format!("OK {}", path.display()),
+    };
+    if let Err(e) = core::store::write_atomic(&run_path, text.as_bytes()) {
+        return Err(std::io::Error::other(format!("{e:#}")));
+    }
+    let _ = std::fs::remove_file(dir.join("last_error.txt"));
+    Ok(())
+}
+
+pub(crate) fn record_report_success(
+    path: &std::path::Path,
+    note: Option<&str>,
+) -> std::io::Result<()> {
+    record_report_success_in(&reports_dir(), path, note)
+}
+
+/// 失败状态：写 last_error.txt，并删除旧的 last_run.txt。
+/// 即使 last_error.txt 写不进去，也要清掉旧的“成功”标记，避免状态页继续显示成功。
+pub(crate) fn record_report_failure_in(
+    dir: &std::path::Path,
+    message: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let written = core::store::write_atomic(&dir.join("last_error.txt"), message.as_bytes())
+        .map_err(|e| std::io::Error::other(format!("{e:#}")));
+    let _ = std::fs::remove_file(dir.join("last_run.txt"));
+    written
+}
+
+pub(crate) fn record_report_failure(message: &str) -> std::io::Result<()> {
+    record_report_failure_in(&reports_dir(), message)
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
+/// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。
+/// 用 catch_unwind 兜住 panic，保证 --report 无界面运行时也能落盘失败原因并退出 1。
+/// 生成前先读交易日历：Closed 直接跳过（exit 0）；Unknown 仅工作日兜底并明确记录。
+fn run_report_mode() {
+    let decision = core::trading_calendar::today_report_decision();
+    if let Some(message) = decision.gate.cli_message() {
+        println!("{message}");
+        return;
+    }
+    let note = decision.gate.note().map(str::to_string);
+    let target_date = decision.date;
+    if let Some(note) = &note {
+        eprintln!("{note}");
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        core::report::generate_daily_report(target_date)
+    }));
+    match outcome {
+        Ok(Ok(path)) => {
+            let _ = record_report_success(&path, note.as_deref());
+        }
+        Ok(Err(e)) => {
+            let _ = record_report_failure(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        Err(payload) => {
+            let msg = format!("报告生成 panic：{}", panic_payload_message(payload));
+            let _ = record_report_failure(&msg);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// AI 连通性自检：不写 Key，只记录端点、模型与返回内容。
+fn run_ai_test() {
+    let dir = core::store::data_dir().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg = core::ai_providers::active_or_default();
+    let text = match crate::ai_request(
+        "这是连接测试，请只回复四个字：连接成功",
+        &cfg.base_url,
+        &cfg.api_key,
+        &cfg.model,
+    ) {
+        Ok(content) => format!(
+            "OK\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
+            cfg.base_url,
+            cfg.model,
+            cfg.api_key.len(),
+            content
+        ),
+        Err(e) => format!(
+            "ERROR\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
+            cfg.base_url,
+            cfg.model,
+            cfg.api_key.len(),
+            e
+        ),
+    };
+    let _ = std::fs::write(dir.join("ai_test.txt"), &text);
+    if text.starts_with("ERROR") {
+        std::process::exit(1);
+    }
+}
+
+/// 额度自检：把聚合结果写成 JSON，便于无界面排查。
+fn run_quota_test() {
+    let dir = core::store::data_dir().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let cards = core::quota::fetch_quotas();
+    let text = serde_json::to_string_pretty(&cards).unwrap_or_else(|_| "[]".to_string());
+    let _ = std::fs::write(dir.join("quota_test.json"), text);
+}
+
+fn run_compass_walkforward(argv: &[String]) -> Result<(), String> {
+    let data_dir = argv
+        .iter()
+        .position(|a| a == "--data-dir")
+        .and_then(|i| argv.get(i + 1))
+        .ok_or("必须指定 --data-dir（不得写真实 APPDATA）")?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+    let data_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    if !core::store::set_data_dir_override(data_dir) {
+        return Err("数据目录覆盖已被设置，不能重复指定".to_string());
+    }
+    let report = core::compass::analysis::real_data::run_real_walkforward()?;
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("序列化 compass 报告失败：{e}"))?;
+    let path = core::store::data_dir().join("compass_walkforward_report.json");
+    core::store::write_atomic(&path, json.as_bytes())
+        .map_err(|e| format!("写入 {} 失败：{e:#}", path.display()))?;
+    println!("COMPASS_WALKFORWARD_OK");
+    println!("report: {}", path.display());
+    for index in &report.indices {
+        let wf = index
+            .walk_forward
+            .as_ref()
+            .map(|w| {
+                format!(
+                    "{:?} oos={} priced={} states={} conclusion_allowed={}",
+                    w.status,
+                    w.oos_count,
+                    w.priced_oos,
+                    w.by_state.len(),
+                    w.conclusion_allowed
+                )
+            })
+            .unwrap_or_else(|| "none".to_string());
+        println!(
+            "{} {} points={} pe={} inputs={} wf={} gaps={}",
+            index.index_code,
+            index.index_name,
+            index.points,
+            index.pe_points,
+            index.input_count,
+            wf,
+            index.gaps.len()
+        );
+    }
+    for gap in &report.global_gaps {
+        println!("GLOBAL_GAP {gap}");
+    }
+    Ok(())
+}
+
+/// 无界面模式判定结果（纯参数，不执行任何 I/O）。
+#[derive(Debug, PartialEq, Eq)]
+enum HeadlessInvocation {
+    None,
+    VersionInfoMissingPath,
+    VersionInfo(String),
+    CompassWalkforward,
+    Serve,
+    Report,
+    AiTest,
+    QuotaTest,
+}
+
+fn has_mode_flag(argv: &[String], flag: &str) -> bool {
+    argv.iter().skip(1).any(|a| a == flag)
+}
+
+/// 保留拆分前 `main()` 的优先级与 `skip(1)` 语义：
+/// --version-info → --compass-walkforward → --serve → --report → --ai-test → --quota-test。
+fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
+    // --version-info <file>：供更新助手在安装后回读四段运行版本（与 AppStatus 同源）。
+    if let Some(pos) = argv.iter().position(|a| a == "--version-info") {
+        return match argv.get(pos + 1) {
+            Some(path) => HeadlessInvocation::VersionInfo(path.clone()),
+            None => HeadlessInvocation::VersionInfoMissingPath,
+        };
+    }
+    // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
+    if has_mode_flag(argv, "--compass-walkforward") {
+        return HeadlessInvocation::CompassWalkforward;
+    }
+    // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
+    if has_mode_flag(argv, "--serve") {
+        return HeadlessInvocation::Serve;
+    }
+    // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
+    if has_mode_flag(argv, "--report") {
+        return HeadlessInvocation::Report;
+    }
+    // AI 连通性自检：读取本机 ai_config.json，结果写入 reports/ai_test.txt
+    if has_mode_flag(argv, "--ai-test") {
+        return HeadlessInvocation::AiTest;
+    }
+    // 额度自检：结果写入 reports/quota_test.json
+    if has_mode_flag(argv, "--quota-test") {
+        return HeadlessInvocation::QuotaTest;
+    }
+    HeadlessInvocation::None
+}
+
+/// 处理无界面模式：`Some(code)` 表示已处理（调用方按 code 退出），`None` 表示继续桌面壳。
+pub fn run_if_headless(argv: &[String]) -> Option<i32> {
+    match classify_headless_args(argv) {
+        HeadlessInvocation::None => None,
+        HeadlessInvocation::VersionInfoMissingPath => {
+            eprintln!("--version-info 缺少输出文件路径");
+            Some(2)
+        }
+        HeadlessInvocation::VersionInfo(path) => {
+            if let Err(e) = core::update::write_version_info(std::path::Path::new(&path)) {
+                eprintln!("--version-info 失败：{e}");
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        HeadlessInvocation::CompassWalkforward => {
+            if let Err(e) = run_compass_walkforward(argv) {
+                eprintln!("--compass-walkforward 失败：{e}");
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        HeadlessInvocation::Serve => {
+            if let Err(e) = serve::run_from_args(argv) {
+                eprintln!("--serve 启动失败：{e}");
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        HeadlessInvocation::Report => {
+            run_report_mode();
+            Some(0)
+        }
+        HeadlessInvocation::AiTest => {
+            run_ai_test();
+            Some(0)
+        }
+        HeadlessInvocation::QuotaTest => {
+            run_quota_test();
+            Some(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_args_returns_none() {
+        assert_eq!(classify_headless_args(&[]), HeadlessInvocation::None);
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe"])),
+            HeadlessInvocation::None
+        );
+    }
+
+    #[test]
+    fn version_info_missing_path_returns_exit_2() {
+        let argv = args(&["Shisui.exe", "--version-info"]);
+        assert_eq!(
+            classify_headless_args(&argv),
+            HeadlessInvocation::VersionInfoMissingPath
+        );
+        assert_eq!(run_if_headless(&argv), Some(2));
+    }
+
+    #[test]
+    fn version_info_takes_priority_over_other_modes() {
+        assert_eq!(
+            classify_headless_args(&args(&[
+                "Shisui.exe",
+                "--serve",
+                "--report",
+                "--version-info",
+                "C:\\tmp\\version.txt",
+            ])),
+            HeadlessInvocation::VersionInfo("C:\\tmp\\version.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn compass_walkforward_priority() {
+        assert_eq!(
+            classify_headless_args(&args(&[
+                "Shisui.exe",
+                "--serve",
+                "--report",
+                "--compass-walkforward",
+            ])),
+            HeadlessInvocation::CompassWalkforward
+        );
+    }
+
+    #[test]
+    fn serve_priority_over_report_ai_quota() {
+        assert_eq!(
+            classify_headless_args(&args(&[
+                "Shisui.exe",
+                "--report",
+                "--ai-test",
+                "--quota-test",
+                "--serve",
+            ])),
+            HeadlessInvocation::Serve
+        );
+    }
+
+    #[test]
+    fn report_priority_over_ai_and_quota() {
+        assert_eq!(
+            classify_headless_args(&args(&[
+                "Shisui.exe",
+                "--quota-test",
+                "--ai-test",
+                "--report",
+            ])),
+            HeadlessInvocation::Report
+        );
+    }
+
+    #[test]
+    fn ai_test_priority_over_quota() {
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--quota-test", "--ai-test"])),
+            HeadlessInvocation::AiTest
+        );
+    }
+
+    #[test]
+    fn quota_only() {
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--quota-test"])),
+            HeadlessInvocation::QuotaTest
+        );
+    }
+
+    #[test]
+    fn program_name_is_skipped_for_mode_flags() {
+        assert_eq!(
+            classify_headless_args(&args(&["--report"])),
+            HeadlessInvocation::None
+        );
+        assert_eq!(
+            classify_headless_args(&args(&["--serve"])),
+            HeadlessInvocation::None
+        );
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--report"])),
+            HeadlessInvocation::Report
+        );
+        // --version-info 沿用旧 main 的全 argv position 语义（仅程序名等于该串的极端场景）。
+        assert_eq!(
+            classify_headless_args(&args(&["--version-info"])),
+            HeadlessInvocation::VersionInfoMissingPath
+        );
+    }
+
+    #[test]
+    fn unknown_flags_only_returns_none() {
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--unknown", "--port", "1234"])),
+            HeadlessInvocation::None
+        );
+    }
+}

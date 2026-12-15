@@ -413,11 +413,12 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - allowlist 只允许声明「demo/serve 有意不支持」的命令（桌面专有），不得隐藏拼写错误。
 - 验收：故意把一条 `inv("...")` 改成错误命令时测试变红（已验证 2 项失败）；`node --test` 172/172 全绿；不改生产代码。
 
-### T2. `cli.rs` 抽取（待开始，优先）
+### T2. `cli.rs` 抽取（已完成 2026-12-14；CLI-01 单测 2026-12-16）
 
-- 把 `main.rs` 中 `--serve` / `--report` / `--compass-walkforward` / `--ai-test` / `--quota-test` / `--version-info` 的参数解析与分支集中到 `src-tauri/src/cli.rs`。
-- 纯移动、不改行为；`main.rs` 只保留调用入口与 Tauri 装配。
-- 验收：`scripts/test.ps1 -Smoke` TEST_OK；`--version-info`/`--serve` 冒烟通过；无版本号变更。
+- `src-tauri/src/cli.rs` 集中 `--version-info` / `--serve` / `--report` / `--compass-walkforward` / `--ai-test` / `--quota-test` 的解析与分支；`main()` 只保留 `cli::run_if_headless` 调用与 Tauri 装配（`main.rs` 2,529 → 2,322 行）。
+- 报告状态辅助函数（last_run/last_error）随迁到 `cli`，由 `main` 导入，既有调用点与测试路径不变。
+- CLI-01：抽取纯函数 `classify_headless_args(&[String]) -> HeadlessInvocation`，`run_if_headless` 只执行分类结果；补 10 个单测（无参数 None、`--version-info` 缺路径 exit 2、全部模式优先级、`skip(1)` 程序名语义、仅未知参数 None），不执行真实 report/AI/quota I/O。
+- 验收（2026-12-16）：`cargo check` 0 warning；clippy `--all-targets -- -D warnings` 0；`cargo test --locked` **509 passed / 0 failed / 1 ignored**（较基线 +10）；`scripts/test.ps1 -Smoke` → `TEST_OK`、`SMOKE_OK`（版本 1.5.0.1，`VERSION_INFO_OK`/serve 拒绝与 CAS 冒烟通过）；未改版本号。
 
 ### T3. 渲染边界硬规则（待开始）
 

@@ -1,6 +1,7 @@
 //! 《拾穗》Tauri 2 桌面版 —— Rust 核心 + Web 前端
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod commands;
 mod core;
 mod serve;
@@ -18,6 +19,11 @@ use core::data::MarketSnapshot;
 use core::ocr::{OcrLine, OcrPreviewRow};
 use core::signals::TechView;
 use core::store::Holding;
+
+// CLI 模式把报告状态辅助函数放在 cli 模块；这里导入以保持既有调用点与测试不变。
+use cli::{record_report_failure, record_report_success};
+#[cfg(test)]
+use cli::{record_report_failure_in, record_report_success_in};
 
 #[derive(Serialize)]
 struct SignalView {
@@ -1584,97 +1590,12 @@ fn reveal_report(path: String) -> Result<(), String> {
     }
 }
 
-fn run_compass_walkforward(argv: &[String]) -> Result<(), String> {
-    let data_dir = argv
-        .iter()
-        .position(|a| a == "--data-dir")
-        .and_then(|i| argv.get(i + 1))
-        .ok_or("必须指定 --data-dir（不得写真实 APPDATA）")?;
-    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
-    let data_dir = std::fs::canonicalize(data_dir)
-        .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
-    if !core::store::set_data_dir_override(data_dir) {
-        return Err("数据目录覆盖已被设置，不能重复指定".to_string());
-    }
-    let report = core::compass::analysis::real_data::run_real_walkforward()?;
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|e| format!("序列化 compass 报告失败：{e}"))?;
-    let path = core::store::data_dir().join("compass_walkforward_report.json");
-    core::store::write_atomic(&path, json.as_bytes())
-        .map_err(|e| format!("写入 {} 失败：{e:#}", path.display()))?;
-    println!("COMPASS_WALKFORWARD_OK");
-    println!("report: {}", path.display());
-    for index in &report.indices {
-        let wf = index
-            .walk_forward
-            .as_ref()
-            .map(|w| {
-                format!(
-                    "{:?} oos={} priced={} states={} conclusion_allowed={}",
-                    w.status, w.oos_count, w.priced_oos, w.by_state.len(), w.conclusion_allowed
-                )
-            })
-            .unwrap_or_else(|| "none".to_string());
-        println!(
-            "{} {} points={} pe={} inputs={} wf={} gaps={}",
-            index.index_code,
-            index.index_name,
-            index.points,
-            index.pe_points,
-            index.input_count,
-            wf,
-            index.gaps.len()
-        );
-    }
-    for gap in &report.global_gaps {
-        println!("GLOBAL_GAP {gap}");
-    }
-    Ok(())
-}
-
 fn main() {
-    // --version-info <file>：供更新助手在安装后回读四段运行版本（与 AppStatus 同源）。
     let argv: Vec<String> = std::env::args().collect();
-    if let Some(pos) = argv.iter().position(|a| a == "--version-info") {
-        let Some(path) = argv.get(pos + 1) else {
-            eprintln!("--version-info 缺少输出文件路径");
-            std::process::exit(2);
-        };
-        if let Err(e) = core::update::write_version_info(Path::new(path)) {
-            eprintln!("--version-info 失败：{e}");
-            std::process::exit(1);
+    if let Some(code) = cli::run_if_headless(&argv) {
+        if code != 0 {
+            std::process::exit(code);
         }
-        return;
-    }
-    // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
-    if argv.iter().skip(1).any(|a| a == "--compass-walkforward") {
-        if let Err(e) = run_compass_walkforward(&argv) {
-            eprintln!("--compass-walkforward 失败：{e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
-    if argv.iter().skip(1).any(|a| a == "--serve") {
-        if let Err(e) = serve::run_from_args(&argv) {
-            eprintln!("--serve 启动失败：{e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
-    if std::env::args().skip(1).any(|a| a == "--report") {
-        run_report_mode();
-        return;
-    }
-    // AI 连通性自检：读取本机 ai_config.json，结果写入 reports/ai_test.txt
-    if std::env::args().skip(1).any(|a| a == "--ai-test") {
-        run_ai_test();
-        return;
-    }
-    // 额度自检：结果写入 reports/quota_test.json
-    if std::env::args().skip(1).any(|a| a == "--quota-test") {
-        run_quota_test();
         return;
     }
     tauri::Builder::default()
@@ -1819,135 +1740,7 @@ fn main() {
         .expect("error while running tauri application");
 }
 
-fn reports_dir() -> std::path::PathBuf {
-    core::store::data_dir().join("reports")
-}
 
-/// 成功状态：写 last_run.txt，并删除旧的 last_error.txt。
-/// 状态写入失败只返回 io::Error，由调用方忽略，不掩盖报告本身的错误。
-/// `note` 用于把“日历未知/按工作日兜底”等说明一并写入最近运行记录。
-fn record_report_success_in(
-    dir: &std::path::Path,
-    path: &std::path::Path,
-    note: Option<&str>,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let run_path = dir.join("last_run.txt");
-    let text = match note {
-        Some(note) => format!("OK {}（{note}）", path.display()),
-        None => format!("OK {}", path.display()),
-    };
-    if let Err(e) = core::store::write_atomic(&run_path, text.as_bytes()) {
-        return Err(std::io::Error::other(format!("{e:#}")));
-    }
-    let _ = std::fs::remove_file(dir.join("last_error.txt"));
-    Ok(())
-}
-
-fn record_report_success(
-    path: &std::path::Path,
-    note: Option<&str>,
-) -> std::io::Result<()> {
-    record_report_success_in(&reports_dir(), path, note)
-}
-
-/// 失败状态：写 last_error.txt，并删除旧的 last_run.txt。
-/// 即使 last_error.txt 写不进去，也要清掉旧的“成功”标记，避免状态页继续显示成功。
-fn record_report_failure_in(dir: &std::path::Path, message: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let written = core::store::write_atomic(&dir.join("last_error.txt"), message.as_bytes())
-        .map_err(|e| std::io::Error::other(format!("{e:#}")));
-    let _ = std::fs::remove_file(dir.join("last_run.txt"));
-    written
-}
-
-fn record_report_failure(message: &str) -> std::io::Result<()> {
-    record_report_failure_in(&reports_dir(), message)
-}
-
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "未知 panic".to_string()
-    }
-}
-
-/// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。
-/// 用 catch_unwind 兜住 panic，保证 --report 无界面运行时也能落盘失败原因并退出 1。
-/// 生成前先读交易日历：Closed 直接跳过（exit 0）；Unknown 仅工作日兜底并明确记录。
-fn run_report_mode() {
-    let decision = core::trading_calendar::today_report_decision();
-    if let Some(message) = decision.gate.cli_message() {
-        println!("{message}");
-        return;
-    }
-    let note = decision.gate.note().map(str::to_string);
-    let target_date = decision.date;
-    if let Some(note) = &note {
-        eprintln!("{note}");
-    }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        core::report::generate_daily_report(target_date)
-    }));
-    match outcome {
-        Ok(Ok(path)) => {
-            let _ = record_report_success(&path, note.as_deref());
-        }
-        Ok(Err(e)) => {
-            let _ = record_report_failure(&format!("{e:#}"));
-            std::process::exit(1);
-        }
-        Err(payload) => {
-            let msg = format!("报告生成 panic：{}", panic_payload_message(payload));
-            let _ = record_report_failure(&msg);
-            std::process::exit(1);
-        }
-    }
-}
-
-/// AI 连通性自检：不写 Key，只记录端点、模型与返回内容。
-fn run_ai_test() {
-    let dir = core::store::data_dir().join("reports");
-    let _ = std::fs::create_dir_all(&dir);
-    let cfg = core::ai_providers::active_or_default();
-    let text = match ai_request(
-        "这是连接测试，请只回复四个字：连接成功",
-        &cfg.base_url,
-        &cfg.api_key,
-        &cfg.model,
-    ) {
-        Ok(content) => format!(
-            "OK\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
-            cfg.base_url,
-            cfg.model,
-            cfg.api_key.len(),
-            content
-        ),
-        Err(e) => format!(
-            "ERROR\nbase_url: {}\nmodel: {}\napi_key_len: {}\n---\n{}",
-            cfg.base_url,
-            cfg.model,
-            cfg.api_key.len(),
-            e
-        ),
-    };
-    let _ = std::fs::write(dir.join("ai_test.txt"), &text);
-    if text.starts_with("ERROR") {
-        std::process::exit(1);
-    }
-}
-
-/// 额度自检：把聚合结果写成 JSON，便于无界面排查。
-fn run_quota_test() {
-    let dir = core::store::data_dir().join("reports");
-    let _ = std::fs::create_dir_all(&dir);
-    let cards = core::quota::fetch_quotas();
-    let text = serde_json::to_string_pretty(&cards).unwrap_or_else(|_| "[]".to_string());
-    let _ = std::fs::write(dir.join("quota_test.json"), text);
-}
 
 #[cfg(test)]
 mod report_status_tests {
