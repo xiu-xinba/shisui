@@ -406,8 +406,13 @@ async function confirmLeaveAiDirty() {
   } catch (e) {
     return false; // 对话框异常时留在当前面板
   }
-  if (ok) state.aiDirty = false;
-  return ok;
+  if (ok) {
+    discardAiDraft();
+    // 主题按钮只在本地切换主题，不一定会重新渲染设置页；立即重绘让表单回显保存值。
+    if (currentPage === "settings" && state.settingsSection === "ai") applyAiProvidersState();
+    return true;
+  }
+  return false;
 }
 
 function syncNavAria(page, section) {
@@ -4286,14 +4291,16 @@ function aiProviderById(id) {
 }
 
 function aiDraftFromProvider(provider) {
-  if (!provider) return null;
-  return AP.normalizeDraft({
-    id: provider.id,
-    name: provider.name,
-    base_url: provider.base_url,
-    model: provider.model,
-    api_key: "",
-  });
+  return AP.draftFromProvider(provider);
+}
+
+/** 唯一丢弃 AI 未保存草稿的状态入口：确认放弃/切主题/换设置分区/退页都回到已保存值。 */
+function discardAiDraft() {
+  const view = aiProvidersView();
+  const next = AP.discardDraft(view, state.aiSelectedId, view.active_id);
+  state.aiSelectedId = next.selectedId;
+  state.aiDraft = next.draft;
+  state.aiDirty = next.dirty;
 }
 
 function aiProviderListHtml() {
@@ -4550,7 +4557,6 @@ function openAiPresetSheet() {
 }
 
 function renderAiPackagePanel(panel) {
-  state.aiDirty = false;
   const aiPanelDesc = IS_DEMO
     ? "管理多条 OpenAI 兼容接口档案；档案只保存在浏览器本地存储；网页预览不调用模型接口。"
     : IS_SERVE

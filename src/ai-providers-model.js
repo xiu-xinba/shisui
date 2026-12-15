@@ -128,6 +128,29 @@
     return items.length ? items[0].id : "";
   }
 
+  /** 已保存 provider（脱敏视图）→ 干净编辑草稿：不回填 Key，视为已保存档案。 */
+  function draftFromProvider(provider) {
+    if (!provider) return null;
+    return normalizeDraft({
+      id: provider.id,
+      name: provider.name,
+      base_url: provider.base_url,
+      model: provider.model,
+      api_key: "",
+    });
+  }
+
+  /** 抛弃未保存编辑：保留已保存的选中档案，草稿为新的空草稿则回当前档案/第一个。 */
+  function discardDraft(view, selectedId, activeId) {
+    const v = normalizeView(view);
+    const selected = pickSelection(v.providers, selectedId, activeId || v.active_id);
+    return {
+      selectedId: selected,
+      draft: draftFromProvider(findProvider(v.providers, selected)),
+      dirty: false,
+    };
+  }
+
   /** 快捷按钮只切显式深/浅：从跟随系统点一下也会落到实际的反色。 */
   function quickTheme(resolved) {
     return trim(resolved) === "light" ? "dark" : "light";
@@ -152,6 +175,8 @@
     THEMES,
     THEME_LABELS,
     normalizeDraft,
+    draftFromProvider,
+    discardDraft,
     validateDraft,
     hostOf,
     hasKey,

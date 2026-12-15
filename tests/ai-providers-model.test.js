@@ -122,3 +122,46 @@ test("quick theme only toggles explicit dark/light; system is a settings-only ch
   assert.match(AP.themeTooltip("system", "dark"), /当前：跟随系统（深色）/);
   assert.match(AP.themeTooltip("system", "dark"), /切换到浅色/);
 });
+
+const draftView = AP.normalizeView({
+  active_id: "a",
+  providers: [
+    { id: "a", name: "A", base_url: "https://a.example.com/v1/", model: "model-a", has_key: true },
+    { id: "b", name: "B", base_url: "https://b.example.com/v1", model: "model-b", has_key: false },
+  ],
+});
+
+test("draftFromProvider strips api_key and builds a clean saved draft", () => {
+  const draft = AP.draftFromProvider({ ...draftView.providers[0], api_key: FAKE_KEY });
+  assert.deepEqual(draft, {
+    id: "a",
+    name: "A",
+    base_url: "https://a.example.com/v1",
+    api_key: "",
+    model: "model-a",
+    isNew: false,
+  });
+  assert.equal(JSON.stringify(draft).includes(FAKE_KEY), false);
+  assert.equal(AP.draftFromProvider(null), null);
+});
+
+test("discardDraft reverts edits, drops unsaved drafts, and handles an empty view", () => {
+  const selectedSaved = AP.discardDraft(draftView, "b", "a");
+  assert.equal(selectedSaved.selectedId, "b", "已保存的选中档案保持不变");
+  assert.equal(selectedSaved.dirty, false);
+  assert.equal(selectedSaved.draft.name, "B");
+  assert.equal(selectedSaved.draft.base_url, "https://b.example.com/v1");
+  assert.equal(selectedSaved.draft.api_key, "");
+  assert.equal(selectedSaved.draft.isNew, false);
+
+  const unsaved = AP.discardDraft(draftView, "", "a");
+  assert.equal(unsaved.selectedId, "a", "未保存新草稿丢弃后回当前档案");
+  assert.equal(unsaved.draft.name, "A");
+  assert.equal(unsaved.dirty, false);
+
+  assert.deepEqual(AP.discardDraft({ active_id: "", providers: [] }, "", ""), {
+    selectedId: "",
+    draft: null,
+    dirty: false,
+  });
+});
