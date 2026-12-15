@@ -46,6 +46,8 @@ opt-level = 2
 lto = true
 strip = true
 
+# D8050 规避：以下四个逐包 profile 段由 scripts/check_cargo_profile_guards.ps1
+# 在 scripts/test.ps1 与 CI 中断言，勿删除或把 debug 改为 true。
 [profile.dev.package.libsqlite3-sys]
 debug = false
 

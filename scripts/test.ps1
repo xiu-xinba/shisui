@@ -127,6 +127,10 @@ try {
     # 该脚本失败时直接 throw，由 $ErrorActionPreference = "Stop" 终止。
     & (Join-Path $repoRoot "installer\check_versions.ps1")
 
+    Write-Step "Cargo profile D8050 规避断言（scripts/check_cargo_profile_guards.ps1）"
+    & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\check_cargo_profile_guards.ps1")
+    Assert-LastExit "check_cargo_profile_guards.ps1"
+
     $selftests = @(
         @{ Label = "安装器任务迁移自检（合成 XML，不访问真实计划任务）"; File = "installer\task_migrate_selftest.ps1" },
         @{ Label = "安装器 /UPDATEVIEW 任务策略自检（合成 XML，不访问真实计划任务）"; File = "installer\updateview_task_selftest.ps1" },

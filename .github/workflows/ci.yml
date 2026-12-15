@@ -43,6 +43,10 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File installer/check_versions.ps1
 
+      - name: Cargo profile guards
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/check_cargo_profile_guards.ps1
+
       - name: License completeness check
         shell: powershell
         run: |
