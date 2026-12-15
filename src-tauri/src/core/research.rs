@@ -608,10 +608,17 @@ pub fn compute_multi_period_quality(
     let (filtered, filter_warnings) = series.filter_as_of(eval_date, strict_backtest);
     out.warnings.extend(filter_warnings);
 
-    let window: &[FinancialReport] = if filtered.len() > 5 {
-        &filtered[filtered.len() - 5..]
+    // 多期质量只按年报口径：东财中报/季报是 YTD 累计值，不能与年报混入同一 3–5 年窗口。
+    // 最新季报仍用于单期快照/展示，但不得进入累计 OE、ROE 统计和分红连续性。
+    let annual: Vec<FinancialReport> = filtered
+        .iter()
+        .filter(|r| r.period.ends_with("-12-31"))
+        .cloned()
+        .collect();
+    let window: &[FinancialReport] = if annual.len() > 5 {
+        &annual[annual.len() - 5..]
     } else {
-        &filtered
+        &annual
     };
     out.periods_used = window.len();
 
@@ -624,8 +631,13 @@ pub fn compute_multi_period_quality(
     out.is_financial_sector = is_fin;
 
     if window.is_empty() {
+        let reason = if filtered.is_empty() {
+            "NO_REPORTS_AS_OF"
+        } else {
+            "NO_ANNUAL_REPORTS_AS_OF"
+        };
         out.metric_reasons
-            .insert("multi_period".into(), "NO_REPORTS_AS_OF".into());
+            .insert("multi_period".into(), reason.into());
         return out;
     }
 
@@ -1566,6 +1578,66 @@ mod tests {
         let oe_item = snap.items.iter().find(|i| i.id == "fin:oe_proxy").unwrap();
         assert_eq!(oe_item.status, "not_applicable");
         assert_eq!(oe_item.reason, "FINANCIAL_SECTOR_EXEMPT");
+    }
+
+    #[test]
+    fn multi_period_quality_uses_annual_reports_only() {
+        let reports = vec![
+            make_annual_report("2022-12-31", "2023-04-01", 100.0, 500.0, 120.0, 20.0),
+            make_annual_report("2023-12-31", "2024-04-01", 110.0, 550.0, 140.0, -30.0),
+            make_annual_report("2024-12-31", "2025-04-01", 120.0, 600.0, 150.0, 40.0),
+            make_annual_report("2025-12-31", "2026-04-01", 130.0, 650.0, 160.0, 50.0),
+            make_annual_report("2025-09-30", "2025-10-30", 1000.0, 1000.0, 2000.0, 0.0),
+        ];
+        let series = FinancialSeries {
+            code: "600519".into(),
+            name: "示例公司".into(),
+            industry: Some("食品饮料".into()),
+            is_financial_sector: None,
+            reports,
+        };
+        let q = compute_multi_period_quality(&series, "2026-05-01", true);
+        assert_eq!(q.periods_used, 4, "季报不得计入 3-5 年年报窗口");
+        assert!((q.oe_proxy_latest.unwrap() - 110.0).abs() < 1e-9);
+        assert!((q.cum_oe.unwrap() - 430.0).abs() < 1e-9);
+        assert!((q.cum_net_profit.unwrap() - 460.0).abs() < 1e-9);
+        assert!((q.cum_oe_ratio.unwrap() - (430.0 / 460.0)).abs() < 1e-9);
+        assert!((q.roe_median.unwrap() - 20.0).abs() < 1e-9);
+        assert!((q.roe_min.unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(q.consecutive_roe_ge_15, 4);
+        assert!((q.dividend_continuity.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(q.net_share_change, Some(0.0));
+    }
+
+    #[test]
+    fn multi_period_quality_without_annual_returns_missing_reason() {
+        let interim = make_annual_report("2025-09-30", "2025-10-30", 1000.0, 1000.0, 2000.0, 0.0);
+        let series = FinancialSeries {
+            code: "600519".into(),
+            name: "示例公司".into(),
+            industry: Some("食品饮料".into()),
+            is_financial_sector: None,
+            reports: vec![interim],
+        };
+        let q = compute_multi_period_quality(&series, "2025-11-01", true);
+        assert_eq!(q.periods_used, 0);
+        assert!(q.cum_oe_ratio.is_none());
+        assert!(q.roe_median.is_none());
+        assert!(q.dividend_continuity.is_none());
+        assert_eq!(
+            q.metric_reasons.get("multi_period").map(String::as_str),
+            Some("NO_ANNUAL_REPORTS_AS_OF")
+        );
+
+        let empty = FinancialSeries {
+            reports: vec![],
+            ..series
+        };
+        let q_empty = compute_multi_period_quality(&empty, "2025-11-01", true);
+        assert_eq!(
+            q_empty.metric_reasons.get("multi_period").map(String::as_str),
+            Some("NO_REPORTS_AS_OF")
+        );
     }
 
     #[test]

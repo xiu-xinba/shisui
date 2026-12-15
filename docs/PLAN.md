@@ -467,4 +467,5 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - **2026-12-14**：建立 §12 架构优化任务（T1 契约互检、T2 `cli.rs` 抽取为优先；T4 前端拆分/T5 `data.rs` 目录化为条件重构；T6 评估不排期）；明确不做前端框架/构建链与数据库替换。
 - **2026-12-14**：仓库体积清理：删除可重新生成的构建产物与一次性诊断目录（`src-tauri/target/`、根 `target/`、`src-tauri/target/ci-diag/`）及旧安装包副本；保留 `dist/archive` 与源码/文档。
 - **2026-12-16**：DATA-01 修复：`Cached.active_source` + `DataOrigin::Sqlite`；route-aware 缓存入口不回写 SQLite 降级结果；7 个数据入口与 K 线统一保留 `stale`；前端 `sqlite` origin 标签与本地库降级文案；回归测试 3 项（cargo test 512 passed / 1 ignored，`scripts/test.ps1 -Smoke` TEST_OK / SMOKE_OK）。
+- **2026-12-16**：DATA-02 修复：`compute_multi_period_quality` 先按 `period` 仅保留 `-12-31` 年报再取最近 5 期；中报/季报不进入累计 OE、ROE 统计、连续 ROE 与分红连续性；仅有季报返回 `NO_ANNUAL_REPORTS_AS_OF`；回归测试 2 项；全量门禁后 cargo test 515 passed / 1 ignored，TEST_OK / SMOKE_OK。
 - **2026-12-16**：DATA-06 修复：注册表移除 `cnindex` PE/PB/股息、`chinabond`、`cninfo` 不可执行占位源；`CircuitBreaker` 按 `(DatasetId, source)` 隔离；`pack_cmd` 健康检查传 dataset；新增按数据集熔断隔离与全数据集源名单 golden 测试（cargo test 513 passed / 1 ignored，TEST_OK / SMOKE_OK）。
