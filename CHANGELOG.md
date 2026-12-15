@@ -7,6 +7,7 @@
 ### Fixed
 
 - **SQLite 降级不再冒充在线新数据**：`Cached` 透传 `active_source` 并新增 `DataOrigin::Sqlite`（`"sqlite"`）；PE/PB/股息/10Y 国债/两融/AH 溢价/ETF 日线 7 个入口与指数 K 线的 SourceRouter SQLite 回退统一保留 `stale=true`，降级结果不再写入当日缓存；前端 origin 标签新增「本地库（降级）」，来源说明显示「本地库降级（截至 data_date）」，数据模式把 `sqlite` 计入本地来源。
+- **估值剪刀差必须同日且可用**：新增 `valuation::valuation_scissors_from_series` / `valuation_scissors_detail_from_series`，复用 `pe_assess` 判定 000300 与 000905 的 PE；两者须同为 `Available`、`pe` 有限、`as_of` 非空且相等，任一过期/样本不足/最新日无效（含 -1 哨兵）或日期不同即缺失。`data.rs` 的 `latest_pe_point` 旧旁路、`ReviewInput`/`MarketSnapshot` 手算以及罗盘真实诊断的 `latest_pe` 全部改走同一 helper；观察/快照序列化字段不变，旧 `compute_valuation_scissors` 仅作纯计算使用。
 - **多期财务质量只按年报口径**：`compute_multi_period_quality` 在按评估日过滤后只取 `period` 以 `-12-31` 结尾的年报进入最近 5 期窗口；东财中报/季报的 YTD 累计值不再混入累计 OE、ROE 统计、连续高 ROE 期数或分红连续性，`periods_used` 表示年报期数。最新季报仍可作单期最新报告展示；只有季报没有年报时多期指标缺失并给出 `NO_ANNUAL_REPORTS_AS_OF`，无任何报告仍为 `NO_REPORTS_AS_OF`。
 - **数据源能力矩阵与熔断隔离**：移除未实现的 `cnindex` PE/PB/股息、`chinabond`（10Y 国债备源）、`cninfo`（个股财报备源）占位注册，注册表只保留真实可执行源；`CircuitBreaker` 状态改为 `(DatasetId, source_id)` 维度，同一上游源在不同数据集之间不再互相熔断；数据健康 `circuit_open` 按对应 dataset 检查，API/界面字段不变。
 

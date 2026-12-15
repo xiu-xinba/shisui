@@ -4508,25 +4508,17 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         .iter()
         .find(|v| v.name == "沪深300")
         .and_then(|v| v.pct);
-    let latest_pe_point = |target_code: &str| -> Option<(String, f64)> {
-        let series = pe_inputs
+    let pe_series_for = |target_code: &str| -> Option<&[(String, f64)]> {
+        pe_inputs
             .iter()
             .find(|(code, _, _)| *code == target_code)
-            .and_then(|(_, _, s)| s.as_ref())?;
-        series
-            .iter()
-            .rev()
-            .find(|(_, v)| v.is_finite() && *v > 0.0)
-            .map(|(d, v)| (normalize_date(d), *v))
-            .filter(|(d, _)| !d.is_empty())
+            .and_then(|(_, _, s)| s.map(|v| v.as_slice()))
     };
-    let valuation_scissors = match (latest_pe_point("000300"), latest_pe_point("000905")) {
-        (Some((d_core, pe_core)), Some((d_style, pe_style))) => {
-            let common_as_of = if d_core <= d_style { d_core } else { d_style };
-            compute_valuation_scissors("000300", pe_core, "000905", pe_style, &common_as_of)
-        }
-        _ => None,
-    };
+    let valuation_scissors = valuation::valuation_scissors_detail_from_series(
+        pe_series_for("000300"),
+        pe_series_for("000905"),
+        eval_date,
+    );
     let mut review = valuation::build_review(&valuation::ReviewInput {
         eval: eval_date,
         pe_series: pe_inputs
@@ -4673,7 +4665,9 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
         sources,
         review,
         ah_premium,
-        valuation_scissors,
+        valuation_scissors: valuation_scissors.as_ref().and_then(|s| {
+            compute_valuation_scissors("000300", s.core_pe, "000905", s.style_pe, &s.as_of)
+        }),
         degraded_note: None,
     })
 }

@@ -1898,22 +1898,19 @@ fn fetch_context() -> ContextFetch {
             (None, None)
         }
     };
-    let latest_pe = |code: &str| -> Option<(String, f64)> {
-        let cached = data::csindex_pe_series(code).ok()?;
-        cached
-            .value
-            .iter()
-            .rev()
-            .find(|(_, v)| v.is_finite() && *v > 0.0)
-            .and_then(|(d, v)| normalize_date(d).map(|day| (day, *v)))
-    };
-    let valuation_scissors = match (latest_pe("000300"), latest_pe("000905")) {
-        (Some((d_core, pe_core)), Some((d_style, pe_style))) => {
-            let as_of = if d_core <= d_style { d_core } else { d_style };
-            data::compute_valuation_scissors("000300", pe_core, "000905", pe_style, &as_of)
-                .map(|s| (s.as_of, s.spread))
-        }
-        _ => {
+    let pe_core = data::csindex_pe_series("000300")
+        .ok()
+        .map(|cached| cached.value);
+    let pe_style = data::csindex_pe_series("000905")
+        .ok()
+        .map(|cached| cached.value);
+    let valuation_scissors = match crate::core::valuation::valuation_scissors_from_series(
+        pe_core.as_deref(),
+        pe_style.as_deref(),
+        data::now_cst().date_naive(),
+    ) {
+        Some((spread, as_of)) => Some((as_of, spread)),
+        None => {
             gaps.push("VALUATION_SCISSORS_UNAVAILABLE".into());
             None
         }

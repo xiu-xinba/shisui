@@ -533,6 +533,59 @@ pub fn pe_assess(
     out
 }
 
+
+/// 估值剪刀差的完整评估（供数据层保持 `ValuationScissorsInfo` 结构不变）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValuationScissorsAssessment {
+    pub core_pe: f64,
+    pub style_pe: f64,
+    pub spread: f64,
+    pub as_of: String,
+}
+
+/// 估值剪刀差（中证500 PE - 沪深300 PE）的唯一生产判定入口。
+/// 复用 `pe_assess` 的日期过滤、同日冲突剔除、最新无效值拒用、样本与过期规则；
+/// 两个指数必须同为 `Available`、都有有限 `pe`，且 `as_of` 非空且相同，否则保持缺失。
+pub fn valuation_scissors_detail_from_series(
+    core_series: Option<&[(String, f64)]>,
+    style_series: Option<&[(String, f64)]>,
+    eval: NaiveDate,
+) -> Option<ValuationScissorsAssessment> {
+    let core = pe_assess("000300", "沪深300", core_series, eval);
+    let style = pe_assess("000905", "中证500", style_series, eval);
+    if core.status != Status::Available || style.status != Status::Available {
+        return None;
+    }
+    let core_pe = core.pe?;
+    let style_pe = style.pe?;
+    if !core_pe.is_finite() || !style_pe.is_finite() {
+        return None;
+    }
+    let (Some(core_as_of), Some(style_as_of)) = (core.as_of.as_deref(), style.as_of.as_deref())
+    else {
+        return None;
+    };
+    if core_as_of.is_empty() || core_as_of != style_as_of {
+        return None;
+    }
+    Some(ValuationScissorsAssessment {
+        core_pe,
+        style_pe,
+        spread: style_pe - core_pe,
+        as_of: core_as_of.to_string(),
+    })
+}
+
+/// 仅需 (spread, as_of) 的调用方（ReviewInput/诊断）。
+pub fn valuation_scissors_from_series(
+    core_series: Option<&[(String, f64)]>,
+    style_series: Option<&[(String, f64)]>,
+    eval: NaiveDate,
+) -> Option<(f64, String)> {
+    valuation_scissors_detail_from_series(core_series, style_series, eval)
+        .map(|s| (s.spread, s.as_of))
+}
+
 pub fn pe_band(pct: f64) -> &'static str {
     if pct <= BAND_LOW {
         "历史低位"
@@ -2016,5 +2069,42 @@ mod tests {
             assert!(review.buffett_index.is_none());
             assert!(review.supply_demand.is_none());
         }
+    }
+
+    #[test]
+    fn valuation_scissors_requires_same_day_available_pe() {
+        let core = series_asc(600, 10.0, EVAL);
+        let style = series_asc(600, 20.0, EVAL);
+        let (spread, as_of) = valuation_scissors_from_series(Some(&core), Some(&style), EVAL)
+            .expect("同日双 PE 可用时应算出剪刀差");
+        assert!((spread - 10.0).abs() < 1e-9);
+        assert_eq!(as_of, ymd(EVAL));
+
+        let mut sentinel = core.clone();
+        sentinel.last_mut().unwrap().1 = -1.0;
+        let core_assess = pe_assess("000300", "沪深300", Some(&sentinel), EVAL);
+        assert_eq!(core_assess.status, Status::Missing, "最新日 -1 不得被跳过");
+        assert_eq!(core_assess.reason, "PE_LATEST_INVALID");
+        assert!(valuation_scissors_from_series(Some(&sentinel), Some(&style), EVAL).is_none());
+
+        let mut shorter_style = style.clone();
+        shorter_style.pop();
+        assert!(
+            valuation_scissors_from_series(Some(&core), Some(&shorter_style), EVAL).is_none(),
+            "两指数 PE 日期不同不得出数"
+        );
+
+        let later = EVAL + Duration::days(10);
+        assert!(
+            valuation_scissors_from_series(Some(&core), Some(&style), later).is_none(),
+            "过期 PE 不得出剪刀差"
+        );
+
+        let short_core = series_asc(400, 10.0, EVAL);
+        assert!(
+            valuation_scissors_from_series(Some(&short_core), Some(&style), EVAL).is_none(),
+            "样本不足不得出数"
+        );
+        assert!(valuation_scissors_from_series(None, Some(&style), EVAL).is_none());
     }
 }
