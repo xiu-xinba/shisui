@@ -104,6 +104,7 @@ fn source_origin(snapshot: &MarketSnapshot, key: &str) -> Option<DataOrigin> {
         "online" => Some(DataOrigin::Online),
         "cache" => Some(DataOrigin::Cache),
         "pack" => Some(DataOrigin::Pack),
+        "sqlite" => Some(DataOrigin::Sqlite),
         _ => None,
     })
 }
@@ -766,6 +767,7 @@ mod tests {
             stale: false,
             cache_date: None,
             origin: DataOrigin::Online,
+            active_source: None,
         }
     }
 
@@ -791,6 +793,7 @@ mod tests {
             stale: false,
             cache_date: None,
             origin: DataOrigin::Online,
+            active_source: None,
         });
         PackAssemblyInput {
             snapshot: snapshot(),
@@ -851,6 +854,7 @@ mod tests {
                 stale: false,
                 cache_date: None,
                 origin: DataOrigin::Online,
+                active_source: None,
             });
             input
         };
@@ -887,6 +891,7 @@ mod tests {
             stale: false,
             cache_date: None,
             origin: DataOrigin::Online,
+            active_source: None,
         });
         let spec = assemble_pack_spec(input).unwrap();
         let bond = spec

@@ -361,6 +361,7 @@ test("dataModeLabel and originLabel map backend codes without inventing semantic
   assert.equal(RM.originLabel("online"), "在线");
   assert.equal(RM.originLabel("cache"), "缓存");
   assert.equal(RM.originLabel("pack"), "本地 Pack");
+  assert.equal(RM.originLabel("sqlite"), "本地库（降级）");
   assert.equal(RM.originLabel("unknown"), "unknown");
 });
 
@@ -899,6 +900,12 @@ test("sourceNote explains KLINE_INCOMPLETE without claiming cache fallback", () 
   assert.equal(RM.sourceNote({ reason: "CACHE_FALLBACK", stale: true, cache_date: "20261205" }), "回退缓存（抓取日 20261205）");
   // 其余分支保持不变。
   assert.equal(RM.sourceNote({ origin: "pack", stale: true, cache_date: "20261205" }), "", "Pack 来源不加缓存文案");
+  assert.equal(
+    RM.sourceNote({ origin: "sqlite", stale: true, cache_date: "20261205", data_date: "2026-12-11", reason: "SQLITE_FALLBACK" }),
+    "本地库降级（截至 2026-12-11）",
+    "SQLite 降级必须优先说明本地库而不是当日缓存"
+  );
+  assert.equal(RM.sourceNote({ origin: "sqlite", stale: true }), "本地库降级");
   assert.equal(RM.sourceNote({ reason: "NO_VALID_DATE" }), "源可用，日期未知");
   assert.equal(RM.sourceNote({ reason: "HTTP_500" }), "失败/无数据：HTTP_500");
   assert.equal(RM.sourceNote({ reason: "OK" }), "本次/当日缓存");

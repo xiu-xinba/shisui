@@ -329,6 +329,7 @@
     online: "在线",
     cache: "缓存",
     pack: "本地 Pack",
+    sqlite: "本地库（降级）",
   };
 
   /** data_mode 原样透出；未知码不改写，也不把本地 Pack 冒充在线。 */
@@ -594,6 +595,10 @@
       return `主源不完整/备源不足${detail ? `（${detail}）` : ""}`;
     }
     if (s.origin === "pack") return "";
+    if (s.origin === "sqlite") {
+      const dataDate = String(s.data_date ?? "").trim();
+      return dataDate ? `本地库降级（截至 ${dataDate}）` : "本地库降级";
+    }
     if (s.stale) return `回退缓存（抓取日 ${s.cache_date || "—"}）`;
     if (reason === "NO_VALID_DATE") return "源可用，日期未知";
     if (reason && reason !== "OK" && reason !== "CACHE_FALLBACK") return `失败/无数据：${reason}`;

@@ -18,12 +18,13 @@ type PeInputRef<'a> = (&'static str, &'static str, Option<&'a Vec<(String, f64)>
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_TEXT_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// 数据实际来源：在线、缓存或本地 Pack。
+/// 数据实际来源：在线、缓存、本地 Pack，或在线源全失败后的本地 SQLite 降级。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataOrigin {
     Online,
     Cache,
     Pack,
+    Sqlite,
 }
 
 impl DataOrigin {
@@ -32,12 +33,13 @@ impl DataOrigin {
             DataOrigin::Online => "online",
             DataOrigin::Cache => "cache",
             DataOrigin::Pack => "pack",
+            DataOrigin::Sqlite => "sqlite",
         }
     }
 }
 
 /// 一次带缓存的数据抓取结果：
-/// `stale=false` 表示当日新抓取；`stale=true` 表示抓取失败后回退到了旧日期缓存，
+/// `stale=false` 表示当日新抓取；`stale=true` 表示抓取失败后回退到了旧日期缓存或本地 SQLite，
 /// `cache_date` 是该缓存的日期（YYYYMMDD），供上层如实展示，不冒充当日数据。
 #[derive(Debug)]
 pub struct Cached<T> {
@@ -45,6 +47,47 @@ pub struct Cached<T> {
     pub stale: bool,
     pub cache_date: Option<String>,
     pub origin: DataOrigin,
+    /// 实际命中的数据源 id（`RouteOutcome.active_source`）；普通缓存命中为 None。
+    pub active_source: Option<String>,
+}
+
+impl<T> Cached<T> {
+    /// 普通当日在线抓取（非 SourceRouter 路径）。
+    fn plain_online(value: T) -> Self {
+        Self {
+            value,
+            stale: false,
+            cache_date: None,
+            origin: DataOrigin::Online,
+            active_source: None,
+        }
+    }
+
+    /// 当日或旧日期缓存命中。
+    fn cache_hit(value: T, stale: bool, cache_date: Option<String>) -> Self {
+        Self {
+            value,
+            stale,
+            cache_date,
+            origin: DataOrigin::Cache,
+            active_source: None,
+        }
+    }
+
+    /// SourceRouter 结果：在线成功为 Online；全源失败读本地 SQLite 为 Sqlite/stale。
+    fn from_route(value: T, stale: bool, active_source: String) -> Self {
+        Self {
+            value,
+            stale,
+            cache_date: None,
+            origin: if stale {
+                DataOrigin::Sqlite
+            } else {
+                DataOrigin::Online
+            },
+            active_source: Some(active_source),
+        }
+    }
 }
 
 // ---------- 结构体 ----------
@@ -815,7 +858,7 @@ fn routed_kline_uncached(
     symbol: &str,
     datalen: u32,
     target: Option<chrono::NaiveDate>,
-) -> Result<Vec<IndexPoint>> {
+) -> Result<Cached<Vec<IndexPoint>>> {
     let cs_code = csindex_index_code(symbol);
     let pure_code = symbol.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
     let router = crate::core::source_registry::SourceRouter::global();
@@ -908,12 +951,14 @@ fn routed_kline_uncached(
             } else {
                 record_stale_route(kline_dataset(symbol).as_str(), symbol, &outcome);
             }
-            Ok(outcome.value)
+            let stale = outcome.stale;
+            let active_source = outcome.active_source.clone();
+            Ok(Cached::from_route(outcome.value, stale, active_source))
         }
         Err(e) => {
             if let Some((mut pts, reason)) = incomplete_best {
                 mark_kline_last(&mut pts, "incomplete", Some(reason));
-                Ok(pts)
+                Ok(Cached::plain_online(pts))
             } else {
                 Err(anyhow!("{e}"))
             }
@@ -1545,13 +1590,42 @@ fn cached_json_in_validated<T: Serialize + serde::de::DeserializeOwned>(
     accept: &dyn Fn(&T) -> bool,
     retry_after: Option<std::time::Duration>,
 ) -> Result<Cached<T>> {
+    cached_json_in_route_validated(
+        dir,
+        key,
+        || fetch().map(Cached::plain_online),
+        bypass_today,
+        accept,
+        retry_after,
+    )
+}
+
+fn cached_json_in_route<T: Serialize + serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    key: &str,
+    fetch: impl FnOnce() -> Result<Cached<T>>,
+    bypass_today: bool,
+) -> Result<Cached<T>> {
+    cached_json_in_route_validated(dir, key, fetch, bypass_today, &|_| true, None)
+}
+
+/// 与 cached_json_in_validated 相同，但 fetch 返回带来源元数据的 Cached：
+/// 仅 Online 且非 stale 的结果写入当日缓存；SQLite 降级不落当日缓存，避免下一次命中时丢失 stale。
+fn cached_json_in_route_validated<T: Serialize + serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    key: &str,
+    fetch: impl FnOnce() -> Result<Cached<T>>,
+    bypass_today: bool,
+    accept: &dyn Fn(&T) -> bool,
+    retry_after: Option<std::time::Duration>,
+) -> Result<Cached<T>> {
     let today = today_yyyymmdd();
     let file = dir.join(format!("{}_{}.json", sanitize_key(key), today));
     if !bypass_today {
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
                 if accept(&v) {
-                    return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
+                    return Ok(Cached::cache_hit(v, false, None));
                 }
                 if let Some(window) = retry_after {
                     let fresh = std::fs::metadata(&file)
@@ -1560,12 +1634,7 @@ fn cached_json_in_validated<T: Serialize + serde::de::DeserializeOwned>(
                         .and_then(|modified| modified.elapsed().ok())
                         .is_some_and(|age| age < window);
                     if fresh {
-                        return Ok(Cached {
-                            value: v,
-                            stale: true,
-                            cache_date: Some(today),
-                            origin: DataOrigin::Cache,
-                        });
+                        return Ok(Cached::cache_hit(v, true, Some(today)));
                     }
                 }
             }
@@ -1573,11 +1642,13 @@ fn cached_json_in_validated<T: Serialize + serde::de::DeserializeOwned>(
     }
     // 当日缓存缺失/损坏/未通过校验（或强刷绕过）：重新抓取。写入失败不影响本次返回值，
     // 旧文件原样保留。
-    let value = fetch()?;
-    if let Ok(text) = serde_json::to_string(&value) {
-        let _ = write_cache_atomic(&file, &text);
+    let fetched = fetch()?;
+    if fetched.origin == DataOrigin::Online && !fetched.stale {
+        if let Ok(text) = serde_json::to_string(&fetched.value) {
+            let _ = write_cache_atomic(&file, &text);
+        }
     }
-    Ok(Cached { value, stale: false, cache_date: None, origin: DataOrigin::Online })
+    Ok(fetched)
 }
 
 /// 抓取失败后的回退：同 key 的旧日期缓存，从新到旧逐个尝试解析。
@@ -1605,12 +1676,7 @@ fn fallback_cache_in<T: serde::de::DeserializeOwned>(
     for (date, path) in candidates {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
-                return Ok(Cached {
-                    value: v,
-                    stale: true,
-                    cache_date: Some(date),
-                    origin: DataOrigin::Cache,
-                });
+                return Ok(Cached::cache_hit(v, true, Some(date)));
             }
         }
     }
@@ -1657,6 +1723,34 @@ pub fn cached_json_with_validated<T: Serialize + serde::de::DeserializeOwned>(
     }
 }
 
+/// SourceRouter 路径的缓存入口：闭包返回带 stale/active_source/origin 的 Cached。
+pub fn cached_json_route_with<T: Serialize + serde::de::DeserializeOwned>(
+    key: &str,
+    bypass_today: bool,
+    fetch: impl FnOnce() -> Result<Cached<T>>,
+) -> Result<Cached<T>> {
+    let dir = cache_dir();
+    match cached_json_in_route(&dir, key, fetch, bypass_today) {
+        Ok(v) => Ok(v),
+        Err(e) => fallback_cache_in(&dir, key, e),
+    }
+}
+
+/// 带内容校验的 SourceRouter 路径入口（K 线使用）。
+pub fn cached_json_route_with_validated<T: Serialize + serde::de::DeserializeOwned>(
+    key: &str,
+    bypass_today: bool,
+    accept: &dyn Fn(&T) -> bool,
+    retry_after: Option<std::time::Duration>,
+    fetch: impl FnOnce() -> Result<Cached<T>>,
+) -> Result<Cached<T>> {
+    let dir = cache_dir();
+    match cached_json_in_route_validated(&dir, key, fetch, bypass_today, accept, retry_after) {
+        Ok(v) => Ok(v),
+        Err(e) => fallback_cache_in(&dir, key, e),
+    }
+}
+
 /// 带内容校验的当日 JSON 缓存（B3）：缓存命中与新鲜抓取都必须通过 validate；
 /// 校验失败的新内容不会写入缓存（HTTP 200 错误正文不能覆盖好缓存），
 /// 随后按日期回退到最近一份通过校验的旧缓存。
@@ -1677,7 +1771,7 @@ where
         if let Ok(text) = std::fs::read_to_string(&file) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
                 if validate(&v).is_ok() {
-                    return Ok(Cached { value: v, stale: false, cache_date: None, origin: DataOrigin::Cache });
+                    return Ok(Cached::cache_hit(v, false, None));
                 }
             }
         }
@@ -1687,7 +1781,7 @@ where
     if let Ok(text) = serde_json::to_string(&value) {
         let _ = write_cache_atomic(&file, &text);
     }
-    Ok(Cached { value, stale: false, cache_date: None, origin: DataOrigin::Online })
+    Ok(Cached::plain_online(value))
 }
 
 fn fallback_cache_checked_in<T, V>(
@@ -1719,12 +1813,7 @@ where
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<T>(&text) {
                 if validate(&v).is_ok() {
-                    return Ok(Cached {
-                        value: v,
-                        stale: true,
-                        cache_date: Some(date),
-                        origin: DataOrigin::Cache,
-                    });
+                    return Ok(Cached::cache_hit(v, true, Some(date)));
                 }
             }
         }
@@ -2169,7 +2258,7 @@ pub fn etf_daily_with_amount(fund_code: &str, datalen: u32) -> Result<Cached<Vec
     let sym = crate::core::store::sina_symbol(code)
         .ok_or_else(|| anyhow!("无效 ETF 代码：{fund_code}"))?;
     let key = format!("etf_daily_amt_{code}_{datalen}");
-    cached_json_with(&key, false, || {
+    cached_json_route_with(&key, false, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let outcome = router
@@ -2237,7 +2326,9 @@ pub fn etf_daily_with_amount(fund_code: &str, datalen: u32) -> Result<Cached<Vec
         } else {
             record_stale_route(DatasetId::EtfDaily.as_str(), code, &outcome);
         }
-        Ok(outcome.value)
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(outcome.value, stale, active_source))
     })
 }
 
@@ -2489,7 +2580,7 @@ fn danjuan_dividend_uncached(code: &str) -> Result<Vec<(String, f64)>> {
 
 /// 统一获取指数 PE 序列（按指数代码路由：399006 走 danjuan；其余 csindex → danjuan；合并 SQLite 持久化历史并支持断网降级）。
 pub fn index_pe_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with(&format!("pe_{code}"), false, || {
+    cached_json_route_with(&format!("pe_{code}"), false, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let preferred: &[&str] = if code == "399006" {
@@ -2569,13 +2660,19 @@ pub fn index_pe_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
         } else {
             record_stale_route(DatasetId::IndexPe.as_str(), code, &outcome);
         }
-        Ok(merged.into_iter().collect())
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(
+            merged.into_iter().collect(),
+            stale,
+            active_source,
+        ))
     })
 }
 
 /// 统一获取指数 PB 序列（danjuan 历史+快照，写入/读取 SQLite `index_valuation` 增量库）。
 pub fn index_pb_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with(&format!("pb_{code}"), false, || {
+    cached_json_route_with(&format!("pb_{code}"), false, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let outcome = router
@@ -2640,13 +2737,19 @@ pub fn index_pb_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
         } else {
             record_stale_route(DatasetId::IndexPb.as_str(), code, &outcome);
         }
-        Ok(merged.into_iter().collect())
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(
+            merged.into_iter().collect(),
+            stale,
+            active_source,
+        ))
     })
 }
 
 /// 统一获取指数股息率序列（csindex indicator.xls / danjuan 备源 + SQLite 持久化与降级）。
 pub fn index_dividend_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with(&format!("div_series_{code}"), false, || {
+    cached_json_route_with(&format!("div_series_{code}"), false, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let preferred: &[&str] = if code == "399006" {
@@ -2725,7 +2828,13 @@ pub fn index_dividend_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>
         } else {
             record_stale_route(DatasetId::IndexDividend.as_str(), code, &outcome);
         }
-        Ok(merged.into_iter().collect())
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(
+            merged.into_iter().collect(),
+            stale,
+            active_source,
+        ))
     })
 }
 
@@ -2780,7 +2889,7 @@ pub fn ah_premium_from_series(series: &[(String, f64)]) -> Result<AhPremiumInfo>
     })
 }
 
-fn ah_premium_info_uncached() -> Result<AhPremiumInfo> {
+fn ah_premium_info_uncached() -> Result<Cached<AhPremiumInfo>> {
     let url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSAHP&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=0&end=20500101&lmt=1250";
     use crate::core::source_registry::{DatasetId, SourceRouter};
     let router = SourceRouter::global();
@@ -2851,7 +2960,9 @@ fn ah_premium_info_uncached() -> Result<AhPremiumInfo> {
     if outcome.stale {
         info.source = "本地 SQLite（HSAHP）".into();
     }
-    Ok(info)
+    let stale = outcome.stale;
+    let active_source = outcome.active_source.clone();
+    Ok(Cached::from_route(info, stale, active_source))
 }
 
 /// 沪深300 核心资产 PE 与成长/中盘风格指数 PE 的估值剪刀差（纯计算，缺失不补 0）。
@@ -3230,15 +3341,27 @@ fn source_status<T>(
 ) -> SourceStatus {
     let no_date = data_date.is_empty();
     let is_pack = cached.origin == DataOrigin::Pack;
+    let is_sqlite = cached.origin == DataOrigin::Sqlite;
     SourceStatus {
         key: key.to_string(),
         label: label.to_string(),
         data_date,
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
-        stale: cached.stale || is_pack,
-        source: if is_pack { "本地 Pack".to_string() } else { source.to_string() },
+        stale: cached.stale || is_pack || is_sqlite,
+        source: if is_pack {
+            "本地 Pack".to_string()
+        } else if is_sqlite {
+            match cached.active_source.as_deref() {
+                Some("sqlite_local") | None => "本地 SQLite".to_string(),
+                Some(other) => format!("本地 SQLite（{other}）"),
+            }
+        } else {
+            source.to_string()
+        },
         reason: if is_pack {
             "PACK_FALLBACK".into()
+        } else if is_sqlite {
+            "SQLITE_FALLBACK".into()
         } else if cached.stale {
             "CACHE_FALLBACK".into()
         } else if no_date {
@@ -3246,7 +3369,7 @@ fn source_status<T>(
         } else {
             "OK".into()
         },
-        status: if cached.stale || is_pack {
+        status: if cached.stale || is_pack || is_sqlite {
             "stale"
         } else if no_date {
             "missing"
@@ -3263,6 +3386,7 @@ fn kline_provider_label(points: &[IndexPoint]) -> &'static str {
         Some("csindex") => "中证/CSIndex",
         Some("sina") => "新浪K线",
         Some("tencent") => "腾讯K线",
+        Some("sqlite_local") => "本地 SQLite（降级）",
         _ => "缓存（来源未记录）",
     }
 }
@@ -3287,6 +3411,7 @@ fn kline_source_status(
         .map(str::to_string);
     let no_date = data_date.is_empty();
     let is_pack = cached.origin == DataOrigin::Pack;
+    let is_sqlite = cached.origin == DataOrigin::Sqlite;
     let source = if is_pack {
         "本地 Pack"
     } else {
@@ -3296,6 +3421,8 @@ fn kline_source_status(
         "PACK_FALLBACK".to_string()
     } else if let Some(reason) = incomplete.clone() {
         reason
+    } else if is_sqlite {
+        "SQLITE_FALLBACK".to_string()
     } else if cached.stale {
         match &fallback {
             Some(f) => format!("CACHE_FALLBACK：{f}"),
@@ -3316,10 +3443,10 @@ fn kline_source_status(
         label: label.to_string(),
         data_date,
         cache_date: cached.cache_date.as_ref().map(|d| format_cache_date(d)),
-        stale: cached.stale || is_pack || incomplete_flag,
+        stale: cached.stale || is_pack || is_sqlite || incomplete_flag,
         source: source.to_string(),
         reason,
-        status: if cached.stale || is_pack || incomplete_flag {
+        status: if cached.stale || is_pack || is_sqlite || incomplete_flag {
             "stale"
         } else if no_date {
             "missing"
@@ -3419,6 +3546,7 @@ fn pack_kline_cached(
         stale: true,
         cache_date: None,
         origin: DataOrigin::Pack,
+        active_source: None,
     })
 }
 
@@ -3446,6 +3574,7 @@ fn pack_etf_cached(
             stale: true,
             cache_date: None,
             origin: DataOrigin::Pack,
+            active_source: None,
         })
     }
 }
@@ -3500,6 +3629,7 @@ fn pack_bond(pack: &crate::core::pack::LoadedPack) -> Option<Cached<Vec<(String,
             stale: true,
             cache_date: None,
             origin: DataOrigin::Pack,
+            active_source: None,
         })
     }
 }
@@ -3524,6 +3654,7 @@ fn pack_margin(pack: &crate::core::pack::LoadedPack) -> Option<Cached<MarginInfo
         stale: true,
         cache_date: None,
         origin: DataOrigin::Pack,
+        active_source: None,
     })
 }
 
@@ -3551,7 +3682,7 @@ fn data_mode_from(sources: &[SourceStatus]) -> String {
     for source in sources.iter().filter(|s| s.status != "missing") {
         match source.origin.as_str() {
             "online" => online = true,
-            "cache" | "pack" => local = true,
+            "cache" | "pack" | "sqlite" => local = true,
             _ => {}
         }
     }
@@ -3885,6 +4016,7 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
                 DataOrigin::Pack => "PACK_FALLBACK",
                 DataOrigin::Cache => "BREADTH_CACHE_FALLBACK",
                 DataOrigin::Online => "BREADTH_STALE",
+                DataOrigin::Sqlite => "SQLITE_FALLBACK",
             };
             let source = if breadth_outcome.origin == DataOrigin::Pack {
                 "本地 Pack"
@@ -4547,6 +4679,28 @@ fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> Resu
 }
 
 // ---------- 带当日缓存的公开接口 ----------
+/// 只提升 stale，不把已有的 SQLite 降级 stale 重置为 false；并把不完整原因挂到最后一条。
+fn mark_kline_target_stale(
+    cached: &mut Cached<Vec<IndexPoint>>,
+    target: Option<chrono::NaiveDate>,
+) {
+    let Some(target) = target else { return };
+    truncate_to_target(&mut cached.value, target);
+    if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
+        cached.stale = true;
+        if let Some(last) = cached.value.last_mut() {
+            if last
+                .fallback_reason
+                .as_deref()
+                .map(|f| !f.starts_with("KLINE_INCOMPLETE:"))
+                .unwrap_or(true)
+            {
+                last.fallback_reason = Some(reason);
+            }
+        }
+    }
+}
+
 pub fn sina_kline(symbol: &str, datalen: u32) -> Result<Cached<Vec<IndexPoint>>> {
     sina_kline_with(symbol, datalen, false)
 }
@@ -4558,7 +4712,7 @@ pub fn sina_kline_with(
 ) -> Result<Cached<Vec<IndexPoint>>> {
     // 历史序列（指数与 ETF）都套目标日；1 根日线的报价快照保留最新价。
     let target = kline_target_for(datalen);
-    let mut cached = cached_json_with_validated(
+    let mut cached = cached_json_route_with_validated(
         &format!("kline_{symbol}_{datalen}"),
         force,
         &|points: &Vec<IndexPoint>| match target {
@@ -4568,22 +4722,7 @@ pub fn sina_kline_with(
         Some(KLINE_REFETCH_TTL),
         || routed_kline_uncached(symbol, datalen, target),
     )?;
-    if let Some(target) = target {
-        truncate_to_target(&mut cached.value, target);
-        if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
-            cached.stale = true;
-            if let Some(last) = cached.value.last_mut() {
-                if last
-                    .fallback_reason
-                    .as_deref()
-                    .map(|f| !f.starts_with("KLINE_INCOMPLETE:"))
-                    .unwrap_or(true)
-                {
-                    last.fallback_reason = Some(reason);
-                }
-            }
-        }
-    }
+    mark_kline_target_stale(&mut cached, target);
     Ok(cached)
 }
 
@@ -4612,22 +4751,7 @@ pub fn csindex_kline_with(
         Some(KLINE_REFETCH_TTL),
         || csindex_kline_uncached(code, datalen),
     )?;
-    if let Some(target) = target {
-        truncate_to_target(&mut cached.value, target);
-        if let Some(reason) = kline_incomplete_reason(&cached.value, target) {
-            cached.stale = true;
-            if let Some(last) = cached.value.last_mut() {
-                if last
-                    .fallback_reason
-                    .as_deref()
-                    .map(|f| !f.starts_with("KLINE_INCOMPLETE:"))
-                    .unwrap_or(true)
-                {
-                    last.fallback_reason = Some(reason);
-                }
-            }
-        }
-    }
+    mark_kline_target_stale(&mut cached, target);
     Ok(cached)
 }
 
@@ -4649,7 +4773,7 @@ pub fn bond10_series() -> Result<Cached<Vec<(String, f64)>>> {
 }
 
 pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with("bond10", force, || {
+    cached_json_route_with("bond10", force, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let outcome = router
@@ -4700,7 +4824,9 @@ pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
         } else {
             record_stale_route(DatasetId::Bond10.as_str(), "10y", &outcome);
         }
-        Ok(outcome.value)
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(outcome.value, stale, active_source))
     })
 }
 
@@ -4709,7 +4835,7 @@ pub fn margin_info() -> Result<Cached<MarginInfo>> {
 }
 
 pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
-    cached_json_with("margin2", force, || {
+    cached_json_route_with("margin2", force, || {
         use crate::core::source_registry::{DatasetId, SourceRouter};
         let router = SourceRouter::global();
         let outcome = router
@@ -4758,7 +4884,9 @@ pub fn margin_info_with(force: bool) -> Result<Cached<MarginInfo>> {
         } else {
             record_stale_route(DatasetId::Margin.as_str(), "cn", &outcome);
         }
-        Ok(outcome.value)
+        let stale = outcome.stale;
+        let active_source = outcome.active_source.clone();
+        Ok(Cached::from_route(outcome.value, stale, active_source))
     })
 }
 
@@ -4767,7 +4895,7 @@ pub fn ah_premium_info() -> Result<Cached<AhPremiumInfo>> {
 }
 
 pub fn ah_premium_info_with(force: bool) -> Result<Cached<AhPremiumInfo>> {
-    cached_json_with("ah_premium", force, ah_premium_info_uncached)
+    cached_json_route_with("ah_premium", force, ah_premium_info_uncached)
 }
 
 pub fn csindex_indicator_with(
@@ -5476,7 +5604,7 @@ mod tests {
             provider: Some("csindex".into()),
             ..Default::default()
         }];
-        let fresh = Cached { value: vec![], stale: false, cache_date: None, origin: DataOrigin::Online };
+        let fresh = Cached::plain_online(vec![]);
         let status = kline_source_status("k", "指数日线", &points, &fresh);
         assert_eq!(status.source, "中证/CSIndex");
         assert_eq!(status.reason, "OK");
@@ -5488,7 +5616,7 @@ mod tests {
         assert_eq!(status.source, "腾讯K线");
         assert!(status.reason.contains("csindex"));
 
-        let stale = Cached { value: vec![], stale: true, cache_date: Some("20261124".into()), origin: DataOrigin::Cache };
+        let stale = Cached::cache_hit(vec![], true, Some("20261124".into()));
         let status = kline_source_status("k", "指数日线", &points, &stale);
         assert_eq!(status.status, "stale");
         assert!(status.reason.starts_with("CACHE_FALLBACK"), "{}", status.reason);
@@ -5833,12 +5961,7 @@ mod tests {
     }
 
     fn p16_cached<T>(value: T) -> Cached<T> {
-        Cached {
-            value,
-            stale: false,
-            cache_date: None,
-            origin: DataOrigin::Online,
-        }
+        Cached::plain_online(value)
     }
 
     fn p16_points(dates: &[&str], close: f64, volume: f64) -> Vec<IndexPoint> {
@@ -6914,5 +7037,101 @@ mod cache_tests {
         assert!(navs[0].2);
         assert!(!navs[1].2);
     }
-}
 
+    #[test]
+    fn cached_route_fallback_is_stale_and_not_written_to_daily_cache() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("cache-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "cache_route_probe";
+        let file = dir.join(format!("{}_{}.json", sanitize_key(key), today_yyyymmdd()));
+        let mut calls = 0usize;
+
+        let first = cached_json_in_route(
+            &dir,
+            key,
+            || {
+                calls += 1;
+                Ok(Cached::from_route(vec![1, 2], true, "sqlite_local".to_string()))
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(first.stale);
+        assert_eq!(first.origin, DataOrigin::Sqlite);
+        assert_eq!(first.active_source.as_deref(), Some("sqlite_local"));
+        assert!(!file.exists(), "SQLite 降级结果不得写成当日在线缓存");
+
+        let second = cached_json_in_route(
+            &dir,
+            key,
+            || {
+                calls += 1;
+                Ok(Cached::plain_online(vec![3]))
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(calls, 2, "降级结果未落缓存，下一次必须重新走 fetch");
+        assert_eq!(second.value, vec![3]);
+        assert_eq!(second.origin, DataOrigin::Online);
+        assert!(file.exists());
+
+        let third: Cached<Vec<i32>> =
+            cached_json_in_route(&dir, key, || panic!("healthy cache must hit"), false).unwrap();
+        assert_eq!(third.value, vec![3]);
+        assert_eq!(third.origin, DataOrigin::Cache);
+        assert!(!third.stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_fallback_status_is_stale_and_offline() {
+        let sqlite = Cached::from_route(vec![1], true, "sqlite_local".to_string());
+        let status = source_status("k", "测试", "2026-12-11".into(), &sqlite, "中证指数");
+        assert_eq!(status.status, "stale");
+        assert!(status.stale);
+        assert_eq!(status.origin, "sqlite");
+        assert_eq!(status.reason, "SQLITE_FALLBACK");
+        assert_eq!(status.source, "本地 SQLite");
+        assert_eq!(data_mode_from(&[status]), "offline");
+
+        let online = Cached::plain_online(vec![2]);
+        let online_status = source_status("o", "在线", "2026-12-11".into(), &online, "中证指数");
+        assert_eq!(data_mode_from(&[source_status("k", "测试", "2026-12-11".into(), &sqlite, "中证指数"), online_status]), "mixed");
+
+        let points = vec![IndexPoint {
+            date: "2026-12-11".into(),
+            close: 4.0,
+            volume: 1000.0,
+            provider: Some("sqlite_local".into()),
+            ..Default::default()
+        }];
+        let kline = Cached::from_route(points.clone(), true, "sqlite_local".to_string());
+        let ks = kline_source_status("kline", "指数日线", &points, &kline);
+        assert_eq!(ks.status, "stale");
+        assert_eq!(ks.reason, "SQLITE_FALLBACK");
+        assert_eq!(ks.origin, "sqlite");
+        assert_eq!(ks.source, "本地 SQLite（降级）");
+    }
+
+    #[test]
+    fn kline_target_marking_preserves_sqlite_stale() {
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let points = vec![IndexPoint {
+            date: "2026-12-11".into(),
+            close: 4.0,
+            volume: 1000.0,
+            provider: Some("sqlite_local".into()),
+            fallback_reason: Some("ALL_ONLINE_SOURCES_FAILED".into()),
+            ..Default::default()
+        }];
+        let mut cached = Cached::from_route(points, true, "sqlite_local".to_string());
+        mark_kline_target_stale(&mut cached, Some(target));
+        assert!(cached.stale, "完整覆盖目标日的 SQLite 回退仍必须保持 stale");
+        assert_eq!(cached.origin, DataOrigin::Sqlite);
+    }
+}

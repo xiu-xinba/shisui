@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **SQLite 降级不再冒充在线新数据**：`Cached` 透传 `active_source` 并新增 `DataOrigin::Sqlite`（`"sqlite"`）；PE/PB/股息/10Y 国债/两融/AH 溢价/ETF 日线 7 个入口与指数 K 线的 SourceRouter SQLite 回退统一保留 `stale=true`，降级结果不再写入当日缓存；前端 origin 标签新增「本地库（降级）」，来源说明显示「本地库降级（截至 data_date）」，数据模式把 `sqlite` 计入本地来源。
+
 ## [1.5.0.1] - 2026-12-14
 
 ### Added
