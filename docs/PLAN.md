@@ -1,6 +1,6 @@
 # 拾穗 · 交付计划
 
-> 最后更新：2026-12-14
+> 最后更新：2026-12-16
 > 本文件是交付顺序与范围的单一来源；设计细节见 `docs/design/`、`docs/rules/`、`docs/acceptance/`。
 > 状态：`进行中` / `待开始` / `条件触发` / `顺延` / `不做` / `已完成`。
 > 计划变更需在对话中确认后更新本文件；每项改动仍按独立提交、复核后进入下一步。
@@ -8,8 +8,8 @@
 ## 0. 当前基线
 
 - 已发布版本：**1.5.0.1**（2026-12-14，四段；本机更新源 + GitHub Release `v1.5.0.1` Latest）；上一版 1.5.0（2026-12-13）。
-- 1.5.0.1 构建：提交 `8643e12`，SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；`main`=`origin/main`=`8643e12`，windows-latest CI 成功（run 49260413170）。
-- 代码基线：1.5.0 = `4aaebf7`（投资内核 v2）；1.5.0.1 = 数据层 `2e6e62b` + 发布准备 `8643e12`；轨道上另有本地未合并的 `recover/qoder-floating-ui`（待评审）。
+- 1.5.0.1 构建（发布当时基线，2026-12-14）：提交 `8643e12`，SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；发布时 `main`=`origin/main`=`8643e12`，windows-latest CI 成功（run 49260413170）。此后本地 `main` 继续前进，1.5.0.1 之后的架构与修复提交尚未 push；详见 §13 与 `docs/acceptance/shisui/1.5.0.1/report.md`。
+- 代码基线：1.5.0 = `4aaebf7`（投资内核 v2）；1.5.0.1 = 数据层 `2e6e62b` + 发布准备 `8643e12`；当前本地 `main` 含 T1/T2 与 2026-12-16 修复批（未发布、未 push；发布准备等待用户明确指示）；轨道上另有本地未合并的 `recover/qoder-floating-ui`（待评审）。
 - 版本策略：功能轮升三段位并归零 `installer/version.4th`；微内容轮只升四段；四段版本默认只 push `main`，GitHub Release 仅在用户明确要求时（v1.4.0.11 / v1.4.0.12 / v1.5.0.1 为例外）。
 - 安装包不随包分发市场数据；数据目录 `%APPDATA%\ashare-quant` 升级不删。
 
@@ -400,7 +400,7 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 3. **S8**（软件）：P1-05 缓存/目标日/最小历史 + P1-06 旧 Pack 冲突识别。**已完成**（`3c7d77d`、`cafa9bf`）。
 4. **S9**（软件）：P1-07 ERP 时效/数值域 + P1-09 独立评估截止/历史完整性。**已完成**（`97e4164`）。
 5. S7–S9 全绿后再进 **1.5.0 上证50**；未清空前不启动新功能轮。每批同样要求独立提交、反例测试、真实入口验证与 `NOT_RUN` 明示。
-   **当前：四批的独立提交与反例测试已完成（`scripts/test.ps1` TEST_OK，Rust 419→447、node 125→132）；P1-01 演示端双标签页已实测通过，其余真实入口仍为 `NOT_RUN`，因此 1.5.0 暂不启动。**
+   **当时状态（S7–S9 完成时，2026-12-11 记录）：四批的独立提交与反例测试已完成（`scripts/test.ps1` TEST_OK，Rust 419→447、node 125→132）；P1-01 演示端双标签页已实测通过，其余真实入口仍为 `NOT_RUN`，因此 1.5.0 暂不启动。该状态已被后续 1.5.0（2026-12-13）与 1.5.0.1（2026-12-14）发布更新，见 §13。**
 
 ## 12. 2026-12-14 架构优化任务（评审后，逐步执行）
 
@@ -411,7 +411,7 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 
 - 新增 `tests/contract-sync.test.js` + `tests/contract-allowlist.json`：扫描 `src/` 的 `inv("...")`、`commands.rs` 的 `dispatch` 分支（含 `|` 分组）、`wrapper!` 列表、`generate_handler!` 与 `web-adapter.js` 的 demo 分支，断言集合包含关系；并断言 `src/index.html` 的脚本加载顺序。
 - allowlist 只允许声明「demo/serve 有意不支持」的命令（桌面专有），不得隐藏拼写错误。
-- 验收：故意把一条 `inv("...")` 改成错误命令时测试变红（已验证 2 项失败）；`node --test` 172/172 全绿；不改生产代码。
+- 验收：故意把一条 `inv("...")` 改成错误命令时测试变红（已验证 2 项失败）；`node --test` 172/172 全绿（2026-12-14 当时口径；2026-12-16 的注册反向闭包与扫描加固见 §13）；不改生产代码。
 
 ### T2. `cli.rs` 抽取（已完成 2026-12-14；CLI-01 单测 2026-12-16）
 
@@ -460,7 +460,7 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - **2026-11-26**：GPT 只读检验（基线 `1064b9c`）评审：P1 H1–H8 全部成立，列为发布阻断；Audit A（持仓版本/OCR 批次）→ Audit B（缺失数据/spread20/日报目标日）→ Audit C（研报校验/路径/升级任务）→ P1.4–P1.7；建议先发 1.3.14.2 hotfix，再发 1.3.15。P2 高优先项（重复持仓、来源/回退标签、raw 元数据、成本口径、财报版本、研报范围、ETF 时效、AI 外发/连接校验、更新哈希绑定、CI 交付链）纳入门槛；P3 条件处理。2.0 路线不变。
 - **2026-12-05**：GPT 只读复检（基线 1.4.0.1 / `0d41deb`，40 提交）：P1-01..09 成立；1.4.0.1 演示罗盘串指数为回归；批次 W1/S1 → 1.4.0.2，S2 → 1.4.0.3，S3–S6 顺序；1.5.0 前清空 P1。P2 按域、P3 条件。
 - **2026-12-08**：第三轮只读复检（基线 1.4.0.6 / `c177560`）`CHANGES_REQUIRED`：S6-3 serve 身份方向错误（`6a93fb4` 修复）、更新版本竞态（W4 `210a5ba`）、额度自动查询/外发文案（W4）、额度在途竞态（`14314e6`）；1.4.0.7 已构建发布（`86f973b`，SETUP 25,477,526B SHA256 `34c7e341…`，push main，四段无 tag）。剩余 P1-01/02/05/06/07/09 按 **S7a/S7b → S8 → S9** 继续，清空后再进 1.5.0。
-- **2026-12-11**：S7a/S7b/S8/S9 四批与两轮复检修复完成并本地合并；`scripts/test.ps1` TEST_OK（Rust 419→447 passed/1 ignored、node 125→132）；初版 1.4.0.8 本地构建（`9edf5e9`，SETUP 25,496,258B）因演示端跨标签页 CAS 仍存在窗口而未对外发布；随后合入 `4ac306b` / `75e6988` 补齐跨渲染进程存储屏障并通过 5/5 双标签页实测，最终于 `75e6988` 重新构建并发布 `1.4.0.8`（见 §11.1.1，`latest.json` 已指向 `1.4.0.8`）。**P1-01/02/05/06/07/09 的其余真实入口验证仍为 `NOT_RUN`**，缺口未关闭，1.5.0 暂不启动；验收记录见 `docs/acceptance/shisui/s7-s9-remediation/report.md`。
+- **2026-12-11**：S7a/S7b/S8/S9 四批与两轮复检修复完成并本地合并；`scripts/test.ps1` TEST_OK（Rust 419→447 passed/1 ignored、node 125→132）；初版 1.4.0.8 本地构建（`9edf5e9`，SETUP 25,496,258B）因演示端跨标签页 CAS 仍存在窗口而未对外发布；随后合入 `4ac306b` / `75e6988` 补齐跨渲染进程存储屏障并通过 5/5 双标签页实测，最终于 `75e6988` 重新构建并发布 `1.4.0.8`（见 §11.1.1，`latest.json` 已指向 `1.4.0.8`）。**P1-01/02/05/06/07/09 的其余真实入口验证仍为 `NOT_RUN`**，缺口未关闭，1.5.0 暂不启动（以上为 2026-12-11 当时状态；后续 1.5.0 与 1.5.0.1 已分别于 2026-12-13、2026-12-14 发布）；验收记录见 `docs/acceptance/shisui/s7-s9-remediation/report.md`。
 - **2026-12-11（后续）**：版本号经 `1.4.0.9`（设置页宽屏居中）推进至当前开发基线 `1.4.0.10`（设置页分组导航与卡片工作区），并在此基线上于 `feat/audit-remediation-polish` 分支开展安全加固、前后端并发/口径对齐、视觉打磨与 CI/安装器自检加固（本地未发布安装产物，版本保持 `1.4.0.10`）。
 - **2026-12-14**：1.5.0.1 发布：`8643e12`（CHANGELOG/setup.nsi 回退值/version.4th 1→1），SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；门禁 TEST_OK（Rust 499/165 node）、release smoke SMOKE_OK；本地更新源已签名并独立验证；`main`/tag `v1.5.0.1` 已推，GitHub Release `v1.5.0.1`（Latest），CI run 49260413170 成功。
 - **2026-12-14**：数据库选型评审结论：保留 SQLite（`rusqlite` bundled），不把 DuckDB/Parquet 引入运行时；已核实 SQL 全参数绑定（`params![]`）、`WAL`/`synchronous=NORMAL`/`foreign_keys=ON`/`busy_timeout=5000`；`financial_fetch.rs:334` 小修补与 Windows CI 复核列为后续。
@@ -476,3 +476,4 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - **2026-12-16**：DATA-03 修复：新增 `valuation_scissors_from_series`/`valuation_scissors_detail_from_series` 复用 `pe_assess`，两指数须同日且同为 Available；移除 data.rs `latest_pe_point` 与 real_data.rs 旧 `latest_pe` 旁路；回归测试覆盖 -1 哨兵/日期不同/过期/样本不足/缺失（cargo test 516 passed / 1 ignored，TEST_OK / SMOKE_OK）。
 - **2026-12-16**：DATA-02 修复：`compute_multi_period_quality` 先按 `period` 仅保留 `-12-31` 年报再取最近 5 期；中报/季报不进入累计 OE、ROE 统计、连续 ROE 与分红连续性；仅有季报返回 `NO_ANNUAL_REPORTS_AS_OF`；回归测试 2 项；全量门禁后 cargo test 515 passed / 1 ignored，TEST_OK / SMOKE_OK。
 - **2026-12-16**：DATA-06 修复：注册表移除 `cnindex` PE/PB/股息、`chinabond`、`cninfo` 不可执行占位源；`CircuitBreaker` 按 `(DatasetId, source)` 隔离；`pack_cmd` 健康检查传 dataset；新增按数据集熔断隔离与全数据集源名单 golden 测试（cargo test 513 passed / 1 ignored，TEST_OK / SMOKE_OK）。
+- **2026-12-16**：DOC-01 文档收尾：README 测试清单改为引用 `scripts/test.ps1` 的 `$nodeCheckFiles`/`$nodeTestFiles`（当前 11 个语法检查、9 个 Node 套件，含 `contract-sync`），并补 Cargo profile 守卫说明；PLAN 顶部更新至 2026-12-16，§0 区分 1.5.0.1 发布当时基线与当前本地未 push 的 main，§11.3/§13 的“1.5.0 暂不启动/缺口未关闭”标注为 2026-12-11 历史状态；新增 `docs/acceptance/shisui/1.5.0.1/report.md` 归档可复核的发布事实与 NOT_RUN；更新 `docs/acceptance/shisui/repair-batch-2026-12-16/report.md` 为本轮实施/验证总览（Rust 524 passed / 1 ignored、Node 183 passed、TEST_OK / SMOKE_OK；真实 APPDATA、桌面壳/安装器、在线源、真实 UI 仍 NOT_RUN）。本轮仅文档改动，不改版本号，未 push/publish、未建 tag/Release。
