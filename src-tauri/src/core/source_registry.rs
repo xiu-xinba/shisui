@@ -140,12 +140,7 @@ pub static SOURCES: &[SourceSpec] = &[
     },
     SourceSpec {
         id: "cnindex",
-        datasets: &[
-            dp(DatasetId::IndexDaily, 3),
-            dp(DatasetId::IndexPe, 1),
-            dp(DatasetId::IndexPb, 1),
-            dp(DatasetId::IndexDividend, 2),
-        ],
+        datasets: &[dp(DatasetId::IndexDaily, 3)],
         cadence: "日频",
         license_url: None,
         license_note: "深证/国证指数公开接口，需逐源核对",
@@ -186,14 +181,6 @@ pub static SOURCES: &[SourceSpec] = &[
         enabled: true,
     },
     SourceSpec {
-        id: "chinabond",
-        datasets: &[dp(DatasetId::Bond10, 1)],
-        cadence: "日频",
-        license_url: None,
-        license_note: "中债公开收益率备源，需逐源核对",
-        enabled: true,
-    },
-    SourceSpec {
         id: "eastmoney_fund",
         datasets: &[dp(DatasetId::EtfNav, 0)],
         cadence: "日频-T+1",
@@ -215,14 +202,6 @@ pub static SOURCES: &[SourceSpec] = &[
         cadence: "季度/年度",
         license_url: None,
         license_note: "东方财富 F10 公开财报数据，需逐源核对",
-        enabled: true,
-    },
-    SourceSpec {
-        id: "cninfo",
-        datasets: &[dp(DatasetId::StockFinancials, 1)],
-        cadence: "季度/年度",
-        license_url: None,
-        license_note: "巨潮资讯公开公告/财报备源，需逐源核对",
         enabled: true,
     },
 ];
@@ -255,9 +234,10 @@ struct BreakerEntry {
 }
 
 /// 外部数据源短时熔断器：同一源 10 分钟内连续失败 ≥3 次，冷却 5 分钟。
+/// 熔断状态按 (dataset, source) 隔离：同一上游源在不同数据用途上的失败互不污染。
 #[derive(Debug, Default)]
 pub struct CircuitBreaker {
-    state: Mutex<HashMap<String, BreakerEntry>>,
+    state: Mutex<HashMap<(DatasetId, String), BreakerEntry>>,
 }
 
 impl CircuitBreaker {
@@ -265,9 +245,10 @@ impl CircuitBreaker {
         Self::default()
     }
 
-    pub fn is_open(&self, source_id: &str, now_secs: i64) -> bool {
+    pub fn is_open(&self, dataset: DatasetId, source_id: &str, now_secs: i64) -> bool {
+        let key = (dataset, source_id.to_string());
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(source_id) else {
+        let Some(entry) = guard.get_mut(&key) else {
             return false;
         };
         if let Some(until) = entry.cooldown_until_secs {
@@ -282,14 +263,14 @@ impl CircuitBreaker {
         false
     }
 
-    pub fn record_success(&self, source_id: &str) {
+    pub fn record_success(&self, dataset: DatasetId, source_id: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(source_id);
+        guard.remove(&(dataset, source_id.to_string()));
     }
 
-    pub fn record_failure(&self, source_id: &str, now_secs: i64) -> bool {
+    pub fn record_failure(&self, dataset: DatasetId, source_id: &str, now_secs: i64) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(source_id.to_string()).or_default();
+        let entry = guard.entry((dataset, source_id.to_string())).or_default();
         if entry.failures == 0 || now_secs - entry.window_start_secs > BREAKER_WINDOW_SECS {
             entry.failures = 1;
             entry.window_start_secs = now_secs;
@@ -343,8 +324,8 @@ impl SourceRouter {
         ROUTER.get_or_init(SourceRouter::new)
     }
 
-    pub fn is_source_open(&self, source_id: &str) -> bool {
-        self.breaker.is_open(source_id, now_unix_secs())
+    pub fn is_source_open(&self, dataset: DatasetId, source_id: &str) -> bool {
+        self.breaker.is_open(dataset, source_id, now_unix_secs())
     }
 
     pub fn ordered_sources(&self, dataset: DatasetId, preferred: Option<&[&str]>) -> Vec<&'static str> {
@@ -411,7 +392,7 @@ impl SourceRouter {
                 });
                 continue;
             }
-            if self.breaker.is_open(source_id, now_secs) {
+            if self.breaker.is_open(dataset, source_id, now_secs) {
                 attempts.push(RouteAttempt {
                     source_id: source_id.to_string(),
                     ok: false,
@@ -425,7 +406,7 @@ impl SourceRouter {
             }
             match try_source(source_id) {
                 Ok(value) => {
-                    self.breaker.record_success(source_id);
+                    self.breaker.record_success(dataset, source_id);
                     attempts.push(RouteAttempt {
                         source_id: source_id.to_string(),
                         ok: true,
@@ -442,7 +423,7 @@ impl SourceRouter {
                     });
                 }
                 Err(err) => {
-                    self.breaker.record_failure(source_id, now_secs);
+                    self.breaker.record_failure(dataset, source_id, now_secs);
                     if primary_err.is_none() {
                         primary_err = Some(format!("{source_id}: {err}"));
                     }
@@ -566,8 +547,36 @@ mod tests {
             vec!["eastmoney_fund", "tiantian"]
         );
         assert_eq!(
+            sources_for(DatasetId::IndexPe).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["csindex", "danjuan"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::IndexPb).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["danjuan"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::IndexDividend).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["csindex", "danjuan"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::Bond10).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney"]
+        );
+        assert_eq!(
             sources_for(DatasetId::StockFinancials).iter().map(|s| s.id).collect::<Vec<_>>(),
-            vec!["eastmoney_f10", "cninfo"]
+            vec!["eastmoney_f10"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::Margin).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::AhPremium).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::Quotes).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["sina"]
         );
     }
 
@@ -646,5 +655,63 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("2026-12-11"));
+    }
+
+    #[test]
+    fn circuit_breaker_is_scoped_per_dataset() {
+        let router = SourceRouter::new();
+        for step in 0..3 {
+            let t = 20_000 + step * 30;
+            let outcome = router
+                .route_at(
+                    DatasetId::Breadth,
+                    t,
+                    None,
+                    |src| {
+                        if src == "eastmoney" {
+                            Err("HTTP 429".into())
+                        } else {
+                            Ok("legu_ok")
+                        }
+                    },
+                    || Ok(None),
+                )
+                .expect("Breadth 备源应成功");
+            assert_eq!(outcome.active_source, "legu");
+        }
+
+        let mut called = Vec::new();
+        let outcome = router
+            .route_at(
+                DatasetId::EtfDaily,
+                20_100,
+                Some(&["eastmoney"]),
+                |src| {
+                    called.push(src.to_string());
+                    if src == "eastmoney" {
+                        Ok("em_etf_ok")
+                    } else {
+                        Err("unexpected source".into())
+                    }
+                },
+                || Ok(None),
+            )
+            .expect("Breadth 上 eastmoney 的熔断不得污染 EtfDaily");
+        assert_eq!(outcome.active_source, "eastmoney");
+        assert_eq!(called, vec!["eastmoney"]);
+        assert!(!outcome
+            .attempts
+            .iter()
+            .any(|a| a.source_id == "eastmoney" && a.skipped_circuit_open));
+        // CircuitBreaker 本身也按 dataset 隔离（显式时间，避免依赖系统时钟）。
+        let breaker = CircuitBreaker::new();
+        for i in 0..3 {
+            assert_eq!(
+                breaker.record_failure(DatasetId::Breadth, "eastmoney", 30_000 + i * 30),
+                i == 2
+            );
+        }
+        assert!(breaker.is_open(DatasetId::Breadth, "eastmoney", 30_100));
+        assert!(!breaker.is_open(DatasetId::EtfDaily, "eastmoney", 30_100));
     }
 }

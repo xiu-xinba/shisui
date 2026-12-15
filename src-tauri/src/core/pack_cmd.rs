@@ -554,7 +554,7 @@ fn db_datasets_health_at(data_dir: &std::path::Path) -> Vec<DbDatasetHealth> {
                 .next();
             let circuit_open = sources_for(ds)
                 .first()
-                .is_some_and(|s| router.is_source_open(s.id));
+                .is_some_and(|s| router.is_source_open(ds, s.id));
             let degraded = active_source == "sqlite_local"
                 || active_source.starts_with("pack:")
                 || circuit_open
