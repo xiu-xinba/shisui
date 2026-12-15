@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexValuationRow {
@@ -73,6 +73,7 @@ pub type MacroPointInput<'a> = (&'a str, Option<f64>, Option<&'a str>, Option<&'
 
 pub struct ShisuiDb {
     conn: Connection,
+    data_dir: PathBuf,
 }
 
 pub fn db_path_at(data_dir: &Path) -> PathBuf {
@@ -110,7 +111,10 @@ impl ShisuiDb {
             ",
         )
         .map_err(|e| format!("初始化 SQLite PRAGMA 失败：{e}"))?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            data_dir: data_dir.to_path_buf(),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -140,8 +144,14 @@ impl ShisuiDb {
                 |row| row.get(0),
             )
             .map_err(|e| format!("读取 schema 版本失败：{e}"))?;
+        if applied > CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "DATABASE_SCHEMA_TOO_NEW: 数据库 schema v{applied} 高于当前程序支持的 v{CURRENT_SCHEMA_VERSION}；请升级程序，勿用旧版写入。"
+            ));
+        }
+        let had_existing_schema = applied >= 1;
 
-        if applied < CURRENT_SCHEMA_VERSION {
+        if applied < 1 {
             let tx = self
                 .conn
                 .transaction()
@@ -250,17 +260,225 @@ impl ShisuiDb {
                 ",
             )
             .map_err(|e| format!("执行 v1 DDL 迁移失败：{e}"))?;
-
             tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?1, ?2);",
-                params![CURRENT_SCHEMA_VERSION, now_iso()],
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?1);",
+                params![now_iso()],
             )
-            .map_err(|e| format!("写入 schema_migrations 失败：{e}"))?;
+            .map_err(|e| format!("写入 schema_migrations v1 失败：{e}"))?;
             tx.commit()
-                .map_err(|e| format!("提交迁移事务失败：{e}"))?;
+                .map_err(|e| format!("提交 v1 迁移事务失败：{e}"))?;
+        }
+
+        if applied < 2 {
+            // 新库（applied=0）刚建完 v1，无需备份；已有 v1 用户库必须先有一致快照。
+            if had_existing_schema {
+                self.backup_before_v2()?;
+            }
+            self.migrate_v2()?;
         }
         Ok(())
     }
+
+    /// v1→v2：单文件一致快照；失败即中止迁移（备份失败时不得继续改写用户库）。
+    fn backup_before_v2(&self) -> Result<(), String> {
+        let backup = self.data_dir.join("shisui.db.pre-v2.bak");
+        if backup.exists() {
+            let usable = backup.is_file()
+                && std::fs::metadata(&backup).map(|m| m.len() > 0).unwrap_or(false);
+            if !usable {
+                return Err(format!(
+                    "v1→v2 迁移前备份失败：{} 已存在但不是可用的备份文件；已中止迁移",
+                    backup.display()
+                ));
+            }
+            return Ok(());
+        }
+        let backup_text = backup.to_string_lossy().to_string();
+        self.conn
+            .execute("VACUUM INTO ?1;", params![backup_text])
+            .map_err(|e| format!("v1→v2 迁移前 VACUUM INTO 备份失败（已中止迁移）：{e}"))?;
+        Ok(())
+    }
+
+    /// v2 迁移：stock_financials 主键 (stock_code, period_end)，同期间去重，整行可覆盖。
+    fn migrate_v2(&mut self) -> Result<(), String> {
+        #[derive(Clone)]
+        struct LegacyRow {
+            rowid: i64,
+            stock_code: String,
+            period_end: String,
+            disclosed_at: String,
+            industry: Option<String>,
+            is_financial_sector: Option<i64>,
+            revenue: Option<f64>,
+            net_profit: Option<f64>,
+            ocf: Option<f64>,
+            capex: Option<f64>,
+            equity: Option<f64>,
+            total_liabilities: Option<f64>,
+            total_shares: Option<f64>,
+            dividend_per_share: Option<f64>,
+            roe: Option<f64>,
+            source: String,
+            fetched_at: String,
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("v2 迁移开启事务失败：{e}"))?;
+        let rows: Vec<LegacyRow> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, stock_code, period_end, disclosed_at, industry, is_financial_sector,
+                            revenue, net_profit, ocf, capex, equity, total_liabilities,
+                            total_shares, dividend_per_share, roe, source, fetched_at
+                     FROM stock_financials;",
+                )
+                .map_err(|e| format!("v2 迁移读取旧 stock_financials 失败：{e}"))?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok(LegacyRow {
+                        rowid: r.get(0)?,
+                        stock_code: r.get(1)?,
+                        period_end: r.get(2)?,
+                        disclosed_at: r.get(3)?,
+                        industry: r.get(4)?,
+                        is_financial_sector: r.get(5)?,
+                        revenue: r.get(6)?,
+                        net_profit: r.get(7)?,
+                        ocf: r.get(8)?,
+                        capex: r.get(9)?,
+                        equity: r.get(10)?,
+                        total_liabilities: r.get(11)?,
+                        total_shares: r.get(12)?,
+                        dividend_per_share: r.get(13)?,
+                        roe: r.get(14)?,
+                        source: r.get(15)?,
+                        fetched_at: r.get(16)?,
+                    })
+                })
+                .map_err(|e| format!("v2 迁移查询旧 stock_financials 失败：{e}"))?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("v2 迁移读取旧 stock_financials 行失败：{e}"))?
+        };
+
+        tx.execute_batch(
+            "
+            CREATE TABLE stock_financials_v2 (
+                stock_code TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                report_type TEXT NOT NULL CHECK(report_type IN ('annual', 'semi', 'q1', 'q3', 'interim')),
+                disclosed_at TEXT NOT NULL DEFAULT '',
+                industry TEXT,
+                is_financial_sector INTEGER,
+                revenue REAL,
+                net_profit REAL,
+                ocf REAL,
+                capex REAL,
+                equity REAL,
+                total_liabilities REAL,
+                total_shares REAL,
+                dividend_per_share REAL,
+                roe REAL,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (stock_code, period_end)
+            );",
+        )
+        .map_err(|e| format!("v2 迁移创建 stock_financials_v2 失败：{e}"))?;
+
+        // 同一 (stock_code, period_end) 只保留披露版本最新的一行：有效披露日优先于空串，
+        // 其次按 disclosed_at、fetched_at、rowid 取最大；旧中文 report_type 不参与胜者选择。
+        let rank = |r: &LegacyRow| -> (bool, String, String, i64) {
+            (
+                !r.disclosed_at.is_empty(),
+                r.disclosed_at.clone(),
+                r.fetched_at.clone(),
+                r.rowid,
+            )
+        };
+        let mut winners: BTreeMap<(String, String), LegacyRow> = BTreeMap::new();
+        for row in rows {
+            let key = (row.stock_code.clone(), row.period_end.clone());
+            match winners.get(&key) {
+                Some(prev) if rank(prev) > rank(&row) => {}
+                _ => {
+                    winners.insert(key, row);
+                }
+            }
+        }
+
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO stock_financials_v2 (
+                        stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                        revenue, net_profit, ocf, capex, equity, total_liabilities,
+                        total_shares, dividend_per_share, roe, source, fetched_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);",
+                )
+                .map_err(|e| format!("v2 迁移准备插入 stock_financials_v2 失败：{e}"))?;
+            for row in winners.values() {
+                let report_type = infer_report_type(&row.period_end);
+                let mut disclosed_at = row.disclosed_at.clone();
+                if disclosed_at == row.period_end {
+                    // v1 的 Pack 导入会把缺失披露日回填为报告期末；来源标记已被覆盖，
+                    // 无法逐行识别，因此迁移时保守清空，交给 PIV 查询与 live 警告。
+                    disclosed_at.clear();
+                }
+                insert
+                    .execute(params![
+                        row.stock_code,
+                        row.period_end,
+                        report_type,
+                        disclosed_at,
+                        row.industry,
+                        row.is_financial_sector,
+                        row.revenue,
+                        row.net_profit,
+                        row.ocf,
+                        row.capex,
+                        row.equity,
+                        row.total_liabilities,
+                        row.total_shares,
+                        row.dividend_per_share,
+                        row.roe,
+                        row.source,
+                        row.fetched_at,
+                    ])
+                    .map_err(|e| format!("v2 迁移写入 stock_financials_v2 失败：{e}"))?;
+            }
+        }
+        let migrated: i64 = tx
+            .query_row("SELECT COUNT(*) FROM stock_financials_v2;", [], |r| r.get(0))
+            .map_err(|e| format!("v2 迁移校验行数失败：{e}"))?;
+        if migrated as usize != winners.len() {
+            return Err(format!(
+                "v2 迁移校验失败：写入 {} 行，期望 {} 行",
+                migrated,
+                winners.len()
+            ));
+        }
+        tx.execute_batch(
+            "DROP TABLE stock_financials;
+             ALTER TABLE stock_financials_v2 RENAME TO stock_financials;
+             CREATE INDEX IF NOT EXISTS idx_stock_financials_disclosed
+                 ON stock_financials(stock_code, disclosed_at);",
+        )
+        .map_err(|e| format!("v2 迁移替换 stock_financials 表/索引失败：{e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?1);",
+            params![now_iso()],
+        )
+        .map_err(|e| format!("v2 迁移写入 schema_migrations 失败：{e}"))?;
+        tx.commit()
+            .map_err(|e| format!("v2 迁移提交事务失败：{e}"))?;
+        Ok(())
+    }
+
+
 
     pub fn is_empty_watermark(&self) -> Result<bool, String> {
         let count: i64 = self
@@ -699,19 +917,20 @@ impl ShisuiDb {
                         revenue, net_profit, ocf, capex, equity, total_liabilities,
                         total_shares, dividend_per_share, roe, source, fetched_at
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                     ON CONFLICT(stock_code, period_end, report_type) DO UPDATE SET
+                     ON CONFLICT(stock_code, period_end) DO UPDATE SET
+                        report_type = excluded.report_type,
                         disclosed_at = excluded.disclosed_at,
-                        industry = COALESCE(excluded.industry, stock_financials.industry),
-                        is_financial_sector = COALESCE(excluded.is_financial_sector, stock_financials.is_financial_sector),
-                        revenue = COALESCE(excluded.revenue, stock_financials.revenue),
-                        net_profit = COALESCE(excluded.net_profit, stock_financials.net_profit),
-                        ocf = COALESCE(excluded.ocf, stock_financials.ocf),
-                        capex = COALESCE(excluded.capex, stock_financials.capex),
-                        equity = COALESCE(excluded.equity, stock_financials.equity),
-                        total_liabilities = COALESCE(excluded.total_liabilities, stock_financials.total_liabilities),
-                        total_shares = COALESCE(excluded.total_shares, stock_financials.total_shares),
-                        dividend_per_share = COALESCE(excluded.dividend_per_share, stock_financials.dividend_per_share),
-                        roe = COALESCE(excluded.roe, stock_financials.roe),
+                        industry = excluded.industry,
+                        is_financial_sector = excluded.is_financial_sector,
+                        revenue = excluded.revenue,
+                        net_profit = excluded.net_profit,
+                        ocf = excluded.ocf,
+                        capex = excluded.capex,
+                        equity = excluded.equity,
+                        total_liabilities = excluded.total_liabilities,
+                        total_shares = excluded.total_shares,
+                        dividend_per_share = excluded.dividend_per_share,
+                        roe = excluded.roe,
                         source = excluded.source,
                         fetched_at = excluded.fetched_at;",
                 )
@@ -721,11 +940,9 @@ impl ShisuiDb {
                 if r.code.trim().is_empty() || r.period.trim().is_empty() {
                     continue;
                 }
-                let report_type = if r.report_version.trim().is_empty() {
-                    infer_report_type(&r.period).to_string()
-                } else {
-                    r.report_version.trim().to_string()
-                };
+                // report_type 只是按报告期推导的规范枚举，不信任调用方/中文标签；
+                // 同期间的修订值通过整行覆盖进入，不再成为额外主键版本。
+                let report_type = infer_report_type(r.period.trim());
                 let fval = |k: &str| r.fields.get(k).and_then(|v| v.value).filter(|x| x.is_finite());
                 let is_fin: Option<i64> = r.is_financial_sector.map(|b| if b { 1 } else { 0 });
                 let total_shares = opt_finite(r.total_shares).or_else(|| fval("total_shares"));
@@ -984,7 +1201,7 @@ impl ShisuiDb {
     }
 }
 
-fn infer_report_type(period: &str) -> &'static str {
+pub(crate) fn infer_report_type(period: &str) -> &'static str {
     if period.ends_with("-12-31") {
         "annual"
     } else if period.ends_with("-06-30") {
@@ -1233,8 +1450,7 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                             row.dataset, row.symbol
                         )
                     })?;
-                    let report_type = json_str(row, "report_type")
-                        .unwrap_or_else(|| infer_report_type(&date).to_string());
+                    let report_type = infer_report_type(&date);
                     let is_fin = json_bool(row, "is_financial_sector").map(|b| if b { 1i64 } else { 0 });
                     tx.execute(
                         "INSERT INTO stock_financials (
@@ -1242,19 +1458,20 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                             revenue, net_profit, ocf, capex, equity, total_liabilities,
                             total_shares, dividend_per_share, roe, source, fetched_at
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                         ON CONFLICT(stock_code, period_end, report_type) DO UPDATE SET
+                         ON CONFLICT(stock_code, period_end) DO UPDATE SET
+                            report_type = excluded.report_type,
                             disclosed_at = excluded.disclosed_at,
-                            industry = COALESCE(excluded.industry, stock_financials.industry),
-                            is_financial_sector = COALESCE(excluded.is_financial_sector, stock_financials.is_financial_sector),
-                            revenue = COALESCE(excluded.revenue, stock_financials.revenue),
-                            net_profit = COALESCE(excluded.net_profit, stock_financials.net_profit),
-                            ocf = COALESCE(excluded.ocf, stock_financials.ocf),
-                            capex = COALESCE(excluded.capex, stock_financials.capex),
-                            equity = COALESCE(excluded.equity, stock_financials.equity),
-                            total_liabilities = COALESCE(excluded.total_liabilities, stock_financials.total_liabilities),
-                            total_shares = COALESCE(excluded.total_shares, stock_financials.total_shares),
-                            dividend_per_share = COALESCE(excluded.dividend_per_share, stock_financials.dividend_per_share),
-                            roe = COALESCE(excluded.roe, stock_financials.roe),
+                            industry = excluded.industry,
+                            is_financial_sector = excluded.is_financial_sector,
+                            revenue = excluded.revenue,
+                            net_profit = excluded.net_profit,
+                            ocf = excluded.ocf,
+                            capex = excluded.capex,
+                            equity = excluded.equity,
+                            total_liabilities = excluded.total_liabilities,
+                            total_shares = excluded.total_shares,
+                            dividend_per_share = excluded.dividend_per_share,
+                            roe = excluded.roe,
                             source = excluded.source,
                             fetched_at = excluded.fetched_at;",
                         params![
@@ -1376,6 +1593,113 @@ mod tests {
             m.insert((*k).to_string(), v.clone());
         }
         m
+    }
+
+    fn simple_financial(
+        period: &str,
+        disclosed: &str,
+        net_profit: Option<f64>,
+        revenue: Option<f64>,
+        report_version: &str,
+    ) -> FinancialReport {
+        let mut fields = BTreeMap::new();
+        for (key, value) in [("net_profit", net_profit), ("revenue", revenue)] {
+            if let Some(v) = value {
+                fields.insert(
+                    key.to_string(),
+                    FinancialValue {
+                        value: Some(v),
+                        raw: v.to_string(),
+                        page: None,
+                    },
+                );
+            }
+        }
+        FinancialReport {
+            version: FINANCIAL_VERSION.into(),
+            code: "600519".into(),
+            market: "SH".into(),
+            company: "示例公司".into(),
+            period: period.into(),
+            disclosed_at: disclosed.into(),
+            report_version: report_version.into(),
+            currency: "CNY".into(),
+            unit: "元".into(),
+            scope: "consolidated".into(),
+            announcement_url: "eastmoney:F10".into(),
+            normalized: true,
+            industry: Some("白酒".into()),
+            is_financial_sector: Some(false),
+            roe: None,
+            dividend_cash: None,
+            total_shares: None,
+            fields,
+            notes: vec![],
+        }
+    }
+
+    /// 用旧版 v1 DDL 建一个已有数据的库，供迁移测试使用。
+    /// 包含同一报告期的中文/英文 report_type 多行、较新披露版本和一条旧 Pack 回填行（披露日 == 期末）。
+    fn seed_v1_financial_db(dir: &TempDir) {
+        let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations(version, applied_at) VALUES(1, '2026-12-14T00:00:00+08:00');
+             CREATE TABLE stock_financials (
+                 stock_code TEXT NOT NULL,
+                 period_end TEXT NOT NULL,
+                 report_type TEXT NOT NULL,
+                 disclosed_at TEXT NOT NULL,
+                 industry TEXT,
+                 is_financial_sector INTEGER,
+                 revenue REAL,
+                 net_profit REAL,
+                 ocf REAL,
+                 capex REAL,
+                 equity REAL,
+                 total_liabilities REAL,
+                 total_shares REAL,
+                 dividend_per_share REAL,
+                 roe REAL,
+                 source TEXT NOT NULL,
+                 fetched_at TEXT NOT NULL,
+                 PRIMARY KEY (stock_code, period_end, report_type)
+             );
+             CREATE INDEX idx_stock_financials_disclosed ON stock_financials(stock_code, disclosed_at);",
+        )
+        .unwrap();
+        let insert = |period: &str, report_type: &str, disclosed: &str, net: f64, fetched: &str| {
+            conn.execute(
+                "INSERT INTO stock_financials (stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector, revenue, net_profit, ocf, capex, equity, total_liabilities, total_shares, dividend_per_share, roe, source, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    "600519",
+                    period,
+                    report_type,
+                    disclosed,
+                    "白酒",
+                    0i64,
+                    None::<f64>,
+                    net,
+                    None::<f64>,
+                    None::<f64>,
+                    None::<f64>,
+                    None::<f64>,
+                    None::<f64>,
+                    None::<f64>,
+                    None::<f64>,
+                    "eastmoney_f10",
+                    fetched,
+                ],
+            )
+            .unwrap();
+        };
+        insert("2024-12-31", "annual", "2025-04-03", 100.0, "2025-04-03T12:00:00+08:00");
+        insert("2024-12-31", "年报", "2025-04-10", 110.0, "2025-04-10T12:00:00+08:00");
+        insert("2025-09-30", "q3", "2025-10-20", 200.0, "2025-10-20T12:00:00+08:00");
+        insert("2025-09-30", "三季报", "2025-10-30", 210.0, "2025-10-30T12:00:00+08:00");
+        // 旧 Pack 的 disclosed_at 被回填为报告期末，v2 迁移必须保守置空。
+        insert("2023-12-31", "annual", "2023-12-31", 300.0, "2024-04-01T12:00:00+08:00");
     }
 
     #[test]
@@ -1642,5 +1966,203 @@ mod tests {
             .unwrap();
         assert_eq!(series.reports.len(), 1);
         assert_eq!(series.reports[0].disclosed_at, "2026-04-03");
+    }
+
+    #[test]
+    fn v1_to_v2_migration_dedupes_canonicalizes_and_clears_backfilled_disclosure() {
+        let dir = TempDir::new("v2-migrate");
+        seed_v1_financial_db(&dir);
+        let mut db = ShisuiDb::open_at(&dir.0).expect("v1 -> v2 migration should succeed");
+
+        // 备份是迁移前的一致快照：仍是 v1、包含 5 行旧数据。
+        let backup = dir.0.join("shisui.db.pre-v2.bak");
+        assert!(backup.is_file(), "v1 -> v2 前必须生成一致备份");
+        {
+            let bconn = Connection::open(&backup).unwrap();
+            let old_count: i64 = bconn
+                .query_row("SELECT COUNT(*) FROM stock_financials;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(old_count, 5);
+            let old_version: i64 = bconn
+                .query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(old_version, 1);
+        }
+
+        let mut stmt = db
+            .conn
+            .prepare("PRAGMA table_info(stock_financials);")
+            .unwrap();
+        let mut pk_cols: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>("pk")?, r.get::<_, String>("name")?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .filter(|(pk, _)| *pk > 0)
+            .collect();
+        pk_cols.sort_by_key(|(pk, _)| *pk);
+        assert_eq!(
+            pk_cols.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            vec!["stock_code", "period_end"]
+        );
+        drop(stmt);
+
+        let mut stmt = db
+            .conn
+            .prepare("SELECT period_end, report_type, disclosed_at, net_profit FROM stock_financials ORDER BY period_end ASC;")
+            .unwrap();
+        let rows: Vec<(String, String, String, Option<f64>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("2023-12-31".to_string(), "annual".to_string(), String::new(), Some(300.0)),
+                ("2024-12-31".to_string(), "annual".to_string(), "2025-04-10".to_string(), Some(110.0)),
+                ("2025-09-30".to_string(), "q3".to_string(), "2025-10-30".to_string(), Some(210.0)),
+            ]
+        );
+        drop(stmt);
+
+        let idx_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_stock_financials_disclosed' AND tbl_name='stock_financials';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1, "披露日查询索引必须重建");
+        let integrity: String = db
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        db.migrate().expect("repeat migrate must be idempotent");
+        db.migrate().expect("repeat migrate must be idempotent");
+        let versions: Vec<i64> = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT version FROM schema_migrations ORDER BY version ASC;")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(versions, vec![1, 2]);
+
+        let series = db.query_stock_financials("600519", None).unwrap();
+        assert_eq!(series.reports.len(), 3);
+        let suspicious = series.reports.iter().find(|r| r.period == "2023-12-31").unwrap();
+        assert_eq!(suspicious.disclosed_at, "", "旧 Pack 回填行必须保守置空");
+        assert!(db
+            .query_stock_financials("600519", Some("2026-01-01"))
+            .unwrap()
+            .reports
+            .iter()
+            .all(|r| r.period != "2023-12-31"));
+    }
+
+    #[test]
+    fn v2_migration_failure_keeps_v1_untouched_and_backup_exists() {
+        let dir = TempDir::new("v2-failure");
+        seed_v1_financial_db(&dir);
+        {
+            let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+            conn.execute_batch("CREATE TABLE stock_financials_v2 (blocker TEXT);")
+                .unwrap();
+        }
+        let err = ShisuiDb::open_at(&dir.0)
+            .err()
+            .expect("v2 migration must fail when stock_financials_v2 cannot be created");
+        assert!(err.contains("v2") || err.contains("stock_financials_v2"), "{err}");
+
+        let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stock_financials;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 5, "失败的迁移不得改动旧表数据");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1, "失败的迁移不得写入 version=2");
+        let mut stmt = conn.prepare("PRAGMA table_info(stock_financials);").unwrap();
+        let pk_cols: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>("pk"))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .filter(|pk| *pk > 0)
+            .collect();
+        assert_eq!(pk_cols.len(), 3, "失败后旧表仍是 v1 三列主键");
+        assert!(dir.0.join("shisui.db.pre-v2.bak").is_file());
+    }
+
+    #[test]
+    fn v2_migration_aborts_when_backup_path_is_not_a_file() {
+        let dir = TempDir::new("v2-backup-fail");
+        seed_v1_financial_db(&dir);
+        std::fs::create_dir(dir.0.join("shisui.db.pre-v2.bak")).unwrap();
+        let err = ShisuiDb::open_at(&dir.0)
+            .err()
+            .expect("unusable backup path must abort migration");
+        assert!(err.contains("备份"), "{err}");
+        let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stock_financials;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 5, "备份失败时不得迁移旧表");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn newer_schema_than_binary_is_rejected() {
+        let dir = TempDir::new("schema-too-new");
+        {
+            let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations(version, applied_at) VALUES(99, '2099-01-01T00:00:00+08:00');",
+            )
+            .unwrap();
+        }
+        let err = ShisuiDb::open_at(&dir.0)
+            .err()
+            .expect("schema newer than binary must error");
+        assert!(err.contains("DATABASE_SCHEMA_TOO_NEW"), "{err}");
+    }
+
+    #[test]
+    fn stock_financials_upsert_replaces_whole_row_and_canonicalizes_report_type() {
+        let dir = TempDir::new("fin-upsert");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let first = simple_financial("2024-12-31", "2025-04-03", Some(100.0), Some(500.0), "annual");
+        let interim = simple_financial("2025-09-30", "2025-10-30", Some(50.0), None, "三季报");
+        assert_eq!(
+            db.upsert_stock_financials(&[first, interim], "eastmoney_f10").unwrap(),
+            2
+        );
+        let second = simple_financial("2024-12-31", "2025-04-10", None, Some(600.0), "annual");
+        db.upsert_stock_financials(&[second], "eastmoney_f10").unwrap();
+
+        let series = db.query_stock_financials("600519", None).unwrap();
+        assert_eq!(series.reports.len(), 2, "同一报告期只能保留一行");
+        let annual = series.reports.iter().find(|r| r.period == "2024-12-31").unwrap();
+        assert_eq!(annual.report_version, "annual");
+        assert_eq!(annual.disclosed_at, "2025-04-10");
+        assert_eq!(
+            annual.fields.get("revenue").and_then(|v| v.value),
+            Some(600.0)
+        );
+        assert!(
+            !annual.fields.contains_key("net_profit"),
+            "整行覆盖：新版本缺失字段不得通过 COALESCE 残留旧值"
+        );
+        let q3 = series.reports.iter().find(|r| r.period == "2025-09-30").unwrap();
+        assert_eq!(q3.report_version, "q3", "中文标签不得成为 report_type");
     }
 }

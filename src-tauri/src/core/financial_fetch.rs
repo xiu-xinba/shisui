@@ -350,13 +350,8 @@ pub fn parse_eastmoney_financial_bundle(
         put_field(&mut fields, "dividend_per_share", p.dividend_per_share);
         put_field(&mut fields, "roe", roe_decimal);
 
-        let report_version = if period.ends_with("-12-31") {
-            "annual".to_string()
-        } else {
-            p.report_type_label
-                .clone()
-                .unwrap_or_else(|| "interim".to_string())
-        };
+        // 与数据库共用按报告期推导的规范枚举，供应商中文标签只作解析线索。
+        let report_version = crate::core::db::infer_report_type(&period).to_string();
 
         reports.push(FinancialReport {
             version: FINANCIAL_VERSION.to_string(),
@@ -388,6 +383,23 @@ pub fn parse_eastmoney_financial_bundle(
         is_financial_sector: Some(is_fin),
         reports,
     })
+}
+
+/// 四张核心报表必须全部获取成功；任一失败即视为不完整抓取，返回 Err 让路由器降级，
+/// 绝不把空表合成的默认报告写进本地库（否则整行 UPSERT 会清掉旧完整值）。
+fn require_complete_statements(
+    income: std::result::Result<String, anyhow::Error>,
+    cash: std::result::Result<String, anyhow::Error>,
+    balance: std::result::Result<String, anyhow::Error>,
+    main: std::result::Result<String, anyhow::Error>,
+) -> std::result::Result<(String, String, String, String), String> {
+    let describe = |label: &str, e: anyhow::Error| format!("{label}获取失败（不完整，不落库）：{e:#}");
+    Ok((
+        income.map_err(|e| describe("利润表", e))?,
+        cash.map_err(|e| describe("现金流表", e))?,
+        balance.map_err(|e| describe("资产负债表", e))?,
+        main.map_err(|e| describe("主要指标", e))?,
+    ))
 }
 
 fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, years: u8) -> Result<FinancialSeries> {
@@ -430,10 +442,9 @@ fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, 
         )
     });
 
-    let income_json = income_res?;
-    let cash_json = cash_res.unwrap_or_else(|_| r#"{"result":{"data":[]}}"#.to_string());
-    let bal_json = bal_res.unwrap_or_else(|_| r#"{"result":{"data":[]}}"#.to_string());
-    let main_json = main_res.unwrap_or_else(|_| r#"{"result":{"data":[]}}"#.to_string());
+    let (income_json, cash_json, bal_json, main_json) =
+        require_complete_statements(income_res, cash_res, bal_res, main_res)
+            .map_err(|e| anyhow!(e))?;
     let bonus_json = bonus_res.ok();
     let meta = meta_res.ok().map(|t| parse_stock_quote_meta(&t));
 
@@ -646,6 +657,12 @@ mod tests {
         // 5 年年报 + 最新 2026 三季报 = 6 期
         assert_eq!(series.reports.len(), 6);
         assert!(series.reports.iter().all(|r| !r.disclosed_at.is_empty()));
+        assert_eq!(series.reports.last().unwrap().report_version, "q3");
+        assert!(series
+            .reports
+            .iter()
+            .filter(|r| r.period.ends_with("-12-31"))
+            .all(|r| r.report_version == "annual"));
         let multi = compute_multi_period_quality(&series, "2026-12-12", false);
         assert!(!multi.is_financial_sector);
         assert!(multi.oe_proxy_latest.is_some());
@@ -795,5 +812,23 @@ mod tests {
             Some("2025-12-31")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_financial_tables_are_rejected_before_parsing_or_persisting() {
+        let ok = || -> Result<String, anyhow::Error> { Ok("{}".to_string()) };
+        let err = || -> Result<String, anyhow::Error> { Err(anyhow!("HTTP 502")) };
+        let cases = [
+            ("利润表", require_complete_statements(err(), ok(), ok(), ok())),
+            ("现金流表", require_complete_statements(ok(), err(), ok(), ok())),
+            ("资产负债表", require_complete_statements(ok(), ok(), err(), ok())),
+            ("主要指标", require_complete_statements(ok(), ok(), ok(), err())),
+        ];
+        for (label, res) in cases {
+            let msg = res.expect_err("任一核心表失败都不得视为完整抓取");
+            assert!(msg.contains(label), "{label}: {msg}");
+            assert!(msg.contains("不完整") && msg.contains("不落库"), "{label}: {msg}");
+        }
+        assert!(require_complete_statements(ok(), ok(), ok(), ok()).is_ok());
     }
 }
