@@ -3628,7 +3628,32 @@ function researchSummaryInnerHtml(model, risks) {
     </details>`;
 }
 
-/** T3：研判页后台只读刷新。研报工作台是表单区（含 textarea/select/input），永不在后台重绘。 */
+/** 只读摘要重绘后重新绑定 AI 解读入口（按钮随只读槽位重建）。 */
+function wireResearchSummaryAction() {
+  $("#rs-ai")?.addEventListener("click", openAiReview);
+}
+
+/** 只读证据区重绘后重绑当前页签的动态控件（情绪页图表周期按钮/图表初始化）。 */
+function wireResearchSectionBody(pane, tab) {
+  if (tab !== "sentiment") return;
+  pane.querySelectorAll("#idx-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.idxPeriod = Number(b.dataset.p);
+      pane.querySelectorAll("#idx-seg button").forEach((x) => {
+        const active = x === b;
+        x.classList.toggle("active", active);
+        x.setAttribute("aria-pressed", String(active));
+      });
+      renderIndexChart();
+    });
+  });
+  requestAnimationFrame(() => {
+    if (currentPage !== "research" || state.researchMode !== "market" || state.researchTab !== "sentiment") return;
+    renderIndexChart();
+  });
+}
+
+/*** T3：研判页后台只读刷新。研报工作台是表单区（含 textarea/select/input），永不在后台重绘。 */
 function refreshResearchReadOnly() {
   if (currentPage !== "research") return false;
   if (state.researchMode === "reports") return false;
@@ -3645,15 +3670,29 @@ function refreshResearchReadOnly() {
     renderResearch();
     return true;
   }
+  const model = RM.researchModel(state.market);
   if (tab === "checklist") {
-    const model = RM.researchModel(state.market);
     // 只写只读摘要与证据；纪律表单容器的身份、按钮忙态、焦点保持不动。
-    writeReadOnlyHtml($("#research-summary-slot"), researchSummaryInnerHtml(model, state.market.risks || []));
+    if (writeReadOnlyHtml($("#research-summary-slot"), researchSummaryInnerHtml(model, state.market.risks || []))) {
+      wireResearchSummaryAction();
+    }
     writeReadOnlyHtml($("#discipline-evidence"), rsChecklistEvidenceHtml(model));
     return true;
   }
-  // 其余研判页签只有只读证据与操作按钮，没有需要保留草稿的文本编辑控件。
-  renderResearch();
+  // 其余研判页签只重绘只读摘要/证据槽位；页签按钮与页面骨架不重建。
+  if (writeReadOnlyHtml($("#research-summary-slot"), researchSummaryInnerHtml(model, state.market.risks || []))) {
+    wireResearchSummaryAction();
+  }
+  const sectionEl = $("#research-section-readonly");
+  if (sectionEl) {
+    if (tab === "sentiment" && state.idxChart) {
+      try { state.idxChart.dispose(); } catch (e) {}
+      state.idxChart = null;
+    }
+    if (writeReadOnlyHtml(sectionEl, researchSectionHtml(model, tab))) {
+      wireResearchSectionBody(pane, tab);
+    }
+  }
   return true;
 }
 
@@ -3706,7 +3745,7 @@ function renderResearch() {
         ${RESEARCH_TABS.map(([k, label]) => `<button type="button" role="tab" id="rtab-${k}" data-rtab="${k}" aria-controls="rs-body" aria-selected="${k === tab}" tabindex="${k === tab ? 0 : -1}" class="${k === tab ? "active" : ""}">${label}</button>`).join("")}
       </div>
     </div>
-    <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${researchSectionHtml(model, tab)}</div>
+    <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${tab === "checklist" ? researchSectionHtml(model, tab) : `<div id="research-section-readonly" data-render-readonly>${researchSectionHtml(model, tab)}</div>`}</div>
     ${aiReviewCardHtml()}
     <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
   } catch (err) {
@@ -3738,26 +3777,9 @@ function renderResearch() {
     state.researchTab = button.dataset.rtab;
     renderResearch();
   });
-  $("#rs-ai")?.addEventListener("click", openAiReview);
+  wireResearchSummaryAction();
   wireAiReviewCard();
-
-  if (tab === "sentiment") {
-    pane.querySelectorAll("#idx-seg button").forEach((b) => {
-      b.addEventListener("click", () => {
-        state.idxPeriod = Number(b.dataset.p);
-        pane.querySelectorAll("#idx-seg button").forEach((x) => {
-          const active = x === b;
-          x.classList.toggle("active", active);
-          x.setAttribute("aria-pressed", String(active));
-        });
-        renderIndexChart();
-      });
-    });
-    requestAnimationFrame(() => {
-      if (currentPage !== "research" || state.researchMode !== "market" || state.researchTab !== "sentiment") return;
-      renderIndexChart();
-    });
-  }
+  wireResearchSectionBody(pane, tab);
 }
 
 function condHtml(o) {

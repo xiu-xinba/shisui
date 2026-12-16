@@ -70,12 +70,14 @@ test("render boundary markup: discipline form and research evidence are separate
   assert.match(appSource, /id="discipline-card" data-render-form/);
   assert.match(appSource, /id="research-workbench"[^>]*data-render-form/);
   assert.match(appSource, /id="research-summary-slot"[^>]*data-render-readonly/);
+  assert.match(appSource, /id="research-section-readonly" data-render-readonly/);
   const fn = topLevelFunction("refreshResearchReadOnly");
   assert.match(fn, /state\.researchMode === "reports"/);
   assert.match(fn, /writeReadOnlyHtml\(\$\("#discipline-evidence"\), rsChecklistEvidenceHtml\(model\)\)/);
   assert.ok(!fn.includes("loadDiscipline"), "后台只读刷新不得重读或重置纪律表单");
   assert.ok(!fn.includes("discipline-body"), "后台只读刷新不得触碰 #discipline-body");
   assert.match(fn, /writeReadOnlyHtml\(\$\("#research-summary-slot"\)/);
+  assert.match(fn, /writeReadOnlyHtml\(sectionEl, researchSectionHtml\(model, tab\)\)/);
 });
 
 test("render boundary source: discipline busy state keeps focus and restores same key after save", () => {
