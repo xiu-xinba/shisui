@@ -129,3 +129,27 @@ test("1.6.0 HS300 UI: readonly evidence tab loads via new command and sync never
   assert.match(adapter, /DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB/);
   assert.match(adapter, /sync_research_data: "网页预览不写入本机研究数据库/);
 });
+
+test("browse-mode research actions: host-file/write buttons are desktop-only disabled/labelled and click-guarded", () => {
+  const pairs = [
+    ["rw-import", "import_research_bundle"],
+    ["rw-build", "build_research_snapshot"],
+    ["rw-generate", "generate_research_report"],
+    ["rw-pack", "export_evidence_pack"],
+    ["rw-save", "save_research_bundle"],
+    ["rw-export", "export_research_bundle"],
+    ["rw-fin-parse", "parse_financial_text"],
+    ["rw-fin-save", "save_financial_report"],
+  ];
+  for (const [id, cmd] of pairs) {
+    assert.ok(appSource.includes('id="' + id + '"${actionAttrs("' + cmd + '"'), id + " must use actionAttrs(" + cmd + ")");
+    assert.ok(appSource.includes(`researchButtonLabel("${cmd}"`), `${id} must use the desktop-only label helper for ${cmd}`);
+    assert.ok(appSource.includes(`blockedByDesktopOnly("${cmd}")`), `${id} click handler must guard ${cmd}`);
+  }
+  assert.match(appSource, /const researchActionPolicy = \(cmd\) => RM\.researchActionPolicy\(RUNTIME, cmd\);/);
+  assert.match(appSource, /data-desktop-only="true" title="仅桌面版"/);
+  const setBusy = topLevelFunction("setBusyButton");
+  assert.match(setBusy, /hasAttribute\("data-desktop-only"\)/);
+  assert.match(setBusy, /setAttribute\("aria-disabled", "true"\)/);
+  assert.match(appSource, /const blockedByDesktopOnly = \(cmd\) => \{[\s\S]{0,400}?changeStatus\(policy\.label \+ "：该操作依赖本机文件或研报写盘，请在桌面版使用。"/);
+});

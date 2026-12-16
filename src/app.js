@@ -13,6 +13,11 @@ const HM = window.ShisuiHoldingsModel;
 if (!HM) throw new Error("holdings-model.js 未加载");
 const RM = window.ShisuiResearchModel;
 if (!RM) throw new Error("research-model.js 未加载");
+// 2026-12-16：浏览模式（serve/demo）对依赖本机文件/研报写盘的研报按钮统一禁用并标「仅桌面版」。
+// 与 commands.rs 的 serve unsupported 列表一致；Tauri 三态均保持原可用行为。
+const researchActionPolicy = (cmd) => RM.researchActionPolicy(RUNTIME, cmd);
+const researchBlockedAttr = (cmd) => (researchActionPolicy(cmd).blocked ? ' aria-disabled="true" data-desktop-only="true" title="仅桌面版"' : "");
+const researchButtonLabel = (cmd, label) => (researchActionPolicy(cmd).blocked ? label + "（仅桌面版）" : label);
 const VM = window.ShisuiViewGuard;
 if (!VM) throw new Error("view-guard.js 未加载");
 const AP = window.ShisuiAiProviders;
@@ -245,7 +250,8 @@ function setBusyButton(btn, busy) {
     btn.setAttribute("aria-disabled", "true");
     btn.setAttribute("aria-busy", "true");
   } else {
-    btn.removeAttribute("aria-disabled");
+    if (btn.hasAttribute && btn.hasAttribute("data-desktop-only")) btn.setAttribute("aria-disabled", "true");
+    else btn.removeAttribute("aria-disabled");
     btn.removeAttribute("aria-busy");
   }
 }
@@ -3303,6 +3309,7 @@ function researchWorkbenchHtml() {
   const busyAttr = busyAttrs(w.busy);
   const buildDisabledAttr = w.busy ? busyAttr : unavailable ? ' aria-disabled="true"' : "";
   const finSaveDisabledAttr = w.busy ? busyAttr : !w.financial ? ' aria-disabled="true"' : "";
+  const actionAttrs = (cmd, normal = busyAttr) => (researchActionPolicy(cmd).blocked ? researchBlockedAttr(cmd) : normal);
   return `<section id="research-workbench" class="research-workbench" data-render-form aria-label="研报工作台" aria-busy="${w.busy}">
     <div class="workbench-toolbar">
       <div class="workbench-scope" role="group" aria-label="研报范围">
@@ -3310,9 +3317,9 @@ function researchWorkbenchHtml() {
           aria-pressed="${w.scope === key}" class="btn btn-ghost">${label}</button>`).join("")}
       </div>
       <div class="workbench-actions">
-        <button type="button" class="btn btn-ghost" id="rw-import"${busyAttr}>${icon("upload")}导入研报</button>
-        <button type="button" class="btn ${snapshot ? "btn-ghost" : "btn-primary"}" id="rw-build"${buildDisabledAttr}>构建快照</button>
-        ${snapshot ? `<button type="button" class="btn btn-primary" id="rw-generate"${busyAttr}>${icon("sparkle")}生成研报</button>` : ""}
+        <button type="button" class="btn btn-ghost" id="rw-import"${actionAttrs("import_research_bundle")}>${icon("upload")}${researchButtonLabel("import_research_bundle", "导入研报")}</button>
+        <button type="button" class="btn ${snapshot ? "btn-ghost" : "btn-primary"}" id="rw-build"${actionAttrs("build_research_snapshot", buildDisabledAttr)}>${researchButtonLabel("build_research_snapshot", "构建快照")}</button>
+        ${snapshot ? `<button type="button" class="btn btn-primary" id="rw-generate"${actionAttrs("generate_research_report")}>${icon("sparkle")}${researchButtonLabel("generate_research_report", "生成研报")}</button>` : ""}
         <input type="file" id="rw-import-file" accept=".json,application/json" hidden>
       </div>
     </div>
@@ -3348,8 +3355,8 @@ function researchWorkbenchHtml() {
         <p class="rw-fin-result" id="rw-fin-result">${w.financial
           ? esc([w.financial.company, w.financial.period, w.financial.unit, w.financial.scope === "consolidated" ? "合并报表" : "母公司报表"].filter(Boolean).join(" · "))
           : ""}</p>
-        <button type="button" class="btn btn-ghost" id="rw-fin-parse"${busyAttr}>解析并核对</button>
-        <button type="button" class="btn btn-ghost" id="rw-fin-save"${finSaveDisabledAttr}>保存财报</button>
+        <button type="button" class="btn btn-ghost" id="rw-fin-parse"${actionAttrs("parse_financial_text")}>${researchButtonLabel("parse_financial_text", "解析并核对")}</button>
+        <button type="button" class="btn btn-ghost" id="rw-fin-save"${actionAttrs("save_financial_report", finSaveDisabledAttr)}>${researchButtonLabel("save_financial_report", "保存财报")}</button>
       </div>
     </section>` : ""}
 
@@ -3359,7 +3366,7 @@ function researchWorkbenchHtml() {
           <div><h2 id="rw-evidence-heading">证据</h2>
             <p class="section-meta">${finiteNumber(snapshot.coverage?.available) ?? 0} 条可用 · ${Array.isArray(snapshot.gaps) ? snapshot.gaps.length : 0} 项缺口</p>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${busyAttr}>导出证据包</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="rw-pack"${actionAttrs("export_evidence_pack")}>${researchButtonLabel("export_evidence_pack", "导出证据包")}</button>
         </div>
         <div class="rw-evidence" tabindex="0" role="region" aria-label="证据条目，可滚动">
           ${snapshot.items.length ? snapshot.items.map((item) => `<article class="rw-ev" data-ev-id="${esc(item.id)}" tabindex="-1">
@@ -3373,8 +3380,8 @@ function researchWorkbenchHtml() {
       <section class="workbench-panel" aria-labelledby="rw-report-heading">
         <div class="section-head"><h2 id="rw-report-heading">研报</h2>
           ${report ? `<div class="workbench-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="rw-save"${busyAttr}>保存</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="rw-export"${busyAttr}>导出</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-save"${actionAttrs("save_research_bundle")}>${researchButtonLabel("save_research_bundle", "保存")}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="rw-export"${actionAttrs("export_research_bundle")}>${researchButtonLabel("export_research_bundle", "导出")}</button>
           </div>` : ""}
         </div>
         ${report ? `<div class="rw-report">
@@ -3417,6 +3424,12 @@ function wireResearchWorkbench() {
       node.classList.toggle("err", error);
     }
   };
+  const blockedByDesktopOnly = (cmd) => {
+    const policy = researchActionPolicy(cmd);
+    if (!policy.blocked) return false;
+    changeStatus(policy.label + "：该操作依赖本机文件或研报写盘，请在桌面版使用。", true);
+    return true;
+  };
   const run = async (message, action, apply) => {
     if (w.busy) return;
     const seq = ++w.seq;
@@ -3456,6 +3469,7 @@ function wireResearchWorkbench() {
   }));
   $("#rw-build")?.addEventListener("click", () => {
     if (w.busy) return;
+    if (blockedByDesktopOnly("build_research_snapshot")) return;
     const unavailable = workbenchInput(w.scope);
     if (unavailable) { changeStatus(unavailable); return; }
     const rev = state.holdingsRev;
@@ -3475,6 +3489,7 @@ function wireResearchWorkbench() {
     });
   });
   $("#rw-generate")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("generate_research_report")) return;
     if (!w.snapshot) return;
     run("正在生成研报…",
       () => inv("generate_research_report", { snapshot: w.snapshot, scope: w.scope }),
@@ -3484,16 +3499,19 @@ function wireResearchWorkbench() {
       });
   });
   $("#rw-save")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("save_research_bundle")) return;
     if (!w.bundle) return;
     run("正在保存研报…",
       () => inv("save_research_bundle", { bundle: w.bundle }), (path) => changeStatus("已保存至 " + path));
   });
   $("#rw-export")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("export_research_bundle")) return;
     if (!w.bundle) return;
     run("正在导出研报…",
       () => inv("export_research_bundle", { bundle: w.bundle }), (paths) => changeStatus("已导出至 " + paths.join(" · ")));
   });
   $("#rw-pack")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("export_evidence_pack")) return;
     if (!w.snapshot) return;
     run("正在导出证据包…",
       () => inv("export_evidence_pack", { snapshot: w.snapshot }), (path) => changeStatus("证据包已导出至 " + path));
@@ -3501,12 +3519,14 @@ function wireResearchWorkbench() {
 
   $("#rw-import")?.addEventListener("click", () => {
     if (w.busy) return;
+    if (blockedByDesktopOnly("import_research_bundle")) return;
     $("#rw-import-file")?.click();
   });
   $("#rw-import-file")?.addEventListener("change", (event) => {
     const input = event.target;
     const file = input.files?.[0];
     input.value = "";
+    if (blockedByDesktopOnly("import_research_bundle")) return;
     if (!file || w.busy) return;
     run("正在导入研报…", async () => inv("import_research_bundle", { text: await file.text() }), (bundle) => {
       w.bundle = bundle;
@@ -3569,14 +3589,18 @@ function wireResearchWorkbench() {
         changeStatus(`已拉取 ${code} 共 ${cnt} 期财报${staleTag}，可构建证据快照。`);
       });
   });
-  $("#rw-fin-parse")?.addEventListener("click", () => run("正在解析财报…",
-    () => inv("parse_financial_text", { text: w.financialText, format: w.financialFormat }), (result) => {
-      w.financial = result.report;
-      w.metrics = result.metrics;
-      discardSnapshot();
-      changeStatus("财报已解析，可构建证据快照。");
-    }));
+  $("#rw-fin-parse")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("parse_financial_text")) return;
+    run("正在解析财报…",
+      () => inv("parse_financial_text", { text: w.financialText, format: w.financialFormat }), (result) => {
+        w.financial = result.report;
+        w.metrics = result.metrics;
+        discardSnapshot();
+        changeStatus("财报已解析，可构建证据快照。");
+      });
+  });
   $("#rw-fin-save")?.addEventListener("click", () => {
+    if (blockedByDesktopOnly("save_financial_report")) return;
     if (!w.financial) return;
     run("正在保存财报…",
       () => inv("save_financial_report", { report: w.financial }), (path) => changeStatus("财报已保存至 " + path));
@@ -7748,4 +7772,3 @@ document.addEventListener("keydown", async (e) => {
     fullscreenKeyBusy = false;
   }
 }, true);
-

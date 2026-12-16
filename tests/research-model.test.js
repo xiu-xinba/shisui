@@ -1010,3 +1010,35 @@ test("packHealthView maps db_datasets and compassAssessmentView maps ah_premium_
   assert.equal(compass.context.ahPremium, 138.2);
   assert.equal(compass.context.ahPremiumPct, 0.72);
 });
+
+// 2026-12-16：浏览模式研报按钮口径纯模型测试。
+test("researchActionPolicy blocks only host-file/write research commands outside Tauri", () => {
+  const hostCommands = [
+    "build_research_snapshot",
+    "generate_research_report",
+    "save_research_bundle",
+    "export_research_bundle",
+    "export_evidence_pack",
+    "import_research_bundle",
+    "parse_financial_text",
+    "save_financial_report",
+  ];
+  for (const runtime of ["serve", "demo"]) {
+    for (const cmd of hostCommands) {
+      const policy = RM.researchActionPolicy(runtime, cmd);
+      assert.equal(policy.blocked, true, `${runtime} ${cmd} should be blocked`);
+      assert.equal(policy.desktopOnly, true);
+      assert.equal(policy.label, "仅桌面版");
+    }
+  }
+  for (const cmd of hostCommands) {
+    const policy = RM.researchActionPolicy("tauri", cmd);
+    assert.equal(policy.blocked, false, `tauri ${cmd} must remain usable`);
+    assert.equal(policy.desktopOnly, false);
+    assert.equal(policy.label, "");
+  }
+  for (const runtime of ["tauri", "serve", "demo"]) {
+    const fetchPolicy = RM.researchActionPolicy(runtime, "fetch_stock_financials");
+    assert.equal(fetchPolicy.blocked, false, "online financial fetch is not a host-file/write action");
+  }
+});

@@ -995,8 +995,27 @@
     };
   }
 
+  // 2026-12-16 浏览模式研报口径：依赖本机文件/OCR/研报写盘的研报命令在 serve/demo
+  // 统一不可用（与 commands.rs / web-adapter 的 unsupported 一致）；Tauri 保持全可用。
+  const RESEARCH_DESKTOP_ONLY_COMMANDS = Object.freeze([
+    "build_research_snapshot",
+    "generate_research_report",
+    "save_research_bundle",
+    "export_research_bundle",
+    "export_evidence_pack",
+    "import_research_bundle",
+    "parse_financial_text",
+    "save_financial_report",
+  ]);
+  function researchActionPolicy(runtime, cmd) {
+    const desktopOnly = runtime !== "tauri" && RESEARCH_DESKTOP_ONLY_COMMANDS.includes(cmd);
+    return { blocked: desktopOnly, desktopOnly, label: desktopOnly ? "仅桌面版" : "" };
+  }
+
   return {
     fmtPct,
+    researchActionPolicy,
+    RESEARCH_DESKTOP_ONLY_COMMANDS,
     fmtPctOrNull,
     effectiveSignals,
     buildAiPrompt,
