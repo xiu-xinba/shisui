@@ -1,0 +1,174 @@
+//! HTTP/时间/状态辅助（T5 纯移动自 core/data.rs；外部路径由 core::data 重导出保持兼容）。
+#![allow(unused_imports)]
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::time::Duration;
+use super::valuation;
+use super::*;
+
+/// 受限读取并转 UTF-8 字符串（基金档案 JS 接口用）。
+pub fn read_body_limited_str<R: Read>(reader: R, limit: u64) -> Result<String> {
+    let raw = read_body_limited(reader, limit)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+/// 限制响应体大小：超限返回明确错误，不得静默截断。
+pub fn read_body_limited<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| anyhow!("读取响应失败：{e}"))?;
+    if raw.len() as u64 > limit {
+        return Err(anyhow!("响应过大，已中止"));
+    }
+    Ok(raw)
+}
+// ---------- HTTP ----------
+pub fn archive_http(source: &str, dataset: crate::core::source_registry::DatasetId, url: &str, content_type: &str, raw: &[u8]) {
+    crate::core::raw_archive::archive_bytes_best_effort(source, dataset.as_str(), url, content_type, raw);
+}
+/// 在线源全失败、回退 SQLite 时持久化失败水位（连续失败计数 + last_error），
+/// 供数据健康面板在熔断尚未触发时也能展示"已降级"。
+pub fn record_stale_route<T>(
+    dataset: &str,
+    symbol: &str,
+    outcome: &crate::core::source_registry::RouteOutcome<T>,
+) {
+    if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+        let err = outcome
+            .degraded_note
+            .as_deref()
+            .or(outcome.fallback_reason.as_deref())
+            .unwrap_or("ALL_ONLINE_SOURCES_FAILED");
+        let _ = db.record_sync_failure(dataset, symbol, &outcome.active_source, err);
+    }
+}
+/// 数据抓取出站请求统一走 DataResolver：连接层拒绝本机/环回/私有/保留地址（SSRF 防护），
+/// 放行代理 fake-ip 段；全进程复用同一个 Agent 以保留连接池。
+pub fn guarded_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .resolver(crate::core::ai_endpoint::DataResolver)
+                .build()
+        })
+        .clone()
+}
+pub fn http_text(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let mut req = guarded_agent()
+        .get(url)
+        .set("User-Agent", UA)
+        .timeout(Duration::from_secs(15));
+    if let Some(r) = referer {
+        req = req.set("Referer", r);
+    }
+    let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+pub fn http_text_gbk(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let mut req = guarded_agent()
+        .get(url)
+        .set("User-Agent", UA)
+        .timeout(Duration::from_secs(15));
+    if let Some(r) = referer {
+        req = req.set("Referer", r);
+    }
+    let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
+    let (text, _, _) = encoding_rs::GBK.decode(&raw);
+    Ok(text.into_owned())
+}
+/// ETF 与指数共用 K 线通道：按代码前缀判断归档数据集（只影响 raw 标签）。
+pub fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
+    use crate::core::source_registry::DatasetId;
+    let code = symbol.trim_start_matches(|c: char| !c.is_ascii_digit());
+    if code.starts_with("51") || code.starts_with("15") || code.starts_with("56") || code.starts_with("58") {
+        DatasetId::EtfDaily
+    } else {
+        DatasetId::IndexDaily
+    }
+}
+/// CSIndex 代码白名单：只允许字母数字，挡住路径/查询注入；H30269 合法。
+pub fn valid_csindex_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code.chars().all(|c| c.is_ascii_alphanumeric())
+}
+/// CSIndex index-perf 覆盖的指数；399673/399006 与 ETF 明确不在覆盖内。
+pub fn csindex_index_code(symbol: &str) -> Option<&'static str> {
+    match symbol.trim() {
+        "sh000001" => Some("000001"),
+        "sh000016" => Some("000016"),
+        "sh000300" => Some("000300"),
+        "sh000905" => Some("000905"),
+        _ => None,
+    }
+}
+/// 目标交易日：交易日历已收盘的最近交易日；日历未知时回退请求日。
+pub fn target_trading_day(
+    calendar: &crate::core::trading_calendar::TradingCalendar,
+    as_of: chrono::NaiveDate,
+    after_close: bool,
+) -> chrono::NaiveDate {
+    use crate::core::trading_calendar::DayStatus;
+    match calendar.is_trading_day(as_of) {
+        DayStatus::Trading if after_close => as_of,
+        DayStatus::Trading | DayStatus::Closed => {
+            calendar.previous_trading_day(as_of).unwrap_or(as_of)
+        }
+        DayStatus::Unknown => {
+            // 日历未覆盖该年份（如 2027+）：至少排除周末，否则周末会被当成目标交易日，
+            // 整条序列因缺该日行而被判不完整。节假日仍无法识别，属已知缺口。
+            let mut day = as_of;
+            while crate::core::trading_calendar::is_weekend(day) {
+                match day.pred_opt() {
+                    Some(prev) => day = prev,
+                    None => break,
+                }
+            }
+            day
+        }
+    }
+}
+/// A 股交易日语义统一按北京时间（UTC+8），与本机时区无关。
+/// 非 UTC+8 机器上，本机日期会让当日缓存键、收盘切分与评估日整体错位。
+pub fn cst_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 固定偏移")
+}
+/// 北京时间当前时刻。
+pub fn now_cst() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::Utc::now().with_timezone(&cst_offset())
+}
+/// 当前应作为“最新完整交易日”的目标日（收盘前为上一交易日）。
+pub fn current_kline_target() -> chrono::NaiveDate {
+    use chrono::Timelike;
+    let now = now_cst();
+    let calendar = crate::core::trading_calendar::TradingCalendar::load(
+        &crate::core::trading_calendar::calendar_dir(),
+        chrono::Datelike::year(&now),
+    );
+    target_trading_day(&calendar, now.date_naive(), now.hour() >= 15)
+}
