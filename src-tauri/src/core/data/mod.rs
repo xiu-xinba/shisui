@@ -1456,7 +1456,7 @@ mod tests {
         assert!(!m_ok.missing_fields.contains(&"chg20".to_string()));
     }
 
-    fn p16_dir(tag: &str) -> std::path::PathBuf {
+    pub(super) fn p16_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/test-tmp")
             .join(format!("p16-{tag}-{}", std::process::id()));
@@ -1587,7 +1587,7 @@ mod tests {
         }
     }
 
-    fn p16_build_pack(data_dir: &std::path::Path) -> crate::core::pack::PackManifest {
+    pub(super) fn p16_build_pack(data_dir: &std::path::Path) -> crate::core::pack::PackManifest {
         let file = |dataset: &str, symbol: &str, source: &str, rows| crate::core::pack::PackFileInput {
             dataset: dataset.into(),
             symbol: symbol.into(),
@@ -2637,5 +2637,55 @@ mod cache_tests {
         mark_kline_target_stale(&mut cached, Some(target));
         assert!(cached.stale, "完整覆盖目标日的 SQLite 回退仍必须保持 stale");
         assert_eq!(cached.origin, DataOrigin::Sqlite);
+    }
+
+    #[test]
+    fn legacy_pack_without_conflict_marker_loads_and_bond_degrades() {
+        // Test-first regression for old on-disk manifests: the JSON field was absent before
+        // Bond10 conflict checking existed. Loading must remain possible, but bond data must
+        // degrade instead of being trusted as a valid series.
+        let data = super::tests::p16_dir("legacy-bond-manifest-missing-marker");
+        let built = super::tests::p16_build_pack(&data);
+        let manifest_path = data.join(format!("pack/packs/{}/manifest.json", built.pack_id));
+        let mut manifest_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest")).unwrap();
+        let mut removed = 0usize;
+        for file in manifest_json["files"].as_array_mut().expect("files array") {
+            if file["dataset"] == "Bond10"
+                && file.as_object_mut().unwrap().remove("conflict_checked").is_some()
+            {
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, 1, "fixture must have one Bond10 marker to remove");
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        crate::core::store::write_atomic(&manifest_path, &manifest_bytes).expect("rewrite old manifest");
+        let digest: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&manifest_bytes).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let current_path = data.join("pack/current.json");
+        let mut pointer: crate::core::pack::CurrentPointer =
+            serde_json::from_slice(&std::fs::read(&current_path).expect("read current")).unwrap();
+        pointer.manifest_sha256 = digest;
+        crate::core::store::write_atomic(
+            &current_path,
+            &serde_json::to_vec_pretty(&pointer).unwrap(),
+        )
+        .expect("rewrite current pointer");
+
+        let loaded = crate::core::pack::load_current(&data)
+            .expect("old Pack without conflict marker must still load");
+        let bond = loaded
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.dataset == "Bond10")
+            .expect("Bond10 metadata");
+        assert!(bond.conflict_checked.is_none(), "legacy marker must decode as absent");
+        assert!(
+            pack_bond(&loaded).is_none(),
+            "unchecked legacy Bond10 must degrade instead of being served as valid"
+        );
     }
 }
