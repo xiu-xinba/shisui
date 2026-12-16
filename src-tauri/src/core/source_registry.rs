@@ -770,4 +770,134 @@ mod tests {
         assert!(breaker.is_open(DatasetId::Breadth, "eastmoney", 30_100));
         assert!(!breaker.is_open(DatasetId::EtfDaily, "eastmoney", 30_100));
     }
+
+    /// C-05 本地故障注入：真实 loopback TCP 上游依次返回 429、200 半包（Content-Length 不符）、
+    /// 超时、503；provider 闭包走真实 ureq HTTP 并解析 JSON，再由生产 SourceRouter 跑主备/熔断/SQLite 降级。
+    /// 这是受控本地上游 fixture，不冒充真实公网供应商故障。
+    #[test]
+    fn source_router_handles_real_local_provider_faults_and_degrades() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fixture");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut primary_calls = 0u32;
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let req = String::from_utf8_lossy(&buf);
+                        let response: Vec<u8> = if req.starts_with("GET /primary ") {
+                            primary_calls += 1;
+                            match primary_calls {
+                                1 => b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                                // 半包：声明 999 字节但实际提前结束，客户端必须视为传输失败。
+                                2 => b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec(),
+                                _ => {
+                                    std::thread::sleep(Duration::from_millis(350));
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()
+                                }
+                            }
+                        } else if req.starts_with("GET /backup ") {
+                            let body = b"{\"ok\":true,\"value\":\"legu_ok\"}";
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let mut out = head.into_bytes();
+                            out.extend_from_slice(body);
+                            out
+                        } else {
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(200))
+            .build();
+        let mut fetch = |src: &str| -> Result<String, String> {
+            let path = match src {
+                "eastmoney" => "/primary",
+                "legu" => "/backup",
+                _ => "/down",
+            };
+            let resp = agent
+                .get(&format!("http://{addr}{path}"))
+                .call()
+                .map_err(|e| format!("transport/status error: {e}"))?;
+            let body = resp
+                .into_string()
+                .map_err(|e| format!("provider body/truncated error: {e}"))?;
+            let v: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| format!("provider invalid JSON: {e}"))?;
+            if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                Ok(v["value"].as_str().unwrap_or("").to_string())
+            } else {
+                Err("provider payload missing ok=true".to_string())
+            }
+        };
+        let router = SourceRouter::new();
+        for step in 0..3 {
+            let t = 50_000 + step * 30;
+            let outcome = router
+                .route_at(DatasetId::Breadth, t, None, &mut fetch, || Ok(None))
+                .expect("backup should succeed after real local provider failure");
+            assert_eq!(outcome.value, "legu_ok");
+            assert_eq!(outcome.active_source, "legu");
+            assert!(outcome
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("eastmoney"));
+        }
+        // 第三次主源失败已触发熔断：冷却内只走备源，并记录 skipped_circuit_open。
+        let cooled = router
+            .route_at(DatasetId::Breadth, 50_200, None, &mut fetch, || Ok(None))
+            .expect("backup should work while primary circuit is open");
+        assert_eq!(cooled.active_source, "legu");
+        assert!(cooled
+            .attempts
+            .iter()
+            .any(|a| a.source_id == "eastmoney" && a.skipped_circuit_open));
+
+        // 该 fixture 未映射的源都指向 /down → 真实 HTTP 503；主备全失败时降级 SQLite 并标 stale。
+        let down_router = SourceRouter::new();
+        let mut down_fetch = |_src: &str| -> Result<String, String> {
+            agent
+                .get(&format!("http://{addr}/down"))
+                .call()
+                .map_err(|e| format!("HTTP 503 fixture: {e}"))?;
+            Ok("unexpected".to_string())
+        };
+        let degraded = down_router
+            .route_at(
+                DatasetId::Breadth,
+                70_000,
+                None,
+                &mut down_fetch,
+                || Ok(Some(("db_cached_breadth".to_string(), "2026-12-11".to_string()))),
+            )
+            .expect("all real local providers down should degrade to sqlite");
+        assert_eq!(degraded.value, "db_cached_breadth");
+        assert_eq!(degraded.active_source, "sqlite_local");
+        assert!(degraded.stale);
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
 }
