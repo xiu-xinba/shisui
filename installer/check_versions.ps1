@@ -104,14 +104,14 @@ if ($setupText -notmatch 'installed by \$\{PRODUCT_NAME\} Setup \$\{PRODUCT_VERS
 if ($setupText -notmatch 'PRODUCT_OUTFILE\s+"\.\.\\dist\\Shisui-Setup-\$\{PRODUCT_VERSION_FULL\}\.exe"') {
     $errors += "setup.nsi 的 PRODUCT_OUTFILE 必须使用 PRODUCT_VERSION_FULL 宏"
 }
-if ($setupText -notmatch 'check_install_conflict\.ps1"[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'check_install_conflict\.ps1"[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION\}"') {
-    $errors += "setup.nsi 调用 check_install_conflict.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+if ($setupText -notmatch 'check-install-conflict[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'check-install-conflict[^\r\n]*-PendingVersion\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用原生 check-install-conflict 必须全部传入 PRODUCT_VERSION_FULL"
 }
-if ($setupText -notmatch 'write_pending\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'write_pending\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
-    $errors += "setup.nsi 调用 write_pending.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+if ($setupText -notmatch 'write-pending[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'write-pending[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用原生 write-pending 必须全部传入 PRODUCT_VERSION_FULL"
 }
-if ($setupText -notmatch 'retire_old_uninstaller\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'retire_old_uninstaller\.ps1"[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
-    $errors += "setup.nsi 调用 retire_old_uninstaller.ps1 必须全部传入 PRODUCT_VERSION_FULL"
+if ($setupText -notmatch 'retire-old-uninstaller[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION_FULL\}"' -or $setupText -match 'retire-old-uninstaller[^\r\n]*-Version\s+"\$\{PRODUCT_VERSION\}"') {
+    $errors += "setup.nsi 调用原生 retire-old-uninstaller 必须全部传入 PRODUCT_VERSION_FULL"
 }
 if ($buildReleaseText -notmatch '/DPRODUCT_VERSION_FULL=\$versionFull') {
     $errors += "build_release.ps1 未向 makensis 传入 /DPRODUCT_VERSION_FULL=`$versionFull"

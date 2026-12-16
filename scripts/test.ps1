@@ -116,6 +116,12 @@ if (-not $cargoCmd -or -not $cargoCmd.Source) {
 # 与打包脚本一致：关闭开发/测试 profile 的调试信息，避免部分 MSVC 环境的 D8050。
 $env:CARGO_PROFILE_DEV_DEBUG = "0"
 $env:CARGO_PROFILE_TEST_DEBUG = "0"
+$cargoTargetRoot = if ($env:CARGO_TARGET_DIR) {
+    if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $cargoDir $env:CARGO_TARGET_DIR }
+} else {
+    Join-Path $cargoDir "target"
+}
+$env:SHISUI_HELPER_EXE = Join-Path $cargoTargetRoot "debug\shisui-setup-helper.exe"
 
 Write-Host "仓库根目录：$repoRoot"
 Write-Host "node       ：$nodeExe"
@@ -130,6 +136,19 @@ try {
     Write-Step "Cargo profile D8050 规避断言（scripts/check_cargo_profile_guards.ps1）"
     & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\check_cargo_profile_guards.ps1")
     Assert-LastExit "check_cargo_profile_guards.ps1"
+
+    Write-Step "运行时隐藏 PowerShell 静态守卫（scripts/check_no_hidden_powershell.ps1）"
+    & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\check_no_hidden_powershell.ps1")
+    Assert-LastExit "check_no_hidden_powershell.ps1"
+
+    Write-Step "构建原生安装/更新助手（cargo build --offline --locked --bin shisui-setup-helper）"
+    Push-Location $cargoDir
+    try {
+        & $cargoCmd.Source build --offline --locked --bin shisui-setup-helper
+        Assert-LastExit "cargo build helper" "安装器自检需要原生 helper；不生成或修改版本号。"
+    } finally {
+        Pop-Location
+    }
 
     $selftests = @(
         @{ Label = "安装器任务迁移自检（合成 XML，不访问真实计划任务）"; File = "installer\task_migrate_selftest.ps1" },
@@ -191,12 +210,7 @@ try {
             Pop-Location
         }
 
-        $smokeTargetRoot = if ($env:CARGO_TARGET_DIR) {
-            if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $cargoDir $env:CARGO_TARGET_DIR }
-        } else {
-            Join-Path $cargoDir "target"
-        }
-        $smokeExe = Join-Path $smokeTargetRoot "debug\shisui.exe"
+        $smokeExe = Join-Path $cargoTargetRoot "debug\shisui.exe"
         Write-Step "运行入口冒烟（scripts/smoke_release.ps1）"
         & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\smoke_release.ps1") -ExePath $smokeExe
         Assert-LastExit "smoke_release.ps1"

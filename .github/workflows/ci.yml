@@ -47,6 +47,14 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/check_cargo_profile_guards.ps1
 
+      - name: Runtime no hidden PowerShell guard
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/check_no_hidden_powershell.ps1
+
+      - name: Build native setup helper
+        shell: pwsh
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin shisui-setup-helper
+
       - name: License completeness check
         shell: powershell
         run: |

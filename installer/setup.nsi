@@ -1,4 +1,4 @@
-﻿; 拾穗 NSIS 安装脚本（版本由 Cargo.toml / build_release.ps1 传入）
+; 拾穗 NSIS 安装脚本（版本由 Cargo.toml 与构建脚本传入）
 Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -114,7 +114,7 @@ FunctionEnd
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-; 剥离目录路径末尾多余的 "\"（保留盘符根目录如 "C:\" 不被削成 "C:"），防止传递给 PowerShell 时触发 \" 引号转义。
+; 剥离目录路径末尾多余的 "\"（保留盘符根目录如 "C:\" 不被削成 "C:"），防止传递给安装/更新助手时触发引号转义。
 !macro _STRIP_TRAILING_SLASH_BODY LABEL_PREFIX
   Exch $R0
   Push $R1
@@ -275,8 +275,8 @@ Function .onInit
   ; 计划任务查询：0=不存在，3=存在（含禁用），4=查询失败（未知）。
   ; 查询失败时 $TaskExists=2：保留现有任务，绝不进入 /Create /F 覆盖分支。
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\task_migrate.ps1" -QueryOnly'
+  File "/oname=$PLUGINSDIR\shisui-setup-helper.exe" "${PRODUCT_PAYLOAD_DIR}\shisui-setup-helper.exe"
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" task-migrate -QueryOnly'
   Pop $0
   ${If} $0 == "3"
     StrCpy $TaskExists 1
@@ -321,11 +321,11 @@ Function CheckVCRuntime
 FunctionEnd
 
 ; 更新前关闭正在运行的新版/旧版程序，避免 exe 被占用。
-; 注意：tasklist 的输出编码在 NSIS/nsExec 下不可靠，改用 PowerShell 的退出码检测。
+; 注意：tasklist 的输出编码在 NSIS/nsExec 下不可靠，改用原生 helper 的进程快照退出码检测。
 Function CloseRunningApps
   IfSilent close_silent
 
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name Shisui -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name Shisui'
   Pop $0
   Pop $1
   ${If} $0 == 0
@@ -340,7 +340,7 @@ Function CloseRunningApps
     done_new:
   ${EndIf}
 
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name CangMou -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name CangMou'
   Pop $0
   Pop $1
   ${If} $0 == 0
@@ -357,8 +357,8 @@ Function CloseRunningApps
   Goto close_done
 
   close_silent:
-    ; 静默更新由独立 PowerShell 助手启动安装器。这里只能结束主程序本身，
-    ; 不能使用 /T：/T 会连更新助手和正在运行的安装器一起结束，导致更新中断。
+    ; 静默更新由独立原生更新助手启动安装器。这里只结束主程序本身，
+    ; 不使用 /T：/T 可能连正在运行的安装器一起结束，导致更新中断。
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F'
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F'
     Sleep 1500
@@ -413,18 +413,13 @@ Function CheckInstallDirConflict
     StrCpy $1 1
   ${EndIf}
 
-  ; 逐路径交给生产助手：注册/标记只用于定位前代，不能授权整目录；
+  ; 逐路径交给随包原生 helper：注册/标记只用于定位前代，不能授权整目录；
   ; 清单内文件才允许覆盖，清单外文件（含 CangMou.exe）保留并报冲突。
   InitPluginsDir
-  ${IfNot} ${FileExists} "$PLUGINSDIR\check_install_conflict.ps1"
-    File "/oname=$PLUGINSDIR\check_install_conflict.ps1" "check_install_conflict.ps1"
-    File "/oname=$PLUGINSDIR\legacy_1216_files.txt" "legacy_1216_files.txt"
-    File "/oname=$PLUGINSDIR\legacy_1215_files.txt" "legacy_1215_files.txt"
-  ${EndIf}
   ${IfNot} ${FileExists} "$PLUGINSDIR\payload-files.txt"
     File "/oname=$PLUGINSDIR\payload-files.txt" "${PRODUCT_PAYLOAD_DIR}\install-files.txt"
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\check_install_conflict.ps1" -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1 -PayloadList "$PLUGINSDIR\payload-files.txt" -PendingVersion "${PRODUCT_VERSION_FULL}"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" check-install-conflict -Root "$INSTDIR" -Owned $OwnedInstall -LegacyOwned $1 -PayloadList "$PLUGINSDIR\payload-files.txt" -PendingVersion "${PRODUCT_VERSION_FULL}"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -467,9 +462,8 @@ Section "主程序（必需）" SecMain
   SetOutPath "$INSTDIR"
   ; C2.2：受控待完成状态。记录目标目录、候选版本、前代身份与阶段。
   InitPluginsDir
-  File "/oname=$PLUGINSDIR\write_pending.ps1" "write_pending.ps1"
   ClearErrors
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage pre_payload'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" write-pending -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage pre_payload'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -478,6 +472,7 @@ Section "主程序（必需）" SecMain
 
   ClearErrors
   File "${PRODUCT_PAYLOAD_DIR}\${PRODUCT_EXE}"
+  File "${PRODUCT_PAYLOAD_DIR}\shisui-setup-helper.exe"
   File "${PRODUCT_PAYLOAD_DIR}\README.txt"
   File "${PRODUCT_PAYLOAD_DIR}\THIRD_PARTY_NOTICES.md"
   File "${PRODUCT_PAYLOAD_DIR}\daily_report.cmd"
@@ -506,7 +501,7 @@ Section "主程序（必需）" SecMain
   ${IfNot} ${FileExists} "$INSTDIR\Uninstall.exe"
     Goto install_write_failed
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage payload_done'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" write-pending -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage payload_done'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -516,8 +511,7 @@ Section "主程序（必需）" SecMain
   ${If} $PreviousShisuiDir != ""
   ${AndIf} $PreviousShisuiDir != "$INSTDIR"
     InitPluginsDir
-    File "/oname=$PLUGINSDIR\retire_old_uninstaller.ps1" "retire_old_uninstaller.ps1"
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Apply'
+    nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" retire-old-uninstaller -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Apply'
     Pop $0
     Pop $1
     ${If} $0 == 0
@@ -534,7 +528,7 @@ Section "主程序（必需）" SecMain
       retire_abort_done:
       Quit
     ${EndIf}
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage retired'
+    nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" write-pending -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage retired'
     Pop $0
     Pop $1
     ${If} $0 != 0
@@ -548,7 +542,7 @@ Section "主程序（必需）" SecMain
     ${If} $TaskMigrateFailed == 1
       ${If} $PreviousShisuiDir != ""
       ${AndIf} $PreviousShisuiDir != "$INSTDIR"
-        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\retire_old_uninstaller.ps1" -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Undo'
+        nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" retire-old-uninstaller -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Undo'
         Pop $2
         Pop $3
         ${If} $2 != 0
@@ -572,7 +566,7 @@ Section "主程序（必需）" SecMain
   ${ElseIf} $TaskExists == 2
     DetailPrint "计划任务查询失败（状态未知）：保留现有任务，不创建、不覆盖；请稍后手动检查任务计划程序。"
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\write_pending.ps1" -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage task_done'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" write-pending -Root "$INSTDIR" -Version "${PRODUCT_VERSION_FULL}" -PreviousDir "$PreviousShisuiDir" -Stage task_done'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -693,7 +687,7 @@ SectionEnd
 Function un.CloseRunningApps
   IfSilent un_close_silent
 
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name Shisui -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name Shisui'
   Pop $0
   Pop $1
   ${If} $0 == 0
@@ -708,7 +702,7 @@ Function un.CloseRunningApps
     un_done_new:
   ${EndIf}
 
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "if (Get-Process -Name CangMou -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name CangMou'
   Pop $0
   Pop $1
   ${If} $0 == 0
@@ -756,10 +750,7 @@ FunctionEnd
 Function MigrateDailyTask
   StrCpy $TaskMigrateFailed 0
   InitPluginsDir
-  ${IfNot} ${FileExists} "$PLUGINSDIR\task_migrate.ps1"
-    File "/oname=$PLUGINSDIR\task_migrate.ps1" "${PRODUCT_PAYLOAD_DIR}\task_migrate.ps1"
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\task_migrate.ps1" -TargetExe "$INSTDIR\${PRODUCT_EXE}"'
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" task-migrate -TargetExe "$INSTDIR\${PRODUCT_EXE}"'
   Pop $0
   Pop $1
   ${If} $0 == "0"
@@ -796,6 +787,8 @@ Section "每日自动研判（工作日 16:10）" SecDaily
 SectionEnd
 
 Section "Uninstall"
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\shisui-setup-helper.exe" "${PRODUCT_PAYLOAD_DIR}\shisui-setup-helper.exe"
   Call un.CloseRunningApps
   SetShellVarContext current
   !insertmacro UN_STRIP_TRAILING_SLASH $INSTDIR
@@ -820,7 +813,7 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
 
-  ; C2/C2.4：清单卸载交给 PowerShell 助手做规范化路径、重解析点与 EOF 校验；
+  ; C2/C2.4：清单卸载交给随包原生 helper 做规范化路径、重解析点与 EOF 校验；
   ; 助手失败时停止删除，避免被篡改的清单越界删除。
   ${If} ${FileExists} "$INSTDIR\.shisui-dirs"
   ${AndIfNot} ${FileExists} "$INSTDIR\.shisui-files"
@@ -840,8 +833,7 @@ Section "Uninstall"
       Abort
     ${EndIf}
     InitPluginsDir
-    File "/oname=$PLUGINSDIR\uninstall_manifest.ps1" "uninstall_manifest.ps1"
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\uninstall_manifest.ps1" -Root "$INSTDIR" -FilesManifest "$INSTDIR\.shisui-files" -DirsManifest "$INSTDIR\.shisui-dirs" -Apply'
+    nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" uninstall-manifest -Root "$INSTDIR" -FilesManifest "$INSTDIR\.shisui-files" -DirsManifest "$INSTDIR\.shisui-dirs" -Apply'
     Pop $0
     Pop $1
     ${If} $0 != 0

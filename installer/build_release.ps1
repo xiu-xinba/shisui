@@ -19,6 +19,7 @@ $archiveCheckDir = Join-Path $distDir ".archive-check"
 $srcTauri = Join-Path $root "src-tauri"
 $updatePubKey = Join-Path $srcTauri "update_signing_pub.hex"
 $targetExe = Join-Path $srcTauri "target\release\shisui.exe"
+$targetHelper = Join-Path $srcTauri "target\release\shisui-setup-helper.exe"
 $ocrSource = Join-Path $root "assets\ocr"
 $noticesSource = Join-Path $root "THIRD_PARTY_NOTICES.md"
 $licensesSource = Join-Path $root "licenses"
@@ -101,8 +102,7 @@ try {
 
     $readmeSource = Join-Path $installerDir "payload\README.txt"
     $dailySource = Join-Path $installerDir "payload\daily_report.cmd"
-    $taskMigrateSource = Join-Path $installerDir "task_migrate.ps1"
-    foreach ($path in @($readmeSource, $dailySource, $noticesSource, $licensesSource, $taskMigrateSource, $makensis)) {
+    foreach ($path in @($readmeSource, $dailySource, $noticesSource, $licensesSource, $targetHelper, $makensis)) {
         if (-not (Test-Path -LiteralPath $path)) { throw "缺少发布所需文件：$path" }
     }
     if (-not (Test-Path -LiteralPath $ocrSource -PathType Container)) { throw "缺少 OCR 资产目录：$ocrSource" }
@@ -115,9 +115,12 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "licenses") | Out-Null
 
     Copy-Item -LiteralPath $targetExe -Destination (Join-Path $stageDir "Shisui.exe") -Force
+    Copy-Item -LiteralPath $targetHelper -Destination (Join-Path $stageDir "shisui-setup-helper.exe") -Force
     $targetHash = Get-Sha256 $targetExe
+    $helperHash = Get-Sha256 $targetHelper
     $payloadHash = Get-Sha256 (Join-Path $stageDir "Shisui.exe")
     if ($targetHash -ne $payloadHash) { throw "dist exe 与 target/release exe 哈希不一致" }
+    if ($helperHash -ne (Get-Sha256 (Join-Path $stageDir "shisui-setup-helper.exe"))) { throw "原生 helper 与 target/release helper 哈希不一致" }
 
     $ocrDest = Join-Path $stageDir "assets\ocr"
     Copy-Item -LiteralPath $ocrSource -Destination $ocrDest -Recurse -Force
@@ -286,12 +289,11 @@ try {
     Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stageDir "README.txt") -Force
     Copy-Item -LiteralPath $dailySource -Destination (Join-Path $stageDir "daily_report.cmd") -Force
     Copy-Item -LiteralPath $noticesSource -Destination (Join-Path $stageDir "THIRD_PARTY_NOTICES.md") -Force
-    Copy-Item -LiteralPath $taskMigrateSource -Destination (Join-Path $stageDir "task_migrate.ps1") -Force
 
     $installedFiles = New-Object System.Collections.Generic.List[string]
     foreach ($f in @(Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {
         $rel = $f.FullName.Substring($stageDir.Length + 1)
-        if ($rel -in @("install-files.txt", "install-dirs.txt", "task_migrate.ps1")) { continue }
+        if ($rel -in @("install-files.txt", "install-dirs.txt")) { continue }
         $installedFiles.Add($rel)
     }
     $installedFiles.Sort([System.StringComparer]::OrdinalIgnoreCase)
@@ -336,6 +338,9 @@ try {
     $embeddedHash = Get-Sha256 $archiveExe.FullName
     $embeddedVersion = (Get-Item -LiteralPath $archiveExe.FullName).VersionInfo.FileVersion
     if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
+    $archiveHelper = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File -Filter "shisui-setup-helper.exe" | Select-Object -First 1
+    if (-not $archiveHelper) { throw "安装包归档内未找到 shisui-setup-helper.exe" }
+    if ((Get-Sha256 $archiveHelper.FullName) -ne $helperHash) { throw "安装包内嵌原生 helper 与 payload 不一致" }
     $archiveLicenseFiles = @("THIRD_PARTY_NOTICES.md", "licenses\ECharts-LICENSE-$echartsVersion.txt", "licenses\ECharts-NOTICE.txt", "licenses\ECharts-LICENSE-d3.txt", "licenses\zrender-LICENSE-$zrenderVersion.txt", "licenses\crates\CARGO-DEPENDENCIES.txt")
     foreach ($rel in $archiveLicenseFiles) {
         $src = Join-Path $stageDir $rel
@@ -365,7 +370,7 @@ try {
     if ($archiveDirs.Count -ne $sortedDirs.Count -or -not $archiveDirSet.SetEquals([string[]]$sortedDirs)) {
         throw "归档 .shisui-dirs 与 payload install-dirs.txt 集合不一致（archive=$($archiveDirs.Count) expected=$($sortedDirs.Count)）"
     }
-    foreach ($reqFile in @("Shisui.exe", "THIRD_PARTY_NOTICES.md")) {
+    foreach ($reqFile in @("Shisui.exe", "shisui-setup-helper.exe", "THIRD_PARTY_NOTICES.md")) {
         if (-not $archiveFileSet.Contains($reqFile)) { throw "归档 .shisui-files 缺少必需项：$reqFile" }
     }
     foreach ($reqDir in @("assets", "licenses")) {
@@ -397,6 +402,7 @@ try {
         target_triple = $targetTriple
         target_exe_sha256 = $targetHash
         payload_exe_sha256 = $payloadHash
+        helper_exe_sha256 = $helperHash
         setup_name = (Split-Path -Leaf $setupPath)
         sha256 = $tempSetupHash
         setup_size = $tempSetupSize
@@ -426,6 +432,7 @@ try {
     Write-Output "TARGET_SHA256=$targetHash"
     Write-Output "PAYLOAD_EXE=$payloadDir\Shisui.exe"
     Write-Output "PAYLOAD_SHA256=$payloadHash"
+    Write-Output "HELPER_SHA256=$helperHash"
     Write-Output "PAYLOAD_VERSION=$payloadVersion"
     Write-Output "INSTALLER_VERSION=$installerVersion"
     Write-Output "OCR_FILES=$($sourceFiles.Count)"

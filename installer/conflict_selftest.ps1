@@ -10,7 +10,8 @@ if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $failed = 0
 function Fail([string]$m) { Write-Output "C2_CONFLICT_FAIL: $m"; $script:failed++ }
-$helper = Join-Path $PSScriptRoot "check_install_conflict.ps1"
+$helper = if ($env:SHISUI_HELPER_EXE) { $env:SHISUI_HELPER_EXE } else { Join-Path $root "src-tauri\target\debug\shisui-setup-helper.exe" }
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "未找到原生 helper：$helper；请先构建 shisui-setup-helper" }
 function Run([string]$r, [int]$owned, [int]$legacy = 0) {
     return Run-WithLegacySelfTest $r $owned $legacy
 }
@@ -26,7 +27,7 @@ public class ShisuiSyntheticStub { public static void Main() {} }
 "@ -OutputAssembly $path -OutputType ConsoleApplication
 }
 function Run-WithLegacySelfTest([string]$r, [int]$owned, [int]$legacy = 0, [string]$payloadList = "", [string]$pendingVer = "", [string]$h1216 = "", [string]$h1215 = "") {
-    $argsList = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $helper, "-Root", $r, "-Owned", $owned, "-LegacyOwned", $legacy)
+    $argsList = @("check-install-conflict", "-Root", $r, "-Owned", $owned, "-LegacyOwned", $legacy)
     if ($payloadList -ne "") { $argsList += @("-PayloadList", $payloadList) }
     if ($pendingVer -ne "") { $argsList += @("-PendingVersion", $pendingVer) }
     if ($h1216 -ne "" -or $h1215 -ne "") {
@@ -37,7 +38,7 @@ function Run-WithLegacySelfTest([string]$r, [int]$owned, [int]$legacy = 0, [stri
     $oldPref = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $out = & powershell @argsList 2>&1
+        $out = & $helper @argsList 2>&1
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $oldPref
@@ -186,14 +187,14 @@ $payloadList = Join-Path $dir "current-payload-install-files.txt"
 WriteLines $payloadList @("Shisui.exe")
 $pendingDir = Join-Path $dir "pending-retry"
 New-Item -ItemType Directory -Force -Path $pendingDir | Out-Null
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "write_pending.ps1") -Root $pendingDir -Version "1.4.0.10" -Stage pre_payload | Out-Null
+& $helper write-pending -Root $pendingDir -Version "1.4.0.10" -Stage pre_payload | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "写 pending-retry 失败" }
 [IO.File]::WriteAllText((Join-Path $pendingDir "Shisui.exe"), "PARTIAL", (New-Object Text.UTF8Encoding($false)))
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
+$out = & $helper check-install-conflict -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "待完成状态载荷清单应允许重试，实际 $LASTEXITCODE：$out" }
 [IO.File]::WriteAllText((Join-Path $pendingDir "user-extra.txt"), "USER", (New-Object Text.UTF8Encoding($false)))
 $before = HashOf (Join-Path $pendingDir "user-extra.txt")
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helper -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
+$out = & $helper check-install-conflict -Root $pendingDir -Owned 0 -PayloadList $payloadList -PendingVersion "1.4.0.10" 2>&1
 if ($LASTEXITCODE -ne 2) { Fail "待完成状态中的未知用户文件应拒绝，实际 $LASTEXITCODE" }
 if ((HashOf (Join-Path $pendingDir "user-extra.txt")) -ne $before) { Fail "待完成状态冲突改写了用户文件" }
 
@@ -225,8 +226,7 @@ $interrupt = Join-Path $dir "interrupted-1216"
 New-Item -ItemType Directory -Force -Path $interrupt | Out-Null
 Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $interrupt "Shisui.exe") -Force
 [IO.File]::WriteAllText((Join-Path $interrupt ".shisui-owned"), "installed by 拾穗 Setup 1.2.16", (New-Object Text.UTF8Encoding($false)))
-$pendingScript = Join-Path $PSScriptRoot "write_pending.ps1"
-& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $interrupt -Version "1.4.0.10" -Stage pre_payload | Out-Null
+& $helper write-pending -Root $interrupt -Version "1.4.0.10" -Stage pre_payload | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "写 pending 失败" }
 [IO.File]::WriteAllText((Join-Path $interrupt "Shisui.exe"), "NEW-PARTIAL", (New-Object Text.UTF8Encoding($false)))
 New-Item -ItemType Directory -Force -Path (Join-Path $interrupt "assets\ocr") | Out-Null
@@ -254,19 +254,19 @@ $identity = Join-Path $dir "pending-identity"
 New-Item -ItemType Directory -Force -Path $identity | Out-Null
 Copy-Item (Join-Path $oldSrc "Shisui.exe") (Join-Path $identity "Shisui.exe") -Force
 $oldHash = HashOf (Join-Path $identity "Shisui.exe")
-& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.4.0.10" -Stage pre_payload | Out-Null
+& $helper write-pending -Root $identity -Version "1.4.0.10" -Stage pre_payload | Out-Null
 [IO.File]::WriteAllText((Join-Path $identity "Shisui.exe"), "NEW", (New-Object Text.UTF8Encoding($false)))
-& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $identity -Version "1.4.0.10" -Stage payload_done | Out-Null
+& $helper write-pending -Root $identity -Version "1.4.0.10" -Stage payload_done | Out-Null
 $pendingText = Get-Content (Join-Path $identity ".shisui-pending") -Raw
 if ($pendingText -notmatch ("previous_exe_sha256=" + [regex]::Escape($oldHash))) { Fail "重试覆盖了首次前代哈希" }
 $cross = Join-Path $dir "pending-cross"
 New-Item -ItemType Directory -Force -Path $cross | Out-Null
-& powershell -NoProfile -ExecutionPolicy Bypass -File $pendingScript -Root $cross -Version "1.4.0.10" -PreviousDir $identity -Stage pre_payload | Out-Null
+& $helper write-pending -Root $cross -Version "1.4.0.10" -PreviousDir $identity -Stage pre_payload | Out-Null
 $crossText = Get-Content (Join-Path $cross ".shisui-pending") -Raw
 if ($crossText -notmatch ("previous_dir=" + [regex]::Escape($identity))) { Fail "跨目录 pending 未记录前代目录" }
 
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
-if (-not $nsi.Contains("check_install_conflict.ps1")) { Fail "setup.nsi 未调用生产冲突助手" }
+if (-not $nsi.Contains("check-install-conflict")) { Fail "setup.nsi 未调用生产冲突助手" }
 $fn = $nsi.Substring($nsi.IndexOf("Function CheckInstallDirConflict"))
 $fn = $fn.Substring(0, $fn.IndexOf("FunctionEnd"))
 if ($fn.Contains("Goto conflict_done")) { Fail "CheckInstallDirConflict 仍凭归属直接跳过整目录" }

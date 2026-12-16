@@ -303,7 +303,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-/// 去掉 Windows canonicalize 产生的 `\\?\` 前缀，交给 PowerShell 使用普通路径。
+/// 去掉 Windows canonicalize 产生的 verbatim 前缀，交给原生更新助手与安装器使用普通路径。
 fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy().to_string();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -315,254 +315,65 @@ fn display_path(path: &Path) -> String {
     }
 }
 
-fn ps_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
-/// 安装后版本比对片段（严格三段/四段数字比较，禁止字符串前缀匹配）。
-/// 单独抽出为常量：助手脚本与行为测试共用同一份文本，避免“等价实现自证正确”。
-/// C3：目标 1.2.16 与安装后的 1.2.16.0 等价；1.2.16-rc / 1.2.16.invalid /
-/// 1.2.16.0.1 / 1.2.16.1 / 1.2.160.0 一律拒绝（旧实现按段截取前导数字，
-/// 会把 -rc、.invalid、第五段等当成合法版本）。
-const PS_VERSION_CHECK: &str = r#"
-# 严格解析：三段数字，或四段数字（第四段 = 0 或无前导零的正整数，如 1.3.10.1）。
-function ConvertTo-VersionParts([string]$v) {
-    if ($null -eq $v) { return $null }
-    $text = $v.Trim()
-    if ($text -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.(0|[1-9][0-9]*))?$') { return $null }
-    $raw = $text.Split('.')
-    $parts = @([int]$raw[0], [int]$raw[1], [int]$raw[2], 0)
-    if ($raw.Count -eq 4) { $parts[3] = [int]$raw[3] }
-    return ,$parts
-}
-$installedParts = ConvertTo-VersionParts $installed
-$targetParts = ConvertTo-VersionParts $targetVersion
-if ($null -eq $installedParts) {
-    throw "安装后版本为 $installed，不是有效的三段/四段数字版本"
-}
-if ($null -eq $targetParts) {
-    throw "目标版本 $targetVersion 不是有效的三段/四段数字版本"
-}
-# 1.3.10.1 式四段包的主程序恒为三段 Cargo 版本（tauri semver）：
-# 安装后 exe 的 FileVersion 必须等于目标的前三段，且自身第四段为 0。
-$versionOk = $true
-for ($i = 0; $i -lt 3; $i++) {
-    if ($installedParts[$i] -ne $targetParts[$i]) { $versionOk = $false; break }
-}
-if ($installedParts[3] -ne 0) { $versionOk = $false }
-if (-not $versionOk) {
-    throw "安装后版本为 $installed，与目标 $targetVersion 不一致"
-}
-"#;
-
-/// 安装后从实际 exe 回读四段运行版本（`--version-info`，与 get_app_status.version 同源）。
-/// 目标 1.4.0.6 与回读 1.4.0.7 同属三段 1.4.0，也必须拒绝。
-const PS_RUNTIME_VERSION_CHECK: &str = r#"
-$reportedParts = ConvertTo-VersionParts $reportedVersion
-if ($null -eq $reportedParts) {
-    throw "运行版本 $reportedVersion 不是有效的三段/四段数字版本"
-}
-for ($i = 0; $i -lt 4; $i++) {
-    if ($reportedParts[$i] -ne $targetParts[$i]) {
-        throw "运行版本 $reportedVersion 与目标 $targetVersion 不一致"
+/// 原生更新助手与主程序一起安装：必须来自当前 exe 所在目录，缺失时明确拒绝，不回退到隐藏脚本。
+fn setup_helper_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
+    let dir = exe.parent().ok_or_else(|| "无法定位当前程序目录".to_string())?;
+    let helper = dir.join("shisui-setup-helper.exe");
+    if !helper.is_file() {
+        return Err("缺少原生更新助手 shisui-setup-helper.exe，拒绝启动更新".to_string());
     }
+    Ok(helper)
 }
-"#;
 
-/// 独占写入更新助手脚本。
-///
-/// `std::fs::write` 会跟随符号链接并截断已存在的文件：同用户攻击者只要预判 PID，
-/// 先在 `update_<pid>.ps1` 放一个符号链接，就能让应用截断任意可写文件。
-/// 这里用 create_new 独占创建；只有目标确实是普通文件（PID 复用留下的旧脚本）时才
-/// 清掉重试，符号链接与目录一律拒绝。
-fn write_helper_exclusive(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut retried = false;
-    loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => return file.write_all(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !retried => {
-                let meta = std::fs::symlink_metadata(path)?;
-                if !meta.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "更新脚本路径已存在且不是普通文件",
-                    ));
-                }
-                std::fs::remove_file(path)?;
-                retried = true;
-            }
+fn helper_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+        bytes[12..].fill(0x5a);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 将已随程序安装的原生 helper 独占复制为临时副本后执行；create_new 不跟随符号链接，
+/// 已存在的同名文件/目录/重解析点一律拒绝（随机名碰撞则换名重试，不删除既有目标）。
+fn copy_helper_exclusive(bytes: &[u8], staging_dir: &Path) -> std::io::Result<PathBuf> {
+    for _ in 0..8 {
+        let dst = staging_dir.join(format!("ShisuiUpdateAgent-{}.exe", helper_nonce()));
+        match write_new_file_exclusive(&dst, bytes) {
+            Ok(()) => return Ok(dst),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "无法为原生更新助手分配唯一临时路径"))
 }
 
-fn helper_script(
-    installer: &str,
-    exe: &str,
-    app_pid: u32,
-    version: &str,
-    sha256: &str,
-    result: &str,
-    log: &str,
-) -> String {
-    let template = r#"# 拾穗更新助手：等待主程序退出，校验安装包副本，静默安装，校验版本，然后重启。
-$ErrorActionPreference = "Stop"
-$installer = __INSTALLER__
-$expectedSha = __SHA256__
-$exe = __EXE__
-$appPid = __APP_PID__
-$targetVersion = __VERSION__
-$resultPath = __RESULT__
-$logPath = __LOG__
 
-function Write-Result([string]$status, [string]$message) {
-    $obj = [ordered]@{
-        status = $status
-        version = $targetVersion
-        message = $message
+#[cfg(windows)]
+fn write_new_file_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
-    $json = $obj | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText($resultPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Ok(())
 }
 
-function Write-Log([string]$message) {
-    try {
-        Add-Content -LiteralPath $logPath -Value ("[{0}] {1}" -f (Get-Date -Format o), $message) -Encoding UTF8
-    } catch {}
-}
-
-try {
-    Write-Log "helper start appPid=$appPid target=$targetVersion"
-    $deadline = (Get-Date).AddSeconds(30)
-    while ($true) {
-        $proc = Get-Process -Id $appPid -ErrorAction SilentlyContinue
-        if (-not $proc) { break }
-        if ($proc.ProcessName -ne "Shisui") { break }
-        if ((Get-Date) -gt $deadline) {
-            Write-Log "app still running; stopping only app pid"
-            Stop-Process -Id $appPid -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 500
-            break
-        }
-        Start-Sleep -Milliseconds 200
-    }
-
-    # ---- 受控暂存（C6）：主程序已对 $installer 做过 SHA-256 校验，但到执行之间
-    # 存在可写窗口。这里把安装包复制成临时目录里的暂存副本，哈希直接从副本字节
-    # 计算；不一致就拒绝执行（执行前文件被替换 → 拒绝替换物，而不是运行它）。
-    # 局限（如实声明）：同一用户账户下的主动攻击者可以改写本脚本或终止本进程，
-    # 该威胁模型不在本方案覆盖范围内；见 UPDATE_SIGNING.md。
-    Write-Log "staging installer copy"
-    $bytes = [IO.File]::ReadAllBytes($installer)
-    $staging = Join-Path ([IO.Path]::GetTempPath()) ("Shisui-Setup-" + [guid]::NewGuid().ToString("N") + ".exe")
-    $fs = [IO.File]::Open($staging, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    try {
-        $fs.Write($bytes, 0, $bytes.Length)
-        $fs.Flush()
-        $fs.Seek(0, [IO.SeekOrigin]::Begin) | Out-Null
-        $hasher = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $hashBytes = $hasher.ComputeHash($fs)
-        } finally {
-            $hasher.Dispose()
-        }
-        $hashHex = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
-        if ($hashHex -ne $expectedSha) {
-            throw "安装包校验失败（暂存副本 SHA-256 与更新清单不一致），已拒绝执行"
-        }
-    } finally {
-        $fs.Dispose()
-    }
-
-    # 重新以只读共享方式打开暂存副本并保持到安装结束：禁止写入与删除/改名，
-    # Windows 加载器仍可读取执行。
-    $guard = [IO.File]::Open($staging, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    try {
-        # 1.3.9：/UPDATEVIEW = 可视安装——安装器跳过向导页直接显示进度条与
-        # 文件展开日志（同 NSIS 安装窗），完成后自动退出；无需任何点击，
-        # 中途取消按失败处理（恢复链路已有 pending 重试）。
-        # 附带当前 exe 所在目录作为 NSIS /D=<dir> 兜底（末尾无引号、非盘符根去掉尾斜杠）。
-        $installDir = Split-Path -Parent $exe
-        $installArgs = @("/UPDATEVIEW")
-        if ($installDir) {
-            if ($installDir -match '^[A-Za-z]:\\+$') {
-                $installDir = $installDir.Substring(0, 3)
-            } else {
-                $installDir = $installDir.TrimEnd('\')
-            }
-            if ($installDir) {
-                $installArgs += "/D=$installDir"
-            }
-        }
-        Write-Log "launching installer (staged, update view)"
-        $p = Start-Process -FilePath $staging -ArgumentList $installArgs -Wait -PassThru
-    } finally {
-        $guard.Dispose()
-    }
-    Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
-    Write-Log "installer exit=$($p.ExitCode)"
-    if ($p.ExitCode -ne 0) {
-        throw "安装程序退出码 $($p.ExitCode)"
-    }
-
-    $installed = (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.FileVersion
-    Write-Log "installed version=$installed"
-__VERSION_CHECK__
-
-    # S6-2：FileVersion 只有三段；再从实际 exe 回读四段运行版本（与 AppStatus 同源），
-    # 防止 1.4.0.6 / 1.4.0.7 这类同三段不同修订被误判为已安装成功。
-    $versionFile = Join-Path ([IO.Path]::GetTempPath()) ("Shisui-Version-" + [guid]::NewGuid().ToString("N") + ".txt")
-    try {
-        $vp = Start-Process -FilePath $exe -ArgumentList @("--version-info", "`"$versionFile`"") -Wait -PassThru -NoNewWindow
-        if ($vp.ExitCode -ne 0) {
-            throw "运行版本回读退出码 $($vp.ExitCode)"
-        }
-        $reportedVersion = (Get-Content -LiteralPath $versionFile -Raw -ErrorAction Stop).Trim()
-    } finally {
-        Remove-Item -LiteralPath $versionFile -Force -ErrorAction SilentlyContinue
-    }
-    Write-Log "runtime version=$reportedVersion"
-__RUNTIME_VERSION_CHECK__
-
-    Write-Result "success" "更新完成"
-    Write-Log "restarting app"
-    Start-Process -FilePath $exe
-} catch {
-    $message = $_.Exception.Message
-    Write-Log "ERROR: $message"
-    try { Write-Result "failed" $message } catch {}
-    try {
-        Start-Process -FilePath $exe
-    } catch {
-        Write-Log "restart failed: $($_.Exception.Message)"
-    }
-    exit 1
-}
-"#;
-
-    template
-        .replace("__INSTALLER__", &ps_quote(installer))
-        .replace("__SHA256__", &ps_quote(sha256))
-        .replace("__EXE__", &ps_quote(exe))
-        .replace("__APP_PID__", &app_pid.to_string())
-        .replace("__VERSION__", &ps_quote(version))
-        .replace("__RESULT__", &ps_quote(result))
-        .replace("__LOG__", &ps_quote(log))
-        .replace("__VERSION_CHECK__", PS_VERSION_CHECK.trim())
-        .replace("__RUNTIME_VERSION_CHECK__", PS_RUNTIME_VERSION_CHECK.trim())
-}
 
 /// 更新安装进行中标记：防止重复启动更新助手（成功后进程随即退出，无需复位）。
 static UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 校验并启动独立更新助手。助手由 PowerShell 运行，不随主程序进程树被 taskkill /T 结束；
-/// 主程序在命令返回后主动退出，助手等待退出、以可视安装模式（/UPDATEVIEW，显示
-/// 进度与文件展开日志）安装、校验版本并重启。
+/// 校验并启动独立原生更新助手（shisui-setup-helper.exe update-agent）。助手独立于
+/// 主程序进程树，不会被 taskkill /T 波及；主程序在命令返回后主动退出，助手等待退出、
+/// 以可视安装模式（/UPDATEVIEW，显示进度与文件展开日志）安装、校验版本并重启。
 #[derive(Clone, Debug, Serialize)]
 pub struct PreparedUpdate {
     pub version: String,
@@ -698,60 +509,62 @@ fn install_prepared(snapshot: &PreparedSnapshot) -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        let helper = updates_dir().join(format!("update_{}.ps1", std::process::id()));
-        let script = helper_script(
-            &display_path(&plan.installer),
-            &display_path(&exe),
-            std::process::id(),
-            &plan.version,
-            &plan.sha256,
-            &display_path(&result_path()),
-            &display_path(&log_path()),
-        );
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(script.as_bytes());
-        if let Err(e) = write_helper_exclusive(&helper, &bytes) {
-            let _ = write_result(&UpdateResult {
-                status: "failed".into(),
-                version: plan.version.clone(),
-                message: format!("写入更新脚本失败：{e}"),
-            });
-            return Err(format!("写入更新脚本失败：{e}"));
+        let helper = match setup_helper_path() {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = write_result(&UpdateResult { status: "failed".into(), version: plan.version.clone(), message: e.clone() });
+                return Err(e);
+            }
+        };
+        let bytes = match std::fs::read(&helper) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let message = format!("读取原生更新助手失败：{e}");
+                let _ = write_result(&UpdateResult { status: "failed".into(), version: plan.version.clone(), message: message.clone() });
+                return Err(message);
+            }
+        };
+        let staging_dir = updates_dir();
+        if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+            let message = format!("创建更新状态目录失败：{e}");
+            return Err(message);
         }
-
+        let agent = match copy_helper_exclusive(&bytes, &staging_dir) {
+            Ok(path) => path,
+            Err(e) => {
+                let message = format!("准备原生更新助手失败：{e}");
+                let _ = write_result(&UpdateResult { status: "failed".into(), version: plan.version.clone(), message: message.clone() });
+                return Err(message);
+            }
+        };
         let _ = write_result(&UpdateResult {
             status: "running".into(),
             version: plan.version.clone(),
             message: "正在启动更新助手".into(),
         });
-
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-            ])
-            .arg(&helper)
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| {
-                let _ = write_result(&UpdateResult {
-                    status: "failed".into(),
-                    version: plan.version.clone(),
-                    message: format!("启动更新助手失败：{e}"),
-                });
-                format!("启动更新助手失败：{e}")
-            })?;
-
-        Ok("更新助手已启动，软件将自动关闭并重启".to_string())
+        let spawned = std::process::Command::new(&agent)
+            .arg("update-agent")
+            .arg("-AppPid").arg(std::process::id().to_string())
+            .arg("-Installer").arg(display_path(&plan.installer))
+            .arg("-Exe").arg(display_path(&exe))
+            .arg("-Version").arg(&plan.version)
+            .arg("-Sha256").arg(&plan.sha256)
+            .arg("-Result").arg(display_path(&result_path()))
+            .arg("-Log").arg(display_path(&log_path()))
+            .arg("-StagingDir").arg(display_path(&staging_dir))
+            .spawn();
+        match spawned {
+            Ok(_) => Ok("更新助手已启动，软件将自动关闭并重启".to_string()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&agent);
+                let message = format!("启动更新助手失败：{e}");
+                let _ = write_result(&UpdateResult { status: "failed".into(), version: plan.version.clone(), message: message.clone() });
+                Err(message)
+            }
+        }
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -786,26 +599,25 @@ mod tests {
     }
 
     #[test]
-    fn helper_write_is_exclusive_and_refuses_non_regular_targets() {
+    fn helper_copy_is_exclusive_and_never_clobbers_existing_targets() {
         let dir = test_dir("helper-exclusive");
-        let path = dir.join("update_1234.ps1");
-
-        write_helper_exclusive(&path, b"first").expect("首次创建应成功");
+        let path = dir.join("agent-copy.bin");
+        write_new_file_exclusive(&path, b"first").expect("首次独占创建应成功");
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
-
-        // PID 复用留下的旧脚本：只有确实是普通文件时才清掉重写。
-        write_helper_exclusive(&path, b"second").expect("覆盖旧普通文件应成功");
-        assert_eq!(std::fs::read(&path).unwrap(), b"second");
-
-        // 目标不是普通文件（目录或符号链接）：必须拒绝，且不得删除它。
-        let blocked = dir.join("update_5678.ps1");
+        assert!(write_new_file_exclusive(&path, b"second").is_err(), "必须拒绝已存在的目标");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first", "拒绝时不得截断既有文件");
+        let blocked = dir.join("agent-dir");
         std::fs::create_dir_all(&blocked).unwrap();
-        assert!(
-            write_helper_exclusive(&blocked, b"x").is_err(),
-            "非普通文件目标必须拒绝"
-        );
-        assert!(blocked.is_dir(), "被拒绝时不得删除目标");
+        assert!(write_new_file_exclusive(&blocked, b"x").is_err(), "目录目标必须拒绝");
+        assert!(blocked.is_dir(), "拒绝时不得删除目标");
+        let staging = dir.join("agent-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let copied = copy_helper_exclusive(b"copied-agent-bytes", &staging).expect("复制 helper 应成功");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"copied-agent-bytes");
+        let _ = std::fs::remove_file(&copied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn decode_hex_accepts_valid_even_length() {
@@ -900,18 +712,7 @@ mod tests {
         let plan = install_plan(&snapshot, "1.4.0.5").expect("plan");
         assert_eq!(plan.version, "1.4.0.6");
         assert_eq!(plan.sha256, sha);
-        let script = helper_script(
-            &display_path(&plan.installer),
-            r"E:\Shisui\Shisui.exe",
-            1,
-            &plan.version,
-            &plan.sha256,
-            r"C:\updates\update_result.json",
-            r"C:\updates\update.log",
-        );
-        assert!(script.contains("$targetVersion = '1.4.0.6'"), "{script}");
-        assert!(script.contains(&format!("$expectedSha = '{sha}'")), "{script}");
-        assert!(!script.contains("$targetVersion = '1.4.0.7'"), "不得使用切换后的清单版本");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -964,264 +765,8 @@ mod tests {
         assert_eq!(display_path(Path::new(r"C:\Shisui\Shisui.exe")), r"C:\Shisui\Shisui.exe");
     }
 
-    #[test]
-    fn powershell_paths_are_single_quoted() {
-        assert_eq!(ps_quote(r"C:\A B\Shisui.exe"), r"'C:\A B\Shisui.exe'");
-        assert_eq!(ps_quote(r"C:\O'Brien\Shisui.exe"), r"'C:\O''Brien\Shisui.exe'");
-    }
 
-    #[test]
-    fn helper_script_has_expected_install_and_version_check_commands() {
-        let script = helper_script(
-            r"C:\updates\Shisui-Setup-1.2.4.exe",
-            r"E:\Shisui\Shisui.exe",
-            4321,
-            "1.2.4",
-            "ab32hash",
-            r"C:\updates\update_result.json",
-            r"C:\updates\update.log",
-        );
-        assert!(script.contains(r"$installer = 'C:\updates\Shisui-Setup-1.2.4.exe'"));
-        assert!(script.contains(r"$expectedSha = 'ab32hash'"));
-        assert!(script.contains(r"$exe = 'E:\Shisui\Shisui.exe'"));
-        assert!(script.contains("$appPid = 4321"));
-        assert!(script.contains(r"$targetVersion = '1.2.4'"));
-        // C6：暂存副本 + 副本哈希校验 + 独占读句柄。
-        assert!(script.contains("Shisui-Setup-"));
-        assert!(script.contains("[System.Security.Cryptography.SHA256]::Create()"));
-        assert!(script.contains("暂存副本 SHA-256 与更新清单不一致"));
-        assert!(script.contains("[IO.FileShare]::Read)"));
-        assert!(!script.contains("[IO.FileShare]::Delete"));
-        // 1.3.9：更新走可视安装模式（跳过向导页的进度/日志窗口），不再是 /S。
-        assert!(script.contains(r#""/UPDATEVIEW""#));
-        assert!(script.contains(r#""/D=$installDir""#));
-        assert!(script.contains("Start-Process -FilePath $staging -ArgumentList $installArgs -Wait -PassThru"));
-        assert!(!script.contains("ArgumentList \"/S\""));
-        // C5：禁止字符串前缀比较。
-        assert!(script.contains("function ConvertTo-VersionParts"));
-        assert!(script.contains("安装后版本为 $installed，与目标 $targetVersion 不一致"));
-        // S6-2：安装后必须从实际 exe 回读四段运行版本，不能只比三段 FileVersion。
-        assert!(script.contains("--version-info"));
-        assert!(script.contains("运行版本 $reportedVersion 与目标 $targetVersion 不一致"));
-        let runtime_at = script
-            .find("--version-info")
-            .expect("缺少运行版本回读");
-        assert!(!script.contains("-notlike"));
-        assert!(!script.contains("\\\\?\\"));
-        assert!(!script.contains("taskkill"));
-        // H8：安装器非 0 / 版本不一致必须在写 success 前失败。
-        let exit_check = script
-            .find("if ($p.ExitCode -ne 0)")
-            .expect("缺少安装器退出码检查");
-        let version_fail = script
-            .find("安装后版本为 $installed，与目标 $targetVersion 不一致")
-            .expect("缺少版本一致校验");
-        let success = script
-            .find("Write-Result \"success\"")
-            .expect("缺少 success 写入");
-        assert!(exit_check < success, "安装器非 0 必须先于 success 判定");
-        assert!(version_fail < success, "版本不一致必须先于 success 判定");
-        assert!(exit_check < runtime_at, "运行版本回读必须在安装器成功后");
-        assert!(runtime_at < success, "运行版本不一致必须先于 success 判定");
-        assert!(script.contains("throw \"安装程序退出码"));
-    }
 
-    #[test]
-    fn helper_script_uses_read_only_share_and_passes_install_dir() {
-        let script = helper_script(
-            r"C:\updates\Shisui-Setup-1.4.0.10.exe",
-            r"E:\Program Files\Shisui\Shisui.exe",
-            4321,
-            "1.4.0.10",
-            "ab32hash",
-            r"C:\updates\update_result.json",
-            r"C:\updates\update.log",
-        );
-        assert!(
-            script.contains("[IO.FileShare]::Read)"),
-            "锁定暂存副本应使用只读共享（不允许 Delete）"
-        );
-        assert!(
-            !script.contains("[IO.FileShare]::Delete"),
-            "锁定暂存副本不得允许 FileShare::Delete"
-        );
-        assert!(
-            script.contains(r#""/UPDATEVIEW""#),
-            "更新助手必须传入 /UPDATEVIEW"
-        );
-        assert!(
-            script.contains(r#""/D=$installDir""#),
-            "更新助手必须以无额外引号形式将 /D=$installDir 传给 NSIS"
-        );
-        let updateview_pos = script.find(r#""/UPDATEVIEW""#).unwrap();
-        let dir_arg_pos = script.find(r#""/D=$installDir""#).unwrap();
-        assert!(
-            updateview_pos < dir_arg_pos,
-            "/UPDATEVIEW 必须先于 /D=$installDir（NSIS 要求 /D= 为最后一个参数）"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn helper_script_parses_in_windows_powershell() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-tmp");
-        std::fs::create_dir_all(&dir).expect("create test temp");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let path = dir.join(format!("helper-{}-{nanos}.ps1", std::process::id()));
-        let script = helper_script(
-            r"C:\updates\Shisui-Setup-1.2.4.exe",
-            r"E:\Shisui\Shisui.exe",
-            4321,
-            "1.2.4",
-            "ab32hash",
-            r"C:\updates\update_result.json",
-            r"C:\updates\update.log",
-        );
-        let mut bytes = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(script.as_bytes());
-        std::fs::write(&path, bytes).expect("write helper script");
-        let ps = format!(
-            "$null = [scriptblock]::Create((Get-Content -LiteralPath '{}' -Raw -Encoding UTF8))",
-            path.to_string_lossy().replace('\'', "''")
-        );
-        let output = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .output()
-            .expect("run powershell parser");
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            output.status.success(),
-            "PowerShell 解析更新助手失败：{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    /// C3 版本反例矩阵：直接运行助手脚本里的比对片段（同一份 const）。
-    /// 目标 1.2.16：1.2.16 / 1.2.16.0 通过；1.2.16-rc / 1.2.16.invalid /
-    /// 1.2.16.0.1 / 1.2.16.1 / 1.2.160.0 拒绝（旧实现会误接受前三种）。
-    #[cfg(windows)]
-    #[test]
-    fn installed_version_check_matches_normalized_semantics() {
-        let cases: &[(&str, bool)] = &[
-            ("1.2.16", true),
-            ("1.2.16.0", true),
-            (" 1.2.16.0 ", true),
-            ("1.2.16-rc", false),
-            ("1.2.16.invalid", false),
-            ("1.2.16.0.1", false),
-            ("1.2.16.1", false),
-            ("1.2.160.0", false),
-            ("1.2.16.00", false),
-            ("1.2.16.0.0", false),
-            ("v1.2.16", false),
-            ("1.2.16 ", true),
-            ("", false),
-        ];
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-tmp");
-        std::fs::create_dir_all(&dir).expect("create test temp");
-        for (installed, should_pass) in cases {
-            let script = format!(
-                "$targetVersion = '1.2.16'\n$installed = '{}'\n{}\nexit 0\n",
-                installed,
-                PS_VERSION_CHECK.trim()
-            );
-            let path = dir.join(format!(
-                "vercheck-{}-{}-{nanos}.ps1",
-                installed.replace('.', "_"),
-                std::process::id(),
-                nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let mut bytes = vec![0xEF, 0xBB, 0xBF];
-            bytes.extend_from_slice(script.as_bytes());
-            std::fs::write(&path, bytes).expect("write version check script");
-            let output = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&path)
-                .output()
-                .expect("run powershell version check");
-            let _ = std::fs::remove_file(&path);
-            let passed = output.status.success();
-            assert_eq!(
-                passed, *should_pass,
-                "installed={installed} 应{}：stderr={}",
-                if *should_pass { "通过" } else { "拒绝" },
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn runtime_version_check_rejects_same_three_part_different_revision() {
-        let cases: &[(&str, bool)] = &[
-            ("1.4.0.6", true),
-            ("1.4.0.6.0", false),
-            ("1.4.0.7", false),
-            ("1.4.0.0", false),
-            ("1.4.0", false),
-            ("1.4.0.60", false),
-            ("1.4.0.invalid", false),
-        ];
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-tmp");
-        std::fs::create_dir_all(&dir).expect("create test temp");
-        for (reported, should_pass) in cases {
-            let script = format!(
-                "$targetVersion = '1.4.0.6'\n$installed = '1.4.0.0'\n$reportedVersion = '{}'\n{}\n{}\nexit 0\n",
-                reported,
-                PS_VERSION_CHECK.trim(),
-                PS_RUNTIME_VERSION_CHECK.trim()
-            );
-            let path = dir.join(format!(
-                "runvercheck-{}-{}-{}.ps1",
-                reported.replace('.', "_"),
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let mut bytes = vec![0xEF, 0xBB, 0xBF];
-            bytes.extend_from_slice(script.as_bytes());
-            std::fs::write(&path, bytes).expect("write runtime version check script");
-            let output = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&path)
-                .output()
-                .expect("run powershell runtime version check");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(
-                output.status.success(),
-                *should_pass,
-                "reported={reported} 应{}：stderr={}",
-                if *should_pass { "通过" } else { "拒绝" },
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
 
     #[test]
     fn update_result_serializes_roundtrip() {        let result = UpdateResult {

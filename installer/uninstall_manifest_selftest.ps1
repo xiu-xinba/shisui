@@ -37,10 +37,12 @@ $dirs = @("assets", "assets\ocr", "licenses", "licenses\crates", "licenses\crate
 [IO.File]::WriteAllText((Join-Path $inst ".shisui-owned"), "test", (New-Object Text.UTF8Encoding($false)))
 
 # 2) 生产卸载助手：读无末尾换行的清单，逐文件删除并只清理空目录。
-$helper = Join-Path $PSScriptRoot "uninstall_manifest.ps1"
+$helper = if ($env:SHISUI_HELPER_EXE) { $env:SHISUI_HELPER_EXE } else { Join-Path $root "src-tauri\target\debug\shisui-setup-helper.exe" }
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "未找到原生 helper：$helper；请先构建 shisui-setup-helper" }
+$helperSource = Join-Path $root "src-tauri\src\bin\shisui-setup-helper\install_ops.rs"
 try {
-    $out = & $helper -Root $inst -FilesManifest (Join-Path $inst ".shisui-files") -DirsManifest (Join-Path $inst ".shisui-dirs") -Apply
-    if (($out -join "`n") -notmatch "UNINSTALL_MANIFEST_OK") { Fail "卸载助手未返回成功标记" }
+    $out = & $helper uninstall-manifest -Root $inst -FilesManifest (Join-Path $inst ".shisui-files") -DirsManifest (Join-Path $inst ".shisui-dirs") -Apply
+    if ($LASTEXITCODE -ne 0 -or (($out -join "`n") -notmatch "UNINSTALL_MANIFEST_OK")) { Fail "卸载助手未返回成功标记" }
 } catch { Fail ("卸载助手失败：" + $_.Exception.Message) }
 Remove-Item -LiteralPath (Join-Path $inst ".shisui-files") -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $inst ".shisui-dirs") -Force -ErrorAction SilentlyContinue
@@ -74,9 +76,9 @@ New-Item -ItemType Directory -Force -Path $badInst | Out-Null
 $outside = Join-Path $dir "outside.txt"
 [IO.File]::WriteAllText($outside, "keep", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $badInst ".shisui-files"), "..\outside.txt", (New-Object Text.UTF8Encoding($false)))
-$badRejected = $false
-try { & $helper -Root $badInst -FilesManifest (Join-Path $badInst ".shisui-files") -Apply | Out-Null } catch { $badRejected = $true }
-if (-not $badRejected) { Fail "越界清单未被拒绝" }
+[IO.File]::WriteAllText((Join-Path $badInst ".shisui-dirs"), "", (New-Object Text.UTF8Encoding($false)))
+$badOut = & $helper uninstall-manifest -Root $badInst -FilesManifest (Join-Path $badInst ".shisui-files") -DirsManifest (Join-Path $badInst ".shisui-dirs") -Apply 2>&1
+if ($LASTEXITCODE -eq 0) { Fail "越界清单未被拒绝" }
 if (-not (Test-Path -LiteralPath $outside)) { Fail "越界清单删除了安装根外文件" }
 
 # 5b) 预校验先于删除：第一个文件有效、第二个文件项实际是目录 → 零删除。
@@ -84,9 +86,9 @@ $pre = Join-Path $dir "prevalidate-install"
 New-Item -ItemType Directory -Force -Path (Join-Path $pre "assets\ocr") | Out-Null
 [IO.File]::WriteAllText((Join-Path $pre "Shisui.exe"), "KEEP", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $pre ".shisui-files"), ("Shisui.exe" + "`r`n" + "assets\ocr"), (New-Object Text.UTF8Encoding($false)))
-$preRejected = $false
-try { & $helper -Root $pre -FilesManifest (Join-Path $pre ".shisui-files") -Apply | Out-Null } catch { $preRejected = $true }
-if (-not $preRejected) { Fail "文件项为目录未被预校验拒绝" }
+[IO.File]::WriteAllText((Join-Path $pre ".shisui-dirs"), "", (New-Object Text.UTF8Encoding($false)))
+$preOut = & $helper uninstall-manifest -Root $pre -FilesManifest (Join-Path $pre ".shisui-files") -DirsManifest (Join-Path $pre ".shisui-dirs") -Apply 2>&1
+if ($LASTEXITCODE -eq 0) { Fail "文件项为目录未被预校验拒绝" }
 if (-not (Test-Path -LiteralPath (Join-Path $pre "Shisui.exe"))) { Fail "预校验拒绝前已删除第一个文件" }
 
 # 5c) 文件清单合法、目录清单后部越界 → 零删除。
@@ -95,9 +97,8 @@ New-Item -ItemType Directory -Force -Path $pre2 | Out-Null
 [IO.File]::WriteAllText((Join-Path $pre2 "Shisui.exe"), "KEEP", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $pre2 ".shisui-files"), "Shisui.exe", (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $pre2 ".shisui-dirs"), ("assets" + "`r`n" + "..\outside"), (New-Object Text.UTF8Encoding($false)))
-$pre2Rejected = $false
-try { & $helper -Root $pre2 -FilesManifest (Join-Path $pre2 ".shisui-files") -DirsManifest (Join-Path $pre2 ".shisui-dirs") -Apply | Out-Null } catch { $pre2Rejected = $true }
-if (-not $pre2Rejected) { Fail "目录清单越界未被预校验拒绝" }
+$pre2Out = & $helper uninstall-manifest -Root $pre2 -FilesManifest (Join-Path $pre2 ".shisui-files") -DirsManifest (Join-Path $pre2 ".shisui-dirs") -Apply 2>&1
+if ($LASTEXITCODE -eq 0) { Fail "目录清单越界未被预校验拒绝" }
 if (-not (Test-Path -LiteralPath (Join-Path $pre2 "Shisui.exe"))) { Fail "目录预校验拒绝前已删除文件" }
 
 # 5d) 现代安装目录清单缺失/是目录：首项零删除。
@@ -108,16 +109,15 @@ New-Item -ItemType Directory -Force -Path $modernBad | Out-Null
 [IO.File]::WriteAllText((Join-Path $modernBad ".shisui-files"), "Shisui.exe", (New-Object Text.UTF8Encoding($false)))
 $badDirs = Join-Path $modernBad ".shisui-dirs"
 New-Item -ItemType Directory -Force -Path $badDirs | Out-Null
-$modernRejected = $false
-try { & $helper -Root $modernBad -FilesManifest (Join-Path $modernBad ".shisui-files") -DirsManifest $badDirs -Apply | Out-Null } catch { $modernRejected = $true }
-if (-not $modernRejected) { Fail "现代目录清单是目录未被拒绝" }
+$modernOut = & $helper uninstall-manifest -Root $modernBad -FilesManifest (Join-Path $modernBad ".shisui-files") -DirsManifest $badDirs -Apply 2>&1
+if ($LASTEXITCODE -eq 0) { Fail "现代目录清单是目录未被拒绝" }
 if (-not (Test-Path -LiteralPath (Join-Path $modernBad "Shisui.exe"))) { Fail "现代目录清单坏时删除了首项" }
 
 # 6) setup.nsi 静态断言：冲突名、退役旧入口、助手调用。
-foreach ($need in @("uninstall_manifest.ps1", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire_old_uninstaller.ps1", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
+foreach ($need in @("shisui-setup-helper.exe", "uninstall-manifest", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire-old-uninstaller", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
-if (-not (Get-Content -LiteralPath $helper -Raw -Encoding UTF8).Contains("ReparsePoint")) { Fail "卸载助手未检查重解析点" }
+if (-not (Get-Content -LiteralPath $helperSource -Raw -Encoding UTF8).Contains("is_reparse")) { Fail "卸载助手未检查重解析点" }
 if (-not $nsi.Contains("只有 .shisui-dirs")) { Fail "setup.nsi 未拒绝只有目录收据的现代卸载" }
 if (-not $nsi.Contains("两份卸载清单均缺失")) { Fail "setup.nsi 未拒绝标记存在但两份收据均缺失的卸载" }
 if ($nsi.Contains('Delete "$INSTDIR\使用说明.txt"')) { Fail "升级仍会删除用户同名 使用说明.txt" }

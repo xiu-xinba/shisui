@@ -1,9 +1,10 @@
-﻿# C2 自检：不访问真实计划任务，只用合成 XML 验证 task_migrate.ps1 的迁移语义。
+﻿# C2 自检：不访问真实计划任务，只用合成 XML 验证原生 helper 的任务迁移语义。
 # 覆盖：无引号路径、带引号路径、含空格路径、缺 <Arguments>、原路径已正确、
 # 非本程序任务、查询分类（未找到 / 查询失败）。
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$script = Join-Path $PSScriptRoot "task_migrate.ps1"
+$helper = if ($env:SHISUI_HELPER_EXE) { $env:SHISUI_HELPER_EXE } else { Join-Path $root "src-tauri\target\debug\shisui-setup-helper.exe" }
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "未找到原生 helper：$helper；请先构建 shisui-setup-helper" }
 $dir = Join-Path $root "target\test-tmp\c2-fixtures"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -25,7 +26,7 @@ function New-TaskXml([string]$command, [string]$arguments, [string]$enabled, [st
 function Invoke-Case([string]$name, [string]$xml, [string]$target, [int]$expectedExit, [scriptblock]$assert) {
     $path = Join-Path $dir "$name.xml"
     [IO.File]::WriteAllText($path, $xml, $utf16)
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $script -SelfTest -TargetExe $target -SampleXml $path | Out-Null
+    & $helper task-migrate -SelfTest -TargetExe $target -SampleXml $path | Out-Null
     $code = $LASTEXITCODE
     if ($code -ne $expectedExit) {
         Write-Output "C2_SELFTEST_FAIL: $name exit=$code expected=$expectedExit"
@@ -64,7 +65,7 @@ Invoke-Case "not-our-task" (New-TaskXml "C:\Windows\notepad.exe" "" "true" "2026
     if ([string]$doc.Task.Actions.Exec.Command -ne "C:\Windows\notepad.exe") { throw "command changed" }
 }
 
-& powershell -NoProfile -ExecutionPolicy Bypass -File $script -SelfTestQuery | Out-Null
+& $helper task-migrate -SelfTestQuery | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Output "C2_SELFTEST_FAIL: query classify exit=$LASTEXITCODE"
     $failed++
@@ -82,7 +83,7 @@ $fake = @{
 foreach ($key in $fake.Keys) {
     $cmd = Join-Path $dir "$key.cmd"
     [IO.File]::WriteAllText($cmd, ("@echo off" + $nl + $fake[$key].Body + $nl), (New-Object Text.UTF8Encoding($false)))
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $script -QueryOnly -SchtasksPath $cmd | Out-Null
+    & $helper task-migrate -QueryOnly -SchtasksPath $cmd | Out-Null
     $code = $LASTEXITCODE
     if ($code -ne [int]$fake[$key].Expect) {
         Write-Output "C2_SELFTEST_FAIL: $key exit=$code expected=$($fake[$key].Expect)"
@@ -90,7 +91,7 @@ foreach ($key in $fake.Keys) {
     }
 }
 $nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
-foreach ($need in @('TaskExists == 1', 'TaskExists == 2', '保留现有任务，不创建、不覆盖')) {
+foreach ($need in @('TaskExists == 1', 'TaskExists == 2', '保留现有任务，不创建、不覆盖', 'shisui-setup-helper.exe" task-migrate -QueryOnly', 'shisui-setup-helper.exe" task-migrate -TargetExe')) {
     if (-not $nsi.Contains($need)) { Write-Output "C2_SELFTEST_FAIL: setup.nsi 缺少 $need"; $failed++ }
 }
 

@@ -6,7 +6,7 @@ function Fail([string]$m) { Write-Output "SETUP_FLOW_FAIL: $m"; $script:failed++
 $payloadAt = $nsi.IndexOf('File "${PRODUCT_PAYLOAD_DIR}')
 $legacyRegAt = $nsi.IndexOf('DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"')
 $shortcutAt = $nsi.IndexOf('CreateShortCut "$SMPROGRAMS')
-$pendingAt = $nsi.IndexOf('write_pending.ps1')
+$pendingAt = $nsi.IndexOf('write-pending')
 if ($payloadAt -lt 0 -or $legacyRegAt -lt 0 -or $shortcutAt -lt 0) { Fail "关键锚点缺失" }
 if ($legacyRegAt -lt $payloadAt) { Fail "旧品牌注册项仍在载荷写入前清理" }
 if ($legacyRegAt -lt $shortcutAt) { Fail "旧品牌清理未放到提交成功之后" }

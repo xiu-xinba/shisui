@@ -4106,6 +4106,7 @@ dependencies = [
  "hyper-util",
  "image",
  "ort",
+ "quick-xml",
  "ring",
  "rusqlite",
  "serde",
