@@ -1,4 +1,4 @@
-; 拾穗 NSIS 安装脚本（版本由 Cargo.toml 与构建脚本传入）
+﻿; 拾穗 NSIS 安装脚本（版本由 Cargo.toml 与构建脚本传入）
 Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
