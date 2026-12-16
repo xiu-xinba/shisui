@@ -1326,6 +1326,16 @@ mod tests {
         let report = crate::core::research::FinancialReport { version: "v".into(), code: "600519".into(), market: String::new(), company: String::new(), period: "2025-12-31".into(), disclosed_at: "2026-03-21".into(), report_version: "annual".into(), currency: "CNY".into(), unit: "元".into(), scope: "consolidated".into(), announcement_url: "x".into(), normalized: true, industry: None, is_financial_sector: None, roe: None, dividend_cash: None, total_shares: None, fields: BTreeMap::new(), notes: Vec::new() };
         db.upsert_stock_financials(&[report], "eastmoney_f10").unwrap();
         db.upsert_announcements(&[AnnouncementRow { announcement_id: "A1".into(), security_code: "600519".into(), org_id: Some("g".into()), title: "年度报告".into(), announcement_at: "2026-03-21".into(), category: Some("category_ndbg_szsh".into()), adjunct_url: Some("finalpage/x.PDF".into()), adjunct_size: Some(100), source: "cninfo_public_query".into(), fetched_at: "x".into(), hash: Some("h".into()) }]).unwrap();
+        // v3 coverage starts at migration day; this fixture fixes as_of=2026-12-16, so pin the
+        // fresh test DB migration day to the same date to avoid a midnight-rollover flake.
+        {
+            let raw = rusqlite::Connection::open(dir.0.join("shisui.db")).expect("open fixture db");
+            raw.execute(
+                "UPDATE schema_migrations SET applied_at = '2026-12-16T00:00:00+08:00' WHERE version = 3",
+                [],
+            )
+            .expect("pin v3 coverage day");
+        }
         let ev = build_hs300_evidence(&db, "2026-12-16", None).unwrap();
         assert_eq!(ev.constituents.status, "available");
         assert_eq!(ev.constituents.coverage_start.as_deref(), Some("2025-01-01"));
