@@ -1,6 +1,6 @@
 # 前序版本欠账账本（截至 v1.5.2 发布后）
 
-- 核对日期：2026-12-16（Asia/Shanghai）；基线：`main` = `2ce3502`（v1.5.2 发布记录提交，`origin/main` 同步）。；2026-12-16 追加用户实测补记：C-16、C-23 更新为已覆盖，统计按行重算（证据见 1.5.2 验收记录第 5 节）。；2026-12-16 用户拍板后更新对应状态、决策快照与统计（实施结果另行更新）。；2026-12-16 本轮本机补测后更新 B-02/B-05/B-30 为已覆盖并重算统计（见验收 backlog-local-verification-2026-12-16）。
+- 核对日期：2026-12-16（Asia/Shanghai）；基线：`main` = `2ce3502`（v1.5.2 发布记录提交，`origin/main` 同步）。；2026-12-16 追加用户实测补记：C-16、C-23 更新为已覆盖，统计按行重算（证据见 1.5.2 验收记录第 5 节）。；2026-12-16 用户拍板后更新对应状态、决策快照与统计（实施结果另行更新）。；2026-12-16 本轮本机补测后更新 B-02/B-05/B-30 为已覆盖并重算统计（见验收 backlog-local-verification-2026-12-16）。；2026-12-17 补充轮将 C-05/C-06/B-29 改已覆盖（限定见验收 §5）并重算统计。
 - 核对范围：1.5 以前版本应交付/已承认的欠账、旧验收 `NOT_RUN`、旧审查 P2/P3 残留、`attempt-08..16` 与 UI evidence-ledger 的未执行项、`recover/qoder-floating-ui` 分支、第二 Windows 用户与代码签名决策。不含 1.5.2 之后新需求；不改任何历史验收报告原文、不改生产代码/版本/安装器/发布产物。
 - 核对方式：交叉阅读 `docs/PLAN.md`、`CHANGELOG.md`、`git log`/`git branch`、全部 `docs/acceptance/shisui/**` 报告、当前源码与测试后逐项定状态；**没有把「代码/反例测试完成」直接当作真实入口关闭**。
 
@@ -17,10 +17,10 @@
 | 分组 | 行数 | 已覆盖 | 仍开放 | 明确不做 | 无法确认 |
 | --- | --- | --- | --- | --- | --- |
 | A 路线图 / 数据层 2.0 / 顺延 | 26 | 7 | 16 | 3 | 0 |
-| B 审查整改残留 / P2-P3 | 38 | 20 | 16 | 2 | 0 |
-| C 旧 attempt / UI 证据 / 旧 NOT_RUN | 24 | 5 | 17 | 2 | 0 |
+| B 审查整改残留 / P2-P3 | 38 | 21 | 15 | 2 | 0 |
+| C 旧 attempt / UI 证据 / 旧 NOT_RUN | 24 | 7 | 15 | 2 | 0 |
 | D 分支 / 第二用户 / 明确边界 | 4 | 0 | 2 | 2 | 0 |
-| **合计** | **92** | **32** | **51** | **9** | **0** |
+| **合计** | **92** | **35** | **48** | **9** | **0** |
 ## 2026-12-16 用户拍板与执行顺序（决策快照）
 
 > 本节记录用户 2026-12-16 对前序欠账的拍板；逐条覆盖状态见各行与验收记录。本轮不改版本号；不 push 功能提交、不发布新版本（待用户明确确认后再定版本与发布）。
@@ -38,12 +38,13 @@
 - **Authenticode 签名/SmartScreen（D-03）**：维持明确不做（Ed25519 清单签名 + SHA-256 + UPDATE_SIGNING.md；手动下载可能提示未知发布者已接受）；不列欠账。
 
 
-## 2026-12-16 本机补测执行进度（本轮）
+## 本机补测执行进度（更新至 2026-12-17 补充轮）
 
-- 已完成并改为已覆盖：**B-02**（真实 --serve 连接上限/慢头超时）、**B-05**（旧 manifest 无标记磁盘加载与国债降级 fixture）、**B-30**（浏览模式研报按钮口径小修，契约/静态测试）。统计重算：**92 行：已覆盖 32 / 仍开放 51 / 明确不做 9 / 无法确认 0**（B 38: 20/16/2/0）。
-- 本轮全量门禁 `scripts/test.ps1 -Smoke`：TEST_OK（Rust 536 passed/1 ignored + helper 6 passed；Node 197 passed；增强真实进程冒烟全部通过）。
-- 本轮未完成、保持开放/NOT_RUN：B-04（盘前/盘中真时间入口）、B-06/B-07（ERP/评估截止真实或存档数据入口）、B-29（日历 vs 生产 K 线交叉校验）、C-05（受控代理/上游真实故障注入）、C-06（5/4 元短长缓存夹具驱动桌面与 --report 双入口）、B-17（产品语义待拍板）；Step2 真实桌面壳 E2E 未执行；隔离 VM 清单只交付未执行；真实 300 股联网广度/实时供应商故障保持 NOT_RUN；D-01 只读评审未执行。
-- 证据与复现命令见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md`；本地提交 `6274992`、`81fb0ec`/`2239de6`、`4803ee1`（不 push）。
+- 已覆盖（本地验收，各有范围限定）：B-02（真实 --serve 连接上限/慢头超时）、B-05（旧 manifest 无标记磁盘加载与国债降级 fixture）、B-30（浏览模式研报按钮口径）、C-05（本地 loopback 真实 HTTP 429/半包/超时/503 故障注入 → 主备/熔断/SQLite 降级）、C-06（5/4 元短长缓存桌面短价 5 + 日报生产装配 5，长缓存 4 不冒充现价）、B-29（内置日历真实落盘/重载 + K 线 fixture 交叉校验，2 个不一致日 Unknown）。
+- 账本统计更新：**92 行：已覆盖 35 / 仍开放 48 / 明确不做 9 / 无法确认 0**（A 26: 7/16/3/0；B 38: 21/15/2/0；C 24: 7/15/2/0；D 4: 0/2/2/0）。
+- 2026-12-17 全量门禁 `scripts/test.ps1 -Smoke`：TEST_OK（Rust 539 passed / 1 ignored + helper 6 passed；Node 197 passed；clippy 通过；增强真实进程 smoke 含 `SERVE_QUOTE_SHORT_CACHE_5_OK` 全通过）。
+- 仍未完成、保持开放/NOT_RUN：B-04（盘前/盘中真时间入口）、B-06/B-07（ERP/评估截止仅有既有 fixture 通过，真实/存档数据入口与可靠 PIT 历史仍缺）、B-17（重复证券末行覆盖语义待拍板）；Step2 真实桌面壳 E2E 未执行（已尝试 CUA：listApps 无 Shisui 可见窗口、getApp 120s 超时，未发送输入/未改数据；全部 NOT_RUN）；隔离 VM 清单只交付未执行；真实 300 股联网广度/实时供应商故障保持 NOT_RUN；D-01 只读评审未执行。
+- 证据与复现命令见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md`（含 §5 补充轮）；本地提交 `6274992`、`81fb0ec`/`2239de6`、`4803ee1`、`42e4eea`/`602b983`、`b07afd2`、`5ddc169`、`d522d37`（不 push）。
 
 ## 引用缩写
 
@@ -89,8 +90,8 @@
 | B-03 | PLAN:393；s7-s9:61；CH:163 | P1-02：pick_image 引用保留的当前批次原图不被连续失败批次淘汰（真实原生选择器入口）。 | 仍开放 | s7-s9:46/61 记录 `ocr_preview_tests::keep_reference_survives_newer_batches` 等单元测试；CH:163（1.4.0.8）声明修复；但真实原生选择器失败/旧批次晚回未验证。 | 代码+单测已覆盖；需桌面壳/受控原生对话框失败注入测试，本机桌面可做。 |
 | B-04 | PLAN:394；s7-s9:62；CH:164 | P1-05：盘前/盘中缓存命中按目标日校验、重抓与重试窗口（真实入口）。 | 仍开放 | s7-s9:47 记录 `kline_chain_truncates_rows_after_target_and_is_not_lagging`、`short_primary_does_not_block_longer_fallback`、`validated_cache_refetches_when_cached_value_is_rejected`、`rejected_cache_within_retry_window_is_served_stale_without_refetch`；CH:164 修缓存 30 天；真实盘前/盘中时间入口未跑。 | 本机可补：隔离数据目录+可控时钟/预置缓存夹具，走真实取数入口；覆盖重抓/重试窗口。 |
 | B-05 | PLAN:395；s7-s9:63；CH:165,227-228 | P1-06：旧 Pack（manifest 无冲突检测标记）实际加载与国债降级。 | 已覆盖 | 新测试 `legacy_pack_without_conflict_marker_loads_and_bond_degrades`（`core::data::cache_tests`，本地提交 `81fb0ec`/clippy 修正 `2239de6`）：从磁盘删掉 Bond10 manifest 的 `conflict_checked` 字段、重写 manifest 与 current.json SHA-256，再 `pack::load_current` 重新加载，断言标记 None 且 `pack_bond` None。`cargo test ... legacy_pack...` → 1 passed；全量 gate 通过。见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md` §1.2。 | 已覆盖旧 schema 形态的真实磁盘 manifest 加载与国债降级（fixture 由新 Pack 移除标记模拟，不是从历史发行包回收的旧文件）；旧 Pack 可用新 build fixture 复现，不宣称历史旧包实机回收。 |
-| B-06 | PLAN:396；s7-s9:64；CH:166 | P1-07：罗盘对真实数据的 ERP 时效/共同日与 PE/股息/国债域校验。 | 仍开放 | s7-s9:48 测试 `erp_requires_a_recent_common_date`、`out_of_range_pe_and_dividend_are_rejected`；CH:166（1.4.0.8）修 ERP 7 日与域校验；无真实数据入口验收。 | 需真实/存档数据快照回放（隔离 data-dir，只读）；本机可做夹具，真实源需网络/许可。 |
-| B-07 | PLAN:397；s7-s9:65；CH:166,217 | P1-09：罗盘独立评估截止与历史未覆盖阻断（真实入口）。 | 仍开放 | s7-s9:48 测试 `assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history`、`complete_history_has_no_incomplete_blocker`；CH:217 新增 `HISTORICAL_AVAILABILITY_UNVERIFIED`；真实历史可得性未验证。 | 需先获可靠历史 PIT 发布时间数据，再做真实数据评估/阻断验收；本机仅能做 fixture/文档。 |
+| B-06 | PLAN:396；s7-s9:64；CH:166 | P1-07：罗盘对真实数据的 ERP 时效/共同日与 PE/股息/国债域校验。 | 仍开放 | s7-s9:48 测试 `erp_requires_a_recent_common_date`、`out_of_range_pe_and_dividend_are_rejected`；CH:166（1.4.0.8）修 ERP 7 日与域校验；无真实数据入口验收。 | 需真实/存档数据快照回放（隔离 data-dir，只读）；本机可做夹具，真实源需网络/许可。；2026-12-17 补充轮复跑 `erp_requires_a_recent_common_date`、`out_of_range_pe_and_dividend_are_rejected` fixture 测试通过；真实/存档数据入口仍未做，保持开放。 |
+| B-07 | PLAN:397；s7-s9:65；CH:166,217 | P1-09：罗盘独立评估截止与历史未覆盖阻断（真实入口）。 | 仍开放 | s7-s9:48 测试 `assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history`、`complete_history_has_no_incomplete_blocker`；CH:217 新增 `HISTORICAL_AVAILABILITY_UNVERIFIED`；真实历史可得性未验证。 | 需先获可靠历史 PIT 发布时间数据，再做真实数据评估/阻断验收；本机仅能做 fixture/文档。；2026-12-17 补充轮复跑 `assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history`/`complete_history_has_no_incomplete_blocker` fixture 测试通过；真实 PIT 历史发布时间仍缺，保持开放。 |
 | B-08 | s7-s9:106；ui2:166；ui3:222；s7-s9:46 | 真实 OCR：截图/逐行复核/重置，以及连续失败批次原图保留。 | 仍开放 | s7-s9:46 仅 `ocr_preview_tests` 单测；ui2:166、ui3:222 明确真实 OCR 路径 NOT_RUN；无后续真实 OCR 验收。 | 桌面本机可用真实截图（脱敏测试图）跑 OCR 连续失败/复核/重置；需本机桌面壳与 OCR 引擎。 |
 | B-09 | native:141-146；s7-s9:110-111；PLAN §3:156-158；acc152 用户实测补记 | 真实 NSIS 安装剩余矩阵：`/S` 静默安装/升级、真实卸载、冲突/跨目录/原位细节、任务 XML 迁移、失败回滚/真实降级演练、逐步窗口/注册表/快捷方式证据。 | 仍开放 | native:141-146 与 s7-s9:110-111 明列未跑；用户实测已覆盖本次应用内 1.5.1→1.5.2 原生 update-agent + `/UPDATEVIEW`（见 C-16）；但无更新窗口逐步截图，`/S` 静默、卸载、失败回滚/真实降级、第二用户等仍 NOT_RUN；attempt-11:122,155-164 仅一次 1.2.15→1.2.30 `/S` PASS，不代替完整矩阵。 | 2026-12-16 用户拍板：旧版本入口不追溯，只验当前 1.5.2+ 的 /S、/UPDATEVIEW、跨版本原位升级（1.5.0.2/1.5.1→1.5.2→后续）、真实卸载、失败回滚/降级、v3 迁移备份恢复；先出隔离 VM 复测步骤清单与判定标准，由用户授权/执行。高优先剩余项；需隔离 Windows VM/测试用户 + 旧版安装包。 |
 | B-10 | render §6:120-125；ui1:168；ui2:164；ui3:216；acc152 §3/§5；acc16 §3 | 真实 Tauri/WebView2 桌面窗口、原生 chrome/tray/fullscreen、真实 WebView2 渲染。 | 仍开放 | render §6:120-125；ui1:168；ui2:164；ui3:216；acc152 §3；acc16 §3 均列 NOT_RUN；目前只有 Edge headless/CDP 与 `file://` demo、隔离 `--serve` 证据。2026-12-16 用户实测仅覆盖一次真实应用内升级路径（C-16），不等同 Tauri 窗口/托盘/全屏/IME/DPI 验收。 | 需真实桌面会话（本机或测试机）做 E2E/截图/交互；不能以 Edge headless 或单次升级替代。 |
@@ -112,7 +113,7 @@
 | B-26 | PLAN §9.3:330；PLAN §10.3:364；CH:38-50；acc152 §4.3；native:112 | 更新安装绑定已校验哈希与冻结版本（不可替换安装包）。 | 已覆盖 | CH:38-50（1.5.1）原生 `shisui-setup-helper.exe update-agent` 独占暂存、副本字节重算 SHA-256、只读共享锁、冻结版本、`/UPDATEVIEW` 后版本回读；acc152 §4.3 本地更新源签名独立验证；native §6 门禁。 | 工程/发布链已覆盖；真实安装器 /S、/UPDATEVIEW 逐步与重启回读仍见 B-09/C-16。 |
 | B-27 | PLAN §9.3:330；CH:181；acc152 §2/§4.2 | CI 安装器自检、锁依赖（`--locked`）、构建/发布链测试与 smoke。 | 已覆盖 | CH:181 记录 release build/metadata 加 `--locked`、CI 增安装器自检、locked 构建与运行入口 smoke，新增 `scripts/smoke_release.ps1`；acc152 §2/§4.2 `TEST_OK/SMOKE_OK`、7 installer selftest、CI 49804402120/49807384957 success。 | 工程链已覆盖；真实 Windows 安装/升级矩阵仍见 B-09/C-01，不可混淆。 |
 | B-28 | PLAN §9.3:331；CH:164；s7-s9:47 | 日历年度覆盖：未覆盖年份不得把周末当目标日。 | 已覆盖 | CH:164（1.4.0.8）记录「日历未覆盖年份不再把周末当目标日」；s7-s9:47 测试 `target_day_skips_weekends_when_the_calendar_does_not_cover_the_year`；`trading_calendar.rs` 校验 published/generated 日期。 | 已覆盖此子项；生产 K 线与日历交叉校验仍见 B-29。 |
-| B-29 | PLAN §9.3:331；PLAN §10.3:364 | 日历年度覆盖与生产 K 线交叉校验（生产数据与交易所日历不矛盾）。 | 仍开放 | 检索未发现「日历 vs 生产 K 线」交叉校验实现/测试/验收；现有测试只验证目标日跳过周末/日历未覆盖年份（B-28）；无日历与各指数日线缺口/错日对照记录。 | 仍开放；本机可做：对生产 K 线/交易日历差异输出原因码与缺失，不伪造；建议数据层收口时纳入 A-15。 |
+| B-29 | PLAN §9.3:331；PLAN §10.3:364 | 日历年度覆盖与生产 K 线交叉校验（生产数据与交易所日历不矛盾）。 | 已覆盖 | 先前检索遗漏：`trading_calendar.rs` 已有 `CrossCheckReport`/`cross_check_kline` 与阈值/Unknown 测试；本地提交 `5ddc169` 新增 `persisted_calendar_cross_check_reports_missing_and_extra_kline_days`：经真实 `load_year`/`TradingCalendar::load_years` 将内置 2026 日历落盘隔离目录并重载，K 线 fixture 缺 2026-03-02、多 2026-02-17 → checked、mismatch_count=2、两日 Unknown；定向 1 passed + 全量 gate。见验收补充轮 §5.3。 | 已覆盖交易日历落盘/加载与交叉校验 API 的本地验收（fixture 日期来自内置日历，非抓取生产库 K 线）；真实/全量生产 K 线逐日对照与健康页自动接线仍未做，不宣称生产数据全量一致。 |
 | B-30 | PLAN §9.3:331；src/app.js:3315,3376；tests/render-boundary.test.js | 浏览模式/网页预览下研报按钮能力契约（生成/保存/导出哪些可用/禁用提示）。 | 已覆盖 | 本地提交 `4803ee1`：`research-model.js` 的 `researchActionPolicy` + `app.js` 8 个研报按钮统一 `aria-disabled`/`data-desktop-only`/标题「仅桌面版」/可见后缀与点击守卫，`setBusyButton` 保留禁用态；8 命令与 `commands.rs` serve unsupported 一致。`node --test tests\research-model.test.js tests\render-boundary.test.js` → 51 passed；全量 gate 通过（Node 197 passed / 0 failed）。见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md` §1.3。 | 已按 2026-12-16 口径实现：serve/demo 的 build/generate/save/export/import/parse/save financial/evidence pack 按钮禁用并标「仅桌面版」，Tauri 全可用；`fetch_stock_financials` 不属本机文件/写盘清单（serve dispatch 可用，demo 原 unsupported 保留）。限定：模型/静态契约通过，尚无真实浏览器截图。 |
 | B-31 | PLAN §9.3:331；PLAN §10.3:364；render §4.2/§5；CH:55-68 | AI 草稿/保存竞态与后台刷新覆盖编辑区（含 AI 草稿真正回滚）。 | 已覆盖 | render 验收 §4.2/§5 记录 `discardAiDraft`/`canRedrawEditor` 与动态回归；CH:55-68（1.5.0.2）记录确认放弃恢复已保存值、修移除 `renderAiPackagePanel` 无条件清标志；`tests/view-guard.test.js`/`render-boundary.test.js` 覆盖。 | 已覆盖；真实桌面冷启动 IPC 延迟仍见 C-08。 |
 | B-32 | PLAN §9.3:331；CH:177；commit 6027d65；s7-s9:72 | serve Windows 用户/登录会话绑定实现（代码与单测层）。 | 已覆盖 | CH:177（1.4.0.7）记录 API 绑定当前 Windows 用户/登录会话（TCP 所有者 PID→SID/session），其他用户持 token 也拒绝；提交 `6027d65 fix(serve): bind API access to the current Windows user and session`；有 serve 用户/会话测试。 | 代码/单测层覆盖；真实第二 Windows 用户/共享主机行为见 D-02。 |
@@ -126,8 +127,8 @@
 | C-02 | att11:155-164 | attempt-11 有界实测：本机 E:\Shisui 1.2.15→1.2.30 静默安装器 `/S` 升级 exit 0 与结果核验。 | 已覆盖 | att11:155-164 记录 `/S` exit 0、版本/哈希、卸载清单/快捷方式/任务/持仓哈希一致；明确是静默安装器，不是 App 内一键更新。 | 仅此有界用例已覆盖；保留为历史证据，不能外推完整 INSTALL_REAL（C-01）。 |
 | C-03 | att11:140-153,166-170；att12:92；native §3 | 1.2.15 App 内一键更新曾 FAILED（旧助手 Get-FileHash 不可用）及历史入口复测。 | 明确不做 | att11:140-153 记录旧助手 `Get-FileHash` 不可用失败与日志；同报告改为 .NET SHA-256；att11:164/170 明确 1.2.30 之后一键链尚未验证；1.5.1 已改原生 helper 取代旧助手路径；原始 1.2.15 App 内入口未复测。 | 2026-12-16 用户拍板：旧更新入口（1.2.15 App 内旧链）不追溯；只验当前 1.5.2+ 的 /S、/UPDATEVIEW、跨版本原位升级/卸载/回滚；本行保留历史失败证据，不再作为待修补项。 |
 | C-04 | att16:30-34；native:138-139；acc152 §4.3,§5 | attempt-16（1.3.3）未完成：真实点击安装/重启链路、受控 info/进度 vs 真实 check_update 弹层、隔离 VM 覆盖 1.2.30→1.3.3、1.3.2→1.3.3、失败回滚与任务保持。 | 明确不做 | att16:30-34 明列未完成与 UI_MOCK 受控数据；后来 1.5.1/1.5.2 改为原生 helper 并通过本地签名源验证（acc152 §4.3），但 1.3.3 旧 UI 路径未补测；native:138 仅用户报告更新无弹窗；2026-12-16 用户实测单次 1.5.1→1.5.2 见 C-16，不覆盖 1.3.3 旧 UI 路径或受控弹层。 | 2026-12-16 用户拍板：旧 1.3.3 更新 UI 路径不追溯；只验当前 1.5.2+ 的真实 /S、/UPDATEVIEW、跨版本原位升级/卸载/回滚与更新弹层；审核 Step2/VM 矩阵覆盖当前版本。 |
-| C-05 | att08:142；att10:140；att11:126 | 反复 NOT_RUN：B2 真实供应商一侧失败/回退注入。 | 仍开放 | att08:142、att10:140、att11:126 明列真实供应商故障注入未做；当前有 SourceRouter failover/circuit breaker 单测（`source_router_failover_and_circuit_breaker_and_sqlite_degradation`）与 fixture 路由，非真实上游/代理故障注入。 | 本机可做受控代理/本地 fixture 返回错误、超时、坏包、半包，测主备切换/熔断/降级；需网络控制环境。 |
-| C-06 | att08:74-76,141；att10:68-72,139；att11:65 | B3.2：构造短/长缓存（短序列末价 5 元、长序列末价 4 元）并驱动桌面与日报两个生产入口的离线回放。 | 仍开放 | att08:74-76/141、att10:68-72/139、att11:65 均明列 NOT_RUN；现有 `report_table_uses_shared_quote_and_never_tech_fallback`、`shared_quote_drives_market_value_500` 等函数级测试。 | 本机可做：隔离 APPDATA/data-dir 放 5/4 元夹具缓存，分别调用真实桌面取数命令与 `--report` 入口；不需要 VM。 |
+| C-05 | att08:142；att10:140；att11:126 | 反复 NOT_RUN：B2 真实供应商一侧失败/回退注入。 | 已覆盖 | 本地提交 `b07afd2` 新增 `source_registry::tests::source_router_handles_real_local_provider_faults_and_degrades`：真实 loopback TCP 上游依次返回 429 / Content-Length 不符半包 / 响应超时 / 503，真实 ureq HTTP + JSON 解析后由生产 SourceRouter 走主备切换、三次失败熔断跳过（skipped_circuit_open）、全在线失败降级 SQLite stale；定向 1 passed；全量 gate TEST_OK。见验收补充轮 §5.2。 | 已覆盖**受控本地 loopback 上游**真实 HTTP 故障注入与回退（429/半包/超时/503 → 主备切换、熔断、SQLite 降级）。限定：不是公网供应商实时故障/代理环境，不能宣称真实联网供应商故障通过；真实联网仍 NOT_RUN。 |
+| C-06 | att08:74-76,141；att10:68-72,139；att11:65 | B3.2：构造短/长缓存（短序列末价 5 元、长序列末价 4 元）并驱动桌面与日报两个生产入口的离线回放。 | 已覆盖 | 本地提交 `42e4eea` + `602b983`：真实 `--serve --data-dir` get_quote_snapshot 用写入的短缓存 5/长缓存 4 断言返回 5（smoke `SERVE_QUOTE_SHORT_CACHE_5_OK`）；`offline_5_vs_4_quote_cache_replays_into_shared_report_owner` 用显式缓存目录变体真实读取短=5/长=4，并由 `generate_daily_report_with` 生产装配写出 `5.000 | 3.000 | 100 | +66.7%` 且不出现 4 元回退；定向 1 passed + 全量测试 539 passed；见验收补充轮 §5.1。 | 已覆盖 5/4 元短长缓存双入口离线回放：真实桌面 `--serve get_quote_snapshot` 用短缓存 5；日报生产核心用共享报价 5、250 日技术缓存 4 且不把 4 当现价。限定：`--report` 外部进程/网络 `fetch_market(true)` 阶段未在离线夹具启动，固定 MarketSnapshot 注入后走后段真实装配；显式缓存目录变体不触碰真实 APPDATA。 |
 | C-07 | att08:143；att10:141；att11:126；ui1:165；ui2:163；ui3:215 | A2：原生文件选择器竞态/长保存冻结与选择器返回后的当前工作面校验。 | 仍开放 | att08:143、att10:141、att11:126、ui1/2/3 原生选择器 NOT_RUN；后续 T3 修了忙态/焦点/AI 草稿与表单，但没有真实原生 picker 竞态/长保存冻结 E2E。 | 需桌面本机（原生对话框自动化或人工+故障延迟注入）；可与 B-03/B-11 合并一组桌面测试。 |
 | C-08 | att08:144；render §4.2/§5；CH:55-68 | B4：冷启动与纪律 A/B 竞态（IPC 延迟注入、后台刷新期间草稿/确认状态）。 | 仍开放 | att08:144 明列 IPC 延迟注入 NOT_RUN；T3 render 验收以单测/动态守卫/Edge 覆盖 AI 草稿、纪律勾选忙态/焦点与后台刷新；缺真实桌面冷启动 IPC 延迟注入。 | 桌面本地 E2E 可用延迟注入/受控命令回执验证；需真实 WebView2/Tauri。 |
 | C-09 | att08:145；att10:143；att11:126；ui1:166；ui2:164；ui3:216 | 系统 125%/150% DPI 真实缩放（非 WebView2 强制缩放/CDP DPR 模拟）。 | 仍开放 | 上述报告均明列系统 DPI NOT_RUN；ui1/2/3 仅模拟 DPR/强制 scale；无 Windows 显示缩放实测。 | 需隔离 Windows 会话或 VM 设置显示缩放 125%/150% 后检查布局/图表/命中；本机修改会影响用户桌面，建议 VM。 |

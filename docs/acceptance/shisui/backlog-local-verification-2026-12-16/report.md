@@ -76,3 +76,34 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test
 - 相关账本：`docs/acceptance/shisui/backlog-ledger-2026-12-16/report.md`（B-02/B-05/B-30 → 已覆盖；统计 92 行：已覆盖 32 / 仍开放 51 / 明确不做 9 / 无法确认 0）。
 - 已 push 的文档：`c67acc5` 决策记录、`59dbd71` 上证50 规格与 VM 清单；GitHub Actions 最新成功 run `49831641417`（`59dbd71`）；较早 `c67acc5` 的 run `49831053742` 被后续 push 取消（cancelled，superseded）。
 - 本地功能/测试提交（未 push）：`6274992`、`81fb0ec`、`2239de6`、`4803ee1`。
+
+## 5. 补充轮（2026-12-17 00:25–01:05）：恢复的缓存回放、供应商故障注入、日历/ERP 校验与桌面 E2E 尝试
+
+### 5.1 C-06 5/4 元短/长缓存双入口离线回放（已覆盖，限定）
+- 生产代码轻量重构（无行为变化）：`report::generate_daily_report_from_snapshot` 拆为生产 `generate_daily_report` 仍先 `fetch_market(true)` 再调用 `generate_daily_report_with`；后者把 data-dir、持仓读取、共享报价、K 线取数作为参数注入，生产包装始终传真实 `store::data_dir()` / `data::holding_quotes` / `data::sina_kline`。数据层新增显式缓存目录变体：`cached_json_route_with_validated_in_dir`、`sina_kline_with_cache_dir`、`holding_quotes_with_cache_dir`；原 `sina_kline_with`/`holding_quotes` 仍使用真实 `cache_dir()`。
+- 离线测试：`core::report::hs300_report_tests::offline_5_vs_4_quote_cache_replays_into_shared_report_owner`。隔离目录写入 `kline_sh510300_1_<今日>.json` 末价 **5**、`kline_sh510300_250_<今日>.json` 末价 **4**；调用真实缓存读取变体断言短缓存得 5、长缓存得 4；再走报告生产装配（持仓闭包、共享报价 5、250 日技术缓存 4、渲染、写盘）断言报告明细为 `5.000 | 3.000 | 100 | +66.7%` 且不出现 `4.000 ... +33.3%`；报告写入注入数据目录 `reports/`。定向测试 1 passed。
+- 真实桌面取数命令：增强 `scripts/smoke_release.ps1`，在真实 `--serve --data-dir` 进程里写入同一 5/4 缓存对，调用真实 `/api/invoke` 的 `get_quote_snapshot`，断言短缓存返回 `price=5`、`date=2026-12-16`；实际输出 `SERVE_QUOTE_SHORT_CACHE_5_OK`、`SMOKE_OK`（debug 1.5.2 exe 与全量 gate 均通过）。
+- **边界**：`--report` 的外部进程与网络 `fetch_market(true)` 阶段**未在离线夹具中实际启动**（避免真实联网/真实 APPDATA）；离线回放以固定 `MarketSnapshot` 替代网络前置，验证其后的真实报告生产装配、真实 250 日缓存与真实共享报价归属。原 `42e4eea` 曾用进程级 `DATA_DIR_OVERRIDE` 导致并行测试互相影响，已由 `602b983` 改为显式目录注入并恢复全量绿灯；最终不触碰真实 APPDATA。
+- 提交：`42e4eea test(report): replay 5-vs-4 quote caches through desktop and report paths`、`602b983 fix(test): scope quote cache replay to explicit data dirs`（均本地，未 push）。
+
+### 5.2 C-05 供应商一侧失败/恢复注入（已覆盖，限定：本地受控上游）
+- 新增测试：`core::source_registry::tests::source_router_handles_real_local_provider_faults_and_degrades`（`b07afd2`）。测试在 `127.0.0.1:0` 启动真实 TCP 上游，按真实 HTTP 协议依次返回：429 Too Many Requests、200 但 `Content-Length` 不符的半包、延迟超过客户端 200ms 的超时响应、503 Service Unavailable；provider 闭包用真实 `ureq` HTTP 调用并解析 JSON，再由生产 `SourceRouter::route_at` 执行。
+- 断言：主源 `eastmoney` 失败后自动切备源 `legu` 成功；连续三次失败后熔断，下一次调用 `skipped_circuit_open` 只走备源；当所有在线端点均返回 503 时，路由降级到 SQLite 快照（`sqlite_local`、`stale=true`）。定向测试 1 passed（0.41s）。
+- **边界**：本地 loopback 受控故障注入，不是公网供应商实时故障/真实网络代理；未验证外部供应商实际 SLA/抖动。仍不宣称“真实联网供应商故障”通过。
+- 提交：`b07afd2 test(router): inject real local provider HTTP faults and verify fallback`（本地，未 push）。
+
+### 5.3 罗盘有效性：ERP 时效/评估截止/交易日历交叉校验（B-29 已覆盖；B-06/B-07 仅确认既有夹具，真实数据入口仍开放）
+- **B-29**：新增 `core::trading_calendar::tests::persisted_calendar_cross_check_reports_missing_and_extra_kline_days`（`5ddc169`）：经真实 `load_year(&root, 2026)` 将内置 2026 日历原子写入隔离目录，再 `TradingCalendar::load_years` 重新加载；构造 K 线日期（缺 `2026-03-02`、多休市日 `2026-02-17`）驱动 `cross_check_kline`，断言报告 `checked=true`、`mismatch_count=2`、两个错日均为 `DayStatus::Unknown`。定向测试 1 passed。**限定**：K 线日期为从真实内置日历派生的 fixture，未对生产库抓取的实时全量 K 线逐日对照；不宣称生产数据全量交叉验收。
+- **B-06/B-07**：复跑既有 `erp_requires_a_recent_common_date`、`assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history`、`out_of_range_pe_and_dividend_are_rejected`（均在隔离灯具数据上、定向/全量测试通过），确认“共同日落后 20 天 => 无 ERP + R_HISTORICAL_SNAPSHOT”“PE 20000/股息 60 超域被拒”“评估日独立 + 历史未覆盖阻断”逻辑成立；**未新增真实/存档数据入口验收**，可靠 PIT 发布时间仍缺，故 B-06/B-07 在账本保持仍开放。
+- 附带修复测试日期漂移：`core::hs300::tests::evidence_builder_joins_pit_constituents_weights_breadth_flow_announcements_and_partial_coverage` 在跨过 2026-12-16 零点后，新库 v3 `applied_at` 变为 2026-12-17 导致固定 as_of 夹具变 partial；`d522d37` 在该测试夹具中将 `schema_migrations` v3 applied_at 固定为 2026-12-16，不改生产代码。
+
+### 5.4 第 2 步真实桌面壳 E2E（仍 NOT_RUN；已尝试 CUA 但未交互）
+- 只读环境核对：安装的 `E:\Shisui\Shisui.exe` FileVersion/ProductVersion **1.5.2**（23,738,368 B）；系统已有一个 Shisui 进程（PID 23616，路径 `E:\Shisui\Shisui.exe`，窗口标题 `com.shisui.desk-siw`，本轮未终止/重启它）。
+- Computer Use 探测：`cua.getCapabilities()` 报告 Windows、`sessionLocked=false`、`accessibility=true`、`screenRecording=true`、`systemInput=false`；`cua.listApps()` 仅返回 DSH NEXT、SodaMusic、ZCode、TextInputHost、ApplicationFrameHost，**未列出 Shisui 的可见窗口**；尝试 `cua.getApp("E:\Shisui\Shisui.exe")` 连接已运行实例在 120 秒内超时（无窗口/无响应）。未向应用发送任何键盘/鼠标输入，未导入文件、未 OCR、未改持仓/数据目录。
+- 结论：启动/托盘/单实例/窗口状态、原生选择器+导入落盘、真实 OCR、16:10 计划任务与报告、IME/剪贴板、更新弹层**全部未执行 (NOT_RUN)**；不能用已有 `--serve` 冒烟或 WebView 单元测试替代。
+
+### 5.5 本轮全量门禁与提交
+- `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke` → `TEST_OK`（`GATE_EXIT=0`）：Rust **539 passed / 0 failed / 1 ignored**，helper **6 passed**；Node 各套件合计 **197 passed / 0 failed**；clippy 通过；增强真实进程 smoke 全部输出 `*_OK`（含 `SERVE_QUOTE_SHORT_CACHE_5_OK`、`SERVE_REAL_CONNECTION_CAP_OK`、`SERVE_REAL_HEADER_TIMEOUT_OK elapsed=10.0s`、`SMOKE_OK`）。日志：`target/step1b-gate.log`。
+- 新增本地提交（均未 push，版本保持 **1.5.2**）：`42e4eea`、`b07afd2`、`5ddc169`、`602b983`、`d522d37`；以及随本记录更新的文档提交。`origin/main` 仍为 `59dbd71`，`main` 本地领先（含前轮未推送功能提交）。
+- 更新后账本统计：**92 行 = 已覆盖 35 / 仍开放 48 / 明确不做 9 / 无法确认 0**（A 26: 7/16/3/0；B 38: 21/15/2/0；C 24: 7/15/2/0；D 4: 0/2/2/0）。本轮 C-05、C-06、B-29 改已覆盖（各自限定见上）；B-06/B-07 保持仍开放。
+- 仍未完成/保持开放或 NOT_RUN：B-04（盘前/盘中真实时间入口）、B-06/B-07（真实或存档数据入口/PIT）、B-17（重复证券末行覆盖语义待拍板）、Step2 真实桌面壳 E2E（全部 NOT_RUN）、隔离 VM 矩阵（清单已交付未执行）、真实联网 300 股广度/实时供应商故障、D-01 `recover/qoder-floating-ui` 只读评审。
