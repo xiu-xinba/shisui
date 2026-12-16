@@ -289,6 +289,21 @@ try {
     }
     Write-Output "SERVE_HOLDINGS_CAS_OK"
 
+    # B3.2 offline cache fixture: short 1-day cache last price 5 vs long 250-day cache last price 4.
+    # Real --serve get_quote_snapshot (desktop snapshot command) must use the shared short cache (5).
+    $cacheDir = Join-Path $dataDir "cache"
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $cacheToday = Get-Date -Format "yyyyMMdd"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_1_$cacheToday.json"), '[{"date":"2026-12-16","close":5.0,"volume":100.0}]', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_250_$cacheToday.json"), '[{"date":"2026-12-16","close":4.0,"volume":200.0}]', $utf8NoBom)
+    $quoteSnap = Invoke-ServeApi "get_quote_snapshot" -CommandArgs @{ holdings = $sampleHoldings }
+    $quoteRow = @($quoteSnap.quotes)[0]
+    if (-not $quoteRow -or [double]$quoteRow.price -ne 5.0 -or [string]$quoteRow.date -ne "2026-12-16") {
+        Fail "serve get_quote_snapshot must return short-cache price 5/date 2026-12-16, got $($quoteRow | ConvertTo-Json -Compress)"
+    }
+    Write-Output "SERVE_QUOTE_SHORT_CACHE_5_OK"
+
     $state = (Invoke-ServeApi "get_compass_walkforward_report").status
     if ($state -ne "not_run") { Fail "罗盘报告初始态应为 not_run，实际 $state" }
     Write-Output "COMPASS_NOT_RUN_OK"

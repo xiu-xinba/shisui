@@ -60,8 +60,14 @@ impl PortfolioTotals {
 /// 拉取最新行情（强刷绕过当日缓存读取，缓存文件保留到新内容原子覆盖；
 /// 失败时回退到最后好数据并标记 stale），生成报告。
 pub fn generate_daily_report(target_date: NaiveDate) -> Result<PathBuf> {
-    let target = target_date.format("%Y-%m-%d").to_string();
     let snap = data::fetch_market(true).context("行情拉取失败")?;
+    generate_daily_report_from_snapshot(target_date, &snap)
+}
+
+/// 日报生产逻辑（快照之后的取数/渲染/写盘）；独立入口便于离线夹具回放，
+/// 真实 `--report` 仍先经 `fetch_market(true)` 取得同结构快照。
+fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnapshot) -> Result<PathBuf> {
+    let target = target_date.format("%Y-%m-%d").to_string();
     ensure_target_matches_core(&target, &snap.core_date)?;
 
     let mut results = Vec::new();
@@ -133,7 +139,7 @@ pub fn generate_daily_report(target_date: NaiveDate) -> Result<PathBuf> {
             r.quote_source = Some(if let Some(e) = &q.error { format!("{}：{e}", q.source) } else { q.source.clone() });
         }
     }
-    let md = render(&target, &snap, &results);
+    let md = render(&target, snap, &results);
     // 1.6.0：追加只读沪深300研究数据段；只读本地 DB，失败/缺失只写入缺口，绝不阻塞既有日报。
     let md = format!("{md}\n{}", hs300_section_for_report(&target));
     let dir = store::data_dir().join("reports");
@@ -1044,7 +1050,7 @@ mod tests {
     }
 
     /// 合成一份带 review 的快照（确定性）。
-    fn snapshot_with_review() -> MarketSnapshot {
+    pub(super) fn snapshot_with_review() -> MarketSnapshot {
         let eval = chrono::Local::now().date_naive();
         let mk = |n: usize, base: f64| -> Vec<(String, f64)> {
             (0..n)
@@ -1467,6 +1473,82 @@ mod hs300_report_tests {
             Ok(ev) => render_hs300_evidence_section(&ev),
             Err(e) => format!("status=missing\nreason={e}\n未代填"),
         }
+    }
+
+    /// B3.2 离线回放：在同一隔离数据目录写入短缓存末价 5 元、长缓存末价 4 元，
+    /// 驱动真实共享报价读取、真实 250 日缓存读取与日报生产装配（除前置网络行情快照由
+    /// 固定 MarketSnapshot 注入外，持仓/报价/技术/渲染/写盘均走生产函数）。
+    #[test]
+    fn offline_5_vs_4_quote_cache_replays_into_shared_report_owner() {
+        use crate::core::data;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("quote-cache-dual-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let target = data::current_kline_target();
+        let target_text = target.format("%Y-%m-%d").to_string();
+        let today = chrono::Local::now().format("%Y%m%d").to_string();
+        // 短缓存（供 holding_quotes / 桌面现价与日报共享报价）末价 5；
+        // 长缓存（供 250 日技术观察）末价 4，故意与短缓存不同以捕获旧 4 元回退。
+        let short = serde_json::json!([{"date": target_text, "close": 5.0, "volume": 100.0}]);
+        let long_points: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                let date = target - chrono::Duration::days(39 - i);
+                serde_json::json!({"date": date.format("%Y-%m-%d").to_string(), "close": 4.0, "volume": 200.0})
+            })
+            .collect();
+        let long = serde_json::Value::Array(long_points);
+        std::fs::write(
+            dir.join("cache").join(format!("kline_sh510300_1_{today}.json")),
+            short.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cache").join(format!("kline_sh510300_250_{today}.json")),
+            long.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("holdings.json"),
+            r#"[{"code":"510300","name":"沪深300ETF","cost":3.0,"shares":100.0}]"#,
+        )
+        .unwrap();
+        assert!(
+            crate::core::store::set_data_dir_override(dir.clone()),
+            "test data-dir override must be set once"
+        );
+
+        // 桌面命令（get_quote_snapshot）底层：真实短缓存读取，应得 5 元。
+        let quotes = data::holding_quotes(&["510300".to_string()], false);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].price, Some(5.0), "短缓存末价应为 5: {:?}", quotes[0]);
+        assert_eq!(quotes[0].date, target_text);
+
+        // 日报技术观察底层：真实长缓存读取，末价故意为 4 元。
+        let long_cached = data::sina_kline("sh510300", 250).expect("long cache must be used offline");
+        assert_eq!(long_cached.value.last().unwrap().close, 4.0, "长缓存末价应为 4");
+
+        // 日报生产装配：从 store 读持仓、从 250 缓存做技术观察、从短缓存取共享报价，再渲染写盘。
+        let mut snap = super::tests::snapshot_with_review();
+        snap.core_date = target_text.clone();
+        let path = generate_daily_report_from_snapshot(target, &snap).expect("offline report core");
+        let md = std::fs::read_to_string(&path).expect("read generated report");
+        assert!(md.contains("| 510300 |"), "报告明细缺 510300：{md}");
+        assert!(
+            md.contains("| 5.000 | 3.000 | 100 | +66.7% |"),
+            "共享报价 5 元必须驱动日报市值/浮盈，不能用长缓存 4 元：{md}"
+        );
+        assert!(
+            !md.contains("| 4.000 | 3.000 | 100 | +33.3% |"),
+            "日报不得回退到长缓存 4 元：{md}"
+        );
+        assert!(
+            path.starts_with(dir.join("reports")),
+            "报告必须写入隔离 data-dir: {}",
+            path.display()
+        );
+        assert!(path.is_file());
     }
 }
 
