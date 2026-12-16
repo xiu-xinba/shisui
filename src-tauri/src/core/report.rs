@@ -67,11 +67,38 @@ pub fn generate_daily_report(target_date: NaiveDate) -> Result<PathBuf> {
 /// 日报生产逻辑（快照之后的取数/渲染/写盘）；独立入口便于离线夹具回放，
 /// 真实 `--report` 仍先经 `fetch_market(true)` 取得同结构快照。
 fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnapshot) -> Result<PathBuf> {
+    let data_dir = store::data_dir();
+    generate_daily_report_with(
+        target_date,
+        snap,
+        &data_dir,
+        store::load_holdings,
+        data::holding_quotes,
+        data::sina_kline,
+    )
+}
+
+/// 日报生产核心：数据目录与取数闭包可注入，生产入口始终传真实 `store::data_dir`/网络取数；
+/// 离线回放只替换缓存目录与网络前置，不触碰全局 APPDATA。
+#[allow(clippy::too_many_arguments)]
+fn generate_daily_report_with<H, Q, K>(
+    target_date: NaiveDate,
+    snap: &MarketSnapshot,
+    data_dir: &Path,
+    load_holdings: H,
+    holding_quotes: Q,
+    kline: K,
+) -> Result<PathBuf>
+where
+    H: FnOnce() -> Result<Vec<Holding>>,
+    Q: Fn(&[String], bool) -> Vec<data::QuotePoint>,
+    K: Fn(&str, u32) -> Result<data::Cached<Vec<data::IndexPoint>>>,
+{
     let target = target_date.format("%Y-%m-%d").to_string();
     ensure_target_matches_core(&target, &snap.core_date)?;
 
     let mut results = Vec::new();
-    for h in store::load_holdings().context("读取持仓失败")? {
+    for h in load_holdings().context("读取持仓失败")? {
         if h.code.trim().is_empty() {
             results.push(HoldingResult {
                 holding: h,
@@ -94,7 +121,7 @@ fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnap
             });
             continue;
         };
-        let points = data::sina_kline(&symbol, 250).map(|c| c.value);
+        let points = kline(&symbol, 250).map(|c| c.value);
         let price = points
             .as_ref()
             .ok()
@@ -128,7 +155,7 @@ fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnap
 
     // B3.2：日报与桌面共用 holding_quotes；技术观察的 250 条只用于指标。
     let codes: Vec<String> = results.iter().map(|r| r.holding.code.trim().to_string()).collect();
-    let quote_map: std::collections::BTreeMap<String, data::QuotePoint> = data::holding_quotes(&codes, false)
+    let quote_map: std::collections::BTreeMap<String, data::QuotePoint> = holding_quotes(&codes, false)
         .into_iter()
         .map(|q| (q.code.clone(), q))
         .collect();
@@ -141,8 +168,8 @@ fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnap
     }
     let md = render(&target, snap, &results);
     // 1.6.0：追加只读沪深300研究数据段；只读本地 DB，失败/缺失只写入缺口，绝不阻塞既有日报。
-    let md = format!("{md}\n{}", hs300_section_for_report(&target));
-    let dir = store::data_dir().join("reports");
+    let md = format!("{md}\n{}", hs300_section_for_report(data_dir, &target));
+    let dir = data_dir.join("reports");
     write_report_files(&dir, &target, &md)
 }
 
@@ -914,9 +941,8 @@ pub(crate) fn render_hs300_evidence_section(ev: &crate::core::hs300::Hs300Eviden
     out
 }
 
-fn hs300_section_for_report(target: &str) -> String {
-    let data_dir = store::data_dir();
-    match crate::core::db::ShisuiDb::open_at(&data_dir)
+fn hs300_section_for_report(data_dir: &Path, target: &str) -> String {
+    match crate::core::db::ShisuiDb::open_at(data_dir)
         .and_then(|db| crate::core::hs300::build_hs300_evidence(&db, target, None))
     {
         Ok(ev) => render_hs300_evidence_section(&ev),
@@ -1514,25 +1540,39 @@ mod hs300_report_tests {
             r#"[{"code":"510300","name":"沪深300ETF","cost":3.0,"shares":100.0}]"#,
         )
         .unwrap();
-        assert!(
-            crate::core::store::set_data_dir_override(dir.clone()),
-            "test data-dir override must be set once"
-        );
+        let cache_dir = dir.join("cache");
 
-        // 桌面命令（get_quote_snapshot）底层：真实短缓存读取，应得 5 元。
-        let quotes = data::holding_quotes(&["510300".to_string()], false);
+        // 桌面命令（get_quote_snapshot）底层：真实短缓存读取（显式缓存目录，不写全局 APPDATA），应得 5 元。
+        let quotes = data::holding_quotes_with_cache_dir(&cache_dir, &["510300".to_string()], false);
         assert_eq!(quotes.len(), 1);
         assert_eq!(quotes[0].price, Some(5.0), "短缓存末价应为 5: {:?}", quotes[0]);
         assert_eq!(quotes[0].date, target_text);
 
         // 日报技术观察底层：真实长缓存读取，末价故意为 4 元。
-        let long_cached = data::sina_kline("sh510300", 250).expect("long cache must be used offline");
+        let long_cached = data::sina_kline_with_cache_dir(&cache_dir, "sh510300", 250, false)
+            .expect("long cache must be used offline");
         assert_eq!(long_cached.value.last().unwrap().close, 4.0, "长缓存末价应为 4");
 
         // 日报生产装配：从 store 读持仓、从 250 缓存做技术观察、从短缓存取共享报价，再渲染写盘。
         let mut snap = super::tests::snapshot_with_review();
         snap.core_date = target_text.clone();
-        let path = generate_daily_report_from_snapshot(target, &snap).expect("offline report core");
+        let path = generate_daily_report_with(
+            target,
+            &snap,
+            &dir,
+            || {
+                Ok(vec![crate::core::store::Holding {
+                    code: "510300".to_string(),
+                    name: "沪深300ETF".to_string(),
+                    cost: 3.0,
+                    shares: 100.0,
+                    ..Default::default()
+                }])
+            },
+            |codes, force| data::holding_quotes_with_cache_dir(&cache_dir, codes, force),
+            |symbol, datalen| data::sina_kline_with_cache_dir(&cache_dir, symbol, datalen, false),
+        )
+        .expect("offline report core");
         let md = std::fs::read_to_string(&path).expect("read generated report");
         assert!(md.contains("| 510300 |"), "报告明细缺 510300：{md}");
         assert!(
@@ -1551,4 +1591,3 @@ mod hs300_report_tests {
         assert!(path.is_file());
     }
 }
-

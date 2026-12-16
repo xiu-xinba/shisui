@@ -793,9 +793,19 @@ pub fn sina_kline_with(
     datalen: u32,
     force: bool,
 ) -> Result<Cached<Vec<IndexPoint>>> {
+    sina_kline_with_cache_dir(&crate::core::data::cache_dir(), symbol, datalen, force)
+}
+/// 与 `sina_kline_with` 相同，但缓存目录显式传入（离线夹具回放不触碰真实 APPDATA）。
+pub fn sina_kline_with_cache_dir(
+    cache_dir: &std::path::Path,
+    symbol: &str,
+    datalen: u32,
+    force: bool,
+) -> Result<Cached<Vec<IndexPoint>>> {
     // 历史序列（指数与 ETF）都套目标日；1 根日线的报价快照保留最新价。
     let target = kline_target_for(datalen);
-    let mut cached = cached_json_route_with_validated(
+    let mut cached = cached_json_route_with_validated_in_dir(
+        cache_dir,
         &format!("kline_{symbol}_{datalen}"),
         force,
         &|points: &Vec<IndexPoint>| match target {

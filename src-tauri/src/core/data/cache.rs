@@ -284,18 +284,18 @@ pub fn cached_json_route_with<T: Serialize + serde::de::DeserializeOwned>(
         Err(e) => fallback_cache_in(&dir, key, e),
     }
 }
-/// 带内容校验的 SourceRouter 路径入口（K 线使用）。
-pub fn cached_json_route_with_validated<T: Serialize + serde::de::DeserializeOwned>(
+/// 带内容校验的 SourceRouter 路径入口（K 线使用）；缓存目录显式传入（离线回放/夹具测试不碰全局 APPDATA）。
+pub fn cached_json_route_with_validated_in_dir<T: Serialize + serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
     key: &str,
     bypass_today: bool,
     accept: &dyn Fn(&T) -> bool,
     retry_after: Option<std::time::Duration>,
     fetch: impl FnOnce() -> Result<Cached<T>>,
 ) -> Result<Cached<T>> {
-    let dir = cache_dir();
-    match cached_json_in_route_validated(&dir, key, fetch, bypass_today, accept, retry_after) {
+    match cached_json_in_route_validated(dir, key, fetch, bypass_today, accept, retry_after) {
         Ok(v) => Ok(v),
-        Err(e) => fallback_cache_in(&dir, key, e),
+        Err(e) => fallback_cache_in(dir, key, e),
     }
 }
 /// 带内容校验的当日 JSON 缓存（B3）：缓存命中与新鲜抓取都必须通过 validate；

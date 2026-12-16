@@ -1533,6 +1533,14 @@ where
     result
 }
 pub fn holding_quotes(codes: &[String], force: bool) -> Vec<QuotePoint> {
+    holding_quotes_with_cache_dir(&crate::core::data::cache_dir(), codes, force)
+}
+/// 与 `holding_quotes` 共用同一套报价读取/归一化逻辑，但缓存目录显式传入（离线回放）。
+pub fn holding_quotes_with_cache_dir(
+    cache_dir: &std::path::Path,
+    codes: &[String],
+    force: bool,
+) -> Vec<QuotePoint> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for code in codes {
@@ -1552,7 +1560,7 @@ pub fn holding_quotes(codes: &[String], force: bool) -> Vec<QuotePoint> {
         };
         let key = format!("{symbol}|1|{force}");
         match quote_points_with(&key, || {
-            sina_kline_with(&symbol, 1, force)
+            sina_kline_with_cache_dir(cache_dir, &symbol, 1, force)
                 .map(|c| c.value)
                 .map_err(|e| format!("{e:#}"))
         }) {
