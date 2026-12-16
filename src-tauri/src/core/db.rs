@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexValuationRow {
@@ -68,6 +68,90 @@ pub struct PackImportReport {
     pub skipped_datasets: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResearchIndexConstituent {
+    pub index_code: String,
+    pub con_code: String,
+    pub effective_from: String,
+    pub effective_to: Option<String>,
+    pub announced_at: Option<String>,
+    pub observed_as_of: String,
+    pub source: String,
+    pub fetched_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResearchIndexWeight {
+    pub index_code: String,
+    pub con_code: String,
+    pub weight_as_of: String,
+    pub weight: Option<f64>,
+    pub source: String,
+    pub observed_as_of: String,
+    pub fetched_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EtfShareDailyRow {
+    pub fund_code: String,
+    pub trade_date: String,
+    pub total_shares_10k: String,
+    pub unit: String,
+    pub source: String,
+    pub provisional: bool,
+    pub fetched_at: String,
+    pub available_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StockDailyAdjRow {
+    pub stock_code: String,
+    pub trade_date: String,
+    pub close: f64,
+    pub adj_kind: String,
+    pub source: String,
+    pub fetched_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IndexBreadthDailyRow {
+    pub index_code: String,
+    pub trade_date: String,
+    pub universe_as_of: String,
+    pub method_version: String,
+    pub expected_count: i64,
+    pub eligible_count: i64,
+    pub above_count: Option<i64>,
+    pub pct: Option<f64>,
+    pub status: String,
+    pub source: String,
+    pub calculated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnnouncementRow {
+    pub announcement_id: String,
+    pub security_code: String,
+    pub org_id: Option<String>,
+    pub title: String,
+    pub announcement_at: String,
+    pub category: Option<String>,
+    pub adjunct_url: Option<String>,
+    pub adjunct_size: Option<i64>,
+    pub source: String,
+    pub fetched_at: String,
+    pub hash: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StockFinancialVersionQuery {
+    pub series: FinancialSeries,
+    pub knowledge_cutoff: String,
+    pub coverage_start: String,
+    pub coverage_partial: bool,
+    pub coverage_reason: Option<String>,
+}
+
 pub type IndexValuationPoint = (String, Option<f64>, Option<f64>, Option<f64>);
 pub type MacroPointInput<'a> = (&'a str, Option<f64>, Option<&'a str>, Option<&'a str>);
 
@@ -88,6 +172,29 @@ fn now_iso() -> String {
 
 fn opt_finite(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite())
+}
+
+/// 严格 ISO 日期（YYYY-MM-DD，真实日历日）；PIT/迁移字段校验共用。
+pub fn valid_iso_date(v: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok() && v.len() == 10
+}
+
+fn valid_decimal_nonneg(v: &str) -> bool {
+    let s = v.trim();
+    if s.is_empty() { return false; }
+    let mut dot = false;
+    let mut digits = 0usize;
+    for ch in s.chars() {
+        if ch == '.' {
+            if dot { return false; }
+            dot = true;
+        } else if ch.is_ascii_digit() {
+            digits += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0
 }
 
 impl ShisuiDb {
@@ -276,6 +383,161 @@ impl ShisuiDb {
             }
             self.migrate_v2()?;
         }
+        if applied < 3 {
+            // v2→v3：先留下一致快照；失败中止，不覆盖旧库。
+            if had_existing_schema {
+                self.backup_before_v3()?;
+            }
+            self.migrate_v3()?;
+        }
+        Ok(())
+    }
+
+    /// v2→v3：迁移前单文件一致快照；失败即中止迁移（备份不可用/失败不得继续改写用户库）。
+    fn backup_before_v3(&self) -> Result<(), String> {
+        let backup = self.data_dir.join("shisui.db.pre-v3.bak");
+        if backup.exists() {
+            let usable = backup.is_file()
+                && std::fs::metadata(&backup).map(|m| m.len() > 0).unwrap_or(false);
+            if !usable {
+                return Err(format!(
+                    "v2→v3 迁移前备份失败：{} 已存在但不是可用的备份文件；已中止迁移",
+                    backup.display()
+                ));
+            }
+            return Ok(());
+        }
+        let backup_text = backup.to_string_lossy().to_string();
+        self.conn
+            .execute("VACUUM INTO ?1;", params![backup_text])
+            .map_err(|e| format!("v2→v3 迁移前 VACUUM INTO 备份失败（已中止迁移）：{e}"))?;
+        Ok(())
+    }
+
+    /// v3 迁移（加法表 + 财报版本表）：不改变旧表行；把 v2 当前已知版本复制到版本表。
+    fn migrate_v3(&mut self) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("v3 迁移开启事务失败：{e}"))?;
+        tx.execute_batch(
+            "
+            CREATE TABLE stock_financials_versions (
+                stock_code TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                report_type TEXT NOT NULL CHECK(report_type IN ('annual', 'semi', 'q1', 'q3', 'interim')),
+                disclosed_at TEXT NOT NULL,
+                industry TEXT,
+                is_financial_sector INTEGER,
+                revenue REAL,
+                net_profit REAL,
+                ocf REAL,
+                capex REAL,
+                equity REAL,
+                total_liabilities REAL,
+                total_shares REAL,
+                dividend_per_share REAL,
+                roe REAL,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (stock_code, period_end, disclosed_at)
+            );
+            CREATE INDEX idx_stock_financials_versions_cutoff
+                ON stock_financials_versions(stock_code, period_end, disclosed_at);
+            CREATE TABLE index_constituents (
+                index_code TEXT NOT NULL,
+                con_code TEXT NOT NULL,
+                effective_from TEXT NOT NULL,
+                effective_to TEXT,
+                announced_at TEXT,
+                observed_as_of TEXT NOT NULL,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (index_code, con_code, effective_from, observed_as_of)
+            );
+            CREATE TABLE index_weights (
+                index_code TEXT NOT NULL,
+                con_code TEXT NOT NULL,
+                weight_as_of TEXT NOT NULL,
+                weight REAL,
+                source TEXT NOT NULL,
+                observed_as_of TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (index_code, con_code, weight_as_of)
+            );
+            CREATE TABLE etf_share_daily (
+                fund_code TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                total_shares_10k TEXT NOT NULL,
+                unit TEXT NOT NULL DEFAULT '10k',
+                source TEXT NOT NULL,
+                provisional INTEGER NOT NULL DEFAULT 0,
+                fetched_at TEXT NOT NULL,
+                available_at TEXT,
+                PRIMARY KEY (fund_code, trade_date)
+            );
+            CREATE TABLE stock_daily_adj (
+                stock_code TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                close REAL NOT NULL,
+                adj_kind TEXT NOT NULL DEFAULT 'qfq',
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (stock_code, trade_date)
+            );
+            CREATE TABLE index_breadth_daily (
+                index_code TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                universe_as_of TEXT NOT NULL,
+                method_version TEXT NOT NULL,
+                expected_count INTEGER NOT NULL,
+                eligible_count INTEGER NOT NULL,
+                above_count INTEGER,
+                pct REAL,
+                status TEXT NOT NULL,
+                source TEXT NOT NULL,
+                calculated_at TEXT NOT NULL,
+                PRIMARY KEY (index_code, trade_date, universe_as_of, method_version)
+            );
+            CREATE TABLE announcements (
+                announcement_id TEXT PRIMARY KEY,
+                security_code TEXT NOT NULL,
+                org_id TEXT,
+                title TEXT NOT NULL,
+                announcement_at TEXT NOT NULL,
+                category TEXT,
+                adjunct_url TEXT,
+                adjunct_size INTEGER,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                hash TEXT
+            );
+            CREATE INDEX idx_announcements_code_time
+                ON announcements(security_code, announcement_at);
+            ",
+        )
+        .map_err(|e| format!("v3 迁移创建新表失败：{e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO stock_financials_versions (
+                stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                revenue, net_profit, ocf, capex, equity, total_liabilities,
+                total_shares, dividend_per_share, roe, source, fetched_at
+             )
+             SELECT stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                    revenue, net_profit, ocf, capex, equity, total_liabilities,
+                    total_shares, dividend_per_share, roe, source, fetched_at
+             FROM stock_financials
+             WHERE disclosed_at != '';",
+            [],
+        )
+        .map_err(|e| format!("v3 迁移复制既有财报版本失败：{e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?1);",
+            params![now_iso()],
+        )
+        .map_err(|e| format!("v3 迁移写入 schema_migrations 失败：{e}"))?;
+        tx.commit()
+            .map_err(|e| format!("v3 迁移提交事务失败：{e}"))?;
         Ok(())
     }
 
@@ -935,6 +1197,31 @@ impl ShisuiDb {
                         fetched_at = excluded.fetched_at;",
                 )
                 .map_err(|e| format!("准备 stock_financials UPSERT 失败：{e}"))?;
+            // v3：同一报告期多披露/修订版本保留在版本表；latest 表仍保留最新一行供旧接口使用。
+            let mut version_stmt = tx
+                .prepare(
+                    "INSERT INTO stock_financials_versions (
+                        stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                        revenue, net_profit, ocf, capex, equity, total_liabilities,
+                        total_shares, dividend_per_share, roe, source, fetched_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                     ON CONFLICT(stock_code, period_end, disclosed_at) DO UPDATE SET
+                        report_type = excluded.report_type,
+                        industry = excluded.industry,
+                        is_financial_sector = excluded.is_financial_sector,
+                        revenue = excluded.revenue,
+                        net_profit = excluded.net_profit,
+                        ocf = excluded.ocf,
+                        capex = excluded.capex,
+                        equity = excluded.equity,
+                        total_liabilities = excluded.total_liabilities,
+                        total_shares = excluded.total_shares,
+                        dividend_per_share = excluded.dividend_per_share,
+                        roe = excluded.roe,
+                        source = excluded.source,
+                        fetched_at = excluded.fetched_at;",
+                )
+                .map_err(|e| format!("准备 stock_financials_versions UPSERT 失败：{e}"))?;
 
             for r in reports {
                 if r.code.trim().is_empty() || r.period.trim().is_empty() {
@@ -973,6 +1260,30 @@ impl ShisuiDb {
                     fetched_at
                 ])
                 .map_err(|e| format!("写入 stock_financials 失败：{e}"))?;
+                let disclosed_at = r.disclosed_at.trim();
+                if !disclosed_at.is_empty() {
+                    version_stmt
+                        .execute(params![
+                            r.code.trim(),
+                            r.period.trim(),
+                            report_type,
+                            disclosed_at,
+                            r.industry.as_deref(),
+                            is_fin,
+                            fval("revenue"),
+                            fval("net_profit"),
+                            fval("operating_cash_flow"),
+                            fval("capex"),
+                            fval("equity"),
+                            fval("total_liabilities"),
+                            total_shares,
+                            dps,
+                            roe,
+                            source,
+                            fetched_at
+                        ])
+                        .map_err(|e| format!("写入 stock_financials_versions 失败：{e}"))?;
+                }
                 count += 1;
             }
         }
@@ -1564,6 +1875,296 @@ pub fn maybe_seed_db_at(data_dir: &Path) -> Option<PackImportReport> {
     None
 }
 
+impl ShisuiDb {
+    /// v3 版本历史覆盖起点：迁移到 v3 的日期（此前被 v2 覆盖的旧版本不可恢复）。
+    pub fn financial_coverage_start(&self) -> Result<String, String> {
+        let applied: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT applied_at FROM schema_migrations WHERE version = 3;",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取 v3 版本覆盖起点失败：{e}"))?;
+        Ok(applied
+            .as_deref()
+            .map(|s| s.chars().take(10).collect::<String>())
+            .unwrap_or_default())
+    }
+
+    /// 严格 PIT 财报版本查询：返回 `knowledge_cutoff` 当日/之前已知的最大披露版本。
+    /// v3 版本起点之前的 cutoff 必须显式标注部分覆盖（旧版本无法从 v2 恢复）。
+    pub fn query_stock_financial_versions_at(
+        &self,
+        stock_code: &str,
+        knowledge_cutoff: &str,
+    ) -> Result<StockFinancialVersionQuery, String> {
+        let cutoff = knowledge_cutoff.trim();
+        if !valid_iso_date(cutoff) {
+            return Err(format!("INVALID_KNOWLEDGE_CUTOFF: 需要 YYYY-MM-DD，收到 {cutoff}"));
+        }
+        let coverage_start = self.financial_coverage_start()?;
+        let coverage_partial = !coverage_start.is_empty() && cutoff < coverage_start.as_str();
+        let coverage_reason = coverage_partial.then(|| "PIT_PARTIAL_RESTATEMENTS_BEFORE_V3".to_string());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                        revenue, net_profit, ocf, capex, equity, total_liabilities,
+                        total_shares, dividend_per_share, roe, source
+                 FROM stock_financials_versions v
+                 WHERE v.stock_code = ?1 AND v.disclosed_at != '' AND v.disclosed_at <= ?2
+                   AND v.disclosed_at = (
+                       SELECT MAX(v2.disclosed_at) FROM stock_financials_versions v2
+                       WHERE v2.stock_code = v.stock_code AND v2.period_end = v.period_end
+                         AND v2.disclosed_at != '' AND v2.disclosed_at <= ?2
+                   )
+                 ORDER BY v.period_end ASC, v.disclosed_at DESC;",
+            )
+            .map_err(|e| format!("准备 PIT 财报版本查询失败：{e}"))?;
+        let reports: Vec<FinancialReport> = stmt
+            .query_map(params![stock_code, cutoff], |r| {
+                let code: String = r.get(0)?;
+                let period: String = r.get(1)?;
+                let report_type: String = r.get(2)?;
+                let disclosed_at: String = r.get(3)?;
+                let industry: Option<String> = r.get(4)?;
+                let is_financial_sector = r.get::<_, Option<i64>>(5)?.map(|v| v != 0);
+                let mut fields = BTreeMap::new();
+                let mut put = |k: &str, v: Option<f64>| {
+                    if let Some(val) = v.filter(|x| x.is_finite()) {
+                        fields.insert(k.to_string(), FinancialValue { value: Some(val), raw: format!("{val}"), page: None });
+                    }
+                };
+                let revenue: Option<f64> = r.get(6)?;
+                let net_profit: Option<f64> = r.get(7)?;
+                let ocf: Option<f64> = r.get(8)?;
+                let capex: Option<f64> = r.get(9)?;
+                let equity: Option<f64> = r.get(10)?;
+                let total_liabilities: Option<f64> = r.get(11)?;
+                let total_shares: Option<f64> = r.get(12)?;
+                let dividend_per_share: Option<f64> = r.get(13)?;
+                let roe: Option<f64> = r.get(14)?;
+                let source: String = r.get(15)?;
+                put("revenue", revenue);
+                put("net_profit", net_profit);
+                put("operating_cash_flow", ocf);
+                put("capex", capex);
+                put("equity", equity);
+                put("total_liabilities", total_liabilities);
+                put("total_shares", total_shares);
+                put("dividend_per_share", dividend_per_share);
+                put("roe", roe);
+                let dividend_cash = match (dividend_per_share, total_shares) {
+                    (Some(dps), Some(sh)) if dps.is_finite() && sh.is_finite() => Some(dps * sh),
+                    _ => None,
+                };
+                Ok(FinancialReport {
+                    version: FINANCIAL_VERSION.to_string(),
+                    code, market: String::new(), company: String::new(), period, disclosed_at,
+                    report_version: report_type, currency: "CNY".to_string(), unit: "元".to_string(),
+                    scope: "consolidated".to_string(), announcement_url: source, normalized: true,
+                    industry, is_financial_sector, roe, dividend_cash, total_shares, fields, notes: Vec::new(),
+                })
+            })
+            .map_err(|e| format!("查询 PIT 财报版本失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取 PIT 财报版本行失败：{e}"))?;
+        let industry = reports.last().and_then(|r| r.industry.clone());
+        let is_financial_sector = reports.last().and_then(|r| r.is_financial_sector);
+        Ok(StockFinancialVersionQuery {
+            series: FinancialSeries { code: stock_code.to_string(), name: String::new(), industry, is_financial_sector, reports },
+            knowledge_cutoff: cutoff.to_string(), coverage_start, coverage_partial, coverage_reason,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn index_constituent_coverage_start(&self, index_code: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row("SELECT MIN(observed_as_of) FROM index_constituents WHERE index_code = ?1;", params![index_code], |r| r.get(0))
+            .map_err(|e| format!("查询成分覆盖起点失败：{e}"))
+    }
+
+    pub fn upsert_index_constituents(&mut self, rows: &[ResearchIndexConstituent]) -> Result<usize, String> {
+        if rows.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction().map_err(|e| format!("开启成分事务失败：{e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("INSERT INTO index_constituents (index_code, con_code, effective_from, effective_to, announced_at, observed_as_of, source, fetched_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(index_code, con_code, effective_from, observed_as_of) DO UPDATE SET effective_to=excluded.effective_to, announced_at=excluded.announced_at, source=excluded.source, fetched_at=excluded.fetched_at;")
+                .map_err(|e| format!("准备成分 UPSERT 失败：{e}"))?;
+            for row in rows {
+                if row.index_code.trim().is_empty() || row.con_code.trim().is_empty() || row.source.trim().is_empty() || row.fetched_at.trim().is_empty() {
+                    return Err("CONSTITUENT_INVALID: 缺少 index_code/con_code/source/fetched_at".to_string());
+                }
+                if !valid_iso_date(&row.effective_from) || !valid_iso_date(&row.observed_as_of) {
+                    return Err(format!("CONSTITUENT_INVALID_DATE: {}", row.con_code));
+                }
+                if let Some(to) = row.effective_to.as_deref() {
+                    if !valid_iso_date(to) || to <= row.effective_from.as_str() {
+                        return Err(format!("CONSTITUENT_INVALID_INTERVAL: {}", row.con_code));
+                    }
+                }
+                if let Some(a) = row.announced_at.as_deref() {
+                    if !valid_iso_date(a) { return Err(format!("CONSTITUENT_INVALID_ANNOUNCED_AT: {}", row.con_code)); }
+                }
+                if row.observed_as_of.as_str() < row.effective_from.as_str() {
+                    return Err(format!("CONSTITUENT_INVALID_OBSERVED_AS_OF: {}", row.con_code));
+                }
+                stmt.execute(params![row.index_code.trim(), row.con_code.trim(), row.effective_from.trim(), row.effective_to.as_deref(), row.announced_at.as_deref(), row.observed_as_of.trim(), row.source.trim(), row.fetched_at.trim()])
+                    .map_err(|e| format!("写入成分失败：{e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交成分事务失败：{e}"))?;
+        Ok(count)
+    }
+
+    pub fn query_index_constituents_at(&self, index_code: &str, as_of: &str, knowledge_cutoff: Option<&str>) -> Result<Vec<ResearchIndexConstituent>, String> {
+        if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+        if let Some(c) = knowledge_cutoff { if !valid_iso_date(c) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {c}")); } }
+        let mut stmt = self.conn.prepare("SELECT index_code, con_code, effective_from, effective_to, announced_at, observed_as_of, source, fetched_at FROM index_constituents WHERE index_code = ?1 AND effective_from <= ?2 AND (effective_to IS NULL OR effective_to > ?2) AND observed_as_of <= ?2 AND (?3 IS NULL OR announced_at IS NULL OR announced_at <= ?3) ORDER BY con_code, observed_as_of DESC, effective_from DESC;")
+            .map_err(|e| format!("准备成分查询失败：{e}"))?;
+        let all = stmt.query_map(params![index_code, as_of, knowledge_cutoff], |r| Ok(ResearchIndexConstituent { index_code: r.get(0)?, con_code: r.get(1)?, effective_from: r.get(2)?, effective_to: r.get(3)?, announced_at: r.get(4)?, observed_as_of: r.get(5)?, source: r.get(6)?, fetched_at: r.get(7)? }))
+            .map_err(|e| format!("查询成分失败：{e}"))?;
+        let mut by_code: BTreeMap<String, ResearchIndexConstituent> = BTreeMap::new();
+        for row in all { let row = row.map_err(|e| format!("读取成分行失败：{e}"))?; by_code.entry(row.con_code.clone()).or_insert(row); }
+        Ok(by_code.into_values().collect())
+    }
+
+    pub fn upsert_index_weights(&mut self, rows: &[ResearchIndexWeight]) -> Result<usize, String> {
+        if rows.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction().map_err(|e| format!("开启权重事务失败：{e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("INSERT INTO index_weights (index_code, con_code, weight_as_of, weight, source, observed_as_of, fetched_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(index_code, con_code, weight_as_of) DO UPDATE SET weight=excluded.weight, source=excluded.source, observed_as_of=excluded.observed_as_of, fetched_at=excluded.fetched_at;")
+                .map_err(|e| format!("准备权重 UPSERT 失败：{e}"))?;
+            for row in rows {
+                if row.index_code.trim().is_empty() || row.con_code.trim().is_empty() || row.source.trim().is_empty() || row.fetched_at.trim().is_empty() || !valid_iso_date(&row.weight_as_of) || !valid_iso_date(&row.observed_as_of) {
+                    return Err("INDEX_WEIGHT_INVALID: 字段缺失或日期非法".to_string());
+                }
+                if row.observed_as_of.as_str() < row.weight_as_of.as_str() { return Err("INDEX_WEIGHT_INVALID_OBSERVED_AS_OF".to_string()); }
+                if let Some(w) = row.weight { if !w.is_finite() || w < 0.0 || w > 100.0 { return Err("INDEX_WEIGHT_OUT_OF_RANGE".to_string()); } }
+                stmt.execute(params![row.index_code.trim(), row.con_code.trim(), row.weight_as_of.trim(), opt_finite(row.weight), row.source.trim(), row.observed_as_of.trim(), row.fetched_at.trim()]).map_err(|e| format!("写入权重失败：{e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交权重事务失败：{e}"))?;
+        Ok(count)
+    }
+
+    pub fn query_index_weights_latest(&self, index_code: &str, as_of: &str) -> Result<Vec<ResearchIndexWeight>, String> {
+        if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+        let mut stmt = self.conn.prepare("SELECT index_code, con_code, weight_as_of, weight, source, observed_as_of, fetched_at FROM index_weights WHERE index_code = ?1 AND observed_as_of <= ?2 AND weight_as_of = (SELECT MAX(weight_as_of) FROM index_weights WHERE index_code = ?1 AND observed_as_of <= ?2 AND weight_as_of <= ?2) ORDER BY con_code;")
+            .map_err(|e| format!("准备权重查询失败：{e}"))?;
+        let rows: Vec<ResearchIndexWeight> = stmt.query_map(params![index_code, as_of], |r| Ok(ResearchIndexWeight { index_code: r.get(0)?, con_code: r.get(1)?, weight_as_of: r.get(2)?, weight: r.get(3)?, source: r.get(4)?, observed_as_of: r.get(5)?, fetched_at: r.get(6)? }))
+            .map_err(|e| format!("查询权重失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取权重行失败：{e}"))?;
+        Ok(rows)
+    }
+
+    pub fn upsert_etf_share_daily(&mut self, rows: &[EtfShareDailyRow]) -> Result<usize, String> {
+        if rows.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction().map_err(|e| format!("开启 ETF 份额事务失败：{e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("INSERT INTO etf_share_daily (fund_code, trade_date, total_shares_10k, unit, source, provisional, fetched_at, available_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(fund_code, trade_date) DO UPDATE SET total_shares_10k=excluded.total_shares_10k, unit=excluded.unit, source=excluded.source, provisional=excluded.provisional, fetched_at=excluded.fetched_at, available_at=excluded.available_at;")
+                .map_err(|e| format!("准备 ETF 份额 UPSERT 失败：{e}"))?;
+            for row in rows {
+                if row.fund_code.trim().is_empty() || row.source.trim().is_empty() || row.fetched_at.trim().is_empty() || row.unit.trim().is_empty() || !valid_iso_date(&row.trade_date) { return Err("ETF_SHARE_INVALID: 字段缺失或日期非法".to_string()); }
+                if !valid_decimal_nonneg(&row.total_shares_10k) { return Err(format!("ETF_SHARE_INVALID_SHARES: {}", row.fund_code)); }
+                if let Some(a) = row.available_at.as_deref() { if !valid_iso_date(a) { return Err("ETF_SHARE_INVALID_AVAILABLE_AT".to_string()); } }
+                stmt.execute(params![row.fund_code.trim(), row.trade_date.trim(), row.total_shares_10k.trim(), row.unit.trim(), row.source.trim(), if row.provisional { 1 } else { 0 }, row.fetched_at.trim(), row.available_at.as_deref()]).map_err(|e| format!("写入 ETF 份额失败：{e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交 ETF 份额事务失败：{e}"))?;
+        Ok(count)
+    }
+
+    pub fn query_etf_share_history(&self, fund_code: &str, as_of: &str, limit: usize) -> Result<Vec<EtfShareDailyRow>, String> {
+        if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+        let mut stmt = self.conn.prepare("SELECT fund_code, trade_date, total_shares_10k, unit, source, provisional, fetched_at, available_at FROM etf_share_daily WHERE fund_code = ?1 AND trade_date <= ?2 AND (available_at IS NULL OR available_at <= ?2) ORDER BY trade_date DESC LIMIT ?3;")
+            .map_err(|e| format!("准备 ETF 份额查询失败：{e}"))?;
+        let mut rows: Vec<EtfShareDailyRow> = stmt.query_map(params![fund_code, as_of, limit as i64], |r| Ok(EtfShareDailyRow { fund_code: r.get(0)?, trade_date: r.get(1)?, total_shares_10k: r.get(2)?, unit: r.get(3)?, source: r.get(4)?, provisional: r.get::<_, i64>(5)? != 0, fetched_at: r.get(6)?, available_at: r.get(7)? }))
+            .map_err(|e| format!("查询 ETF 份额失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取 ETF 份额失败：{e}"))?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn upsert_stock_daily_adj(&mut self, rows: &[StockDailyAdjRow]) -> Result<usize, String> {
+        if rows.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction().map_err(|e| format!("开启个股日线事务失败：{e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("INSERT INTO stock_daily_adj (stock_code, trade_date, close, adj_kind, source, fetched_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(stock_code, trade_date) DO UPDATE SET close=excluded.close, adj_kind=excluded.adj_kind, source=excluded.source, fetched_at=excluded.fetched_at;")
+                .map_err(|e| format!("准备个股日线 UPSERT 失败：{e}"))?;
+            for row in rows {
+                if row.stock_code.trim().is_empty() || row.source.trim().is_empty() || row.adj_kind.trim().is_empty() || row.fetched_at.trim().is_empty() || !valid_iso_date(&row.trade_date) || !row.close.is_finite() || row.close <= 0.0 { return Err("STOCK_DAILY_INVALID: 字段缺失或数值非法".to_string()); }
+                stmt.execute(params![row.stock_code.trim(), row.trade_date.trim(), row.close, row.adj_kind.trim(), row.source.trim(), row.fetched_at.trim()]).map_err(|e| format!("写入个股日线失败：{e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交个股日线事务失败：{e}"))?;
+        Ok(count)
+    }
+
+    pub fn query_stock_daily_adj_upto(&self, stock_code: &str, as_of: &str, limit: usize) -> Result<Vec<StockDailyAdjRow>, String> {
+        if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+        let mut stmt = self.conn.prepare("SELECT stock_code, trade_date, close, adj_kind, source, fetched_at FROM stock_daily_adj WHERE stock_code = ?1 AND trade_date <= ?2 ORDER BY trade_date DESC LIMIT ?3;")
+            .map_err(|e| format!("准备个股日线查询失败：{e}"))?;
+        let mut rows: Vec<StockDailyAdjRow> = stmt.query_map(params![stock_code, as_of, limit as i64], |r| Ok(StockDailyAdjRow { stock_code: r.get(0)?, trade_date: r.get(1)?, close: r.get(2)?, adj_kind: r.get(3)?, source: r.get(4)?, fetched_at: r.get(5)? }))
+            .map_err(|e| format!("查询个股日线失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取个股日线失败：{e}"))?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn upsert_index_breadth_daily(&mut self, row: &IndexBreadthDailyRow) -> Result<(), String> {
+        if row.index_code.trim().is_empty() || row.source.trim().is_empty() || row.method_version.trim().is_empty() || row.calculated_at.trim().is_empty() || !valid_iso_date(&row.trade_date) || !valid_iso_date(&row.universe_as_of) { return Err("BREADTH_INVALID: 字段缺失或日期非法".to_string()); }
+        if row.expected_count < 0 || row.eligible_count < 0 || row.eligible_count > row.expected_count { return Err("BREADTH_INVALID_COUNTS".to_string()); }
+        if let Some(above) = row.above_count { if above < 0 || above > row.eligible_count { return Err("BREADTH_INVALID_ABOVE".to_string()); } }
+        if let Some(p) = row.pct { if !p.is_finite() || p < 0.0 || p > 100.0 { return Err("BREADTH_INVALID_PCT".to_string()); } }
+        self.conn.execute("INSERT INTO index_breadth_daily (index_code, trade_date, universe_as_of, method_version, expected_count, eligible_count, above_count, pct, status, source, calculated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(index_code, trade_date, universe_as_of, method_version) DO UPDATE SET expected_count=excluded.expected_count, eligible_count=excluded.eligible_count, above_count=excluded.above_count, pct=excluded.pct, status=excluded.status, source=excluded.source, calculated_at=excluded.calculated_at;", params![row.index_code.trim(), row.trade_date.trim(), row.universe_as_of.trim(), row.method_version.trim(), row.expected_count, row.eligible_count, row.above_count, opt_finite(row.pct), row.status.trim(), row.source.trim(), row.calculated_at.trim()]).map_err(|e| format!("写入广度失败：{e}"))?;
+        Ok(())
+    }
+
+    pub fn query_index_breadth_latest(&self, index_code: &str, as_of: &str) -> Result<Option<IndexBreadthDailyRow>, String> {
+        if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+        self.conn.query_row("SELECT index_code, trade_date, universe_as_of, method_version, expected_count, eligible_count, above_count, pct, status, source, calculated_at FROM index_breadth_daily WHERE index_code = ?1 AND trade_date <= ?2 ORDER BY trade_date DESC, calculated_at DESC LIMIT 1;", params![index_code, as_of], |r| Ok(IndexBreadthDailyRow { index_code: r.get(0)?, trade_date: r.get(1)?, universe_as_of: r.get(2)?, method_version: r.get(3)?, expected_count: r.get(4)?, eligible_count: r.get(5)?, above_count: r.get(6)?, pct: r.get(7)?, status: r.get(8)?, source: r.get(9)?, calculated_at: r.get(10)? }))
+            .optional().map_err(|e| format!("查询广度失败：{e}"))
+    }
+
+    pub fn upsert_announcements(&mut self, rows: &[AnnouncementRow]) -> Result<usize, String> {
+        if rows.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction().map_err(|e| format!("开启公告事务失败：{e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare("INSERT INTO announcements (announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(announcement_id) DO UPDATE SET security_code=excluded.security_code, org_id=excluded.org_id, title=excluded.title, announcement_at=excluded.announcement_at, category=excluded.category, adjunct_url=excluded.adjunct_url, adjunct_size=excluded.adjunct_size, source=excluded.source, fetched_at=excluded.fetched_at, hash=excluded.hash;")
+                .map_err(|e| format!("准备公告 UPSERT 失败：{e}"))?;
+            for row in rows {
+                if row.announcement_id.trim().is_empty() || row.security_code.trim().is_empty() || row.title.trim().is_empty() || row.source.trim().is_empty() || row.fetched_at.trim().is_empty() || !valid_iso_date(&row.announcement_at) { return Err("ANNOUNCEMENT_INVALID: 字段缺失或日期非法".to_string()); }
+                if let Some(sz) = row.adjunct_size { if sz < 0 { return Err("ANNOUNCEMENT_INVALID_SIZE".to_string()); } }
+                stmt.execute(params![row.announcement_id.trim(), row.security_code.trim(), row.org_id.as_deref(), row.title.trim(), row.announcement_at.trim(), row.category.as_deref(), row.adjunct_url.as_deref(), row.adjunct_size, row.source.trim(), row.fetched_at.trim(), row.hash.as_deref()]).map_err(|e| format!("写入公告失败：{e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("提交公告事务失败：{e}"))?;
+        Ok(count)
+    }
+
+    pub fn query_announcements_at(&self, security_code: &str, knowledge_cutoff: &str, limit: usize) -> Result<Vec<AnnouncementRow>, String> {
+        if !valid_iso_date(knowledge_cutoff) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {knowledge_cutoff}")); }
+        let mut stmt = self.conn.prepare("SELECT announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash FROM announcements WHERE security_code = ?1 AND announcement_at <= ?2 ORDER BY announcement_at DESC, announcement_id DESC LIMIT ?3;")
+            .map_err(|e| format!("准备公告查询失败：{e}"))?;
+        let rows: Vec<AnnouncementRow> = stmt.query_map(params![security_code, knowledge_cutoff, limit as i64], |r| Ok(AnnouncementRow { announcement_id: r.get(0)?, security_code: r.get(1)?, org_id: r.get(2)?, title: r.get(3)?, announcement_at: r.get(4)?, category: r.get(5)?, adjunct_url: r.get(6)?, adjunct_size: r.get(7)?, source: r.get(8)?, fetched_at: r.get(9)?, hash: r.get(10)? }))
+            .map_err(|e| format!("查询公告失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取公告行失败：{e}"))?;
+        Ok(rows)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2051,7 +2652,7 @@ mod tests {
             let rows = stmt.query_map([], |r| r.get(0)).unwrap();
             rows.map(|r| r.unwrap()).collect()
         };
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 3]);
 
         let series = db.query_stock_financials("600519", None).unwrap();
         assert_eq!(series.reports.len(), 3);
@@ -2165,4 +2766,152 @@ mod tests {
         let q3 = series.reports.iter().find(|r| r.period == "2025-09-30").unwrap();
         assert_eq!(q3.report_version, "q3", "中文标签不得成为 report_type");
     }
+
+    fn write_v2_fixture(dir: &Path) {
+        let conn = Connection::open(dir.join("shisui.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations(version, applied_at) VALUES(1, '2026-12-14T00:00:00+08:00');
+             INSERT INTO schema_migrations(version, applied_at) VALUES(2, '2026-12-16T10:00:00+08:00');
+             CREATE TABLE stock_financials (
+               stock_code TEXT NOT NULL, period_end TEXT NOT NULL, report_type TEXT NOT NULL,
+               disclosed_at TEXT NOT NULL DEFAULT '', industry TEXT, is_financial_sector INTEGER,
+               revenue REAL, net_profit REAL, ocf REAL, capex REAL, equity REAL, total_liabilities REAL,
+               total_shares REAL, dividend_per_share REAL, roe REAL, source TEXT NOT NULL, fetched_at TEXT NOT NULL,
+               PRIMARY KEY (stock_code, period_end));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stock_financials (stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector, revenue, net_profit, ocf, capex, equity, total_liabilities, total_shares, dividend_per_share, roe, source, fetched_at)
+             VALUES ('600519', '2024-12-31', 'annual', '2025-04-03', '白酒', 0, 500.0, 100.0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'eastmoney_f10', '2026-12-14T09:00:00+08:00');",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v2_to_v3_migration_backs_up_copies_versions_and_marks_pre_v3_cutoff_partial() {
+        let dir = TempDir::new("v3-migrate");
+        write_v2_fixture(&dir.0);
+        let db = ShisuiDb::open_at(&dir.0).expect("v2 -> v3 migration should succeed");
+        let backup = dir.0.join("shisui.db.pre-v3.bak");
+        assert!(backup.is_file() && std::fs::metadata(&backup).unwrap().len() > 0, "v2→v3 必须先生成非空一致备份");
+        let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+        let max_ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0)).unwrap();
+        assert_eq!(max_ver, 3);
+        let copied: i64 = conn.query_row("SELECT COUNT(*) FROM stock_financials_versions;", [], |r| r.get(0)).unwrap();
+        assert_eq!(copied, 1, "v2 当前已知版本应复制进版本表");
+        let q_old = db.query_stock_financial_versions_at("600519", "2025-04-05").unwrap();
+        assert_eq!(q_old.series.reports.len(), 1);
+        assert_eq!(q_old.series.reports[0].fields.get("net_profit").and_then(|v| v.value), Some(100.0));
+        assert!(q_old.coverage_partial, "v3 起点前的 cutoff 必须标注部分覆盖");
+        assert_eq!(q_old.coverage_reason.as_deref(), Some("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3"));
+        let q_future = db.query_stock_financial_versions_at("600519", "2099-01-01").unwrap();
+        assert!(!q_future.coverage_partial);
+        assert_eq!(q_future.coverage_reason, None);
+        drop(db);
+        let _db2 = ShisuiDb::open_at(&dir.0).unwrap();
+        let conn2 = Connection::open(dir.0.join("shisui.db")).unwrap();
+        let versions_after: i64 = conn2.query_row("SELECT COUNT(*) FROM stock_financials_versions;", [], |r| r.get(0)).unwrap();
+        assert_eq!(versions_after, 1);
+    }
+
+    #[test]
+    fn v3_migration_failure_aborts_and_preserves_v2_and_backup() {
+        let dir = TempDir::new("v3-fail");
+        write_v2_fixture(&dir.0);
+        {
+            let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+            conn.execute_batch("CREATE TABLE stock_financials_versions (blocker TEXT);").unwrap();
+        }
+        let err = ShisuiDb::open_at(&dir.0).err().expect("v3 migration must fail on blocker");
+        assert!(err.contains("v3") || err.contains("stock_financials_versions"), "{err}");
+        assert!(dir.0.join("shisui.db.pre-v3.bak").is_file());
+        let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
+        let max_ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0)).unwrap();
+        assert_eq!(max_ver, 2, "失败迁移不得把版本推到 v3");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM stock_financials;", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        let dir2 = TempDir::new("v3-backup-fail");
+        write_v2_fixture(&dir2.0);
+        std::fs::create_dir(dir2.0.join("shisui.db.pre-v3.bak")).unwrap();
+        let err2 = ShisuiDb::open_at(&dir2.0).err().expect("invalid backup path must abort");
+        assert!(err2.contains("备份") || err2.contains("backup"), "{err2}");
+        let conn2 = Connection::open(dir2.0.join("shisui.db")).unwrap();
+        let max2: i64 = conn2.query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0)).unwrap();
+        assert_eq!(max2, 2);
+    }
+
+    #[test]
+    fn v3_financial_versions_preserve_revisions_for_cutoff_queries() {
+        let dir = TempDir::new("fin-versions");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let first = simple_financial("2024-12-31", "2025-04-03", Some(100.0), Some(500.0), "annual");
+        let revised = simple_financial("2024-12-31", "2025-04-10", Some(120.0), Some(520.0), "annual");
+        db.upsert_stock_financials(&[first], "eastmoney_f10").unwrap();
+        db.upsert_stock_financials(&[revised], "eastmoney_f10").unwrap();
+        let latest = db.query_stock_financials("600519", None).unwrap();
+        assert_eq!(latest.reports.len(), 1);
+        assert_eq!(latest.reports[0].fields.get("net_profit").and_then(|v| v.value), Some(120.0));
+        let old_cutoff = db.query_stock_financial_versions_at("600519", "2025-04-05").unwrap();
+        assert_eq!(old_cutoff.series.reports.len(), 1);
+        assert_eq!(old_cutoff.series.reports[0].disclosed_at, "2025-04-03");
+        assert_eq!(old_cutoff.series.reports[0].fields.get("net_profit").and_then(|v| v.value), Some(100.0));
+        let new_cutoff = db.query_stock_financial_versions_at("600519", "2025-04-11").unwrap();
+        assert_eq!(new_cutoff.series.reports[0].disclosed_at, "2025-04-10");
+        assert_eq!(new_cutoff.series.reports[0].fields.get("net_profit").and_then(|v| v.value), Some(120.0));
+        let before = db.query_stock_financial_versions_at("600519", "2025-04-01").unwrap();
+        assert!(before.series.reports.is_empty(), "尚未披露不得进入 PIT 结果");
+        assert!(db.query_stock_financial_versions_at("600519", "2025-02-30").is_err());
+    }
+
+    #[test]
+    fn v3_research_tables_enforce_pit_and_exact_units() {
+        let dir = TempDir::new("v3-research-crud");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let c = ResearchIndexConstituent { index_code: "000300".into(), con_code: "600519".into(), effective_from: "2025-01-01".into(), effective_to: None, announced_at: Some("2024-12-15".into()), observed_as_of: "2025-01-01".into(), source: "csindex".into(), fetched_at: "2025-01-01T09:00:00+08:00".into() };
+        assert_eq!(db.upsert_index_constituents(&[c.clone()]).unwrap(), 1);
+        assert!(db.query_index_constituents_at("000300", "2024-12-31", None).unwrap().is_empty(), "覆盖起点前不得用当前成分回填");
+        assert_eq!(db.query_index_constituents_at("000300", "2025-01-01", None).unwrap().len(), 1);
+        assert!(db.query_index_constituents_at("000300", "2025-01-01", Some("2024-12-14")).unwrap().is_empty(), "公告日前不得提前知道");
+        assert_eq!(db.query_index_constituents_at("000300", "2025-01-01", Some("2024-12-15")).unwrap().len(), 1);
+        let mut bad = c.clone();
+        bad.effective_to = Some("2025-01-01".into());
+        assert!(db.upsert_index_constituents(&[bad]).is_err(), "effective_to 必须晚于 effective_from");
+        let w = ResearchIndexWeight { index_code: "000300".into(), con_code: "600519".into(), weight_as_of: "2025-01-31".into(), weight: Some(2.5), source: "csindex".into(), observed_as_of: "2025-01-31".into(), fetched_at: "2025-01-31T09:00:00+08:00".into() };
+        db.upsert_index_weights(&[w]).unwrap();
+        assert!(db.query_index_weights_latest("000300", "2025-01-30").unwrap().is_empty());
+        let ws = db.query_index_weights_latest("000300", "2025-02-05").unwrap();
+        assert_eq!(ws[0].weight_as_of, "2025-01-31");
+        let s = EtfShareDailyRow { fund_code: "510300".into(), trade_date: "2026-12-15".into(), total_shares_10k: "5993238.77".into(), unit: "10k".into(), source: "sse_official".into(), provisional: false, fetched_at: "2026-12-16T09:00:00+08:00".into(), available_at: Some("2026-12-16".into()) };
+        db.upsert_etf_share_daily(&[s.clone()]).unwrap();
+        assert!(db.query_etf_share_history("510300", "2026-12-15", 5).unwrap().is_empty(), "available_at 未到不得可见");
+        let hist = db.query_etf_share_history("510300", "2026-12-16", 5).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].total_shares_10k, "5993238.77");
+        let mut bad_share = s.clone();
+        bad_share.total_shares_10k = "5,993,238.77".into();
+        assert!(db.upsert_etf_share_daily(&[bad_share]).is_err());
+        let d1 = StockDailyAdjRow { stock_code: "600519".into(), trade_date: "2026-12-15".into(), close: 1525.52, adj_kind: "qfq".into(), source: "eastmoney".into(), fetched_at: "2026-12-16T09:00:00+08:00".into() };
+        let mut bad_d = d1.clone();
+        bad_d.close = 0.0;
+        assert!(db.upsert_stock_daily_adj(&[bad_d]).is_err());
+        db.upsert_stock_daily_adj(&[d1]).unwrap();
+        assert_eq!(db.query_stock_daily_adj_upto("600519", "2026-12-15", 5).unwrap().len(), 1);
+        let b = IndexBreadthDailyRow { index_code: "000300".into(), trade_date: "2026-12-15".into(), universe_as_of: "2026-12-15".into(), method_version: "ma200-v1".into(), expected_count: 300, eligible_count: 280, above_count: Some(140), pct: Some(50.0), status: "partial".into(), source: "computed".into(), calculated_at: "2026-12-16T09:00:00+08:00".into() };
+        db.upsert_index_breadth_daily(&b).unwrap();
+        let got = db.query_index_breadth_latest("000300", "2026-12-16").unwrap().unwrap();
+        assert_eq!(got.status, "partial");
+        let mut bad_b = b.clone();
+        bad_b.above_count = Some(999);
+        assert!(db.upsert_index_breadth_daily(&bad_b).is_err());
+        let a1 = AnnouncementRow { announcement_id: "A1".into(), security_code: "000001".into(), org_id: Some("gssz0000001".into()), title: "年度报告".into(), announcement_at: "2026-03-21".into(), category: Some("category_ndbg_szsh".into()), adjunct_url: Some("finalpage/2026-03-21/A1.PDF".into()), adjunct_size: Some(1975076), source: "cninfo".into(), fetched_at: "2026-12-16T09:00:00+08:00".into(), hash: None };
+        let mut a2 = a1.clone();
+        a2.announcement_id = "A2".into();
+        a2.announcement_at = "2026-04-01".into();
+        db.upsert_announcements(&[a1, a2]).unwrap();
+        assert_eq!(db.query_announcements_at("000001", "2026-03-31", 10).unwrap().len(), 1);
+        assert_eq!(db.query_announcements_at("000001", "2026-04-01", 10).unwrap().len(), 2);
+    }
 }
+
