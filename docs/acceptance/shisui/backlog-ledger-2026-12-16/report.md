@@ -1,6 +1,6 @@
 # 前序版本欠账账本（截至 v1.5.2 发布后）
 
-- 核对日期：2026-12-16（Asia/Shanghai）；基线：`main` = `2ce3502`（v1.5.2 发布记录提交，`origin/main` 同步）。；2026-12-16 追加用户实测补记：C-16、C-23 更新为已覆盖，统计按行重算（证据见 1.5.2 验收记录第 5 节）。；2026-12-16 用户拍板后更新对应状态、决策快照与统计（实施结果另行更新）。
+- 核对日期：2026-12-16（Asia/Shanghai）；基线：`main` = `2ce3502`（v1.5.2 发布记录提交，`origin/main` 同步）。；2026-12-16 追加用户实测补记：C-16、C-23 更新为已覆盖，统计按行重算（证据见 1.5.2 验收记录第 5 节）。；2026-12-16 用户拍板后更新对应状态、决策快照与统计（实施结果另行更新）。；2026-12-16 本轮本机补测后更新 B-02/B-05/B-30 为已覆盖并重算统计（见验收 backlog-local-verification-2026-12-16）。
 - 核对范围：1.5 以前版本应交付/已承认的欠账、旧验收 `NOT_RUN`、旧审查 P2/P3 残留、`attempt-08..16` 与 UI evidence-ledger 的未执行项、`recover/qoder-floating-ui` 分支、第二 Windows 用户与代码签名决策。不含 1.5.2 之后新需求；不改任何历史验收报告原文、不改生产代码/版本/安装器/发布产物。
 - 核对方式：交叉阅读 `docs/PLAN.md`、`CHANGELOG.md`、`git log`/`git branch`、全部 `docs/acceptance/shisui/**` 报告、当前源码与测试后逐项定状态；**没有把「代码/反例测试完成」直接当作真实入口关闭**。
 
@@ -17,10 +17,10 @@
 | 分组 | 行数 | 已覆盖 | 仍开放 | 明确不做 | 无法确认 |
 | --- | --- | --- | --- | --- | --- |
 | A 路线图 / 数据层 2.0 / 顺延 | 26 | 7 | 16 | 3 | 0 |
-| B 审查整改残留 / P2-P3 | 38 | 17 | 19 | 2 | 0 |
+| B 审查整改残留 / P2-P3 | 38 | 20 | 16 | 2 | 0 |
 | C 旧 attempt / UI 证据 / 旧 NOT_RUN | 24 | 5 | 17 | 2 | 0 |
 | D 分支 / 第二用户 / 明确边界 | 4 | 0 | 2 | 2 | 0 |
-| **合计** | **92** | **29** | **54** | **9** | **0** |
+| **合计** | **92** | **32** | **51** | **9** | **0** |
 ## 2026-12-16 用户拍板与执行顺序（决策快照）
 
 > 本节记录用户 2026-12-16 对前序欠账的拍板；逐条覆盖状态见各行与验收记录。本轮不改版本号；不 push 功能提交、不发布新版本（待用户明确确认后再定版本与发布）。
@@ -37,6 +37,13 @@
 - **recover/qoder-floating-ui（D-01）**：安排一次只读评审（11 个提交 vs 当前 main 的冲突、与宋刻账簿/证据账簿/T3 渲染边界/无框架原则兼容性、可摘取样式或交互改进）；倾向评审后归档/关闭、不合并大改，仅将仍适用点另做小提交；评审结论先报用户确认。
 - **Authenticode 签名/SmartScreen（D-03）**：维持明确不做（Ed25519 清单签名 + SHA-256 + UPDATE_SIGNING.md；手动下载可能提示未知发布者已接受）；不列欠账。
 
+
+## 2026-12-16 本机补测执行进度（本轮）
+
+- 已完成并改为已覆盖：**B-02**（真实 --serve 连接上限/慢头超时）、**B-05**（旧 manifest 无标记磁盘加载与国债降级 fixture）、**B-30**（浏览模式研报按钮口径小修，契约/静态测试）。统计重算：**92 行：已覆盖 32 / 仍开放 51 / 明确不做 9 / 无法确认 0**（B 38: 20/16/2/0）。
+- 本轮全量门禁 `scripts/test.ps1 -Smoke`：TEST_OK（Rust 536 passed/1 ignored + helper 6 passed；Node 197 passed；增强真实进程冒烟全部通过）。
+- 本轮未完成、保持开放/NOT_RUN：B-04（盘前/盘中真时间入口）、B-06/B-07（ERP/评估截止真实或存档数据入口）、B-29（日历 vs 生产 K 线交叉校验）、C-05（受控代理/上游真实故障注入）、C-06（5/4 元短长缓存夹具驱动桌面与 --report 双入口）、B-17（产品语义待拍板）；Step2 真实桌面壳 E2E 未执行；隔离 VM 清单只交付未执行；真实 300 股联网广度/实时供应商故障保持 NOT_RUN；D-01 只读评审未执行。
+- 证据与复现命令见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md`；本地提交 `6274992`、`81fb0ec`/`2239de6`、`4803ee1`（不 push）。
 
 ## 引用缩写
 
@@ -77,11 +84,11 @@
 | A-24 | PLAN:157；ocr.rs；CH:681,701 | §3 顺延：OCR 能力落地。 | 已覆盖 | `core/ocr.rs` 解析/窗口识别、`main.rs:272-323` 预览读取与 `ocr_preview_tests`；CH:681/701 记录 OCR 预览待确认与负成本修复；已在桌面路径接线（真实 OCR 运行验证仍见 B-08）。 | 功能已落地；不要等同于真实 OCR 环境验收。 |
 | A-25 | PLAN:157；Cargo.toml:13；main.rs:1602；CH:746；serve.rs | §3 顺延：桌面互斥（单实例）。 | 已覆盖 | `tauri-plugin-single-instance` 依赖 `Cargo.toml:13`、`main.rs:1602` 注册；CH:746 记录第二实例退出并唤起已有窗口；serve 侧另有跨进程 data-dir 锁测试。 | 桌面互斥已落地；真实桌面第二实例联测仍在 B-10/C-01 环境范围。 |
 | A-26 | PLAN:218-225,291；CH:244-256 | 1.4.0 ETF 罗盘主体（四问/情景/触发/反事实/风险预算/代表性 ETF/证据缺口/日期/决策日志）。 | 已覆盖 | CH:244-256（1.4.0）记录罗盘页、六指数就绪矩阵、四问、决策日志（含导出）、代表性 ETF、三态 walk-forward 展示与健康条；`compass.rs`/`app.js` 与 tests 存在；UI 验收见 attempt-05/ui ledger 等历史记录。 | 主体已覆盖；其中真实数据/回测报告/样本外口径不因此关闭（A-03/B-06/B-07）。 |
-| B-01 | PLAN §11.2:392；s7-s9:60,105；CH:162；smoke_release.ps1:166-290 | P1-01（真实 --serve 进程子集）：同 data-dir 第二实例拒绝、CSP/X-Frame-Options、401/403、拒绝未受检 save_holdings、持仓 CAS。 | 已覆盖 | `scripts/smoke_release.ps1:166-290` 启动真实 release `--serve`，验证 `SERVE_DATA_DIR_IN_USE_OK`、`SERVE_SECURITY_HEADERS_OK`、`SERVE_UNAUTHORIZED_401_OK`、`SERVE_FORBIDDEN_ORIGIN_403_OK`、`SERVE_UNCHECKED_SAVE_REJECTED`、`SERVE_HOLDINGS_CAS_OK`；acc152 §2/§4.2 `SMOKE_OK`；acc16 §4.2 Edge 7/7 真实隔离 serve。 | 已覆盖此真实进程子集；连接上限/头超时仍未实测（B-02），不要整项勾掉。 |
-| B-02 | PLAN:392；s7-s9:45,105；CH:162 | P1-01 残余：真实 --serve 的连接数上限与请求头超时外部入口。 | 仍开放 | s7-s9:45 记录单元测试 `connections_beyond_the_cap_are_closed`、`idle_connection_is_closed_after_the_header_timeout`；`smoke_release.ps1` 只测到锁/CSP/鉴权/保存/CAS，不构造原始 TCP 连接上限/慢头；无后续验收。 | 本机可补：启动真实 --serve，用原始 TCP 并发/慢头探针验证；需受控端口/回环。 |
+| B-01 | PLAN §11.2:392；s7-s9:60,105；CH:162；smoke_release.ps1:166-290 | P1-01（真实 --serve 进程子集）：同 data-dir 第二实例拒绝、CSP/X-Frame-Options、401/403、拒绝未受检 save_holdings、持仓 CAS。 | 已覆盖 | `scripts/smoke_release.ps1:166-290` 启动真实 release `--serve`，验证 `SERVE_DATA_DIR_IN_USE_OK`、`SERVE_SECURITY_HEADERS_OK`、`SERVE_UNAUTHORIZED_401_OK`、`SERVE_FORBIDDEN_ORIGIN_403_OK`、`SERVE_UNCHECKED_SAVE_REJECTED`、`SERVE_HOLDINGS_CAS_OK`；acc152 §2/§4.2 `SMOKE_OK`；acc16 §4.2 Edge 7/7 真实隔离 serve。 | 已覆盖此真实进程子集；连接上限/头超时（B-02）现已由 2026-12-16 本机补测的真实 TCP 探针覆盖（`SERVE_REAL_CONNECTION_CAP_OK`、`SERVE_REAL_HEADER_TIMEOUT_OK elapsed=10.0s`）；不要以单测替代真实进程。 |
+| B-02 | PLAN:392；s7-s9:45,105；CH:162 | P1-01 残余：真实 --serve 的连接数上限与请求头超时外部入口。 | 已覆盖 | `scripts/smoke_release.ps1` 新增原始 TCP 探针（2026-12-16）：72 个空闲连接压住 64 上限后第 65+ 连接立即 EOF 无响应；半截请求头约 10s 关闭。真实 1.5.2 release 与全量 `test.ps1 -Smoke` 输出 `SERVE_REAL_CONNECTION_CAP_OK`、`SERVE_REAL_HEADER_TIMEOUT_OK elapsed=10.0s`、`SMOKE_OK`、`TEST_OK`；证据 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md` §1.1；本地提交 `6274992`。 | 已覆盖真实 `--serve` 进程连接上限与慢请求头超时；本项无需生产代码修复（确认已实现）。 |
 | B-03 | PLAN:393；s7-s9:61；CH:163 | P1-02：pick_image 引用保留的当前批次原图不被连续失败批次淘汰（真实原生选择器入口）。 | 仍开放 | s7-s9:46/61 记录 `ocr_preview_tests::keep_reference_survives_newer_batches` 等单元测试；CH:163（1.4.0.8）声明修复；但真实原生选择器失败/旧批次晚回未验证。 | 代码+单测已覆盖；需桌面壳/受控原生对话框失败注入测试，本机桌面可做。 |
 | B-04 | PLAN:394；s7-s9:62；CH:164 | P1-05：盘前/盘中缓存命中按目标日校验、重抓与重试窗口（真实入口）。 | 仍开放 | s7-s9:47 记录 `kline_chain_truncates_rows_after_target_and_is_not_lagging`、`short_primary_does_not_block_longer_fallback`、`validated_cache_refetches_when_cached_value_is_rejected`、`rejected_cache_within_retry_window_is_served_stale_without_refetch`；CH:164 修缓存 30 天；真实盘前/盘中时间入口未跑。 | 本机可补：隔离数据目录+可控时钟/预置缓存夹具，走真实取数入口；覆盖重抓/重试窗口。 |
-| B-05 | PLAN:395；s7-s9:63；CH:165,227-228 | P1-06：旧 Pack（manifest 无冲突检测标记）实际加载与国债降级。 | 仍开放 | s7-s9:47 测试 `pack_bond_requires_the_conflict_check_marker`；CH:165 记录旧包国债序列不再当作有效，CH:227-228 记录新 Pack 装配/离线回读/回滚修复；未找到真实旧 Pack 文件（无标记）加载验收。 | 本机可补：构造旧版 manifest/JSONL fixture 走真实加载与降级；不要用新 Pack 单测替代。 |
+| B-05 | PLAN:395；s7-s9:63；CH:165,227-228 | P1-06：旧 Pack（manifest 无冲突检测标记）实际加载与国债降级。 | 已覆盖 | 新测试 `legacy_pack_without_conflict_marker_loads_and_bond_degrades`（`core::data::cache_tests`，本地提交 `81fb0ec`/clippy 修正 `2239de6`）：从磁盘删掉 Bond10 manifest 的 `conflict_checked` 字段、重写 manifest 与 current.json SHA-256，再 `pack::load_current` 重新加载，断言标记 None 且 `pack_bond` None。`cargo test ... legacy_pack...` → 1 passed；全量 gate 通过。见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md` §1.2。 | 已覆盖旧 schema 形态的真实磁盘 manifest 加载与国债降级（fixture 由新 Pack 移除标记模拟，不是从历史发行包回收的旧文件）；旧 Pack 可用新 build fixture 复现，不宣称历史旧包实机回收。 |
 | B-06 | PLAN:396；s7-s9:64；CH:166 | P1-07：罗盘对真实数据的 ERP 时效/共同日与 PE/股息/国债域校验。 | 仍开放 | s7-s9:48 测试 `erp_requires_a_recent_common_date`、`out_of_range_pe_and_dividend_are_rejected`；CH:166（1.4.0.8）修 ERP 7 日与域校验；无真实数据入口验收。 | 需真实/存档数据快照回放（隔离 data-dir，只读）；本机可做夹具，真实源需网络/许可。 |
 | B-07 | PLAN:397；s7-s9:65；CH:166,217 | P1-09：罗盘独立评估截止与历史未覆盖阻断（真实入口）。 | 仍开放 | s7-s9:48 测试 `assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history`、`complete_history_has_no_incomplete_blocker`；CH:217 新增 `HISTORICAL_AVAILABILITY_UNVERIFIED`；真实历史可得性未验证。 | 需先获可靠历史 PIT 发布时间数据，再做真实数据评估/阻断验收；本机仅能做 fixture/文档。 |
 | B-08 | s7-s9:106；ui2:166；ui3:222；s7-s9:46 | 真实 OCR：截图/逐行复核/重置，以及连续失败批次原图保留。 | 仍开放 | s7-s9:46 仅 `ocr_preview_tests` 单测；ui2:166、ui3:222 明确真实 OCR 路径 NOT_RUN；无后续真实 OCR 验收。 | 桌面本机可用真实截图（脱敏测试图）跑 OCR 连续失败/复核/重置；需本机桌面壳与 OCR 引擎。 |
@@ -106,7 +113,7 @@
 | B-27 | PLAN §9.3:330；CH:181；acc152 §2/§4.2 | CI 安装器自检、锁依赖（`--locked`）、构建/发布链测试与 smoke。 | 已覆盖 | CH:181 记录 release build/metadata 加 `--locked`、CI 增安装器自检、locked 构建与运行入口 smoke，新增 `scripts/smoke_release.ps1`；acc152 §2/§4.2 `TEST_OK/SMOKE_OK`、7 installer selftest、CI 49804402120/49807384957 success。 | 工程链已覆盖；真实 Windows 安装/升级矩阵仍见 B-09/C-01，不可混淆。 |
 | B-28 | PLAN §9.3:331；CH:164；s7-s9:47 | 日历年度覆盖：未覆盖年份不得把周末当目标日。 | 已覆盖 | CH:164（1.4.0.8）记录「日历未覆盖年份不再把周末当目标日」；s7-s9:47 测试 `target_day_skips_weekends_when_the_calendar_does_not_cover_the_year`；`trading_calendar.rs` 校验 published/generated 日期。 | 已覆盖此子项；生产 K 线与日历交叉校验仍见 B-29。 |
 | B-29 | PLAN §9.3:331；PLAN §10.3:364 | 日历年度覆盖与生产 K 线交叉校验（生产数据与交易所日历不矛盾）。 | 仍开放 | 检索未发现「日历 vs 生产 K 线」交叉校验实现/测试/验收；现有测试只验证目标日跳过周末/日历未覆盖年份（B-28）；无日历与各指数日线缺口/错日对照记录。 | 仍开放；本机可做：对生产 K 线/交易日历差异输出原因码与缺失，不伪造；建议数据层收口时纳入 A-15。 |
-| B-30 | PLAN §9.3:331；src/app.js:3315,3376；tests/render-boundary.test.js | 浏览模式/网页预览下研报按钮能力契约（生成/保存/导出哪些可用/禁用提示）。 | 仍开放 | 代码存在 `#rw-generate`、`#rw-save` 等按钮（`src/app.js:3315,3376`）及 demo/serve 差异；但未找到「浏览模式研报按钮能力」原验收口径、期望矩阵或后续销账记录，无法确认当前是满足还是仍缺。 | 2026-12-16 口径已定：依赖本机文件/OCR/研报写盘的按钮在 serve/demo 统一禁用并标「仅桌面版」（与 dispatch unsupported 一致），Tauri 全可用；纳入下一批低风险 UI 小修并补文案/契约测试。状态由无法确认改为仍开放（待实施）。 |
+| B-30 | PLAN §9.3:331；src/app.js:3315,3376；tests/render-boundary.test.js | 浏览模式/网页预览下研报按钮能力契约（生成/保存/导出哪些可用/禁用提示）。 | 已覆盖 | 本地提交 `4803ee1`：`research-model.js` 的 `researchActionPolicy` + `app.js` 8 个研报按钮统一 `aria-disabled`/`data-desktop-only`/标题「仅桌面版」/可见后缀与点击守卫，`setBusyButton` 保留禁用态；8 命令与 `commands.rs` serve unsupported 一致。`node --test tests\research-model.test.js tests\render-boundary.test.js` → 51 passed；全量 gate 通过（Node 197 passed / 0 failed）。见 `docs/acceptance/shisui/backlog-local-verification-2026-12-16/report.md` §1.3。 | 已按 2026-12-16 口径实现：serve/demo 的 build/generate/save/export/import/parse/save financial/evidence pack 按钮禁用并标「仅桌面版」，Tauri 全可用；`fetch_stock_financials` 不属本机文件/写盘清单（serve dispatch 可用，demo 原 unsupported 保留）。限定：模型/静态契约通过，尚无真实浏览器截图。 |
 | B-31 | PLAN §9.3:331；PLAN §10.3:364；render §4.2/§5；CH:55-68 | AI 草稿/保存竞态与后台刷新覆盖编辑区（含 AI 草稿真正回滚）。 | 已覆盖 | render 验收 §4.2/§5 记录 `discardAiDraft`/`canRedrawEditor` 与动态回归；CH:55-68（1.5.0.2）记录确认放弃恢复已保存值、修移除 `renderAiPackagePanel` 无条件清标志；`tests/view-guard.test.js`/`render-boundary.test.js` 覆盖。 | 已覆盖；真实桌面冷启动 IPC 延迟仍见 C-08。 |
 | B-32 | PLAN §9.3:331；CH:177；commit 6027d65；s7-s9:72 | serve Windows 用户/登录会话绑定实现（代码与单测层）。 | 已覆盖 | CH:177（1.4.0.7）记录 API 绑定当前 Windows 用户/登录会话（TCP 所有者 PID→SID/session），其他用户持 token 也拒绝；提交 `6027d65 fix(serve): bind API access to the current Windows user and session`；有 serve 用户/会话测试。 | 代码/单测层覆盖；真实第二 Windows 用户/共享主机行为见 D-02。 |
 | B-33 | PLAN §9.3:332；PLAN §10.3:365；signals.rs:167,190,519；CH:82 | P3：均线/技术观察等值时的中性文案（不把持平说成多头/空头）。 | 已覆盖 | `signals.rs:167` MA20 等值、`:190` MA20==MA60 走等值分支，`:519` 测试「ma20 == ma60 应为中性」；CH:82（1.5.0）记录 MA200 持平时显示「持平 MA200」；CH:606 技术指标改技术观察中性描述。 | 已覆盖；可保留作为文案回归测试。 |

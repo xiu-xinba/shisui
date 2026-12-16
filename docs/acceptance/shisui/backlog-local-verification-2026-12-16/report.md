@@ -1,0 +1,78 @@
+# 前序欠账本机数据正确性补测与浏览模式研报口径（2026-12-16）
+
+- 基线：`origin/main` = `59dbd71`（用户拍板/规格/VM 清单文档已 push）。本记录中的功能与测试提交均为**本地提交，不 push、不发布、不改版本号**（版本保持 1.5.2）。
+- 决策依据：用户 2026-12-16 拍板（账本决策快照；PLAN §3/§7.2/§8/§13）。
+- 结论：本轮完成真实 `--serve` 进程边界补测、旧 Pack 无冲突标记的真实磁盘加载 fixture、浏览模式研报按钮口径小修；**其余指定的数据正确性项未全部完成，仍开放/NOT_RUN，不能宣称第 1 步全部收口**。
+
+## 1. 已完成项
+
+### 1.1 B-02 真实 `--serve`：连接上限与慢请求头超时（已覆盖）
+- 改动：`scripts/smoke_release.ps1` 在既有真实进程冒烟（隔离 data-dir、同目录双实例拒绝、CSP/XFO、401/403、拒绝未受检 `save_holdings`、持仓 CAS）之后，新增原始 TCP 探针：
+  - 同时打开 **72** 个空闲连接压到 64 连接上限，再发第 65+ 个 HTTP 请求；服务端必须直接关闭该连接且不返回响应字节（3 秒读取内 EOF，不能超时为通过）。
+  - 发一个没有结束 CRLF 的挂起请求头；连接必须在约 10 秒（header_read_timeout）才由服务端关闭，不能提前关闭、不能收到响应、不能超时未关。
+- 先写测试后运行：1.5.2 release exe 直接执行增强后的 `scripts/smoke_release.ps1`，输出：
+  ```
+  SERVE_DATA_DIR_IN_USE_OK
+  SERVE_SECURITY_HEADERS_OK
+  SERVE_UNAUTHORIZED_401_OK
+  SERVE_FORBIDDEN_ORIGIN_403_OK
+  SERVE_UNCHECKED_SAVE_REJECTED
+  SERVE_HOLDINGS_CAS_OK
+  SERVE_REAL_CONNECTION_CAP_OK
+  SERVE_REAL_HEADER_TIMEOUT_OK elapsed=10.0s
+  SMOKE_OK
+  ```
+- 结果：代码逻辑已存在，本轮确认已修/已实现，无需改生产代码；记录为可复核测试（`SERVE_REAL_CONNECTION_CAP_OK`、`SERVE_REAL_HEADER_TIMEOUT_OK`）。
+- 本地提交：`6274992 test(serve): probe real-process connection cap and slow-header timeout`。
+
+### 1.2 B-05 旧 Pack 无冲突检测标记：真实 manifest 文件加载与国债降级（已覆盖，fixture 限定）
+- 改动：`src-tauri/src/core/data/mod.rs` 新增测试 `legacy_pack_without_conflict_marker_loads_and_bond_degrades`。流程不是仅改内存结构：先用既有构建器生成 Pack，随后从磁盘改写 `pack/packs/<id>/manifest.json`（删掉 Bond10 文件项的 `conflict_checked` 字段）并重写 `pack/current.json` 的 manifest SHA-256，再走真实 `pack::load_current(&data_dir)` 重新校验 deserialize/SHA/路径，最后调用 `pack_bond`。
+- 断言：旧 manifest 仍能加载；Bond10 的 `conflict_checked` 解码为 `None`；`pack_bond(&loaded)` 返回 `None`（旧、未核验冲突的国债降级，不当作有效序列）。
+- 运行：`cargo test --offline --locked legacy_pack_without_conflict_marker_loads_and_bond_degrades -- --nocapture` → `1 passed; 0 failed`。
+- 限定：fixture 由新 Pack 构建后移除标记来模拟旧 schema 形态，**不是从历史发行包回收的真实旧文件**；覆盖的是旧 manifest 的真实磁盘 deserialize/hash 校验与运行时降级。
+- 本地提交：`81fb0ec test(pack): load legacy markerless manifest and degrade unchecked bond`；另 `2239de6` 为同一提交的 clippy 修正（把嵌套 if 折叠），全量 clippy 通过。
+
+### 1.3 B-30 浏览模式研报按钮口径（已覆盖：契约/静态测试；无真实浏览器截图）
+- 口径：依赖本机文件/研报写盘的研报命令在 `serve`/`demo` 统一不可用，按钮 `aria-disabled="true"`、带 `data-desktop-only="true" title="仅桌面版"`、可见文案以「（仅桌面版）」结尾，点击处理器先提示「仅桌面版：该操作依赖本机文件或研报写盘，请在桌面版使用。」并返回；Tauri 保持原样全可用。
+- 纳入命令（与 `commands.rs` serve unsupported 列表一致）：`build_research_snapshot`、`generate_research_report`、`save_research_bundle`、`export_research_bundle`、`export_evidence_pack`、`import_research_bundle`、`parse_financial_text`、`save_financial_report`。
+- 实现：`src/research-model.js` 新增 `researchActionPolicy(runtime, cmd)` 与 `RESEARCH_DESKTOP_ONLY_COMMANDS`；`src/app.js` 的 8 个按钮使用统一属性/文案/守卫；`setBusyButton(false)` 保留 desktop-only 的禁用态，避免草稿事件重新启用。`fetch_stock_financials` 不在“本机文件/写盘”列表内（serve dispatch 支持在线拉取；demo 既有 unsupported 文案保留），不纳入本轮禁用。
+- 测试：`node --test tests/research-model.test.js tests/render-boundary.test.js` → **51 passed**（含纯模型测试：serve/demo 全部 8 命令 blocked、标签「仅桌面版」，Tauri 全部不 blocked；静态契约断言每个按钮使用 `actionAttrs`/`researchButtonLabel`/`blockedByDesktopOnly`，且 `setBusyButton` 保留 data-desktop-only 禁用）。
+- 限定：只有模型/静态契约测试；没有启动 serve/demo 浏览器做视觉或真实点击截图（Step2/后续可补）；未改版本。
+- 本地提交：`4803ee1 fix(ui): mark desktop-only research actions in browse modes`。
+
+## 2. 全量门禁
+
+- 命令：`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke`（结果 `TEST_OK`，`GATE_EXIT=0`）。
+- 结果：版本一致性通过；cargo profile guards、无隐藏 PowerShell、安装器任务/更新/卸载/冲突/回滚/路径自检全部通过；`cargo clippy --offline --locked --all-targets -- -D warnings` 通过；Rust 测试 **536 passed / 0 failed / 1 ignored**（shisui-setup-helper 另有 6 passed）；Node 各套件全部通过（合计 **197 passed / 0 failed**）；debug 产物构建成功；真实进程 `smoke_release.ps1` 输出全部 `*_OK`、`SERVE_REAL_CONNECTION_CAP_OK`、`SERVE_REAL_HEADER_TIMEOUT_OK elapsed=10.0s`、`SMOKE_OK`、`TEST_OK`。
+- 说明：`ignored` 是原有测试属性，本轮未新增忽略；没有改版本号、安装器、release 产物或发布。
+
+## 3. 本轮尚未完成 / 仍开放（NOT_RUN，不得当成通过）
+
+- **B-04** 盘前/盘中缓存按目标日校验的真实时间入口：现有单元测试已有（本轮全量测试通过），尚未构造可控时钟 + 隔离数据目录真实入口回放。
+- **B-06 / B-07** ERP 时效/域校验、评估截止/历史未覆盖：现有 `erp_requires_a_recent_common_date`、`out_of_range_pe_and_dividend_are_rejected`、`assessment_uses_independent_eval_cutoff_and_blocks_incomplete_history` 等单测/夹具通过，但未做真实/存档数据入口验收；真实历史可得性仍缺可靠 PIT 发布时间。
+- **B-29** 日历年度覆盖与生产 K 线交叉校验：尚未实现/未补测试，仍开放。
+- **C-05** 供应商一侧真实故障/回退注入（受控代理或本地上游返回错误、超时、坏包、半包）：既有 `source_router_failover_and_circuit_breaker_and_sqlite_degradation` 单测/夹具通过不等同真实上游故障注入；尚未建立受控代理/上游入口测试，仍开放。
+- **C-06** 构造短/长缓存末价 5/4 元并驱动真实桌面取数命令与 `--report` 双入口离线回放：现有 `shared_quote_drives_market_value_500`、`report_table_uses_shared_quote_and_never_tech_fallback` 等函数级测试通过，但尚未新增隔离 APPDATA/data-dir 的夹具回放脚本；仍开放/NOT_RUN。
+- **B-17** 重复证券末行覆盖的测试语义仍需用户拍板；未擅自改。
+- **Step2** 1.5.2 真实桌面壳 E2E（启动/托盘/单实例/窗口状态、原生选择器+导入落盘、真实 OCR、16:10 计划任务与报告、IME/剪贴板、更新弹层）：本轮未执行，全部 NOT_RUN。已探测 Computer Use 能力：Windows、sessionLocked=false、accessibility/screenRecording=true、systemInput=false（窗口级键盘）；未对真实用户数据启动应用或执行交互，避免污染。
+- 隔离 VM 矩阵：仅交付 `docs/acceptance/shisui/vm-retest-matrix-2026-12-16/checklist.md`，没有执行；真实 `/S`、`/UPDATEVIEW`、跨版本原位升级、卸载、失败回滚/降级、v3 备份恢复、第二 Windows 用户、125%/150% DPI、非 UTC+8 全部仍 NOT_RUN。
+- 真实联网全量 300 股广度与实时供应商故障：保持 NOT_RUN，另需授权网络窗口。
+- `recover/qoder-floating-ui` 只读评审：尚未执行，仍开放（D-01）。
+
+## 4. 复现命令与证据位置
+
+```powershell
+# 真实 serve 进程（release exe，约 15s）
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\smoke_release.ps1 -ExePath (Resolve-Path src-tauri\target\release\shisui.exe).Path
+# 旧 Pack 磁盘 manifest fixture
+cargo test --offline --locked legacy_pack_without_conflict_marker_loads_and_bond_degrades -- --nocapture   # cwd src-tauri
+# 浏览模式研报按钮纯模型/静态契约
+node --test tests\research-model.test.js tests\render-boundary.test.js
+# 全量门禁
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke
+```
+
+- 运行日志：`target/serve-real-smoke.log`、`target/step1-gate.log`（工作区未跟踪，不随提交）。
+- 相关账本：`docs/acceptance/shisui/backlog-ledger-2026-12-16/report.md`（B-02/B-05/B-30 → 已覆盖；统计 92 行：已覆盖 32 / 仍开放 51 / 明确不做 9 / 无法确认 0）。
+- 已 push 的文档：`c67acc5` 决策记录、`59dbd71` 上证50 规格与 VM 清单；GitHub Actions 最新成功 run `49831641417`（`59dbd71`）；较早 `c67acc5` 的 run `49831053742` 被后续 push 取消（cancelled，superseded）。
+- 本地功能/测试提交（未 push）：`6274992`、`81fb0ec`、`2239de6`、`4803ee1`。
