@@ -432,7 +432,7 @@ async function confirmLeaveAiDirty() {
   if (ok) {
     discardAiDraft();
     // 主题按钮只在本地切换主题，不一定会重新渲染设置页；立即重绘让表单回显保存值。
-    if (currentPage === "settings" && state.settingsSection === "ai") applyAiProvidersState();
+    if (currentPage === "settings" && state.settingsSection === "ai") applyAiProvidersState({ forceEditor: true });
     return true;
   }
   return false;
@@ -632,6 +632,8 @@ async function loadMarket(force = false) {
     // 每日研判页不依赖行情快照刷新表单，不由后台重建。
     // 罗盘页只更新健康条（data_mode 随新快照变化），不重建页面以免冲掉表单草稿。
     else if (currentPage === "compass") renderCompassHealth();
+    // 模型设置：行情后台完成最多刷新只读档案清单/额度按钮，不碰 AI 编辑表单与草稿。
+    else if (currentPage === "settings" && state.settingsSection === "ai") refreshAiSettingsReadOnly();
     syncRetryMarketButtons();
   }
 }
@@ -4538,7 +4540,7 @@ function aiQuotaSectionHtml() {
     <div id="ai-quota-body"${open ? "" : " hidden"}>
       <div class="desc" id="quota-query-hint" style="margin-top:10px">${esc(avail.reason)}</div>
       <div id="quota-updated" class="quota-updated" role="status" aria-live="polite" aria-atomic="true" style="margin-top:10px"></div>
-      <div id="quota-grid" class="quota-grid"><div class="quota-not-queried" id="quota-not-queried">${esc(avail.ok ? "尚未查询。点击「查询额度」读取各厂商官方用量。" : "尚未查询。" + avail.reason)}</div></div>
+      <div id="quota-grid" class="quota-grid" data-render-readonly><div class="quota-not-queried" id="quota-not-queried">${esc(avail.ok ? "尚未查询。点击「查询额度」读取各厂商官方用量。" : "尚未查询。" + avail.reason)}</div></div>
       <div class="quota-foot">OpenCode Go 的用量端点未公开文档，可能随版本变化；Codex 读取 ~/.codex 登录；Copilot 读取 CC Switch 登录；Claude 需要 ~/.claude/.credentials.json。</div>
     </div>
   </div>`;
@@ -4620,9 +4622,19 @@ function aiProviderEditorHtml() {
     </div>`;
 }
 
-function applyAiProvidersState() {
+/** 只读档案清单/额度按钮状态：显式状态切换时重绘列表（把焦点还给同一档案卡）。 */
+function applyAiProvidersReadOnlyState() {
   const listEl = $("#ai-provider-list");
-  if (listEl) listEl.innerHTML = aiProviderListHtml();
+  if (listEl) {
+    const active = document.activeElement;
+    const card = active && listEl.contains?.(active) ? active.closest?.("[data-provider-id]") : null;
+    const focusId = card?.dataset?.providerId || "";
+    listEl.innerHTML = aiProviderListHtml();
+    if (focusId) {
+      Array.from(listEl.querySelectorAll("[data-provider-id]"))
+        .find((el) => el.dataset.providerId === focusId)?.focus?.({ preventScroll: true });
+    }
+  }
   const view = aiProvidersView();
   const countEl = $("#ai-provider-count");
   if (countEl) {
@@ -4631,13 +4643,43 @@ function applyAiProvidersState() {
       ? `${view.providers.length} 个档案${active ? ` · 当前 ${active.name}` : ""}`
       : "";
   }
+  // 档案变化（异步加载/保存/切换/删除）后同步额度按钮的可用性与说明；不发起查询。
+  syncQuotaQueryButton();
+}
+
+/** T3：AI 设置后台只读刷新只更新清单/计数/额度按钮，绝不触碰编辑区或其草稿。 */
+function refreshAiSettingsReadOnly() {
+  if (currentPage !== "settings" || state.settingsSection !== "ai") return false;
+  const listEl = $("#ai-provider-list");
+  if (!listEl) return false;
+  writeReadOnlyHtml(listEl, aiProviderListHtml());
+  const countEl = $("#ai-provider-count");
+  if (countEl) {
+    const view = aiProvidersView();
+    const active = AP.activeProvider(view.providers, view.active_id);
+    countEl.textContent = view.providers.length
+      ? `${view.providers.length} 个档案${active ? ` · 当前 ${active.name}` : ""}`
+      : "";
+  }
+  syncQuotaQueryButton();
+  return true;
+}
+
+/**
+ * 显式状态变更后的同步入口（加载/选中/放弃草稿/保存/设为当前/复制/删除）。
+ * 编辑区刷新必须由 canRedrawEditor 守卫：有草稿或焦点在编辑区内时默认跳过，
+ * 仅显式且状态已重置的动作传 { forceEditor: true }。
+ */
+function applyAiProvidersState(opts = {}) {
+  applyAiProvidersReadOnlyState();
   const editor = $("#ai-provider-editor");
-  if (editor) {
+  if (!editor) return;
+  const active = document.activeElement;
+  const activeInside = !!(active && editor.contains?.(active));
+  if (VM.canRedrawEditor({ force: !!opts.forceEditor, dirty: !!state.aiDirty, activeInside })) {
     editor.innerHTML = aiProviderEditorHtml();
     bindAiEditor(editor);
   }
-  // 档案变化（异步加载/保存/切换/删除）后同步额度按钮的可用性与说明；不发起查询。
-  syncQuotaQueryButton();
 }
 
 async function reloadAiProviders(preferredId) {
@@ -4652,7 +4694,7 @@ async function reloadAiProviders(preferredId) {
   state.aiSelectedId = AP.pickSelection(view.providers, preferredId ?? state.aiSelectedId, view.active_id);
   state.aiDraft = aiDraftFromProvider(aiProviderById(state.aiSelectedId));
   state.aiDirty = false;
-  applyAiProvidersState();
+  applyAiProvidersState({ forceEditor: true });
 }
 
 async function selectAiProvider(id) {
@@ -4661,7 +4703,7 @@ async function selectAiProvider(id) {
   state.aiSelectedId = id;
   state.aiDraft = aiDraftFromProvider(aiProviderById(id));
   state.aiDirty = false;
-  applyAiProvidersState();
+  applyAiProvidersState({ forceEditor: true });
 }
 
 function startNewAiDraft(preset) {
@@ -4673,7 +4715,7 @@ function startNewAiDraft(preset) {
     api_key: "",
   });
   state.aiDirty = false;
-  applyAiProvidersState();
+  applyAiProvidersState({ forceEditor: true });
   $("#ai-name")?.focus();
 }
 
@@ -4719,10 +4761,10 @@ function renderAiPackagePanel(panel) {
             <span>接口档案</span>
             <button type="button" class="btn btn-ghost btn-sm" id="ai-provider-add">${icon("plus")}新增</button>
           </div>
-          <div class="ai-provider-list" id="ai-provider-list" role="group" aria-label="接口档案列表"><div class="ai-side-empty">读取档案…</div></div>
+          <div class="ai-provider-list" id="ai-provider-list" data-render-readonly role="group" aria-label="接口档案列表"><div class="ai-side-empty">读取档案…</div></div>
           <div class="ai-side-foot" id="ai-provider-count"></div>
         </aside>
-        <section class="ai-provider-main" id="ai-provider-editor"></section>
+        <section class="ai-provider-main" id="ai-provider-editor" data-render-form></section>
       </div>
     </section>
     <section class="settings-card settings-card-quota">${aiQuotaSectionHtml()}</section>`;
@@ -4749,7 +4791,7 @@ function renderAiPackagePanel(panel) {
   // 已有查询结果时直接展示缓存（这里不发起请求）；否则保持「尚未查询」占位。
   if (Array.isArray(state.quotas)) renderQuotaCards(state.quotas);
   syncQuotaQueryButton();
-  if (state.aiProviders) applyAiProvidersState();
+  if (state.aiProviders) applyAiProvidersState({ forceEditor: true });
   else reloadAiProviders();
 }
 
@@ -5081,7 +5123,7 @@ function bindAiEditor(panel) {
       state.aiSelectedId = savedId;
       state.aiDraft = aiDraftFromProvider(aiProviderById(savedId));
       state.aiDirty = false;
-      applyAiProvidersState();
+      applyAiProvidersState({ forceEditor: true });
       const fresh = $("#ai-editor-status");
       if (fresh && fresh.isConnected) {
         fresh.textContent = "已保存到本机。";
@@ -5135,7 +5177,7 @@ function bindAiEditor(panel) {
       state.aiProviders = AP.normalizeView(await inv("set_active_ai_provider", { id: d.id }));
       state.aiDraft = aiDraftFromProvider(aiProviderById(d.id));
       state.aiDirty = false;
-      applyAiProvidersState();
+      applyAiProvidersState({ forceEditor: true });
       const fresh = $("#ai-editor-status");
       if (fresh && fresh.isConnected) {
         fresh.textContent = "已设为当前档案。";
@@ -5161,7 +5203,7 @@ function bindAiEditor(panel) {
       api_key: "",
     });
     state.aiDirty = true;
-    applyAiProvidersState();
+    applyAiProvidersState({ forceEditor: true });
     const fresh = $("#ai-editor-status");
     if (fresh && fresh.isConnected) {
       fresh.textContent = "已复制为草稿：Key 需重新填写，保存后生效。";
@@ -5190,7 +5232,7 @@ function bindAiEditor(panel) {
       state.aiSelectedId = AP.pickSelection(state.aiProviders.providers, "", state.aiProviders.active_id);
       state.aiDraft = aiDraftFromProvider(aiProviderById(state.aiSelectedId));
       state.aiDirty = false;
-      applyAiProvidersState();
+      applyAiProvidersState({ forceEditor: true });
       const fresh = $("#ai-editor-status");
       if (fresh && fresh.isConnected) {
         fresh.textContent = "已删除档案。";
@@ -5276,7 +5318,7 @@ async function loadQuotas(force = false) {
     renderQuotaCards(state.quotas);
   } catch (e) {
     if (seq !== quotaSeq) return;
-    grid.innerHTML = `<div class="quota-error" role="alert" aria-atomic="true">读取失败：${esc(String(e))}</div>`;
+    writeReadOnlyHtml(grid, `<div class="quota-error" role="alert" aria-atomic="true">读取失败：${esc(String(e))}</div>`);
   } finally {
     quotaLoading -= 1;
     if (seq === quotaSeq && grid.isConnected) grid.removeAttribute("aria-busy");
@@ -5327,10 +5369,10 @@ function renderQuotaCards(cards) {
       : "";
   }
   if (!cards.length) {
-    grid.innerHTML = `<div class="quota-loading">没有可读取的额度来源。</div>`;
+    writeReadOnlyHtml(grid, `<div class="quota-loading">没有可读取的额度来源。</div>`);
     return;
   }
-  grid.innerHTML = cards.map((c) => {
+  writeReadOnlyHtml(grid, cards.map((c) => {
     const meta = QUOTA_META[c.id] || { mark: (c.name || "?").slice(0, 2), cls: "" };
     const status = c.status || "empty";
     const wins = (c.windows || []).map((w) => {
@@ -5371,7 +5413,7 @@ function renderQuotaCards(cards) {
       ${body}
       <div class="q-source">${esc(c.source || "")}</div>
     </div>`;
-  }).join("");
+  }).join(""));
 }
 
 /* ---------- 报告 / 数据 / 关于 ---------- */

@@ -86,3 +86,18 @@ test("render boundary source: discipline busy state keeps focus and restores sam
   assert.match(fn, /loadDiscipline\(\{ focusKey: key \}\)/);
   assert.match(fn, /focusKey/);
 });
+
+test("render boundary markup: AI editor is a protected form region and readonly refresh never touches it", () => {
+  assert.match(appSource, /id="ai-provider-list" data-render-readonly/);
+  assert.match(appSource, /id="ai-provider-editor" data-render-form/);
+  const apply = topLevelFunction("applyAiProvidersState");
+  assert.match(apply, /VM\.canRedrawEditor\(/);
+  assert.match(apply, /dirty: !!state\.aiDirty/);
+  assert.match(apply, /force: !!opts\.forceEditor/);
+  const ro = topLevelFunction("refreshAiSettingsReadOnly");
+  assert.ok(!ro.includes("ai-provider-editor") && !ro.includes("bindAiEditor"), "只读刷新不得重写编辑器");
+  assert.match(ro, /writeReadOnlyHtml\(listEl, aiProviderListHtml\(\)\)/);
+  const leave = topLevelFunction("confirmLeaveAiDirty");
+  assert.match(leave, /discardAiDraft\(\)/);
+  assert.match(leave, /forceEditor: true/);
+});

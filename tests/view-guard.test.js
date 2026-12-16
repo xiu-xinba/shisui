@@ -1532,3 +1532,87 @@ test("T3: stale computeSignals result neither overwrites newer signals nor trigg
   assert.equal(st.signals, newerSignals, "旧请求晚到不得覆盖新信号");
   assert.equal(refreshes, 1, "旧请求被拒绝时不得触发任何当前页重绘");
 });
+
+/* T3：AI 设置表单的只读刷新不覆盖草稿/编辑容器；显式放弃后被拒绝的草稿回滚到已保存值。 */
+test("T3: AI settings readonly refresh preserves dirty editor and confirmed discard rolls back", async () => {
+  const { ctx, getEl, getState, setConfirm } = await loadTask6AppHarness();
+  const st = getState();
+  const view = { active_id: "p1", providers: [{ id: "p1", name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o", has_key: true }] };
+  st.aiProviders = view;
+  st.aiProvidersError = "";
+  st.aiSelectedId = "p1";
+  st.aiDraft = AP.normalizeDraft({ id: "p1", name: "草稿名", base_url: "https://draft.example/v1", model: "draft-model", api_key: "sk-draft", isNew: false });
+  st.aiDirty = true;
+  vm.runInContext('currentPage = "settings"; state.settingsSection = "ai";', ctx);
+  const editor = getEl("#ai-provider-editor");
+  const draftHtml = `<input id="ai-name" value="草稿名"><textarea id="ai-key">sk-draft</textarea>`;
+  editor.innerHTML = draftHtml;
+  const list = getEl("#ai-provider-list");
+
+  ctx.applyAiProvidersState();
+  assert.equal(editor.innerHTML, draftHtml, "脏表单时只读状态同步不得覆盖编辑容器");
+  assert.equal(st.aiDraft.name, "草稿名", "未确认前草稿保留");
+  assert.equal(st.aiDirty, true);
+  ctx.refreshAiSettingsReadOnly();
+  assert.equal(editor.innerHTML, draftHtml, "后台只读刷新不得触碰编辑容器");
+
+  setConfirm(async () => false);
+  assert.equal(await ctx.confirmLeaveAiDirty(), false, "取消放弃必须留在表单");
+  assert.equal(st.aiDirty, true);
+  assert.equal(st.aiDraft.name, "草稿名");
+  assert.equal(editor.innerHTML, draftHtml, "取消放弃不得重建或清空草稿 DOM");
+
+  setConfirm(async () => true);
+  assert.equal(await ctx.confirmLeaveAiDirty(), true, "确认放弃才离开");
+  assert.equal(st.aiDirty, false);
+  assert.equal(st.aiDraft.name, "OpenAI", "放弃后草稿回到磁盘已保存值");
+  assert.match(editor.innerHTML, /value="OpenAI"/, "确认放弃后编辑区必须真正回显已保存值");
+  assert.ok(!editor.innerHTML.includes("草稿名"), "旧草稿名称不得残留");
+});
+
+/* T3：持仓后台只读刷新保留搜索框表单；纪律只读刷新不触碰表单 body；研报工作台直接跳过。 */
+test("T3: holdings/research readonly refresh keeps form containers intact", async () => {
+  const { ctx, getEl, getState } = await loadTask6AppHarness();
+  const st = getState();
+  st.holdingsLoadState = "ready";
+  st.holdingsLoaded = true;
+  st.holdingsError = null;
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: 3.5, shares: 100 }];
+  st.holdingsRev = 1;
+  st.signals = [{ holding: { code: "510300", name: "沪深300ETF" }, quote: { price: 4.0 }, tech: null }];
+  st.signalsRev = 1;
+  st.market = { trade_date: "2026-12-11", sources: [], risks: [], idx_points: [], data_mode: "live" };
+  vm.runInContext('currentPage = "holdings";', ctx);
+  const search = getEl("#holdings-search");
+  search.innerHTML = "search-form-sentinel";
+  const summary = getEl("#holdings-summary-slot");
+  summary.innerHTML = "old-summary";
+  assert.equal(ctx.refreshHoldingsReadOnly(), true);
+  assert.equal(search.innerHTML, "search-form-sentinel", "只读刷新不得重建搜索表单");
+  assert.notEqual(summary.innerHTML, "old-summary", "只读摘要槽位应更新");
+
+  st.researchMode = "market";
+  st.researchTab = "checklist";
+  vm.runInContext('currentPage = "research";', ctx);
+  const discBody = getEl("#discipline-body");
+  discBody.innerHTML = "discipline-form-sentinel";
+  const evidence = getEl("#discipline-evidence");
+  evidence.innerHTML = "old-evidence";
+  const rsummary = getEl("#research-summary-slot");
+  rsummary.innerHTML = "old-research-summary";
+  assert.equal(ctx.refreshResearchReadOnly(), true);
+  assert.equal(discBody.innerHTML, "discipline-form-sentinel", "只读刷新不得覆盖纪律确认表单");
+  assert.notEqual(evidence.innerHTML, "old-evidence", "观察清单只读证据应刷新");
+  assert.notEqual(rsummary.innerHTML, "old-research-summary", "研判摘要只读槽位应刷新");
+
+  st.researchMode = "reports";
+  const draft = getEl("#rw-fin-text");
+  draft.value = "draft-financial-text";
+  const orig = ctx.renderResearch;
+  let renders = 0;
+  ctx.renderResearch = () => { renders += 1; };
+  assert.equal(ctx.refreshResearchReadOnly(), false);
+  assert.equal(renders, 0, "研报工作台在后台刷新时必须完全跳过");
+  assert.equal(draft.value, "draft-financial-text");
+  ctx.renderResearch = orig;
+});
