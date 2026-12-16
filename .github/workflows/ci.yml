@@ -171,6 +171,10 @@ jobs:
         shell: pwsh
         run: node --test tests/view-guard.test.js
 
+      - name: Render boundary tests
+        shell: pwsh
+        run: node --test tests/render-boundary.test.js
+
       - name: AI providers model tests
         shell: pwsh
         run: node --test tests/ai-providers-model.test.js

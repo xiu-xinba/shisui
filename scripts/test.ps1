@@ -45,6 +45,7 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
     (Join-Path $repoRoot "tests\research-model.test.js"),
     (Join-Path $repoRoot "tests\view-guard.test.js"),
+    (Join-Path $repoRoot "tests\render-boundary.test.js"),
     (Join-Path $repoRoot "tests\ai-providers-model.test.js"),
     (Join-Path $repoRoot "tests\web-import-model.test.js"),
     (Join-Path $repoRoot "tests\layout-model.test.js"),
