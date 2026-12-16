@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! 1.6.0 沪深300研究数据层：PIT 成分/权重、SSE 份额与估算、MA200 广度、公告元数据与只读证据。
 //! 规则：缺失/未覆盖一律显式 missing/partial，不用当前快照回填历史，不猜测份额/净值/披露日。
 use crate::core::data::{normalize_date, now_cst};

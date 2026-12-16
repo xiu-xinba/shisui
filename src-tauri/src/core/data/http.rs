@@ -101,7 +101,6 @@ pub fn http_text_gbk(
     let (text, _, _) = encoding_rs::GBK.decode(&raw);
     Ok(text.into_owned())
 }
-#[allow(dead_code)]
 /// 二进制响应（如 CSIndex .xls）：同样走出站 SSRF 守卫/体积上限/原始归档；不转文本。
 pub fn http_bytes(
     url: &str,
@@ -125,7 +124,6 @@ pub fn http_bytes(
     Ok(raw)
 }
 
-#[allow(dead_code)]
 fn form_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {
@@ -138,7 +136,6 @@ fn form_encode(s: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
 /// 定向 POST 表单（CNINFO 公告查询 opt-in）：只允许显式 URL + 调用方传入字段，不跟随重定向到内网。
 pub fn http_post_form(
     url: &str,

@@ -2105,7 +2105,6 @@ impl ShisuiDb {
         })
     }
 
-    #[allow(dead_code)]
     pub fn index_constituent_coverage_start(&self, index_code: &str) -> Result<Option<String>, String> {
         self.conn
             .query_row("SELECT MIN(observed_as_of) FROM index_constituents WHERE index_code = ?1;", params![index_code], |r| r.get(0))
@@ -2503,7 +2502,7 @@ mod tests {
         let bad_spec = make_spec(vec![file("StockDaily", "600519", vec![pack_row("StockDaily", "600519", "2026-12-15", "eastmoney", &[("close", json!(1.0)), ("adj_kind", json!("none"))])])]);
         build_pack(&dir2.0, &bad_spec).unwrap();
         let mut db2 = ShisuiDb::open_at(&dir2.0).unwrap();
-        let err = import_pack_to_db(&dir2.0, &mut db2).err().expect("non-qfq row must fail import");
+        let err = import_pack_to_db(&dir2.0, &mut db2).expect_err("non-qfq row must fail import");
         assert!(err.contains("NOT_QFQ"), "{err}");
         assert!(db2.query_stock_daily_adj_upto("600519", "2026-12-15", 5).unwrap().is_empty(), "失败导入必须回滚事务");
     }
