@@ -773,6 +773,289 @@ pub fn sync_cninfo_announcements_for_codes(db: &mut ShisuiDb, stock_codes: &[Str
     out
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConstituentItemView {
+    pub code: String, pub effective_from: String, pub effective_to: Option<String>,
+    pub announced_at: Option<String>, pub observed_as_of: String, pub source: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConstituentsView {
+    pub status: String, pub reason: Option<String>, pub coverage_start: Option<String>,
+    pub observed_as_of: Option<String>, pub source: Option<String>, pub count: usize,
+    pub items: Vec<ConstituentItemView>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WeightItemView {
+    pub code: String, pub weight: Option<f64>, pub weight_as_of: String, pub observed_as_of: String, pub source: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WeightsView {
+    pub status: String, pub reason: Option<String>, pub weight_as_of: Option<String>,
+    pub observed_as_of: Option<String>, pub source: Option<String>, pub count: usize,
+    pub weighted_count: usize, pub total_weight: Option<f64>, pub items: Vec<WeightItemView>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BreadthView {
+    pub status: String, pub reason: Option<String>, pub trade_date: Option<String>,
+    pub latest_available_trade_date: Option<String>, pub universe_as_of: Option<String>,
+    pub method_version: String, pub expected_count: i64, pub eligible_count: i64,
+    pub above_count: Option<i64>, pub missing_count: i64, pub above_ma200_pct: Option<f64>, pub source: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FundShareItemView {
+    pub fund_code: String, pub status: String, pub reason: Option<String>, pub trade_date: Option<String>,
+    pub total_shares_10k: Option<String>, pub source: Option<String>, pub provisional: bool,
+    pub share_delta_10k: Option<String>, pub estimated_net_flow_cny: Option<f64>,
+    pub unit_nav: Option<f64>, pub nav_date: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EtfSharesView {
+    pub status: String, pub reason: Option<String>, pub note: String, pub as_of: Option<String>,
+    pub funds: Vec<FundShareItemView>, pub szse_status: String, pub szse_reason: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnnouncementItemView {
+    pub announcement_id: String, pub security_code: String, pub title: String, pub announcement_at: String,
+    pub category: Option<String>, pub adjunct_url: Option<String>, pub adjunct_size: Option<i64>,
+    pub source: String, pub hash: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnnouncementsView {
+    pub status: String, pub reason: Option<String>, pub security_code: Option<String>,
+    pub knowledge_cutoff: String, pub count: usize, pub items: Vec<AnnouncementItemView>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FinancialsPitView {
+    pub status: String, pub reason: Option<String>, pub coverage_start: String,
+    pub knowledge_cutoff: String, pub coverage_partial: bool, pub coverage_reason: Option<String>,
+    pub sample_code: Option<String>, pub reports_count: usize, pub latest_disclosed_at: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Hs300Evidence {
+    pub index_code: String, pub as_of: String, pub knowledge_cutoff: String, pub generated_at: String,
+    pub constituents: ConstituentsView, pub weights: WeightsView, pub breadth: BreadthView,
+    pub etf_shares: EtfSharesView, pub announcements: AnnouncementsView, pub financials_pit: FinancialsPitView,
+    pub gaps: Vec<String>, pub notes: Vec<String>,
+}
+
+fn push_gap(gaps: &mut Vec<String>, name: &str, status: &str, reason: &Option<String>) {
+    if status != "available" {
+        let r = reason.as_deref().unwrap_or(if status == "partial" { "PARTIAL" } else { "MISSING" });
+        gaps.push(format!("{name}: {status}: {r}"));
+    }
+}
+
+/// 只读构建沪深300研究证据：所有组件按 as_of + knowledge_cutoff 从本地 SQLite 过滤；
+/// 缺数据/未同步/未覆盖均显式 missing/partial，绝不联网、不写库、不代填。
+pub fn build_hs300_evidence(db: &ShisuiDb, as_of: &str, knowledge_cutoff: Option<&str>) -> Result<Hs300Evidence, String> {
+    let as_of = as_of.trim();
+    if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+    let cutoff = knowledge_cutoff.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(as_of);
+    if !valid_iso_date(cutoff) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {cutoff}")); }
+    if cutoff > as_of { return Err("KNOWLEDGE_CUTOFF_AFTER_AS_OF".to_string()); }
+    let mut gaps = Vec::new();
+    let mut notes = vec![
+        FLOW_NOTE.to_string(),
+        "广度口径：沪深300 PIT 成分等权 % above MA200（东财前复权 fqt=1，每只 >=200 个有效收盘样本）；缺失不计入分母也不当作未站上。".to_string(),
+        "全市场 A 股广度本轮不做，保持 missing。".to_string(),
+        "仅展示研究证据/缺口，不构成统一评分、买卖指令或收益承诺。".to_string(),
+        "公告仅 opt-in 元数据查询，不下载/解析 PDF 正文、不重分发。".to_string(),
+    ];
+
+    let coverage_start = db.index_constituent_coverage_start(HS300_CODE)?;
+    let (constituents, constituent_rows) = match db.query_index_constituents_at(HS300_CODE, as_of, Some(cutoff)) {
+        Ok(rows) if !rows.is_empty() => {
+            let observed = rows.iter().map(|r| r.observed_as_of.clone()).max();
+            let source = rows.first().map(|r| r.source.clone());
+            let items = rows.iter().map(|r| ConstituentItemView { code: r.con_code.clone(), effective_from: r.effective_from.clone(), effective_to: r.effective_to.clone(), announced_at: r.announced_at.clone(), observed_as_of: r.observed_as_of.clone(), source: r.source.clone() }).collect::<Vec<_>>();
+            let view = ConstituentsView { status: "available".into(), reason: None, coverage_start: coverage_start.clone(), observed_as_of: observed, source, count: rows.len(), items };
+            (view, rows)
+        }
+        Ok(_) => {
+            let reason = if coverage_start.as_deref().is_some_and(|s| as_of < s) { "AS_OF_BEFORE_CONSTITUENT_COVERAGE_START" } else if cutoff < as_of { "NO_CONSTITUENT_KNOWN_AT_KNOWLEDGE_CUTOFF" } else { "NO_CONSTITUENT_SNAPSHOT_OR_ADJUSTMENT_EVENTS" };
+            (ConstituentsView { status: "missing".into(), reason: Some(reason.into()), coverage_start: coverage_start.clone(), ..Default::default() }, Vec::new())
+        }
+        Err(e) => return Err(e),
+    };
+    push_gap(&mut gaps, "constituents", &constituents.status, &constituents.reason);
+
+    let weights = match db.query_index_weights_latest(HS300_CODE, as_of)? {
+        rows if !rows.is_empty() => {
+            let weighted_count = rows.iter().filter(|r| r.weight.is_some()).count();
+            let count = rows.len();
+            let weight_as_of = rows.iter().map(|r| r.weight_as_of.clone()).max();
+            let observed_as_of = rows.iter().map(|r| r.observed_as_of.clone()).max();
+            let source = rows.first().map(|r| r.source.clone());
+            let total_weight = if weighted_count == count { Some(rows.iter().filter_map(|r| r.weight).sum::<f64>()) } else { None };
+            let status = if weighted_count == count { "available" } else { "partial" };
+            let reason = if weighted_count == count { None } else { Some("WEIGHT_VALUE_MISSING".to_string()) };
+            let items = rows.iter().map(|r| WeightItemView { code: r.con_code.clone(), weight: r.weight, weight_as_of: r.weight_as_of.clone(), observed_as_of: r.observed_as_of.clone(), source: r.source.clone() }).collect();
+            WeightsView { status: status.into(), reason, weight_as_of, observed_as_of, source, count, weighted_count, total_weight, items }
+        }
+        _ => WeightsView { status: "missing".into(), reason: Some("NO_WEIGHT_SNAPSHOT".into()), ..Default::default() },
+    };
+    push_gap(&mut gaps, "weights", &weights.status, &weights.reason);
+
+    let breadth = match db.query_index_breadth_latest(HS300_CODE, as_of)? {
+        Some(row) if row.trade_date == as_of => {
+            let reason = match row.status.as_str() {
+                "available" => None,
+                "partial" => Some("PARTIAL_SAMPLE_COVERAGE".to_string()),
+                _ => Some("NO_ELIGIBLE_MA200_SAMPLES".to_string()),
+            };
+            BreadthView { status: row.status.clone(), reason, trade_date: Some(row.trade_date.clone()), latest_available_trade_date: Some(row.trade_date), universe_as_of: Some(row.universe_as_of), method_version: row.method_version, expected_count: row.expected_count, eligible_count: row.eligible_count, above_count: row.above_count, missing_count: (row.expected_count - row.eligible_count).max(0), above_ma200_pct: row.pct, source: Some(row.source) }
+        }
+        Some(row) => BreadthView { status: "missing".into(), reason: Some("NO_BREADTH_FOR_AS_OF".into()), trade_date: None, latest_available_trade_date: Some(row.trade_date), method_version: BREADTH_METHOD_VERSION.into(), ..Default::default() },
+        None => BreadthView { status: "missing".into(), reason: Some("NO_BREADTH_FOR_AS_OF".into()), method_version: BREADTH_METHOD_VERSION.into(), ..Default::default() },
+    };
+    push_gap(&mut gaps, "breadth", &breadth.status, &breadth.reason);
+
+    let mut fund_codes: BTreeSet<String> = DEFAULT_FUND_CODES.iter().map(|s| s.to_string()).collect();
+    for c in db.list_etf_share_fund_codes()? { fund_codes.insert(c); }
+    let mut fund_items = Vec::new();
+    for fund_code in fund_codes {
+        let history = db.query_etf_share_history(&fund_code, as_of, 5)?;
+        let Some(latest) = history.last() else {
+            fund_items.push(FundShareItemView { fund_code, status: "missing".into(), reason: Some("NO_SSE_SHARE_RECORD".into()), ..Default::default() });
+            continue;
+        };
+        let nav_rows = db.query_etf_daily_nav(&fund_code).unwrap_or_default();
+        let nav_row = nav_rows.iter().find(|r| r.trade_date == latest.trade_date);
+        let nav = nav_row.and_then(|r| r.unit_nav).filter(|v| v.is_finite() && *v > 0.0);
+        let nav_date = nav.map(|_| latest.trade_date.clone());
+        let prev = if history.len() >= 2 { Some(&history[history.len() - 2]) } else { None };
+        let adjacent = prev.map(|p| are_adjacent_trading_days(&p.trade_date, &latest.trade_date)).unwrap_or(false);
+        let mut item = FundShareItemView {
+            fund_code: fund_code.clone(), status: "available".into(), reason: None,
+            trade_date: Some(latest.trade_date.clone()), total_shares_10k: Some(latest.total_shares_10k.clone()),
+            source: Some(latest.source.clone()), provisional: latest.provisional,
+            share_delta_10k: None, estimated_net_flow_cny: None, unit_nav: nav, nav_date,
+        };
+        if latest.trade_date != as_of {
+            item.status = "stale".into();
+            item.reason = Some("NO_FINALIZED_SHARE_FOR_AS_OF".into());
+        } else {
+            let est = estimate_share_flow(latest, prev, nav, item.nav_date.as_deref(), adjacent, false);
+            item.share_delta_10k = est.share_delta_10k;
+            item.estimated_net_flow_cny = est.estimated_net_flow_cny;
+            if est.reason.is_some() {
+                item.status = "partial".into();
+                item.reason = est.reason;
+            }
+        }
+        fund_items.push(item);
+    }
+    let any_available = fund_items.iter().any(|f| f.status == "available");
+    let all_available = !fund_items.is_empty() && fund_items.iter().all(|f| f.status == "available");
+    let reason = if all_available { None } else {
+        let parts: Vec<String> = fund_items.iter().filter(|f| f.status != "available").map(|f| format!("{}:{}:{}", f.fund_code, f.status, f.reason.clone().unwrap_or_default())).collect();
+        Some(if any_available { format!("PARTIAL: {}", parts.join("; ")) } else { parts.join("; ") })
+    };
+    let etf_status = if all_available { "available" } else if any_available { "partial" } else { "missing" };
+    let etf_shares = EtfSharesView {
+        status: etf_status.into(), reason: reason.clone(), note: FLOW_NOTE.into(), as_of: Some(as_of.to_string()),
+        funds: fund_items.clone(), szse_status: "missing".into(), szse_reason: Some("SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE".into()),
+    };
+    for f in &fund_items {
+        let name = format!("etf_shares.{}", f.fund_code);
+        push_gap(&mut gaps, &name, &f.status, &f.reason);
+    }
+    gaps.push("etf_shares.szse: missing: SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE".into());
+
+    let announcements = match constituent_rows.first() {
+        None => AnnouncementsView { status: "missing".into(), reason: Some("NO_CONSTITUENT_FOR_ANNOUNCEMENT_QUERY".into()), security_code: None, knowledge_cutoff: cutoff.into(), count: 0, items: Vec::new() },
+        Some(sample) => {
+            let mut all_rows: Vec<AnnouncementRow> = Vec::new();
+            for c in &constituent_rows {
+                if all_rows.len() >= 20 { break; }
+                let mut rows = db.query_announcements_at(&c.con_code, cutoff, 5)?;
+                all_rows.append(&mut rows);
+            }
+            all_rows.sort_by(|a, b| b.announcement_at.cmp(&a.announcement_at).then_with(|| a.announcement_id.cmp(&b.announcement_id)));
+            all_rows.truncate(20);
+            if all_rows.is_empty() {
+                AnnouncementsView { status: "missing".into(), reason: Some("ANNOUNCEMENT_METADATA_DISABLED_OR_EMPTY".into()), security_code: Some(sample.con_code.clone()), knowledge_cutoff: cutoff.into(), count: 0, items: Vec::new() }
+            } else {
+                let items = all_rows.iter().map(|r| AnnouncementItemView { announcement_id: r.announcement_id.clone(), security_code: r.security_code.clone(), title: r.title.clone(), announcement_at: r.announcement_at.clone(), category: r.category.clone(), adjunct_url: r.adjunct_url.clone(), adjunct_size: r.adjunct_size, source: r.source.clone(), hash: r.hash.clone() }).collect();
+                AnnouncementsView { status: "available".into(), reason: None, security_code: Some(sample.con_code.clone()), knowledge_cutoff: cutoff.into(), count: all_rows.len(), items }
+            }
+        }
+    };
+    push_gap(&mut gaps, "announcements", &announcements.status, &announcements.reason);
+
+    let coverage_start_fin = db.financial_coverage_start()?;
+    let coverage_partial = !coverage_start_fin.is_empty() && cutoff < coverage_start_fin.as_str();
+    let coverage_reason = coverage_partial.then(|| "PIT_PARTIAL_RESTATEMENTS_BEFORE_V3".to_string());
+    let financials_pit = match constituent_rows.first() {
+        None => FinancialsPitView { status: "missing".into(), reason: Some("NO_CONSTITUENT_SAMPLE_FOR_FINANCIALS".into()), coverage_start: coverage_start_fin, knowledge_cutoff: cutoff.into(), coverage_partial, coverage_reason, sample_code: None, reports_count: 0, latest_disclosed_at: None },
+        Some(sample) => match db.query_stock_financial_versions_at(&sample.con_code, cutoff) {
+            Ok(q) => {
+                let reports = q.series.reports;
+                let latest_disclosed_at = reports.iter().map(|r| r.disclosed_at.clone()).max().filter(|s| !s.is_empty());
+                let reason = if let Some(ref partial_reason) = q.coverage_reason { Some(partial_reason.clone()) } else if reports.is_empty() { Some("NO_DISCLOSED_FINANCIALS_KNOWN_AT_CUTOFF".into()) } else { None };
+                let status = if reports.is_empty() { "missing" } else if coverage_partial { "partial" } else { "available" };
+                FinancialsPitView { status: status.into(), reason, coverage_start: q.coverage_start, knowledge_cutoff: q.knowledge_cutoff, coverage_partial, coverage_reason: q.coverage_reason, sample_code: Some(sample.con_code.clone()), reports_count: reports.len(), latest_disclosed_at }
+            }
+            Err(e) => FinancialsPitView { status: "missing".into(), reason: Some(e), coverage_start: coverage_start_fin, knowledge_cutoff: cutoff.into(), coverage_partial, coverage_reason, sample_code: Some(sample.con_code.clone()), reports_count: 0, latest_disclosed_at: None },
+        }
+    };
+    push_gap(&mut gaps, "financials_pit", &financials_pit.status, &financials_pit.reason);
+    if coverage_partial && !notes.iter().any(|n| n.contains("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3")) {
+        notes.push("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3：v3 版本历史起点之前被 v2 覆盖的旧版本无法恢复，历史知识截止日查询只是部分覆盖。".to_string());
+    }
+    let _ = etf_shares.status.len();
+    Ok(Hs300Evidence { index_code: HS300_CODE.into(), as_of: as_of.into(), knowledge_cutoff: cutoff.into(), generated_at: fetched_at_now(), constituents, weights, breadth, etf_shares, announcements, financials_pit, gaps, notes })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncResearchOptions {
+    pub as_of: Option<String>,
+    /// 空 = 默认 ["csindex", "sse", "breadth"]；announcements 永不默认开启。
+    pub sources: Vec<String>,
+    pub fund_codes: Option<Vec<String>>,
+    pub announcement_codes: Vec<String>,
+    pub announcement_start: Option<String>,
+    pub announcement_end: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SyncResearchReport {
+    pub ok: bool, pub as_of: String, pub generated_at: String,
+    pub results: Vec<SourceSyncOutcome>,
+}
+
+/// 统一同步入口：默认 csindex + sse + breadth；公告仅在显式 sources 包含 announcements 且提供 codes 时运行。
+pub fn sync_research_data(db: &mut ShisuiDb, opts: &SyncResearchOptions) -> SyncResearchReport {
+    let as_of = match opts.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if valid_iso_date(s) => s.to_string(),
+        Some(s) => return SyncResearchReport { ok: false, as_of: s.to_string(), generated_at: fetched_at_now(), results: vec![SourceSyncOutcome { source: "sync".into(), dataset: "all".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("INVALID_AS_OF: {s}")) }] },
+        None => crate::core::data::current_kline_target().format("%Y-%m-%d").to_string(),
+    };
+    let requested: Vec<String> = if opts.sources.is_empty() { vec!["csindex".into(), "sse".into(), "breadth".into()] } else { opts.sources.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect() };
+    let mut results = Vec::new();
+    for src in requested {
+        match src.as_str() {
+            "csindex" | "constituents" | "weights" | "csindex_official" => results.extend(sync_csindex_snapshot(db)),
+            "sse" | "etf_shares" | "sse_official" => results.extend(sync_sse_etf_shares(db, opts.fund_codes.as_deref())),
+            "breadth" | "ma200" | "eastmoney" | "breadth_ma200" => results.push(sync_hs300_breadth(db, &as_of)),
+            "announcements" | "cninfo" => {
+                if opts.announcement_codes.is_empty() {
+                    results.push(SourceSyncOutcome { source: "cninfo_public_query".into(), dataset: "Announcements".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some("ANNOUNCEMENT_OPT_IN_REQUIRES_CODES".into()) });
+                } else {
+                    let end = opts.announcement_end.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&as_of).to_string();
+                    let start = match opts.announcement_start.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(s) => s.to_string(),
+                        None => chrono::NaiveDate::parse_from_str(&end, "%Y-%m-%d").ok().and_then(|d| d.checked_sub_days(chrono::Days::new(30))).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| end.clone()),
+                    };
+                    results.extend(sync_cninfo_announcements_for_codes(db, &opts.announcement_codes, &start, &end));
+                }
+            }
+            other => results.push(SourceSyncOutcome { source: other.into(), dataset: "unknown".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("UNKNOWN_RESEARCH_SOURCE: {other}")) }),
+        }
+    }
+    let ok = !results.is_empty() && results.iter().all(|r| r.ok);
+    SyncResearchReport { ok, as_of, generated_at: fetched_at_now(), results }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1235,82 @@ mod tests {
         assert!(form.iter().any(|(k, v)| k == "seDate" && v == "2026-01-01~2026-03-31"));
         assert!(build_cninfo_form("000001", None, None, "2026-04-01", "2026-03-01").is_err());
         assert!(build_cninfo_form("000001;drop", None, None, "2026-03-01", "2026-04-01").is_err());
+    }
+
+    #[test]
+    fn evidence_builder_reports_missing_and_never_invents_data_on_empty_db() {
+        let dir = TempDir::new("evidence-empty");
+        let db = ShisuiDb::open_at(&dir.0).unwrap();
+        let ev = build_hs300_evidence(&db, "2026-12-16", None).unwrap();
+        assert_eq!(ev.constituents.status, "missing");
+        assert_eq!(ev.weights.status, "missing");
+        assert_eq!(ev.breadth.status, "missing");
+        assert_eq!(ev.breadth.above_count, None);
+        assert_eq!(ev.breadth.above_ma200_pct, None);
+        assert_eq!(ev.etf_shares.status, "missing");
+        assert_eq!(ev.etf_shares.szse_status, "missing");
+        assert!(ev.etf_shares.note.contains("份额变动估算，非官方净流入"));
+        assert_eq!(ev.etf_shares.funds[0].fund_code, "510300");
+        assert_eq!(ev.etf_shares.funds[0].estimated_net_flow_cny, None);
+        assert_eq!(ev.announcements.status, "missing");
+        assert_eq!(ev.financials_pit.status, "missing");
+        assert!(!ev.gaps.is_empty());
+        assert!(ev.notes.iter().any(|n| n.contains("全市场 A 股广度")));
+        assert!(build_hs300_evidence(&db, "2026-12-16", Some("2026-12-17")).is_err(), "cutoff 不得晚于 as_of");
+        assert!(build_hs300_evidence(&db, "bad-date", None).is_err());
+    }
+
+    #[test]
+    fn evidence_builder_joins_pit_constituents_weights_breadth_flow_announcements_and_partial_coverage() {
+        let dir = TempDir::new("evidence-full");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        db.upsert_index_constituents(&[ResearchIndexConstituent { index_code: HS300_CODE.into(), con_code: "600519".into(), effective_from: "2025-01-01".into(), effective_to: None, announced_at: Some("2024-12-20".into()), observed_as_of: "2025-01-01".into(), source: "csindex_notice".into(), fetched_at: "x".into() }]).unwrap();
+        db.upsert_index_weights(&[ResearchIndexWeight { index_code: HS300_CODE.into(), con_code: "600519".into(), weight_as_of: "2026-11-30".into(), weight: Some(2.5), source: "csindex_official".into(), observed_as_of: "2026-11-30".into(), fetched_at: "x".into() }]).unwrap();
+        db.upsert_index_breadth_daily(&IndexBreadthDailyRow { index_code: HS300_CODE.into(), trade_date: "2026-12-16".into(), universe_as_of: "2026-12-16".into(), method_version: BREADTH_METHOD_VERSION.into(), expected_count: 1, eligible_count: 1, above_count: Some(1), pct: Some(100.0), status: "available".into(), source: "computed:eastmoney_kline+csindex_pit".into(), calculated_at: "2026-12-16T16:00:00+08:00".into() }).unwrap();
+        let share = |date: &str, vol: &str| EtfShareDailyRow { fund_code: "510300".into(), trade_date: date.into(), total_shares_10k: vol.into(), unit: "10k".into(), source: "sse_official".into(), provisional: false, fetched_at: "2026-12-16T18:00:00+08:00".into(), available_at: Some(date.into()) };
+        db.upsert_etf_share_daily(&[share("2026-12-15", "5993238.77"), share("2026-12-16", "6000000.00")]).unwrap();
+        db.upsert_etf_daily_nav("510300", &[crate::core::db::EtfDailyNavRow { fund_code: "510300".into(), trade_date: "2026-12-16".into(), close: None, amount_yi: None, unit_nav: Some(4.0), acc_nav: None, is_dividend_day: Some(false), premium_pct: None, source: "eastmoney_fund".into(), fetched_at: "x".into() }], "eastmoney_fund").unwrap();
+        let report = crate::core::research::FinancialReport { version: "v".into(), code: "600519".into(), market: String::new(), company: String::new(), period: "2025-12-31".into(), disclosed_at: "2026-03-21".into(), report_version: "annual".into(), currency: "CNY".into(), unit: "元".into(), scope: "consolidated".into(), announcement_url: "x".into(), normalized: true, industry: None, is_financial_sector: None, roe: None, dividend_cash: None, total_shares: None, fields: BTreeMap::new(), notes: Vec::new() };
+        db.upsert_stock_financials(&[report], "eastmoney_f10").unwrap();
+        db.upsert_announcements(&[AnnouncementRow { announcement_id: "A1".into(), security_code: "600519".into(), org_id: Some("g".into()), title: "年度报告".into(), announcement_at: "2026-03-21".into(), category: Some("category_ndbg_szsh".into()), adjunct_url: Some("finalpage/x.PDF".into()), adjunct_size: Some(100), source: "cninfo_public_query".into(), fetched_at: "x".into(), hash: Some("h".into()) }]).unwrap();
+        let ev = build_hs300_evidence(&db, "2026-12-16", None).unwrap();
+        assert_eq!(ev.constituents.status, "available");
+        assert_eq!(ev.constituents.coverage_start.as_deref(), Some("2025-01-01"));
+        assert_eq!(ev.weights.status, "available");
+        assert_eq!(ev.weights.total_weight, Some(2.5));
+        assert_eq!(ev.weights.weight_as_of.as_deref(), Some("2026-11-30"));
+        assert_eq!(ev.breadth.status, "available");
+        assert_eq!(ev.breadth.above_ma200_pct, Some(100.0));
+        let fund = &ev.etf_shares.funds[0];
+        assert_eq!(fund.status, "available", "2026-12-15/16 应为相邻交易日；reason={:?}", fund.reason);
+        assert_eq!(fund.share_delta_10k.as_deref(), Some("6761.23"));
+        assert!(fund.estimated_net_flow_cny.is_some());
+        assert_eq!(fund.total_shares_10k.as_deref(), Some("6000000.00"));
+        assert_eq!(ev.announcements.status, "available");
+        assert_eq!(ev.financials_pit.status, "available");
+        assert_eq!(ev.financials_pit.reports_count, 1);
+        // cutoff 早于 v3 覆盖起点：必须显式部分覆盖；且 2025-01-01 财报尚未披露 -> missing
+        let early = build_hs300_evidence(&db, "2026-12-16", Some("2025-01-01")).unwrap();
+        assert!(early.financials_pit.coverage_partial);
+        assert_eq!(early.financials_pit.coverage_reason.as_deref(), Some("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3"));
+        assert_eq!(early.financials_pit.status, "missing");
+        assert_eq!(early.constituents.count, 1, "公告在 cutoff 前已知且生效日未到也应可用");
+        assert!(early.notes.iter().any(|n| n.contains("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3")));
+    }
+
+    #[test]
+    fn sync_orchestrator_never_calls_announcements_without_opt_in_codes() {
+        let dir = TempDir::new("sync-optin");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let rep = sync_research_data(&mut db, &SyncResearchOptions { as_of: Some("2026-12-16".into()), sources: vec!["announcements".into()], ..Default::default() });
+        assert!(!rep.ok);
+        assert_eq!(rep.results.len(), 1);
+        assert_eq!(rep.results[0].error.as_deref(), Some("ANNOUNCEMENT_OPT_IN_REQUIRES_CODES"));
+        assert_eq!(rep.results[0].status, "missing");
+        let bad = sync_research_data(&mut db, &SyncResearchOptions { as_of: Some("bad".into()), ..Default::default() });
+        assert!(!bad.ok);
+        assert!(bad.results[0].error.as_ref().unwrap().contains("INVALID_AS_OF"));
+        let unknown = sync_research_data(&mut db, &SyncResearchOptions { as_of: Some("2026-12-16".into()), sources: vec!["unknown".into()], ..Default::default() });
+        assert!(unknown.results[0].error.as_ref().unwrap().contains("UNKNOWN_RESEARCH_SOURCE"));
     }
 }

@@ -2082,6 +2082,12 @@ impl ShisuiDb {
         Ok(count)
     }
 
+    pub fn list_etf_share_fund_codes(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT fund_code FROM etf_share_daily ORDER BY fund_code;").map_err(|e| format!("准备 ETF 份额基金清单查询失败：{e}"))?;
+        let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(|e| format!("查询 ETF 份额基金清单失败：{e}"))?.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取 ETF 份额基金清单失败：{e}"))?;
+        Ok(rows)
+    }
+
     pub fn query_etf_share_history(&self, fund_code: &str, as_of: &str, limit: usize) -> Result<Vec<EtfShareDailyRow>, String> {
         if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
         let mut stmt = self.conn.prepare("SELECT fund_code, trade_date, total_shares_10k, unit, source, provisional, fetched_at, available_at FROM etf_share_daily WHERE fund_code = ?1 AND trade_date <= ?2 AND (available_at IS NULL OR available_at <= ?2) ORDER BY trade_date DESC LIMIT ?3;")
