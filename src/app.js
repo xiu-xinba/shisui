@@ -250,6 +250,29 @@ function setBusyButton(btn, busy) {
 }
 const busyAttrs = (busy) => (busy ? ' aria-disabled="true" aria-busy="true"' : "");
 
+/** T3 渲染边界：只读槽位的唯一后台写入口；表单/焦点内/含可编辑控件时拒绝写入。 */
+function writeReadOnlyHtml(el, html) {
+  if (!el) return false;
+  // Node 测试的极简假 DOM 只有 innerHTML；真实浏览器必须过属性/控件/焦点守卫。
+  if (typeof el.hasAttribute === "function") {
+    const active = document.activeElement;
+    const state = {
+      markedReadOnly: el.hasAttribute("data-render-readonly"),
+      markedForm: el.hasAttribute("data-render-form"),
+      containsForm: !!(el.querySelector && el.querySelector("[data-render-form]")),
+      containsEditable: !!(el.querySelector && el.querySelector('input, textarea, select, [contenteditable="true"]')),
+      activeInside: !!(active && el.contains && el.contains(active)),
+    };
+    if (!VM.canRedrawReadOnly(state)) return false;
+  }
+  const scrollTop = el.scrollTop;
+  const scrollLeft = el.scrollLeft;
+  el.innerHTML = html;
+  if (typeof scrollTop === "number") el.scrollTop = scrollTop;
+  if (typeof scrollLeft === "number") el.scrollLeft = scrollLeft;
+  return true;
+}
+
 /** 演示态页头 badge：每个内容页都显示，罗盘传入同名 badge 时去重。 */
 function demoBadgeHtml() {
   return IS_DEMO ? `<span class="page-badge">演示数据</span>` : "";
@@ -605,7 +628,7 @@ async function loadMarket(force = false) {
     setStatus();
     if (currentPage === "overview") renderOverview();
     else if (currentPage === "research") renderResearch();
-    else if (currentPage === "holdings") renderHoldings();
+    else if (currentPage === "holdings") refreshHoldingsReadOnly({ review: true });
     else if (currentPage === "report") renderReportPage();
     // 罗盘页只更新健康条（data_mode 随新快照变化），不重建页面以免冲掉表单草稿。
     else if (currentPage === "compass") renderCompassHealth();
@@ -1048,7 +1071,8 @@ function loadHoldings() {
       state.holdingsLoadState = "error";
     } finally {
       holdingsLoadPromise = null;
-      if (currentPage === "holdings") renderHoldings();
+      // T3：持仓读取完成亦属于后台刷新；走只读槽位，不碰搜索框/编辑抽屉。
+      if (currentPage === "holdings") refreshHoldingsReadOnly({ review: true });
       else if (currentPage === "overview") renderOverview();
       else if (currentPage === "research") renderResearch();
       else if (currentPage === "report") renderReportPage();
@@ -1245,25 +1269,30 @@ function holdingsRowHtml(item) {
 
 function holdingsClearSearch() {
   state.holdingsSearch = "";
-  renderHoldings();
+  const input = $("#holdings-search");
+  if (input) input.value = "";
+  renderHoldingsRows();
   requestAnimationFrame(() => $("#holdings-search")?.focus({ preventScroll: true }));
 }
 
+/** 只写 #hold-rows 只读区；搜索框/工具栏在 data-render-form 中，不重建。 */
 function renderHoldingsRows(sigByCode) {
   const box = $("#hold-rows");
   if (!box) return;
-  const items = sortedHoldingsItems(filteredHoldingsItems(holdingsItems(sigByCode)));
-  const count = $("#hold-count");
-  if (count) count.textContent = state.holdingsSearch.trim() ? `${items.length} / ${state.rows.length} 只` : `${items.length} 只`;
-  const clear = $("#holdings-clear");
-  if (clear) clear.hidden = !state.holdingsSearch;
-  box.innerHTML = items.length
+  const sigs = sigByCode || currentHoldingsSigByCode();
+  const items = sortedHoldingsItems(filteredHoldingsItems(holdingsItems(sigs)));
+  const html = items.length
     ? items.map(holdingsRowHtml).join("")
     : `<tr><td class="hold-empty hold-empty-search" colspan="7">
         <div class="t1">没有匹配的持仓</div>
         <div class="t2">换个名称或代码关键词，或清除搜索查看全部。</div>
         <button type="button" class="btn btn-ghost btn-sm" id="hold-empty-clear">清除搜索</button>
       </td></tr>`;
+  if (!writeReadOnlyHtml(box, html)) return;
+  const count = $("#hold-count");
+  if (count) count.textContent = state.holdingsSearch.trim() ? `${items.length} / ${state.rows.length} 只` : `${items.length} 只`;
+  const clear = $("#holdings-clear");
+  if (clear) clear.hidden = !state.holdingsSearch;
   $("#hold-empty-clear")?.addEventListener("click", holdingsClearSearch);
   box.querySelectorAll("[data-hold-index]").forEach((row) => {
     row.addEventListener("click", () => openHoldingDetailByCode(row.querySelector("[data-hold-code]").dataset.holdCode));
@@ -1305,7 +1334,7 @@ async function loadPortfolioReview() {
     renderPortfolioReview(review);
   } catch (e) {
     if (!isCurrent()) return;
-    body.innerHTML = `<div class="rs-note err">组合审阅读取失败：${esc(String(e))}</div>`;
+    writeReadOnlyHtml(body, `<div class="rs-note err">组合审阅读取失败：${esc(String(e))}</div>`);
   }
 }
 
@@ -1337,14 +1366,135 @@ function renderPortfolioReview(rv) {
     ? `<div class="rs-note" style="color:var(--teal)">研究优先状态：就绪（标的已核验、估值证据有效、关键风险有覆盖、资金纪律已确认）。</div>`
     : `<div class="rs-note" style="color:var(--orange)">研究优先状态：未达成。复核项：</div>
        <ul class="reasons">${pr.open_items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
-  body.innerHTML = `
+  writeReadOnlyHtml(body, `
     ${exposureHtml}
     ${prHtml}
-    <div class="rs-note">映射核验要求：以基金公开文件（合同/招募说明书「跟踪标的」）复核后登记；未核验前不套用指数估值，行情照常展示。覆盖分母 = 有有效报价的已记录持仓市值，不外推家庭配置。</div>`;
+    <div class="rs-note">映射核验要求：以基金公开文件（合同/招募说明书「跟踪标的」）复核后登记；未核验前不套用指数估值，行情照常展示。覆盖分母 = 有有效报价的已记录持仓市值，不外推家庭配置。</div>`);
 }
 
 /** 持仓页技术观察提示：相同文案的重复渲染不再触发 live region 播报。 */
 let lastHoldNotesText = "";
+
+/** 持仓页信号派生统一入口：整页显式渲染与后台只读刷新共用，避免两套口径。 */
+function holdingsSignalView() {
+  const signalView = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
+  const effectiveSignals = signalView.signals;
+  const stats = RM.portfolioStats(state.rows, effectiveSignals);
+  const sigByCode = {};
+  effectiveSignals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
+  const failedSignals = effectiveSignals.filter((v) => !v.tech);
+  const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
+  const signalFailure = state.signalsError
+    ? `技术观察计算失败：${state.signalsError}`
+    : failedSignals.length
+      ? `技术观察失败：${failedSignals.length} 只持仓未能生成观察${firstSignalError ? `（${firstSignalError}）` : ""}`
+      : "";
+  const signalStatus = state.signalsLoading
+    ? "正在计算技术观察…"
+    : signalView.stale
+      ? "持仓已变化，技术观察待更新；当前不展示旧指标。"
+      : "";
+  const marketDate = state.market?.trade_date || "";
+  const staleSignals = effectiveSignals.filter((v) => v.tech && Array.isArray(v.dates) &&
+    v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
+  const staleNote = staleSignals.length
+    ? `${staleSignals.length} 只技术观察的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
+    : "";
+  // D11：相同提示文案的重复渲染不再触发 live region 播报（内容变化才 polite）。
+  const holdNoteEntries = [
+    signalFailure ? { text: signalFailure, cls: "rs-note err" } : null,
+    signalStatus ? { text: signalStatus, cls: "rs-note" } : null,
+    staleNote ? { text: staleNote, cls: "rs-note" } : null,
+  ].filter(Boolean);
+  const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
+  const holdNotesRepeated = holdNotesText === lastHoldNotesText;
+  lastHoldNotesText = holdNotesText;
+  const holdNotesHtml = holdNoteEntries
+    .map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("");
+  return { signalView, stats, sigByCode, failedSignals, firstSignalError, signalFailure, signalStatus, staleSignals, staleNote, holdNotesText, holdNotesRepeated, holdNotesHtml };
+}
+
+function currentHoldingsSigByCode() {
+  const sigByCode = {};
+  const effectiveSignals = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev).signals;
+  effectiveSignals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
+  return sigByCode;
+}
+
+function holdingsSummaryHtml(stats) {
+  const cov = stats.coverage;
+  return ledgerMetrics("持仓汇总", [
+    { name: "市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
+    { name: "成本", valueHtml: stats.costCount > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
+    {
+      name: "浮动盈亏",
+      valueHtml: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
+      value: "—",
+      note: `${stats.pnlCount > 0 ? (stats.pnlPct !== null ? fmtPct(stats.pnlPct) : "—") + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
+      tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
+    },
+    { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
+  ].map((entry) => ({ ...entry, tooltip: entry.note })));
+}
+
+function holdingsNotesSlotInner(holdNotesText, holdNotesHtml, holdNotesRepeated) {
+  return holdNotesText
+    ? `<div class="hold-notes is-inline" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">${holdNotesHtml}</div>`
+    : "";
+}
+
+/** 详情模态同步单独抽出：只读刷新只同步详情，不碰持仓编辑弹层。 */
+function syncOpenDetailSheet() {
+  if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
+    const refreshCode = state.detailCode;
+    const refreshSeq = sheetSeq;
+    const idx = holdingIndexByCode(refreshCode);
+    if (idx >= 0) requestAnimationFrame(() => {
+      // 回调执行时重新核对：原详情、证券代码、弹层代次与当前工作面。
+      if (state.sheetKind !== "detail" || state.detailCode !== refreshCode || sheetSeq !== refreshSeq ||
+          !overlayEl.classList.contains("open")) return;
+      if (holdingIndexByCode(refreshCode) < 0) return;
+      openHoldingDetailSheet(holdingIndexByCode(refreshCode));
+    });
+  }
+}
+
+/** T3：持仓页后台刷新只写只读槽位；搜索框/排序按钮/编辑抽屉与详情焦点不被重建。 */
+function refreshHoldingsReadOnly(opts = {}) {
+  if (currentPage !== "holdings") return false;
+  const pane = $("#tab-holdings");
+  if (!pane) return false;
+  if (state.holdingsLoadState !== "ready" || state.holdingsError) {
+    // 加载/错误骨架没有可编辑控件；显式切换状态仍需反映到页面。
+    renderHoldings();
+    return true;
+  }
+  if (!pane.querySelector || !pane.querySelector("#holdings-summary-slot")) {
+    // 初次加载完成、从加载骨架过渡到完整页面：此时尚无任何表单控件。
+    renderHoldings();
+    return true;
+  }
+  const hv = holdingsSignalView();
+  writeReadOnlyHtml($("#holdings-status-slot"), pageStatusHtml(marketStatusModel()));
+  writeReadOnlyHtml($("#holdings-summary-slot"), holdingsSummaryHtml(hv.stats));
+  renderHoldingsRows(hv.sigByCode);
+  writeReadOnlyHtml($("#hold-notes-slot"), holdingsNotesSlotInner(hv.holdNotesText, hv.holdNotesHtml, hv.holdNotesRepeated));
+  // 编辑弹层打开时只刷新其背后的只读页面，绝不触碰编辑弹层；详情面板有焦点时先保留焦点。
+  if (state.sheetKind !== "edit") {
+    const panel = $("#detail-panel");
+    const active = document.activeElement;
+    if (!panel || !active || !panel.contains(active)) renderDetailPanel();
+    syncOpenDetailSheet();
+  }
+  if (opts.review) loadPortfolioReview();
+  return true;
+}
+
+/** T3：信号完成/失败后只更新消费信号的只读展示区；陈旧或不被接受的请求不得调用。 */
+function refreshSignalReadOnlyViews() {
+  if (currentPage === "holdings") refreshHoldingsReadOnly();
+  else if (currentPage === "overview") renderOverview();
+}
 
 function renderHoldings() {
   const pane = $("#tab-holdings");
@@ -1389,40 +1539,8 @@ function renderHoldings() {
     return;
   }
   // A3：同一有效信号入口；版本不一致时不展示旧指标。
-  const signalView = RM.effectiveSignals(state.signals, state.signalsRev, state.holdingsRev);
-  const effectiveSignals = signalView.signals;
-  const stats = RM.portfolioStats(state.rows, effectiveSignals);
-  const sigByCode = {};
-  effectiveSignals.forEach((v) => { if (v?.holding) sigByCode[v.holding.code.trim()] = v; });
-  const failedSignals = effectiveSignals.filter((v) => !v.tech);
-  const firstSignalError = failedSignals.find((v) => v.error)?.error || "";
-  const signalFailure = state.signalsError
-    ? `技术观察计算失败：${state.signalsError}`
-    : failedSignals.length
-      ? `技术观察失败：${failedSignals.length} 只持仓未能生成观察${firstSignalError ? `（${firstSignalError}）` : ""}`
-      : "";
-  const signalStatus = state.signalsLoading
-    ? "正在计算技术观察…"
-    : signalView.stale
-      ? "持仓已变化，技术观察待更新；当前不展示旧指标。"
-      : "";
-  const marketDate = state.market?.trade_date || "";
-  const staleSignals = effectiveSignals.filter((v) => v.tech && Array.isArray(v.dates) &&
-    v.dates.length > 0 && marketDate && v.dates[v.dates.length - 1] < marketDate);
-  const staleNote = staleSignals.length
-    ? `${staleSignals.length} 只技术观察的行情日期早于 ${marketDate}，可能来自缓存或停牌数据`
-    : "";
-  // D11：相同提示文案的重复渲染不再触发 live region 播报（内容变化才 polite）。
-  const holdNoteEntries = [
-    signalFailure ? { text: signalFailure, cls: "rs-note err" } : null,
-    signalStatus ? { text: signalStatus, cls: "rs-note" } : null,
-    staleNote ? { text: staleNote, cls: "rs-note" } : null,
-  ].filter(Boolean);
-  const holdNotesText = holdNoteEntries.map((e) => e.text).join("\n");
-  const holdNotesRepeated = holdNotesText === lastHoldNotesText;
-  lastHoldNotesText = holdNotesText;
-  const holdNotesHtml = holdNoteEntries
-    .map((e) => `<div class="${e.cls}">${esc(e.text)}</div>`).join("");
+  const hv = holdingsSignalView();
+  const { stats, sigByCode, holdNotesText, holdNotesHtml, holdNotesRepeated } = hv;
 
   const sortLabel = (key, text) => {
     const active = state.holdingsSort.key === key;
@@ -1454,28 +1572,17 @@ function renderHoldings() {
       <button type="button" class="btn btn-ghost" id="btn-ai">${icon("sparkle")}AI 解读</button>
       <button type="button" class="btn btn-primary" id="btn-add">${icon("plus")}添加持仓</button>` })}
 
-    <div class="hold-status">${pageStatusHtml(marketStatusModel())}</div>
+    <div class="hold-status" id="holdings-status-slot" data-render-readonly>${pageStatusHtml(marketStatusModel())}</div>
 
-    <div class="hold-summary is-compact">
-      ${ledgerMetrics("持仓汇总", [
-        { name: "市值", valueHtml: stats.hasPrice ? fmtWanH(stats.mv) : null, value: "—", note: "按有报价的持仓统计" },
-        { name: "成本", valueHtml: stats.costCount > 0 ? fmtWanH(stats.cost) : null, value: "—", note: "按持仓成本价" },
-        {
-          name: "浮动盈亏",
-          valueHtml: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "+" : "") + fmtWanH(stats.pnl) : null,
-          value: "—",
-          note: `${stats.pnlCount > 0 ? (stats.pnlPct !== null ? fmtPct(stats.pnlPct) : "—") + " · " : ""}${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`,
-          tone: stats.pnlCount > 0 ? (stats.pnl >= 0 ? "pos" : "neg") : "",
-        },
-        { name: "技术观察", value: `${cov.observed} / ${state.rows.length}`, note: `偏强 ${cov.strong} · 中性 ${cov.neutral} · 偏弱 ${cov.weak}` },
-      ].map((entry) => ({ ...entry, tooltip: entry.note })))}
+    <div class="hold-summary is-compact" id="holdings-summary-slot" data-render-readonly>
+      ${holdingsSummaryHtml(stats)}
     </div>
 
     <div class="hold-layout${detailPanelOpen ? " with-panel" : ""}">
       <div class="hold-list">
         <div class="hold-card hold-card-table">
           ${state.rows.length ? `
-            <div class="hold-toolbar">
+            <div class="hold-toolbar" data-render-form>
               <div class="hold-search">
                 <input id="holdings-search" type="search" placeholder="搜索名称或代码"
                   value="${esc(state.holdingsSearch)}" aria-label="搜索持仓名称或代码" spellcheck="false" autocomplete="off">
@@ -1490,7 +1597,7 @@ function renderHoldings() {
               <table class="hold-table" aria-label="持仓明细">
                 <colgroup><col class="hold-name-col"><col span="4"><col class="hold-tone-col"><col class="hold-end-col"></colgroup>
                 <thead><tr>${sortSpans.join("")}<th scope="col" aria-label="详情"></th></tr></thead>
-                <tbody id="hold-rows"></tbody>
+                <tbody id="hold-rows" data-render-readonly></tbody>
               </table>
             </div>
           ` : `<div class="hold-empty">
@@ -1505,12 +1612,12 @@ function renderHoldings() {
         tabindex="-1" ${detailPanelOpen ? "" : "hidden"}></aside>
     </div>
 
-    ${holdNotesText ? `<div class="hold-notes is-inline" role="status" aria-live="${holdNotesRepeated ? "off" : "polite"}">${holdNotesHtml}</div>` : ""}
+    <div id="hold-notes-slot" data-render-readonly>${holdingsNotesSlotInner(holdNotesText, holdNotesHtml, holdNotesRepeated)}</div>
 
     ${state.rows.length ? `
     <details class="pf-brief" id="pf-review"${reviewOpen ? " open" : ""}>
       <summary><span class="pf-brief-title">组合审阅</span><span class="pf-brief-line" id="pf-review-sub">读取中…</span>${icon("chevron")}</summary>
-      <div id="pf-review-body"><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
+      <div id="pf-review-body" data-render-readonly><div class="rs-note">正在计算同指数暴露与研究优先状态…</div></div>
     </details>` : ""}`;
 
   $("#btn-add")?.addEventListener("click", () => openHoldingForm(null));
@@ -1526,12 +1633,12 @@ function renderHoldings() {
     const search = $("#holdings-search");
     search?.addEventListener("input", (e) => {
       state.holdingsSearch = e.target.value ?? "";
-      renderHoldingsRows(sigByCode);
+      renderHoldingsRows();
     });
     $("#holdings-clear")?.addEventListener("click", () => {
       state.holdingsSearch = "";
       search.value = "";
-      renderHoldingsRows(sigByCode);
+      renderHoldingsRows();
       search.focus();
     });
     // P2：可见的排序复位入口；复位后按钮消失，焦点回到首个表头按钮。
@@ -1560,18 +1667,7 @@ function renderHoldings() {
       });
     }
     // A3/UX：列表已更新时，打开的详情模态必须同步当前数据，不能静默显示旧值。
-    if (state.sheetKind === "detail" && state.detailCode && overlayEl.classList.contains("open")) {
-      const refreshCode = state.detailCode;
-      const refreshSeq = sheetSeq;
-      const idx = holdingIndexByCode(refreshCode);
-      if (idx >= 0) requestAnimationFrame(() => {
-        // 回调执行时重新核对：原详情、证券代码、弹层代次与当前工作面。
-        if (state.sheetKind !== "detail" || state.detailCode !== refreshCode || sheetSeq !== refreshSeq ||
-            !overlayEl.classList.contains("open")) return;
-        if (holdingIndexByCode(refreshCode) < 0) return;
-        openHoldingDetailSheet(holdingIndexByCode(refreshCode));
-      });
-    }
+    syncOpenDetailSheet();
     pane.querySelectorAll("[data-sort]").forEach((el) => {
       const applySort = () => {
         const key = el.dataset.sort;
@@ -1619,11 +1715,12 @@ async function computeSignals() {
     state.signalsError = String(e);
     if (window.console) console.error(e);
   } finally {
-    if (signalGate.accept(req, state.holdingsRev)) state.signalsLoading = false;
-    if (currentPage === "holdings") renderHoldings();
-    else if (currentPage === "overview") renderOverview();
-    else if (currentPage === "research") renderResearch();
-    else if (currentPage === "report") renderReportPage();
+    // CONTRACT-03：只有最新且版本仍一致的请求可以结束 loading 并刷新只读区；
+    // 陈旧/不被接受的响应连当前页重绘都不触发（尤其不得整页重绘研报工作台）。
+    if (signalGate.accept(req, state.holdingsRev)) {
+      state.signalsLoading = false;
+      refreshSignalReadOnlyViews();
+    }
   }
 }
 

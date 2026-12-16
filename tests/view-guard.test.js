@@ -1494,3 +1494,41 @@ test("Task 8: 宋刻书卷 × 朱砂账簿 CSS tokens, sharp radii, surface high
   assert.match(research, /#tab-research\s+\.research-summary\s*\{[^}]*padding\s*:\s*8px\s+14px/);
   assert.match(research, /\.cp-row\s*\{[^}]*padding\s*:\s*9px\s+8px/);
 });
+
+/* T3/CONTRACT-03：陈旧或不被接受的信号请求不得触发当前页只读刷新。 */
+test("T3: stale computeSignals result neither overwrites newer signals nor triggers read-only refresh", async () => {
+  const { ctx, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  st.holdingsLoadState = "ready";
+  st.holdingsLoaded = true;
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: 3.5, shares: 100 }];
+  st.holdingsRev = 1;
+  st.signals = [];
+  st.signalsRev = 0;
+  const resolvers = [];
+  setInvoke((cmd) => {
+    if (cmd === "get_quote_snapshot") return Promise.resolve({ quotes: [] });
+    if (cmd === "compute_signals") return new Promise((resolve, reject) => resolvers.push({ resolve, reject }));
+    return null;
+  });
+  let refreshes = 0;
+  ctx.refreshSignalReadOnlyViews = () => { refreshes += 1; };
+
+  const first = ctx.computeSignals(); // seq 1
+  for (let i = 0; i < 12 && resolvers.length < 1; i++) await Promise.resolve();
+  assert.equal(resolvers.length, 1, "第一请求在最新代次时进入 compute_signals");
+  const second = ctx.computeSignals(); // seq 2（最新；共享已完成报价快照）
+  for (let i = 0; i < 12 && resolvers.length < 2; i++) await Promise.resolve();
+  assert.equal(resolvers.length, 2, "第二请求到达 compute_signals");
+  const newerSignals = [{ holding: { code: "510500" }, tech: null }];
+  resolvers[1].resolve(newerSignals);
+  await second;
+  assert.equal(st.signals, newerSignals, "最新请求成功应写入信号");
+  assert.equal(refreshes, 1, "最新被接受的请求触发一次只读刷新");
+  assert.equal(st.signalsLoading, false);
+
+  resolvers[0].resolve([{ holding: { code: "510300" }, tech: null }]);
+  await first;
+  assert.equal(st.signals, newerSignals, "旧请求晚到不得覆盖新信号");
+  assert.equal(refreshes, 1, "旧请求被拒绝时不得触发任何当前页重绘");
+});

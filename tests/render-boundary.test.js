@@ -22,3 +22,45 @@ test("render boundary: canRedrawEditor preserves dirty/active editor unless expl
   assert.equal(VG.canRedrawEditor({ force: true, dirty: true, activeInside: true }), true, "显式确认放弃/保存后允许强制回显磁盘值");
   assert.equal(VG.canRedrawEditor(null), false);
 });
+
+const fs = require("node:fs");
+const path = require("node:path");
+const appSource = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
+function topLevelFunction(name) {
+  const start = appSource.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `未找到函数 ${name}`);
+  const end = appSource.indexOf("\n}", start);
+  assert.ok(end > start, `未找到函数 ${name} 结尾`);
+  return appSource.slice(start, end + 2);
+}
+
+/* CONTRACT-03: computeSignals finally 只在请求被接受后刷新只读区，不再对当前页无条件整页重绘。 */
+test("CONTRACT-03 source: computeSignals only refreshes read-only views for accepted result", () => {
+  const fn = topLevelFunction("computeSignals");
+  const finallyAt = fn.indexOf("finally");
+  assert.ok(finallyAt > 0);
+  assert.match(fn.slice(finallyAt), /if \(signalGate\.accept\(req, state\.holdingsRev\)\) \{[\s\S]*?state\.signalsLoading = false;[\s\S]*?refreshSignalReadOnlyViews\(\);[\s\S]*?\}/);
+  const tail = fn.slice(finallyAt);
+  for (const forbidden of ["renderHoldings(", "renderOverview(", "renderResearch(", "renderReportPage(", ".innerHTML"]) {
+    assert.ok(!tail.includes(forbidden), `computeSignals finally 不得直接做 ${forbidden}`);
+  }
+});
+
+test("CONTRACT-03 source: signal refresh is readonly-only and never redraws research/report/settings", () => {
+  const fn = topLevelFunction("refreshSignalReadOnlyViews");
+  assert.match(fn, /refreshHoldingsReadOnly\(/);
+  assert.match(fn, /currentPage === "overview"/);
+  assert.ok(!fn.includes("renderResearch("), "信号完成不得整页重绘 research");
+  assert.ok(!fn.includes("renderReportPage("), "信号完成不得重绘 report");
+  assert.ok(!fn.includes("refreshAiSettingsReadOnly("), "信号完成不得触碰 AI 设置");
+});
+
+test("render boundary source: guarded writer exists and holdings refresh keeps form slots separate", () => {
+  assert.match(appSource, /function writeReadOnlyHtml\(el, html\)/);
+  assert.match(appSource, /VM\.canRedrawReadOnly\(/);
+  const fn = topLevelFunction("refreshHoldingsReadOnly");
+  assert.ok((fn.match(/renderHoldings\(\)/g) || []).length <= 2, "整页渲染只允许作为缺骨架/加载错误回退");
+  assert.match(fn, /if \(state\.holdingsLoadState !== "ready" \|\| state\.holdingsError\)/);
+  assert.match(fn, /writeReadOnlyHtml\(\$\("#holdings-summary-slot"\)/);
+  assert.ok(!fn.includes("sheet.innerHTML") && !fn.includes("#sheet"), "持仓只读刷新不得触碰编辑弹层");
+});
