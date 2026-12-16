@@ -3,9 +3,10 @@
 //! 规则：缺失/未覆盖一律显式 missing/partial，不用当前快照回填历史，不猜测份额/净值/披露日。
 use crate::core::data::{normalize_date, now_cst};
 use crate::core::db::{
-    valid_iso_date, EtfShareDailyRow, ShisuiDb, ResearchIndexConstituent, ResearchIndexWeight,
+    valid_iso_date, EtfShareDailyRow, IndexBreadthDailyRow, ShisuiDb, ResearchIndexConstituent,
+    ResearchIndexWeight, StockDailyAdjRow,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use crate::core::source_registry::DatasetId;
 use calamine::Reader;
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ pub const CSINDEX_CONS_URL: &str = "https://oss-ch.csindex.com.cn/static/html/cs
 pub const CSINDEX_WEIGHT_URL: &str = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/closeweight/{code}closeweight.xls";
 pub const SSE_ETF_SHARE_URL: &str = "https://query.sse.com.cn/commonQuery.do?isPagination=true&sqlId=COMMON_SSE_ZQPZ_ETFZL_ETFJBXX_JJGM_MOREN_L&SEC_CODE={code}&pageHelp.pageSize=30";
 pub const SSE_REFERER: &str = "https://www.sse.com.cn/";
-pub const EASTMONEY_KLINE_URL: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&end=20500101&lmt={datalen}";
+pub const EASTMONEY_KLINE_URL: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&end={end}&lmt={datalen}";
 pub const CNINFO_QUERY_URL: &str = "https://www.cninfo.com.cn/new/hisAnnouncement/query";
 pub const CNINFO_REFERER: &str = "https://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice";
 
@@ -489,6 +490,171 @@ fn are_adjacent_trading_days(prev: &str, latest: &str) -> bool {
     cal.previous_trading_day(ld) == Some(pd)
 }
 
+pub fn eastmoney_secid_for_stock(stock_code: &str) -> Result<String, String> {
+    let code = stock_code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("EASTMONEY_INVALID_STOCK_CODE: {stock_code}"));
+    }
+    let prefix = match code.chars().next().unwrap() {
+        '6' | '5' | '9' => "1",
+        '0' | '3' | '2' | '1' => "0",
+        _ => return Err(format!("EASTMONEY_UNSUPPORTED_MARKET: {stock_code}")),
+    };
+    Ok(format!("{prefix}.{code}"))
+}
+
+/// 东财个股前复权日线（fqt=1）；end 固定为 as_of，禁止读取其后数据。
+pub fn build_eastmoney_stock_kline_url(stock_code: &str, datalen: u32, as_of: &str) -> Result<String, String> {
+    if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
+    let secid = eastmoney_secid_for_stock(stock_code)?;
+    let end = as_of.replace('-', "");
+    Ok(EASTMONEY_KLINE_URL.replace("{secid}", &secid).replace("{end}", &end).replace("{datalen}", &datalen.max(1).to_string()))
+}
+
+/// 解析东财前复权日线 JSON（日期,开,收,高,低,量,额）；字段/数值异常显式失败，不静默补值。
+pub fn parse_eastmoney_stock_kline_payload(text: &str, stock_code: &str) -> Result<Vec<StockDailyAdjRow>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("EASTMONEY_KLINE_SCHEMA_CHANGED: invalid json: {e}"))?;
+    let data = v.get("data").and_then(|d| d.as_object()).ok_or_else(|| "EASTMONEY_KLINE_EMPTY: data=null".to_string())?;
+    if let Some(ret_code) = data.get("code").and_then(|c| c.as_str()) {
+        if ret_code.trim() != stock_code {
+            return Err(format!("EASTMONEY_KLINE_CODE_MISMATCH: expected {stock_code}, got {ret_code}"));
+        }
+    }
+    let klines = data.get("klines").and_then(|k| k.as_array()).ok_or_else(|| "EASTMONEY_KLINE_SCHEMA_CHANGED: missing data.klines[]".to_string())?;
+    if klines.is_empty() { return Err(format!("EASTMONEY_KLINE_EMPTY_FOR_CODE: {stock_code}")); }
+    let fetched_at = fetched_at_now();
+    let mut rows = Vec::new();
+    for item in klines {
+        let line = item.as_str().ok_or_else(|| "EASTMONEY_KLINE_SCHEMA_CHANGED: kline row".to_string())?;
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 7 { return Err("EASTMONEY_KLINE_SCHEMA_CHANGED: row fields".to_string()); }
+        let date = normalize_date(parts[0]);
+        if !valid_iso_date(&date) { return Err(format!("EASTMONEY_KLINE_INVALID_DATE: {}", parts[0])); }
+        let close: f64 = parts[2].trim().parse().map_err(|_| format!("EASTMONEY_KLINE_INVALID_CLOSE: {}", parts[2]))?;
+        if !close.is_finite() || close <= 0.0 { return Err(format!("EASTMONEY_KLINE_INVALID_CLOSE: {}", parts[2])); }
+        let open: f64 = parts[1].trim().parse().map_err(|_| "EASTMONEY_KLINE_INVALID_OPEN".to_string())?;
+        let high: f64 = parts[3].trim().parse().map_err(|_| "EASTMONEY_KLINE_INVALID_HIGH".to_string())?;
+        let low: f64 = parts[4].trim().parse().map_err(|_| "EASTMONEY_KLINE_INVALID_LOW".to_string())?;
+        if ![open, high, low].iter().all(|v| v.is_finite()) { return Err("EASTMONEY_KLINE_INVALID_OHL".to_string()); }
+        rows.push(StockDailyAdjRow { stock_code: stock_code.trim().to_string(), trade_date: date, close, adj_kind: "qfq".to_string(), source: "eastmoney_qfq".to_string(), fetched_at: fetched_at.clone() });
+    }
+    rows.sort_by(|a, b| a.trade_date.cmp(&b.trade_date));
+    Ok(rows)
+}
+
+pub fn fetch_stock_daily_qfq(stock_code: &str, datalen: u32, as_of: &str) -> Result<Vec<StockDailyAdjRow>, String> {
+    let url = build_eastmoney_stock_kline_url(stock_code, datalen, as_of)?;
+    let text = crate::core::data::http_text(&url, Some("https://quote.eastmoney.com/"), "eastmoney_qfq", DatasetId::StockDaily)
+        .map_err(|e| format!("EASTMONEY_KLINE_FETCH_FAILED: {stock_code}: {e:#}"))?;
+    let mut rows = parse_eastmoney_stock_kline_payload(&text, stock_code)?;
+    rows.retain(|r| r.trade_date.as_str() <= as_of);
+    if rows.is_empty() { return Err(format!("EASTMONEY_KLINE_EMPTY_UPTO_AS_OF: {stock_code} {as_of}")); }
+    Ok(rows)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BreadthCalculation {
+    pub expected_count: i64,
+    pub eligible_count: i64,
+    pub above_count: Option<i64>,
+    pub missing_count: i64,
+    pub above_ma200_pct: Option<f64>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+/// 纯计算 HS300 成分等权 % above MA200：前复权、每只 >=200 个有效收盘且最后样本日=as_of；
+/// 缺失样本不计入 eligible/above，不当作“未站上”；eligible=0 时 above/pct 均为 None。
+pub fn compute_ma200_breadth_from_series(
+    constituents: &[ResearchIndexConstituent],
+    series_by_code: &BTreeMap<String, Vec<StockDailyAdjRow>>,
+    as_of: &str,
+) -> BreadthCalculation {
+    let mut codes: BTreeSet<String> = BTreeSet::new();
+    for c in constituents { codes.insert(c.con_code.trim().to_string()); }
+    let expected = codes.len() as i64;
+    if codes.is_empty() {
+        return BreadthCalculation { expected_count: 0, eligible_count: 0, above_count: None, missing_count: 0, above_ma200_pct: None, status: "missing".into(), reason: Some("NO_CONSTITUENTS_FOR_AS_OF".into()) };
+    }
+    let mut eligible = 0i64;
+    let mut above = 0i64;
+    for code in &codes {
+        let Some(rows) = series_by_code.get(code) else { continue; };
+        let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
+        for r in rows {
+            if r.adj_kind != "qfq" || r.trade_date.as_str() > as_of || !r.close.is_finite() || r.close <= 0.0 { continue; }
+            by_date.insert(r.trade_date.clone(), r.close);
+        }
+        let closes: Vec<(String, f64)> = by_date.into_iter().collect();
+        if closes.len() < BREADTH_MA_WINDOW { continue; }
+        let Some((last_date, last_close)) = closes.last() else { continue; };
+        if last_date.as_str() != as_of { continue; }
+        let window = &closes[closes.len() - BREADTH_MA_WINDOW..];
+        let sum: f64 = window.iter().map(|(_, c)| *c).sum();
+        let ma = sum / BREADTH_MA_WINDOW as f64;
+        if !ma.is_finite() || ma <= 0.0 { continue; }
+        eligible += 1;
+        if *last_close > ma { above += 1; }
+    }
+    let missing = expected - eligible;
+    if eligible == 0 {
+        return BreadthCalculation { expected_count: expected, eligible_count: 0, above_count: None, missing_count: missing, above_ma200_pct: None, status: "missing".into(), reason: Some("NO_ELIGIBLE_MA200_SAMPLES".into()) };
+    }
+    let pct = (above as f64 / eligible as f64) * 100.0;
+    let status = if missing > 0 { "partial" } else { "available" }.to_string();
+    let reason = (missing > 0).then(|| "PARTIAL_SAMPLE_COVERAGE".to_string());
+    BreadthCalculation { expected_count: expected, eligible_count: eligible, above_count: Some(above), missing_count: missing, above_ma200_pct: Some(pct), status, reason }
+}
+
+/// 抓取 PIT 成分的前复权日线并计算/存储 HS300 MA200 广度；单只失败仅计入缺失，不以 0 代填。
+pub fn sync_hs300_breadth(db: &mut ShisuiDb, as_of: &str) -> SourceSyncOutcome {
+    if !valid_iso_date(as_of) {
+        return SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("INVALID_AS_OF: {as_of}")) };
+    }
+    let constituents = match db.query_index_constituents_at(HS300_CODE, as_of, Some(as_of)) {
+        Ok(c) if !c.is_empty() => c,
+        Ok(_) => {
+            let e = "NO_CONSTITUENT_PIT_COVERAGE: 当前 as_of 无已知 HS300 成分；拒绝以当前快照回填历史".to_string();
+            let _ = db.record_sync_failure(DatasetId::BreadthMa200.as_str(), HS300_CODE, "computed:eastmoney_kline+csindex_pit", &e);
+            return SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: false, rows: 0, as_of: Some(as_of.into()), status: "missing".into(), error: Some(e) };
+        }
+        Err(e) => return SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: false, rows: 0, as_of: Some(as_of.into()), status: "missing".into(), error: Some(e) },
+    };
+    let mut series_by_code: BTreeMap<String, Vec<StockDailyAdjRow>> = BTreeMap::new();
+    let mut fetch_errors = 0usize;
+    let mut last_err: Option<String> = None;
+    for (idx, row) in constituents.iter().enumerate() {
+        match fetch_stock_daily_qfq(&row.con_code, 320, as_of) {
+            Ok(rows) => {
+                if let Err(e) = db.upsert_stock_daily_adj(&rows) { fetch_errors += 1; last_err = Some(e); }
+                else { series_by_code.insert(row.con_code.clone(), rows); }
+            }
+            Err(e) => { fetch_errors += 1; last_err = Some(e); }
+        }
+        if idx + 1 < constituents.len() { std::thread::sleep(std::time::Duration::from_millis(30)); }
+    }
+    let calc = compute_ma200_breadth_from_series(&constituents, &series_by_code, as_of);
+    let db_row = IndexBreadthDailyRow {
+        index_code: HS300_CODE.into(), trade_date: as_of.into(), universe_as_of: as_of.into(),
+        method_version: BREADTH_METHOD_VERSION.into(), expected_count: calc.expected_count, eligible_count: calc.eligible_count,
+        above_count: calc.above_count, pct: calc.above_ma200_pct, status: calc.status.clone(),
+        source: "computed:eastmoney_kline+csindex_pit".into(), calculated_at: fetched_at_now(),
+    };
+    let store_err = db.upsert_index_breadth_daily(&db_row).err();
+    let mut errs = Vec::new();
+    if let Some(e) = calc.reason.clone() { errs.push(e); }
+    if fetch_errors > 0 { errs.push(format!("HISTORY_FETCH_FAILURES:{fetch_errors}")); }
+    if let Some(e) = last_err { let short: String = e.chars().take(160).collect(); errs.push(short); }
+    if let Some(e) = store_err { let _ = db.record_sync_failure(DatasetId::BreadthMa200.as_str(), HS300_CODE, "computed:eastmoney_kline+csindex_pit", &e); return SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: false, rows: calc.eligible_count as usize, as_of: Some(as_of.into()), status: "missing".into(), error: Some(e) }; }
+    if calc.status == "missing" {
+        let e = errs.join("; ");
+        let _ = db.record_sync_failure(DatasetId::BreadthMa200.as_str(), HS300_CODE, "computed:eastmoney_kline+csindex_pit", &e);
+    } else {
+        let _ = db.record_sync_success(DatasetId::BreadthMa200.as_str(), HS300_CODE, Some(as_of), "computed:eastmoney_kline+csindex_pit");
+    }
+    SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: calc.status != "missing", rows: calc.eligible_count as usize, as_of: Some(as_of.into()), status: calc.status, error: if errs.is_empty() { None } else { Some(errs.join("; ")) } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +744,70 @@ mod tests {
         assert_eq!(estimate_share_flow(&prov, Some(&prev), Some(4.0), Some("2026-12-16"), true, false).reason.as_deref(), Some("PROVISIONAL_SHARES_NOT_FINAL"));
         assert_eq!(estimate_share_flow(&latest, Some(&prev), Some(4.0), Some("2026-12-16"), true, true).reason.as_deref(), Some("SPLIT_OR_MERGE_MARKED"));
         assert_eq!(estimate_share_flow(&latest, None, Some(4.0), Some("2026-12-16"), true, false).reason.as_deref(), Some("NO_PREV_SHARE_RECORD"));
+    }
+
+    fn kline_series(code: &str, start_day: i32, n: usize, rising: bool) -> Vec<StockDailyAdjRow> {
+        let base = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        (0..n).map(|i| {
+            let d = base + chrono::Duration::days((start_day as usize + i) as i64);
+            let close = if rising { 10.0 + i as f64 * 0.1 } else { 100.0 - i as f64 * 0.1 };
+            StockDailyAdjRow { stock_code: code.into(), trade_date: d.format("%Y-%m-%d").to_string(), close, adj_kind: "qfq".into(), source: "eastmoney_qfq".into(), fetched_at: "x".into() }
+        }).collect()
+    }
+
+    #[test]
+    fn eastmoney_kline_parser_enforces_qfq_fixture_shape_and_market_mapping() {
+        let payload = r#"{"data":{"code":"600519","name":"贵州茅台","klines":["2026-12-15,1520.00,1525.52,1530.00,1510.00,28976,4424914467.00","2026-12-16,1525.52,1530.00,1535.00,1520.00,30000,4500000000.00"]}}"#;
+        let rows = parse_eastmoney_stock_kline_payload(payload, "600519").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].trade_date, "2026-12-16");
+        assert_eq!(rows[1].close, 1530.0);
+        assert_eq!(rows[1].adj_kind, "qfq");
+        assert_eq!(eastmoney_secid_for_stock("600519").unwrap(), "1.600519");
+        assert_eq!(eastmoney_secid_for_stock("000001").unwrap(), "0.000001");
+        let url = build_eastmoney_stock_kline_url("600519", 320, "2026-12-16").unwrap();
+        assert!(url.contains("fqt=1") && url.contains("end=20261216") && url.contains("secid=1.600519"));
+        assert!(parse_eastmoney_stock_kline_payload(r#"{"data":null}"#, "600519").is_err());
+        assert!(parse_eastmoney_stock_kline_payload(r#"{"data":{"code":"000001","klines":["2026-12-16,1,2,1,1,1,1"]}}"#, "600519").is_err());
+        assert!(parse_eastmoney_stock_kline_payload(r#"{"data":{"code":"600519","klines":["2026-12-16,1,-2,1,1,1,1"]}}"#, "600519").is_err());
+    }
+
+    #[test]
+    fn hs300_ma200_breadth_is_partial_or_missing_without_fabricating_zeros() {
+        let latest = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + chrono::Duration::days(199);
+        let as_of = latest.format("%Y-%m-%d").to_string();
+        let constituents: Vec<ResearchIndexConstituent> = ["600519", "000001", "000002"].iter().map(|c| ResearchIndexConstituent { index_code: HS300_CODE.into(), con_code: (*c).into(), effective_from: "2025-01-01".into(), effective_to: None, announced_at: None, observed_as_of: "2025-01-01".into(), source: "x".into(), fetched_at: "x".into() }).collect();
+        let mut map = BTreeMap::new();
+        map.insert("600519".to_string(), kline_series("600519", 0, 200, true));
+        map.insert("000001".to_string(), kline_series("000001", 0, 200, false));
+        let partial = compute_ma200_breadth_from_series(&constituents, &map, &as_of);
+        assert_eq!(partial.status, "partial");
+        assert_eq!(partial.expected_count, 3);
+        assert_eq!(partial.eligible_count, 2);
+        assert_eq!(partial.missing_count, 1);
+        assert_eq!(partial.above_count, Some(1));
+        assert_eq!(partial.above_ma200_pct, Some(50.0));
+        assert_eq!(partial.reason.as_deref(), Some("PARTIAL_SAMPLE_COVERAGE"));
+        // 只有 199 根 -> 不足样本；缺失不得当作未站上
+        let mut map_short = BTreeMap::new();
+        map_short.insert("600519".to_string(), kline_series("600519", 0, 199, true));
+        let missing = compute_ma200_breadth_from_series(&constituents[..1], &map_short, &as_of);
+        assert_eq!(missing.status, "missing");
+        assert_eq!(missing.eligible_count, 0);
+        assert_eq!(missing.above_count, None);
+        assert_eq!(missing.above_ma200_pct, None);
+        assert_eq!(missing.reason.as_deref(), Some("NO_ELIGIBLE_MA200_SAMPLES"));
+        // 最后样本日不是 as_of（停牌/陈旧）不得使用
+        let mut stale_rows = kline_series("600519", 0, 200, true);
+        stale_rows.last_mut().unwrap().trade_date = "2025-12-31".into();
+        let mut stale_map = BTreeMap::new();
+        stale_map.insert("600519".to_string(), stale_rows);
+        assert_eq!(compute_ma200_breadth_from_series(&constituents[..1], &stale_map, &as_of).status, "missing");
+        // 非前复权不得混入
+        let mut bad_adj = kline_series("600519", 0, 200, true);
+        for r in &mut bad_adj { r.adj_kind = "none".into(); }
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert("600519".to_string(), bad_adj);
+        assert_eq!(compute_ma200_breadth_from_series(&constituents[..1], &bad_map, &as_of).status, "missing");
     }
 }
