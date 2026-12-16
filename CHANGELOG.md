@@ -6,7 +6,12 @@
 
 ### Added
 
-- **1.6.0 规格与数据源 spike 计划已确认（实施中，版本保持 1.5.1）**：按用户 2026-12-16 确认推进沪深300 PIT 成分、SSE ETF 份额与广度、严格 PIT 财报版本化、opt-in 公告元数据、`--sync-research`/`--report` 与研判页只读「沪深300研究」页签；实现阶段不改版本号、不建 tag/Release、不 push 功能提交、不 publish。
+- **1.6.0 研究数据实现（已完成待确认发布；版本保持 1.5.1，功能提交仅本地未 push）**：按用户 2026-12-16 确认 Q1–Q8 实现并本地提交；未升版本、未改 installer/version.4th、未建 tag/Release、未 publish。验收见 `docs/acceptance/shisui/1.6.0-2026-12-16/report.md`。
+- **T5 纯移动**：`core/data.rs` 拆为 `core/data/{mod,http,cache,kline,macro_feeds}.rs`，外部导出保持、行为不变；独立提交先过门禁。
+- **schema v3 严格 PIT 财报版本化与新研究表**：新增 `stock_financials_versions` 与 `index_constituents`/`index_weights`/`etf_share_daily`/`stock_daily_adj`/`index_breadth_daily`/`announcements`；v2→v3 迁移前 `VACUUM INTO shisui.db.pre-v3.bak`、失败中止、事务幂等；按 `knowledge_cutoff` 查询当时已知最大披露版本，早于 v3 覆盖起点显式 `PIT_PARTIAL_RESTATEMENTS_BEFORE_V3` 并保留覆盖起点；Pack 导入支持新数据集并同时写财报版本表（非 qfq 日线拒绝并回滚事务）。
+- **沪深300数据源与只读证据**：CSIndex 当前成份/权重 `.xls` 解析（当前快照，不伪造历史）+ 手动/CSV 调整事件 PIT 校验；手动导入 `effective_from/announced_at/observed_as_of/source` 并拒绝覆盖前/公告前泄漏；SSE 官方 ETF 份额按原始十进制字符串保存（默认 510300，深市/第三方保持 missing），`estimated_net_flow_cny` 仅在相邻交易日/最终份额/无拆分合并标记/当日单位净值可用时估算并标注「份额变动估算，非官方净流入」，否则 null+原因；东财 `fqt=1` 个股前复权日线 + 沪深300 成分等权 % above MA200（≥200 有效样本，partial/missing 显式，不用缺失当未站上；全市场 A 股广度保持 missing）；巨潮公告仅 opt-in 元数据（orgId 解析、标题/公告时间 CST/公告 ID/链接/大小/元数据哈希，去重，不抓 PDF 正文）。
+- **自动化、命令与 UI**：保留单一 16:10 `Shisui Daily Report`（未新增/默认创建计划任务；08:45 晨间任务列为后续项）；新增显式 CLI `--sync-research`、`--import-constituents`、`--data-dir` 隔离；`--report` 追加只读「沪深300研究数据」段（仅本地 DB，缺失/失败不阻塞既有日报）；新增 `get_hs300_research`/`sync_research_data` 并完成 commands/wrapper/main 注册、serve 转发、demo 显式缺失/只读拒绝；研判页新增「沪深300研究」只读页签（含数据健康/缺口），控制区与只读证据槽位分离、异步刷新只写只读槽位、不覆盖表单、不接统一评分/交易指令/罗盘。
+- **1.6.0 验证**：`scripts/test.ps1 -Smoke` 通过 `TEST_OK`/`SMOKE_OK`（Rust 535 + helper 6 = 541 passed / 1 ignored；Node 10 套件 / 195 项；7 个安装器自检；`NO_HIDDEN_POWERSHELL_OK`；`VERSION_INFO_OK 1.5.1`）；隔离 live 验证与 headless Edge 7/7 + 2 截图见验收报告。
 - **渲染边界硬规则（T3）**：新增 `docs/rules/render-boundary.md` 并从 `docs/PLAN.md` 链接；规定只读展示区（`data-render-readonly`）与表单编辑区（`data-render-form`）物理分离，后台行情/信号/保存后 `onChanged`/异步结果只允许经 `writeReadOnlyHtml` + `ShisuiViewGuard.canRedrawReadOnly` 重绘只读容器，禁止覆盖活动表单；明确草稿、焦点、选区、滚动与 IME 组合态的保留要求，以及离开页面/主题切换/设置分区切换的存弃约定。
 - **渲染边界测试与门禁**：`view-guard.js` 新增纯谓词 `canRedrawReadOnly`/`canRedrawEditor`；新增 `tests/render-boundary.test.js`（纯谓词与静态边界断言 8 项）与 `view-guard.test.js` 的 3 项动态回归（陈旧信号不重绘、AI 草稿回滚、持仓/研判只读刷新不碰表单）；`scripts/test.ps1` 与 CI 纳入新测试套件（Node 10 套件 / 194 项）。
 

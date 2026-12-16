@@ -1,0 +1,82 @@
+{
+  "generatedAt": "2026-12-16T12:16:22.279Z",
+  "checks": [
+    {
+      "name": "serve page boots isolated backend runtime",
+      "ok": true,
+      "detail": {
+        "runtime": "serve",
+        "title": "拾穗 · 持仓参谋",
+        "demoBadge": false
+      }
+    },
+    {
+      "name": "serve evidence: CSIndex snapshot parsed 300 constituents+weights via API",
+      "ok": true,
+      "detail": {
+        "asOf": "2026-12-16",
+        "constituentStatus": "available",
+        "constituentCount": 300,
+        "weightCount": 300,
+        "breadthStatus": "missing",
+        "etfStatus": "missing",
+        "fundStatus": "stale",
+        "flow": null,
+        "announcements": "missing",
+        "fin": "missing",
+        "text": "证据日 as_of：2026-12-16 · 知识截止 knowledge_cutoff：2026-12-16 · 生成：2026-12-16T20:16:21+08:00\n成分：\n可用\ncount=300 · coverage_start=2026-12-16 · reason=—\n权重：\n可用\nweight_as_of=2026-11-30 · 300/300 · reason=—\n广度：\n?\n缺失\nabove_ma200_pct=missing · eligible/expected=0/0 · missing=0\nETF 份额：\n?\n缺失\n深市：missing（SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE）\n公告元数据：\n?\n缺失\ncount=0 · reason=ANNOUNCEMENT_METADATA_DISABLED_OR_EMPTY\n财报 PIT：\n?\n缺失\ncoverage_start=2026-12-16 · partial=false · reason=NO_DISCLOSED_FINANCIALS_KNOWN_AT_CUTOFF\n广度（hs300-ma200-v1）\n\n沪深300 成分等权 % above MA200：missing；status=missing；eligible/expected=0/0；above_count=missing；missing_count=0。\n\ntrade_date=missing · latest_available_trade_date=— · source=— · reason=NO_BREADTH_FOR_AS_OF。东财前复权 fqt=1，每只 ≥200 个有效收盘样本；缺失不计入分母、不当作未站上；全市场 A 股广度保持 missing。\n\nETF 份额与份额变动估算\n\n份额变动估算，非官方净流入；仅相邻交易日、份额与当日单位净值均可用且无拆分/合并标记时计算；null 表示缺失；整体 status=missing；reason=510300:stale:NO_FINALIZED_SHARE_FOR_AS_OF；深市 status=missing（未确认可用官方源）。\n\n510300 · status=stale · date=2026-12-15 · 份额(万份)=5993238.77 · share_delta_10k=null · 当日单位净值=missing · nav_date=missing · estimated_net_flow_cny=null · reason=NO_FINALIZED_SHARE_FOR_AS_OF\n公告元数据（opt-in；不抓 PDF 正文）\n\nstatus=missing · count=0 · kno",
+        "htmlLen": 57757,
+        "hasReadOnly": true,
+        "controlsForm": true
+      }
+    },
+    {
+      "name": "serve evidence: breadth/ETF flow explicitly missing/stale without fabrication",
+      "ok": true,
+      "detail": {
+        "asOf": "2026-12-16",
+        "constituentStatus": "available",
+        "constituentCount": 300,
+        "weightCount": 300,
+        "breadthStatus": "missing",
+        "etfStatus": "missing",
+        "fundStatus": "stale",
+        "flow": null,
+        "announcements": "missing",
+        "fin": "missing",
+        "text": "证据日 as_of：2026-12-16 · 知识截止 knowledge_cutoff：2026-12-16 · 生成：2026-12-16T20:16:21+08:00\n成分：\n可用\ncount=300 · coverage_start=2026-12-16 · reason=—\n权重：\n可用\nweight_as_of=2026-11-30 · 300/300 · reason=—\n广度：\n?\n缺失\nabove_ma200_pct=missing · eligible/expected=0/0 · missing=0\nETF 份额：\n?\n缺失\n深市：missing（SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE）\n公告元数据：\n?\n缺失\ncount=0 · reason=ANNOUNCEMENT_METADATA_DISABLED_OR_EMPTY\n财报 PIT：\n?\n缺失\ncoverage_start=2026-12-16 · partial=false · reason=NO_DISCLOSED_FINANCIALS_KNOWN_AT_CUTOFF\n广度（hs300-ma200-v1）\n\n沪深300 成分等权 % above MA200：missing；status=missing；eligible/expected=0/0；above_count=missing；missing_count=0。\n\ntrade_date=missing · latest_available_trade_date=— · source=— · reason=NO_BREADTH_FOR_AS_OF。东财前复权 fqt=1，每只 ≥200 个有效收盘样本；缺失不计入分母、不当作未站上；全市场 A 股广度保持 missing。\n\nETF 份额与份额变动估算\n\n份额变动估算，非官方净流入；仅相邻交易日、份额与当日单位净值均可用且无拆分/合并标记时计算；null 表示缺失；整体 status=missing；reason=510300:stale:NO_FINALIZED_SHARE_FOR_AS_OF；深市 status=missing（未确认可用官方源）。\n\n510300 · status=stale · date=2026-12-15 · 份额(万份)=5993238.77 · share_delta_10k=null · 当日单位净值=missing · nav_date=missing · estimated_net_flow_cny=null · reason=NO_FINALIZED_SHARE_FOR_AS_OF\n公告元数据（opt-in；不抓 PDF 正文）\n\nstatus=missing · count=0 · kno",
+        "htmlLen": 57757,
+        "hasReadOnly": true,
+        "controlsForm": true
+      }
+    },
+    {
+      "name": "serve readonly UI shows flow estimate label and missing state",
+      "ok": true,
+      "detail": "证据日 as_of：2026-12-16 · 知识截止 knowledge_cutoff：2026-12-16 · 生成：2026-12-16T20:16:21+08:00\n成分：\n可用\ncount=300 · coverage_start=2026-12-16 · reason=—\n权重：\n可用\nweight_as_of=2026-11-30 · 300/300 · reason=—\n广度：\n?\n缺失\nabove_ma200_pct=missing · eligible/expected=0/0 · missing=0\nETF 份额：\n?\n缺失\n深市：missing（SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE）\n公告元数据：\n?\n缺失\ncount=0 · reason=ANNOUNCEMENT_METADATA_DISABLED_OR_EMPTY\n财报 PIT：\n?\n缺失\ncoverage_start=2026-12-16 · partial=false · reason=NO_DISCLOSED_FINANCIALS_KNOWN_AT_CU"
+    },
+    {
+      "name": "background readonly refresh does not rewrite HS300 evidence slot",
+      "ok": true,
+      "detail": {
+        "roRet": true,
+        "same": true
+      }
+    },
+    {
+      "name": "demo page explicitly shows preview/missing state and no fabricated numbers",
+      "ok": true,
+      "detail": {
+        "runtime": "demo",
+        "status": "missing",
+        "fundFlow": null,
+        "text": "演示/缺失状态：网页预览不读取本机 SQLite 研究库；以下全部为显式缺失，不是真实证据。\n证据日 as_of：2026-11-24 · 知识截止 knowledge_cutoff：2026-11-24 · 生成：网页预览（演示/缺失） · 演示\n成分：\n?\n缺失\ncount=0 · coverage_start=missing · reason=DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB\n权重：\n?\n缺失\nweight_as_of=missing · 0/0 · reason=DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB\n广度：\n?\n缺失\nabove_ma200_pct=missing · eligible/expected=0/0 · missing=0\nETF 份额：\n?\n缺失\n深市：missing（DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB）\n公告元数据：\n?\n缺失\ncount=0 · reason=DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB\n财报 PIT：\n?\n缺失\ncoverage_start=missing · partial=false · reason=DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB\n广度（hs300-ma200-v1）\n\n沪深300 成分等权 % above MA200：missing；status=missing；eligible/expected=0/0；above_count=missing；missing_count=0。\n\ntrade_date=missing · latest_available_trade_date=— · source=— · reason=DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB。东财前复权 fqt=1，每只 ≥200 个有效收盘样本；缺失不计入分母、不当作未站上；全市场 A 股广度保持 missing。\n\nETF 份额与份额变动估算\n\n份额变动估算，非官方净流"
+      }
+    },
+    {
+      "name": "demo manual sync is refused without writing",
+      "ok": true,
+      "detail": "网页预览不支持：网页预览不写入本机研究数据库（仅显示演示/缺失状态）；请在桌面版使用。"
+    }
+  ]
+}
