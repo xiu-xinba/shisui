@@ -134,6 +134,8 @@ pub fn generate_daily_report(target_date: NaiveDate) -> Result<PathBuf> {
         }
     }
     let md = render(&target, &snap, &results);
+    // 1.6.0：追加只读沪深300研究数据段；只读本地 DB，失败/缺失只写入缺口，绝不阻塞既有日报。
+    let md = format!("{md}\n{}", hs300_section_for_report(&target));
     let dir = store::data_dir().join("reports");
     write_report_files(&dir, &target, &md)
 }
@@ -871,6 +873,59 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     out
 }
 
+fn fmt_opt_pct(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.2}%")).unwrap_or_else(|| "missing".to_string())
+}
+
+/// 纯渲染：只读证据 → 日报追加段（不产生数字/不把缺失当 0）。
+pub(crate) fn render_hs300_evidence_section(ev: &crate::core::hs300::Hs300Evidence) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "## 八、沪深300研究数据（只读证据，非评分/非交易指令）");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- 证据日 as_of：{}；知识截止 knowledge_cutoff：{}；生成时间：{}", ev.as_of, ev.knowledge_cutoff, ev.generated_at);
+    let _ = writeln!(out, "- 成分（CSIndex 当前快照 + 手动/CSV 调整事件）：status={}；count={}；coverage_start={}；observed_as_of={}；reason={}", ev.constituents.status, ev.constituents.count, ev.constituents.coverage_start.as_deref().unwrap_or("missing"), ev.constituents.observed_as_of.as_deref().unwrap_or("missing"), ev.constituents.reason.as_deref().unwrap_or("—"));
+    let _ = writeln!(out, "- 权重（独立快照日期，不与成分日期混用）：status={}；count={}/{}；weight_as_of={}；total_weight={}；reason={}", ev.weights.status, ev.weights.weighted_count, ev.weights.count, ev.weights.weight_as_of.as_deref().unwrap_or("missing"), ev.weights.total_weight.map(|v| format!("{v:.2}")).unwrap_or_else(|| "missing".to_string()), ev.weights.reason.as_deref().unwrap_or("—"));
+    let _ = writeln!(out, "- 广度（{}，沪深300 成分等权 % above MA200）：status={}；above_ma200_pct={}；eligible/expected={}/{}；above_count={}；missing_count={}；trade_date={}；latest_available={}；reason={}", ev.breadth.method_version, ev.breadth.status, fmt_opt_pct(ev.breadth.above_ma200_pct), ev.breadth.eligible_count, ev.breadth.expected_count, ev.breadth.above_count.map(|v| v.to_string()).unwrap_or_else(|| "missing".to_string()), ev.breadth.missing_count, ev.breadth.trade_date.as_deref().unwrap_or("missing"), ev.breadth.latest_available_trade_date.as_deref().unwrap_or("—"), ev.breadth.reason.as_deref().unwrap_or("—"));
+    let _ = writeln!(out, "- ETF 份额（SSE 官方；深市 status={} reason={}）：整体 status={}；reason={}", ev.etf_shares.szse_status, ev.etf_shares.szse_reason.as_deref().unwrap_or("—"), ev.etf_shares.status, ev.etf_shares.reason.as_deref().unwrap_or("—"));
+    for fund in &ev.etf_shares.funds {
+        let _ = writeln!(out, "  - {}：status={}；date={}；total_shares_10k={}；share_delta_10k={}；unit_nav={}；nav_date={}；estimated_net_flow_cny={}；reason={}", fund.fund_code, fund.status, fund.trade_date.as_deref().unwrap_or("missing"), fund.total_shares_10k.as_deref().unwrap_or("missing"), fund.share_delta_10k.as_deref().unwrap_or("null"), fund.unit_nav.map(|v| format!("{v:.4}")).unwrap_or_else(|| "missing".to_string()), fund.nav_date.as_deref().unwrap_or("missing"), fund.estimated_net_flow_cny.map(|v| format!("{v:.2}")).unwrap_or_else(|| "null".to_string()), fund.reason.as_deref().unwrap_or("—"));
+    }
+    let _ = writeln!(out, "  - 口径：{}", ev.etf_shares.note);
+    let _ = writeln!(out, "- 公告元数据（opt-in，仅标题/日期/链接/大小，不抓 PDF）：status={}；count={}；knowledge_cutoff={}；reason={}", ev.announcements.status, ev.announcements.count, ev.announcements.knowledge_cutoff, ev.announcements.reason.as_deref().unwrap_or("—"));
+    for a in ev.announcements.items.iter().take(5) {
+        let _ = writeln!(out, "  - {} {} {} size={} url={}", a.announcement_at, a.security_code, a.title, a.adjunct_size.map(|v| v.to_string()).unwrap_or_else(|| "missing".to_string()), a.adjunct_url.as_deref().unwrap_or("—"));
+    }
+    let _ = writeln!(out, "- 财报 PIT 版本：status={}；sample={}；reports_count={}；latest_disclosed_at={}；coverage_start={}；coverage_partial={}；reason={}", ev.financials_pit.status, ev.financials_pit.sample_code.as_deref().unwrap_or("—"), ev.financials_pit.reports_count, ev.financials_pit.latest_disclosed_at.as_deref().unwrap_or("missing"), ev.financials_pit.coverage_start, ev.financials_pit.coverage_partial, ev.financials_pit.reason.as_deref().unwrap_or("—"));
+    if !ev.gaps.is_empty() {
+        let _ = writeln!(out, "- 数据缺口：");
+        for g in &ev.gaps { let _ = writeln!(out, "  - {g}"); }
+    }
+    for n in &ev.notes { let _ = writeln!(out, "- 注：{n}"); }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "> 以上研究段仅使用本地 SQLite 已有数据；缺失/未覆盖显式标注，不用当前快照或价格估算替代历史。");
+    let _ = writeln!(out);
+    out
+}
+
+fn hs300_section_for_report(target: &str) -> String {
+    let data_dir = store::data_dir();
+    match crate::core::db::ShisuiDb::open_at(&data_dir)
+        .and_then(|db| crate::core::hs300::build_hs300_evidence(&db, target, None))
+    {
+        Ok(ev) => render_hs300_evidence_section(&ev),
+        Err(e) => {
+            let mut out = String::new();
+            let _ = writeln!(out, "## 八、沪深300研究数据（只读证据，非评分/非交易指令）");
+            let _ = writeln!(out);
+            let _ = writeln!(out, "- as_of：{target}；status=missing；reason={e}");
+            let _ = writeln!(out, "- 研究数据库不可用或证据读取失败；既有日报其余内容不受影响，未代填任何研究数字。");
+            let _ = writeln!(out);
+            out
+        }
+    }
+}
+
 fn amount(yi: f64) -> String {
     if yi >= 10000.0 {
         format!("{:.2} 万亿元", yi / 10000.0)
@@ -1370,3 +1425,48 @@ mod tests {
         assert!((tm.pnl_pct().unwrap() - 3.0).abs() < 1e-12);
     }
 }
+
+#[cfg(test)]
+mod hs300_report_tests {
+    use super::*;
+    use crate::core::db::ShisuiDb;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp").join(format!("report-hs300-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn hs300_section_renders_missing_as_missing_and_labels_flow_estimate() {
+        let dir = TempDir::new("missing");
+        let db = ShisuiDb::open_at(&dir.0).unwrap();
+        let ev = crate::core::hs300::build_hs300_evidence(&db, "2026-12-16", None).unwrap();
+        let md = render_hs300_evidence_section(&ev);
+        assert!(md.contains("## 八、沪深300研究数据"));
+        assert!(md.contains("above_ma200_pct=missing"));
+        assert!(md.contains("estimated_net_flow_cny=null"));
+        assert!(md.contains("份额变动估算，非官方净流入"));
+        assert!(md.contains("深市 status=missing"));
+        assert!(md.contains("PIT"), "财报 PIT 覆盖说明必须出现：{md}");
+        assert!(!md.contains("above_ma200_pct=0"), "缺失不得渲染成 0%：{md}");
+        assert!(!md.contains("estimated_net_flow_cny=0.00"), "缺失不得渲染成 0 元：{md}");
+        let unavailable = hs300_section_for_report_in_dir(&dir.0, "bad-date");
+        assert!(unavailable.contains("status=missing"));
+        assert!(unavailable.contains("未代填"));
+    }
+
+    fn hs300_section_for_report_in_dir(dir: &std::path::Path, target: &str) -> String {
+        match ShisuiDb::open_at(dir).and_then(|db| crate::core::hs300::build_hs300_evidence(&db, target, None)) {
+            Ok(ev) => render_hs300_evidence_section(&ev),
+            Err(e) => format!("status=missing\nreason={e}\n未代填"),
+        }
+    }
+}
+

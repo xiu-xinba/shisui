@@ -228,6 +228,38 @@ pub static SOURCES: &[SourceSpec] = &[
         license_note: "东方财富 F10 公开财报数据，需逐源核对",
         enabled: true,
     },
+    SourceSpec {
+        id: "csindex_official",
+        datasets: &[dp(DatasetId::IndexConstituents, 0), dp(DatasetId::IndexWeights, 0)],
+        cadence: "当前快照（手动/按需）",
+        license_url: None,
+        license_note: "中证指数官网公开文件；无明确再分发许可，仅本地缓存/研究对照，不内嵌或重分发原始文件",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "sse_official",
+        datasets: &[dp(DatasetId::EtfShares, 0)],
+        cadence: "按日（T 日清算后/次日）",
+        license_url: None,
+        license_note: "上交所页面内部查询接口，非正式开放 API；字段/接口变化显式失败，需逐源核对许可与限流",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "eastmoney_qfq",
+        datasets: &[dp(DatasetId::StockDaily, 0), dp(DatasetId::BreadthMa200, 0)],
+        cadence: "日频（按需，仅广度计算）",
+        license_url: None,
+        license_note: "东财公开行情网页接口（fqt=1 前复权），需逐源核对许可与限流；仅缓存本地计算结果/日线，作为 HS300 等权广度证据",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "cninfo_public_query",
+        datasets: &[dp(DatasetId::Announcements, 0)],
+        cadence: "opt-in 按需（不默认运行/不自动批量）",
+        license_url: None,
+        license_note: "巨潮资讯公告查询页面内部接口；无公开开放 API 许可，仅存元数据/链接/哈希，不抓 PDF 正文、不重分发，需条款复核",
+        enabled: true,
+    },
 ];
 
 /// 某数据集内启用的源，按 priority 升序（0 最高优先）。

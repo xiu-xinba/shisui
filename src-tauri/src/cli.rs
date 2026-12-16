@@ -201,6 +201,9 @@ enum HeadlessInvocation {
     VersionInfo(String),
     CompassWalkforward,
     Serve,
+    SyncResearch,
+    ImportConstituentsMissingPath,
+    ImportConstituents(String),
     Report,
     AiTest,
     QuotaTest,
@@ -228,6 +231,16 @@ fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
     if has_mode_flag(argv, "--serve") {
         return HeadlessInvocation::Serve;
     }
+    // 1.6.0 显式研究数据同步 / 手动成分 CSV 导入：不新增默认计划任务。
+    if has_mode_flag(argv, "--sync-research") {
+        return HeadlessInvocation::SyncResearch;
+    }
+    if let Some(pos) = argv.iter().position(|a| a == "--import-constituents") {
+        return match argv.get(pos + 1) {
+            Some(path) if !path.starts_with("--") => HeadlessInvocation::ImportConstituents(path.clone()),
+            _ => HeadlessInvocation::ImportConstituentsMissingPath,
+        };
+    }
     // 无界面模式：供 Windows 计划任务收盘后生成每日研判报告
     if has_mode_flag(argv, "--report") {
         return HeadlessInvocation::Report;
@@ -241,6 +254,72 @@ fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
         return HeadlessInvocation::QuotaTest;
     }
     HeadlessInvocation::None
+}
+
+fn arg_value(argv: &[String], flag: &str) -> Option<String> {
+    for i in 1..argv.len() {
+        if argv[i] == flag {
+            return argv.get(i + 1).cloned().filter(|v| !v.starts_with("--"));
+        }
+        if let Some(rest) = argv[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn csv_arg(value: Option<String>) -> Vec<String> {
+    value.map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn apply_data_dir_arg(argv: &[String]) -> Result<(), String> {
+    let Some(dir) = arg_value(argv, "--data-dir") else { return Ok(()); };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    if !core::store::set_data_dir_override(canonical) {
+        return Err("数据目录覆盖已被设置，不能重复指定".to_string());
+    }
+    Ok(())
+}
+
+fn parse_sync_research_options(argv: &[String]) -> core::hs300::SyncResearchOptions {
+    let mut opt = core::hs300::SyncResearchOptions { as_of: arg_value(argv, "--as-of"), ..Default::default() };
+    let sources = csv_arg(arg_value(argv, "--sources"));
+    opt.sources = sources.into_iter().map(|s| s.to_lowercase()).collect();
+    let funds = csv_arg(arg_value(argv, "--funds"));
+    if !funds.is_empty() { opt.fund_codes = Some(funds); }
+    opt.announcement_codes = csv_arg(arg_value(argv, "--announcement-codes"));
+    if has_mode_flag(argv, "--include-announcements") && opt.announcement_codes.is_empty() {
+        opt.announcement_codes = csv_arg(arg_value(argv, "--announcement-codes"));
+    }
+    if has_mode_flag(argv, "--include-announcements") && !opt.sources.iter().any(|s| s == "announcements" || s == "cninfo") {
+        opt.sources.push("announcements".into());
+    }
+    opt.announcement_start = arg_value(argv, "--announcements-start");
+    opt.announcement_end = arg_value(argv, "--announcements-end");
+    opt
+}
+
+fn run_sync_research(argv: &[String]) -> Result<core::hs300::SyncResearchReport, String> {
+    apply_data_dir_arg(argv)?;
+    let mut db = core::db::ShisuiDb::open()?;
+    let opts = parse_sync_research_options(argv);
+    let report = core::hs300::sync_research_data(&mut db, &opts);
+    let json = serde_json::to_string_pretty(&report).map_err(|e| format!("序列化研究同步报告失败：{e}"))?;
+    let dir = core::store::data_dir().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = core::store::write_atomic(&dir.join("research_sync_last.json"), json.as_bytes());
+    println!("{json}");
+    Ok(report)
+}
+
+fn run_import_constituents(argv: &[String], path: &str) -> Result<usize, String> {
+    apply_data_dir_arg(argv)?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取成分 CSV 失败：{e}"))?;
+    let mut db = core::db::ShisuiDb::open()?;
+    let rows = core::hs300::import_constituents_csv(&mut db, &text)?;
+    println!("{{\"ok\":true,\"rows\":{rows}}}");
+    Ok(rows)
 }
 
 /// 处理无界面模式：`Some(code)` 表示已处理（调用方按 code 退出），`None` 表示继续桌面壳。
@@ -273,6 +352,24 @@ pub fn run_if_headless(argv: &[String]) -> Option<i32> {
                 Some(1)
             } else {
                 Some(0)
+            }
+        }
+        HeadlessInvocation::SyncResearch => {
+            match run_sync_research(argv) {
+                Ok(rep) => {
+                    if rep.ok { Some(0) } else { Some(1) }
+                }
+                Err(e) => { eprintln!("--sync-research 失败：{e}"); Some(1) }
+            }
+        }
+        HeadlessInvocation::ImportConstituentsMissingPath => {
+            eprintln!("--import-constituents 缺少 CSV 文件路径");
+            Some(2)
+        }
+        HeadlessInvocation::ImportConstituents(path) => {
+            match run_import_constituents(argv, &path) {
+                Ok(_) => Some(0),
+                Err(e) => { eprintln!("--import-constituents 失败：{e}"); Some(1) }
             }
         }
         HeadlessInvocation::Report => {
@@ -406,6 +503,22 @@ mod tests {
             classify_headless_args(&args(&["--version-info"])),
             HeadlessInvocation::VersionInfoMissingPath
         );
+    }
+
+    #[test]
+    fn sync_research_and_import_modes_classify_before_report() {
+        assert_eq!(classify_headless_args(&args(&["Shisui.exe", "--sync-research", "--as-of", "2026-12-16"])), HeadlessInvocation::SyncResearch);
+        assert_eq!(classify_headless_args(&args(&["Shisui.exe", "--report", "--sync-research"])), HeadlessInvocation::SyncResearch);
+        assert_eq!(classify_headless_args(&args(&["Shisui.exe", "--import-constituents", "C:\\tmp\\adj.csv"])), HeadlessInvocation::ImportConstituents("C:\\tmp\\adj.csv".into()));
+        assert_eq!(classify_headless_args(&args(&["Shisui.exe", "--import-constituents"])), HeadlessInvocation::ImportConstituentsMissingPath);
+        let opts = parse_sync_research_options(&args(&["Shisui.exe", "--sync-research", "--as-of=2026-12-16", "--sources", "csindex,sse", "--funds", "510300,510310", "--include-announcements", "--announcement-codes", "000001"]));
+        assert_eq!(opts.as_of.as_deref(), Some("2026-12-16"));
+        assert_eq!(opts.sources, vec!["csindex", "sse", "announcements"]);
+        assert_eq!(opts.fund_codes.unwrap(), vec!["510300", "510310"]);
+        assert_eq!(opts.announcement_codes, vec!["000001"]);
+        let defaults = parse_sync_research_options(&args(&["Shisui.exe", "--sync-research"]));
+        assert!(defaults.sources.is_empty(), "CLI 空 sources 交给同步服务默认 csindex+sse+breadth，公告不默认");
+        assert!(defaults.announcement_codes.is_empty());
     }
 
     #[test]
