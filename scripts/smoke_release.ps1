@@ -309,6 +309,58 @@ try {
     if ($state -ne "valid") { Fail "罗盘报告有效态应为 valid，实际 $state" }
     Write-Output "COMPASS_VALID_OK"
 
+    # 4e) Real-process TCP probes: 65th+ connection is closed without an HTTP response;
+    #     incomplete headers are closed after the configured 10s header timeout.
+    $port = ([Uri]$baseUrl).Port
+    $idle = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpClient]
+    $probe = $null
+    try {
+        for ($i = 0; $i -lt 72; $i++) {
+            $c = New-Object System.Net.Sockets.TcpClient
+            $c.NoDelay = $true
+            $c.Connect("127.0.0.1", $port)
+            $idle.Add($c)
+        }
+        Start-Sleep -Milliseconds 900
+        $probe = New-Object System.Net.Sockets.TcpClient
+        $probe.NoDelay = $true
+        $probe.Connect("127.0.0.1", $port)
+        $ps = $probe.GetStream()
+        $req = [System.Text.Encoding]::ASCII.GetBytes("GET / HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n")
+        $ps.Write($req, 0, $req.Length)
+        $ps.ReadTimeout = 3000
+        $buf = New-Object byte[] 256
+        $read = 0
+        $probeErr = ""
+        try { $read = $ps.Read($buf, 0, 256) } catch { $probeErr = $_.Exception.Message; $read = 0 }
+        if ($probeErr -match "timed out|timeout") { Fail "第 65+ 连接未被立即关闭：$probeErr" }
+        if ($read -gt 0) { Fail "第 65+ 连接应被立即关闭，却读取到 $read 字节" }
+        Write-Output "SERVE_REAL_CONNECTION_CAP_OK"
+    } finally {
+        foreach ($c in $idle) { try { $c.Close() } catch {} }
+        if ($probe) { try { $probe.Close() } catch {} }
+    }
+    Start-Sleep -Milliseconds 400
+    $slow = New-Object System.Net.Sockets.TcpClient
+    try {
+        $slow.NoDelay = $true
+        $slow.Connect("127.0.0.1", $port)
+        $ss = $slow.GetStream()
+        $partial = [System.Text.Encoding]::ASCII.GetBytes("GET / HTTP/1.1`r`nHost: 127.0.0.1`r`nX-Partial: ")
+        $ss.Write($partial, 0, $partial.Length)
+        $ss.ReadTimeout = 14000
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $buf2 = New-Object byte[] 256
+        $read2 = 0
+        $slowErr = ""
+        try { $read2 = $ss.Read($buf2, 0, 256) } catch { $slowErr = $_.Exception.Message; $read2 = 0 }
+        $elapsed = $sw.Elapsed.TotalSeconds
+        if ($slowErr -match "timed out|timeout") { Fail "慢头连接未被服务端在约 10 秒关闭：$slowErr" }
+        if ($read2 -gt 0) { Fail "慢头连接超时前收到响应字节" }
+        if ($elapsed -lt 8.0) { Fail ("慢头连接过早关闭，耗时 {0:N2}s（预期约 10s header timeout）" -f $elapsed) }
+        Write-Output ("SERVE_REAL_HEADER_TIMEOUT_OK elapsed={0:N1}s" -f $elapsed)
+    } finally { try { $slow.Close() } catch {} }
+
     Write-Output "SMOKE_OK"
 } finally {
     foreach ($proc in @($dupServe, $serve)) {
