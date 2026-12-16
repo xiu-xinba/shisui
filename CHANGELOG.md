@@ -6,6 +6,7 @@
 
 ### Added
 
+- **1.6.0 规格与数据源 spike 计划已确认（实施中，版本保持 1.5.1）**：按用户 2026-12-16 确认推进沪深300 PIT 成分、SSE ETF 份额与广度、严格 PIT 财报版本化、opt-in 公告元数据、`--sync-research`/`--report` 与研判页只读「沪深300研究」页签；实现阶段不改版本号、不建 tag/Release、不 push 功能提交、不 publish。
 - **渲染边界硬规则（T3）**：新增 `docs/rules/render-boundary.md` 并从 `docs/PLAN.md` 链接；规定只读展示区（`data-render-readonly`）与表单编辑区（`data-render-form`）物理分离，后台行情/信号/保存后 `onChanged`/异步结果只允许经 `writeReadOnlyHtml` + `ShisuiViewGuard.canRedrawReadOnly` 重绘只读容器，禁止覆盖活动表单；明确草稿、焦点、选区、滚动与 IME 组合态的保留要求，以及离开页面/主题切换/设置分区切换的存弃约定。
 - **渲染边界测试与门禁**：`view-guard.js` 新增纯谓词 `canRedrawReadOnly`/`canRedrawEditor`；新增 `tests/render-boundary.test.js`（纯谓词与静态边界断言 8 项）与 `view-guard.test.js` 的 3 项动态回归（陈旧信号不重绘、AI 草稿回滚、持仓/研判只读刷新不碰表单）；`scripts/test.ps1` 与 CI 纳入新测试套件（Node 10 套件 / 194 项）。
 
