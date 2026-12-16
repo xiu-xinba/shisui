@@ -1,6 +1,6 @@
 [package]
 name = "shisui"
-version = "1.5.0"
+version = "1.5.1"
 description = "拾穗（持仓参谋）—— A股 ETF 量化分析桌面软件"
 edition = "2021"
 

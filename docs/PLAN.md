@@ -7,9 +7,9 @@
 
 ## 0. 当前基线
 
-- 已发布版本：**1.5.0.1**（2026-12-14，四段；本机更新源 + GitHub Release `v1.5.0.1` Latest）；上一版 1.5.0（2026-12-13）。
-- 1.5.0.1 构建（发布当时基线，2026-12-14）：提交 `8643e12`，SETUP 26,432,093 B，SHA256 `ca73013979557d785beafe13f48ba422f6d7ab6606d06310d5c18d3d014ae9a4`；发布时 `main`=`origin/main`=`8643e12`，windows-latest CI 成功（run 49260413170）。此后本地 `main` 继续前进，1.5.0.1 之后的架构与修复提交尚未 push；详见 §13 与 `docs/acceptance/shisui/1.5.0.1/report.md`。
-- 代码基线：1.5.0 = `4aaebf7`（投资内核 v2）；1.5.0.1 = 数据层 `2e6e62b` + 发布准备 `8643e12`；当前本地 `main` 含 T1/T2 与 2026-12-16 修复批（未发布、未 push；发布准备等待用户明确指示）；轨道上另有本地未合并的 `recover/qoder-floating-ui`（待评审）。
+- 当前发布候选：**1.5.1.0**（2026-12-16；用户确认版号，按仓库四段约定 Cargo/tauri=`1.5.1`、`installer/version.4th=0`，安装器/PE 四段=`1.5.1.0`，发布包与标签=`Shisui-Setup-1.5.1.exe` / `v1.5.1`）。上一已发布版本 **1.5.0.2**（2026-12-16，`3a5c6f6`，`Shisui-Setup-1.5.0.2.exe` 26,463,531 B，SHA-256 `de2db411bb0f4fdc18afd45ba2a77ee4f3171b515b85144ffd626dd86f677906`；含旧 PowerShell 更新助手）。
+- 本轮基线：原生安装/更新 helper 代码提交 `1c013e5` + `setup.nsi` BOM 修复 `9ee636e`；1.5.1 版本准备与验收记录见本轮文档提交与 `docs/acceptance/shisui/native-update-chain-2026-12-16/report.md`。发布结果（tag/Release/本地更新源/CI）在发布后回填到本记录与验收报告。
+- 代码基线：历史 1.5.0 = `4aaebf7`；1.5.0.1 = `8643e12`；1.5.0.2 = `3a5c6f6`；当前本地 `main` 含 T1/T2、2026-12-16 修复批及本轮原生 helper 链路；轨道上另有本地未合并的 `recover/qoder-floating-ui`（待评审）。
 - 版本策略：功能轮升三段位并归零 `installer/version.4th`；微内容轮只升四段；四段版本默认只 push `main`，GitHub Release 仅在用户明确要求时（v1.4.0.11 / v1.4.0.12 / v1.5.0.1 为例外）。
 - 安装包不随包分发市场数据；数据目录 `%APPDATA%\ashare-quant` 升级不删。
 
@@ -477,3 +477,4 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - **2026-12-16**：DATA-02 修复：`compute_multi_period_quality` 先按 `period` 仅保留 `-12-31` 年报再取最近 5 期；中报/季报不进入累计 OE、ROE 统计、连续 ROE 与分红连续性；仅有季报返回 `NO_ANNUAL_REPORTS_AS_OF`；回归测试 2 项；全量门禁后 cargo test 515 passed / 1 ignored，TEST_OK / SMOKE_OK。
 - **2026-12-16**：DATA-06 修复：注册表移除 `cnindex` PE/PB/股息、`chinabond`、`cninfo` 不可执行占位源；`CircuitBreaker` 按 `(DatasetId, source)` 隔离；`pack_cmd` 健康检查传 dataset；新增按数据集熔断隔离与全数据集源名单 golden 测试（cargo test 513 passed / 1 ignored，TEST_OK / SMOKE_OK）。
 - **2026-12-16**：DOC-01 文档收尾：README 测试清单改为引用 `scripts/test.ps1` 的 `$nodeCheckFiles`/`$nodeTestFiles`（当前 11 个语法检查、9 个 Node 套件，含 `contract-sync`），并补 Cargo profile 守卫说明；PLAN 顶部更新至 2026-12-16，§0 区分 1.5.0.1 发布当时基线与当前本地未 push 的 main，§11.3/§13 的“1.5.0 暂不启动/缺口未关闭”标注为 2026-12-11 历史状态；新增 `docs/acceptance/shisui/1.5.0.1/report.md` 归档可复核的发布事实与 NOT_RUN；更新 `docs/acceptance/shisui/repair-batch-2026-12-16/report.md` 为本轮实施/验证总览（Rust 524 passed / 1 ignored、Node 183 passed、TEST_OK / SMOKE_OK；真实 APPDATA、桌面壳/安装器、在线源、真实 UI 仍 NOT_RUN）。本轮仅文档改动，不改版本号，未 push/publish、未建 tag/Release。
+- **2026-12-16**：原生安装/更新链去隐藏 PowerShell（用户确认版号 **1.5.1.0**，授权推送和发布）：新增 GUI 子系统的 Rust helper `shisui-setup-helper.exe`（`update-agent` + `task-migrate`/`check-install-conflict`/`write-pending`/`retire-old-uninstaller`/`uninstall-manifest`/`process-exists`），删除 5 个运行时 `.ps1` 并把 `update.rs` 与 `setup.nsi` 全部调用切到原生助手；保留独占创建、暂存副本重哈希、只读共享锁、冻结版本/SHA、版本回读与日志/结果语义。新增 `scripts/check_no_hidden_powershell.ps1` 静态守卫并接入测试/CI。全量门禁 524 passed / 1 ignored（应用 518 + helper 6）、Node 183 passed（9 套件）、7 项安装器自检与 `TEST_OK`/`SMOKE_OK`；隔离发布构建通过（见验收报告）。首次从旧版本升级仍由旧版自带 PowerShell 助手完成；真实 HIPS 弹窗复测、真实安装器原位升级/卸载、真实在线更新源端到端仍为 NOT_RUN。

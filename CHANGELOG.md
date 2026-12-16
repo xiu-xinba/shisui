@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-16
+
+### Changed
+
+- **更新、安装、卸载与任务迁移链移除隐藏 PowerShell**：应用内更新改由随包分发、release 为 GUI 子系统的原生 Rust 助手 `shisui-setup-helper.exe update-agent` 执行。助手等待旧主程序退出，在 `%APPDATA%\ashare-quant\updates` 独占创建 helper/安装包暂存副本并从副本字节重算 SHA-256（与冻结更新清单不一致即拒绝执行），以只读共享锁定安装包后启动 `/UPDATEVIEW` 可见安装窗口，校验安装器退出码、安装后 FileVersion（前三段一致且第四段为 0）与 `Shisui.exe --version-info` 实际运行版本（四段精确一致），最后写入 `update_result.json`/`update.log` 并重启；仅在全部通过后写 `success`。全程不调用 Windows PowerShell。
+- **安装器改呼原生 helper**：删除 `task_migrate.ps1`、`check_install_conflict.ps1`、`write_pending.ps1`、`retire_old_uninstaller.ps1`、`uninstall_manifest.ps1`；`setup.nsi` 的计划任务查询/迁移（quick-xml 解析并保留启用状态/触发器）、进程存在检测（Win32 Toolhelp 快照替代 `Get-Process`）、逐路径归属/冲突预检、`.shisui-pending` 阶段状态、旧卸载入口退役/回滚、清单卸载全部改用 `shisui-setup-helper.exe` 对应子命令。`retire-old-uninstaller` 使用不覆盖目标的重命名：同名恢复件已存在时失败并保留旧入口。
+- **打包与自检**：`installer/build_release.ps1` 构建并拷贝 helper，校验 payload/归档内 helper 哈希一致，写入 `helper_exe_sha256` 与 `.shisui-files`（卸载清单）。新增 `scripts/check_no_hidden_powershell.ps1` 运行时静态守卫，接入 `scripts/test.ps1` 与 CI；CI 与本地门禁在安装器自检前构建 helper；7 个安装器自检及 `check_versions.ps1` 全部切到原生 helper 命令；新增 6 项 helper Rust 单测（版本一致/不一致、暂存重哈希、只读共享锁、结果 JSON）。
+- **版本 1.5.1.0**：按仓库既有四段约定，Cargo/tauri 为 `1.5.1`、`installer/version.4th=0`，安装器/PE 四段版本为 `1.5.1.0`，发布包与标签为 `Shisui-Setup-1.5.1.exe` / `v1.5.1`。
+
+### Notes
+
+- 已发布 1.5.0.2 及更早版本自身仍含旧 PowerShell 助手：升级到首个携带原生助手的本版本时，首次由旧版本自带助手启动安装器；升级完成后后续更新走原生链路。
+- 原生 helper 的暂存副本位于 `%APPDATA%\ashare-quant\updates`（由结果路径/`-StagingDir` 指定，取代旧脚本的 `%TEMP%`），沿用同一用户目录的信任边界与独占创建/只读共享约束。
+
 ## [1.5.0.2] - 2026-12-16
 
 ### Changed

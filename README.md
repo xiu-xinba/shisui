@@ -32,7 +32,7 @@ A股 ETF 本地量化研判桌面软件，使用 **Rust + Tauri 2 + WebView2** �
 - **AI 解读**：可配置 OpenAI 兼容 API；Key 只保存在本机。
 - **每日研判**：无界面 CLI 报告模式，可注册工作日 16:10 计划任务。
 - **桌面体验**：深色 / 浅色（左侧日期栏图标快速切换）+ 跟随系统（设置 → 外观）、密度/动效偏好、窗口位置记忆、系统托盘、单实例、关闭行为设置。
-- **一键更新**：本机更新目录 + Ed25519 签名清单 + SHA-256 校验 + 静默安装/重启。
+- **一键更新**：本机更新目录 + Ed25519 签名清单 + SHA-256 校验 + 原生更新助手（`shisui-setup-helper.exe`，不调用 PowerShell）+ 可见安装窗口 `/UPDATEVIEW` → 版本回读 → 自动重启。
 
 ## 运行环境
 
@@ -62,8 +62,13 @@ dist/Shisui-Setup-<version>.exe
 从 1.2.0 起，可以在「设置 → 关于 → 检查更新」升级：
 
 1. 应用读取本机更新目录中的 `latest.json`。
-2. 验证 Ed25519 签名与安装包 SHA-256。
-3. 启动独立更新助手，关闭主程序、静默安装、校验版本并自动重启。
+2. 验证 Ed25519 签名与安装包 SHA-256，并把目标版本与 SHA-256 冻结在进程内快照中。
+3. 应用把随程序安装的 `shisui-setup-helper.exe` 独占复制到 `%APPDATA%\ashare-quant\updates`（`create_new`，不覆盖已存在的文件），以 `update-agent` 启动原生更新助手；应用随即退出。
+4. 原生助手等待主程序退出，在更新目录独占创建安装包暂存副本并从副本字节重算 SHA-256（与冻结清单不一致即拒绝执行），以只读共享锁定暂存副本后启动安装器 `/UPDATEVIEW`（显示进度条与文件展开日志的可见安装窗口）。
+5. 安装器退出码非 0、安装后 FileVersion（前三段匹配且第四段为 0）或 `Shisui.exe --version-info` 的实际运行版本（与目标四段精确一致）任一不符，都写 `failed` 结果并尝试重启应用；仅在全部通过后才写 `success` 并重启。
+6. 更新结果与日志写入 `%APPDATA%\ashare-quant\updates\update_result.json` / `update.log`（日志含暂存副本 SHA-256、安装器退出码、安装后 FileVersion 与运行版本）。全程不调用 Windows PowerShell。
+
+> 尚未包含原生助手的旧版本（含已发布的 1.5.0.2）升级到首个携带原生助手的版本时，首次仍由旧版本自带的助手执行；升级完成后，后续更新走上述原生链路。
 
 更新目录默认是：
 
@@ -172,9 +177,16 @@ ashare-quant-tauri/
 │  │  ├─ store.rs               # 持仓存取与 serve 数据目录锁
 │  │  ├─ holdings_import.rs     # 券商持仓文件导入
 │  │  ├─ ocr.rs                 # PP-OCRv4 OCR 管线
-│  │  ├─ update.rs              # 更新清单验签与安装
+│  │  ├─ update.rs              # 更新清单验签、冻结快照与原生助手启动
 │  │  ├─ window_state.rs        # 窗口几何持久化
 │  │  └─ app_prefs.rs           # 关闭行为等偏好
+│  ├─ src/bin/shisui-setup-helper/ # 随包原生 helper（发布版无控制台窗口）
+│  │  ├─ main.rs                # 子命令入口与参数解析
+│  │  ├─ update_agent.rs        # update-agent：等待退出→暂存重哈希→/UPDATEVIEW→版本回读→结果→重启
+│  │  ├─ task_migrate.rs        # 计划任务 XML 查询/迁移（quick-xml）
+│  │  ├─ conflict_check.rs      # 逐路径归属/冲突预检
+│  │  ├─ install_ops.rs         # write-pending、retire-old-uninstaller、uninstall-manifest
+│  │  └─ winutil.rs             # Win32 版本资源、进程快照、重命名/隐藏属性/路径封装
 │  ├─ icons/
 │  └─ tauri.conf.json
 ├─ src/                         # 前端：无构建步骤，原生 HTML/CSS/JS + 本地 ECharts
@@ -203,9 +215,9 @@ powershell -ExecutionPolicy Bypass -File installer/build_release.ps1
 
 1. 读取 `src-tauri/Cargo.toml` 版本。
 2. 检查 `Cargo.toml` / `tauri.conf.json` / `version.4th` / `setup.nsi` 版本一致。
-3. 构建 release。
-4. 组装 payload、校验 OCR 资产哈希。
-5. 调用 NSIS 生成 `dist/Shisui-Setup-<version>.exe`。
+3. 构建 release（主程序 `shisui.exe` 与原生 `shisui-setup-helper.exe`）。
+4. 组装 payload、校验 OCR 资产与 helper 的 SHA-256；helper 计入 `.shisui-files` 与构建清单 `helper_exe_sha256`。
+5. 调用 NSIS 生成 `dist/Shisui-Setup-<version>.exe`；解包核验归档中的主程序、helper、许可证正文与卸载清单均与 payload/哈希一致。
 
 ### 网页模式（`--serve`）
 
@@ -251,14 +263,15 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 
 - 版本一致性检查（`installer/check_versions.ps1`）。
 - Cargo profile 守卫：`scripts/check_cargo_profile_guards.ps1`（断言 `src-tauri/Cargo.toml` 四个逐包 profile 段保留 `debug = false`，输出 `CARGO_PROFILE_GUARDS_OK`）。
-- 7 个安装器自检：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`。
+- 运行时隐藏 PowerShell 静态守卫：`scripts/check_no_hidden_powershell.ps1`（扫描 `update.rs`、`cli.rs`、`main.rs`、`setup.nsi` 与 payload：禁止运行时 PowerShell 引用、5 个旧 `.ps1` 与 payload 内脚本；要求安装器调用原生 helper），成功输出 `NO_HIDDEN_POWERSHELL_OK`。
+- 构建原生 helper：`cargo build --offline --locked --bin shisui-setup-helper`；随后 7 个安装器自检通过 `SHISUI_HELPER_EXE` 调用该原生二进制：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`。
 - 发布路径边界自检：`Test-ReleasePathGuard`（`installer/release_common.ps1`）。
 - Rust lint：`cargo clippy --offline --locked --all-targets -- -D warnings`。
-- Rust 单元测试：`cargo test --offline --locked`。
+- Rust 单元测试：`cargo test --offline --locked`（当前主程序 518 项 + 原生 helper 6 项 = 524 passed、1 ignored）。
 - 前端 JS 语法检查（`node --check`）与 Node 测试套件（`node --test`）：文件清单与数量以 `scripts/test.ps1` 的 `$nodeCheckFiles` / `$nodeTestFiles` 为准（当前 11 个语法检查、9 个套件；2026-12-16 起包含 `tests/contract-sync.test.js`）。
 - 传入 `-Smoke` 时额外执行：`cargo build --offline --locked` 与 `scripts/smoke_release.ps1`（校验版本信息、`--serve` 隔离/拒绝/令牌 API、罗盘三态）。
 
-GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执行版本检查、Cargo profile 守卫（`scripts/check_cargo_profile_guards.ps1`）、许可证完整性检查（`THIRD_PARTY_NOTICES.md` 与 `licenses/`）、上述 7 个安装器自检、`cargo clippy --locked`、`cargo test --locked`、`cargo build --locked`、`scripts/smoke_release.ps1`，以及前端语法检查与 Node 测试套件（清单同 `scripts/test.ps1`，当前 11 个语法检查、9 个 Node 套件）；当前只做验证，不打包、不安装、不上传产物。
+GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执行版本检查、Cargo profile 守卫（`scripts/check_cargo_profile_guards.ps1`）、运行时隐藏 PowerShell 静态守卫（`scripts/check_no_hidden_powershell.ps1`）、原生 helper 构建（`cargo build --locked --bin shisui-setup-helper`）、许可证完整性检查（`THIRD_PARTY_NOTICES.md` 与 `licenses/`）、上述 7 个安装器自检、`cargo clippy --locked`、`cargo test --locked`、`cargo build --locked`、`scripts/smoke_release.ps1`，以及前端语法检查与 Node 测试套件（清单同 `scripts/test.ps1`，当前 11 个语法检查、9 个 Node 套件）；当前只做验证，不打包、不安装、不上传产物。
 
 ## 数据源说明
 
@@ -297,5 +310,5 @@ OCR 模型与运行时、ECharts、Rust crate 等第三方组件及许可证见 
 ## 项目状态
 
 - 当前为私有项目。
-- 软件内更新链路已在真实原位升级场景验证。
+- 旧版软件内更新链路已在历史原位升级场景验证；原生助手链路已通过本地门禁、合成目录/隔离副本演练与隔离发布构建，真实 HIPS 弹窗复测、真实安装器原位升级与真实在线更新源发布仍为 NOT_RUN，详见[本轮验收记录](docs/acceptance/shisui/native-update-chain-2026-12-16/report.md)。
 - 前端与核心逻辑有自动化测试，但 GUI 交互仍建议在正常桌面环境人工验收。
