@@ -1089,4 +1089,32 @@ mod tests {
             None
         );
     }
+
+    /// B-29 本机验收：走真实日历文件持久化/加载入口（内置 2026 日历落盘到隔离目录），
+    /// 再用生产 K 线日期集合驱动交叉校验，缺交易日/多出休市日都必须显式报告。
+    #[test]
+    fn persisted_calendar_cross_check_reports_missing_and_extra_kline_days() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("calendar-crosscheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let loaded = load_year(&root, 2026).expect("builtin 2026 calendar must load into isolated dir");
+        assert!(root.join("2026.json").is_file(), "loaded calendar must be persisted as real file");
+        assert_eq!(loaded.year, 2026);
+        let mut kline: Vec<NaiveDate> = loaded.open_days().iter().copied().collect();
+        // 缺一个应有交易日 + 多一个休市日（内置日历中 2026-02-17 为休市）。
+        kline.retain(|d| *d != date("2026-03-02"));
+        kline.push(date("2026-02-17"));
+        let mut calendar = TradingCalendar::load_years(&root, [2026]);
+        let reports = calendar.cross_check_kline(&kline);
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert!(report.checked, "{}", report.reason);
+        assert_eq!(report.mismatch_count, 2, "{}", report.reason);
+        assert!(report.reason.contains("2026-03-02"), "{}", report.reason);
+        assert!(report.reason.contains("2026-02-17"), "{}", report.reason);
+        assert_eq!(calendar.is_trading_day(date("2026-03-02")), DayStatus::Unknown);
+        assert_eq!(calendar.is_trading_day(date("2026-02-17")), DayStatus::Unknown);
+    }
 }
