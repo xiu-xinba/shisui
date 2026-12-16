@@ -295,6 +295,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执
 
 每个版本的变化见 [CHANGELOG.md](CHANGELOG.md)。近期版本：
 
+- **v1.5.2**：1.5.x 小版本（不占用/不宣称 1.6.0）：研判页只读「沪深300研究」页签、schema v3 严格 PIT 财报版本与首次启动自动迁移备份（`shisui.db.pre-v3.bak`）、CSIndex 当前快照+手动 CSV、SSE ETF 份额（深市 missing）与份额变动估算（非官方净流入）、仅 HS300 成分等权 MA200 广度（全市场 missing）、opt-in 公告元数据（不抓 PDF）、CLI `--sync-research`/`--import-constituents` 与 `--report` 只读研究段、渲染边界修复（后台刷新不覆盖活动表单）；完整原 1.6.0 路线图与§8 欠账仍未完成。
 - **v1.5.0**：投资内核 v2 全面升级（`shisui-compass-analysis/2` 10 年相对+绝对联合定档、剥离右侧趋势门控、交易日历对齐 completed bar、非重叠多折扩展 walk-forward；`shisui-research-snapshot/2` 3–5 年多期财报质量、`OE_proxy`、严格 `disclosed_at` 防未来函数与金融行业豁免；Tier 1 宏观风向标接线与 8 项本地算法修复）。
 - **v1.4.0.x**：ETF 决策罗盘（四问/情景/决策日志/回测门槛）、数据层 Pack/交易日历/原始归档、serve 按客户端连接绑定当前 Windows 用户与登录会话、更新目标二次确认、研报校验单一门槛。
 - **v1.3.x**：研报工作台（证据快照/生成/校验/保存/导出导入）、个股财报首版、券商持仓文件导入、OCR 导入、一键更新分阶段安装。
