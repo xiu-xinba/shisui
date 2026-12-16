@@ -1,6 +1,6 @@
 # 原生安装/更新链去隐藏 PowerShell 验收记录（1.5.1.0 / v1.5.1）
 
-> 状态：实现、全量门禁、发布构建与归档校验、**发布（v1.5.1）** 均已完成（2026-12-16）；发布结果见 §8，真实 HIPS/真实安装器端到端等 NOT_RUN 见 §7。
+> 状态：实现、全量门禁、发布构建与归档校验、**发布（v1.5.1）** 均已完成（2026-12-16）；发布后用户报告实测更新完成且本次未弹出报警（见 §7 用户实测反馈），其余 NOT_RUN 见 §7。
 > 约定：只记录本轮实际执行且能看到输出的检查；未执行项明确标 `NOT_RUN`。版号按仓库既有四段约定落为 Cargo/tauri `1.5.1`、`installer/version.4th=0`（安装器/PE 四段 `1.5.1.0`；发布包和标签为 `Shisui-Setup-1.5.1.exe` / `v1.5.1`）。
 
 ## 1. 结论摘要
@@ -10,7 +10,8 @@
 - **安全不变量保持**：已验签且冻结的版本/SHA-256、安装包暂存副本独占创建/重哈希/只读共享锁、等待旧主程序退出、安装器非 0 失败、安装后 FileVersion 与运行版本回读、失败写 `failed`、成功前不写 `success`、日志/结果落在 `%APPDATA%\ashare-quant\updates`。
 - **门禁**：`scripts/test.ps1 -Smoke` → `TEST_OK` / `SMOKE_OK`；Rust 524 passed / 1 ignored（主程序 518 + helper 6）、Node 183 passed（9 套件）；7 项安装器自检全通过；静态守卫先红后绿。
 - **隔离发布构建**：在独立目录执行 `installer/build_release.ps1` 通过 `ARCHIVE_CHECK=OK`、`RELEASE_OK`；归档内找到 `shisui-setup-helper.exe` 且其 SHA-256 与 payload/构建清单一致，归档 `*.ps1` 数为 0，`.shisui-files` 含 helper。
-- **NOT_RUN**：真实 HIPS/安全软件弹窗复测、真实安装器 `/S` 与 `/UPDATEVIEW` 的安装/原位升级/卸载（会写真实 HKCU/快捷方式/计划任务）、第二用户、正式代码签名/SmartScreen、真实旧版原位升级、降级演练。详见 §7。
+- **用户实测反馈**：发布后用户报告“刚刚更新了，本次未弹出报警”，并确认 GitHub Release 为 `v1.5.1`（真实环境用户报告，2026-12-16；详见 §7，未提供安全软件日志/更新入口）。
+- **其余 NOT_RUN**：真实安装器 `/S` 与 `/UPDATEVIEW` 的逐步安装/原位升级/卸载证据（会写真实 HKCU/快捷方式/计划任务）、首次旧版助手转换证据、第二用户、正式代码签名/SmartScreen、降级演练。详见 §7。
 
 ## 2. 用户确认与版本
 
@@ -132,13 +133,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 
 ## 7. 未执行 / NOT_RUN 与复测步骤
 
-### NOT_RUN
+### 用户实测反馈（真实环境，2026-12-16）
 
-- 真实 Windows 安全软件（火绒/360/Defender Application Control/HIPS）下重复触发“隐藏执行 PowerShell”检测，确认弹窗消失。需要在有该安全软件的正常交互式桌面/测试机验证。
-- 真实 NSIS 安装器 `/S`、`/UPDATEVIEW` 的端到端：真实写 HKCU 卸载键/软件键、开始菜单/桌面快捷方式、计划任务、安装/原位升级/卸载以及文件占用/取消/失败回滚。本机本轮只做隔离构建、归档检查和合成目录 helper 调用；未运行会修改真实用户 profile/registry/task 的安装器。
-- 真实 1.5.0.2（或更早旧版）→ 1.5.1 原位升级的首次转换（首次仍由旧版自带助手触发；无法在旧版本中移除）。需在隔离虚拟机/测试用户中验证旧版退出、`/UPDATEVIEW` 可见进度、新版本启动与后续第二次更新走原生链路。
-- 降级/回滚演练（例如把 1.5.1 安装回 1.5.0.2 或从失败 pending 恢复）；第二 Windows 用户；正式 Authenticode 签名与 SmartScreen 信誉；GitHub Release 实际下载安装；真实在线/签名更新源的端到端 UI 点击。
-- GitHub Actions 在推送后的最终状态（推送后查询；见发布记录；若状态为排队/运行中则明确记录查询时刻与结论）。
+- 用户在发布后完成更新并反馈：“**刚刚更新了，本次未弹出报警。**”同时确认 GitHub Release 为 `v1.5.1`。这是真实用户环境对本次更新链路的报告：本次更新未复现此前“隐藏执行 PowerShell”弹窗告警。
+- 边界：用户未提供安全软件名称/版本、当时更新入口（应用内“检查更新”或直接运行安装包）、更新前版本、`update.log`/`update_result.json` 或卸载验证；因此记录为**用户报告的实测通过**，不扩大为所有安全软件/静默安装/首次旧版转换的自动化证据。
+
+### NOT_RUN（仍需复测的细项）
+
+- 多安全软件/带日志的 HIPS 复测：用户已报告本次未弹窗告警；如需归档安全软件名称/版本与告警日志，建议在一次性测试机记录。
+- 真实 NSIS 安装器 `/S` 静默安装与 `/UPDATEVIEW` 的逐步端到端证据（真实写 HKCU 卸载键/软件键、开始菜单/桌面快捷方式、计划任务、文件占用/取消/失败回滚）。本机本轮只做发布构建、归档检查和合成目录 helper 调用；未在本机运行会修改真实 profile/registry/task 的安装器。
+- 真实 1.5.0.2（或更早旧版）→ 1.5.1 首次转换的具体证据（旧版自带助手触发；如用户此次从 1.5.0.2 升级，可补充其更新日志确认入口）；以及后续第二次更新是否走原生 `update-agent`。
+- 降级/回滚演练（例如把 1.5.1 安装回 1.5.0.2 或从失败 pending 恢复）；第二 Windows 用户；正式 Authenticode 签名与 SmartScreen 信誉；GitHub Release 包在独立测试机的下载安装；真实在线/签名更新源的端到端 UI 点击日志。
 
 ### 复测步骤（建议在一次性 Windows 测试机/独立用户执行）
 
@@ -157,7 +162,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 - **远端推送**：`git push origin main` 成功（`3a5c6f6..003b1f0`）；annotated tag `v1.5.1`（tag 对象 `f6f4b9991c02f19b74971c687ca7c142bcc0905b`）已推送并指向 `003b1f0`。
 - **GitHub Release**：`https://github.com/xiu-xinba/shisui/releases/tag/v1.5.1` 已发布（非 draft、非 prerelease；`releases/latest` API 返回 `v1.5.1`）；资产 `Shisui-Setup-1.5.1.exe` 27,347,309 字节，GitHub digest `sha256:0e803cb0d3ee116631e77b4eb6782af9a756e46ae916ac99677f2cd4ed456793`，下载地址 `https://github.com/xiu-xinba/shisui/releases/download/v1.5.1/Shisui-Setup-1.5.1.exe`。
 - **GitHub Actions**：push 触发的 CI run `49755961943`（`https://github.com/xiu-xinba/shisui/actions/runs/49755961943`，head `003b1f0`）**成功**（`conclusion=success`，job `test` 用时 6m38s；版本一致性、Cargo profile 守卫、运行时隐藏 PowerShell 守卫、原生 helper 构建、许可证检查、7 项安装器自检、clippy、Rust tests、artifact build、runtime smoke、全部前端语法与 Node 测试步骤均通过；仅有 Node.js 20 actions 弃用注解，非阻断）。
-- **仍为 NOT_RUN 的发布外验证**：§7 所列真实 HIPS 弹窗、真实安装器原位升级/卸载、首次旧版助手转换、第二用户与正式代码签名；发布与本地门禁不替代这些人工复测。
+- **发布后文档提交**：`7e71b3a`（docs(release): record v1.5.1 publication and CI results）已推送至 `main`；其 push 触发的 CI run `49757440696`（`https://github.com/xiu-xinba/shisui/actions/runs/49757440696`）**成功**。GitHub Release 说明中的验收记录链接已改指向 `main` 最终版。
+- **用户实测反馈（2026-12-16，发布后）**：用户报告“刚刚更新了，本次未弹出报警”，并确认 GitHub Release 为 `v1.5.1`；详见 §7。该反馈覆盖本次真实环境更新未弹窗告警；其余人工细项仍为 NOT_RUN。
+- **其余仍为 NOT_RUN 的发布外验证**：§7 所列真实安装器 `/S`、原位升级/卸载逐步证据、首次旧版助手转换具体证据、第二用户与正式代码签名；发布、本地门禁及用户“未弹窗”反馈不替代这些人工细项。
 
 
 ## 9. 相关提交
@@ -165,3 +172,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 - `1c013e5`：`feat(update): replace hidden PowerShell helpers with native setup helper`（26 files，新增 helper/守卫，移除 5 个 `.ps1`，NSIS/自检/打包/CI）。
 - `9ee636e`：`fix(installer): restore UTF-8 BOM on setup.nsi for NSIS`（修复隔离构建暴露的 `makensis` 编码失败）。
 - 本轮版本/文档提交：`chore(release): prepare 1.5.1.0 (v1.5.1)`（版本文件、CHANGELOG、README、PLAN、本记录）。
+- 发布后文档提交：`7e71b3a`（docs(release): record v1.5.1 publication and CI results）；本次用户实测反馈回填为后续文档提交。
