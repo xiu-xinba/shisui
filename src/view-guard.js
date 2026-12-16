@@ -66,5 +66,36 @@
     return /^data:image\/(png|jpeg|jpg|bmp|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(raw) ? raw : "";
   }
 
-  return { createRevisionGate, aiResultAllowed, safeHref, safeImageSrc };
+  /**
+   * T3 渲染边界：后台异步结果是否允许写只读容器。
+   * 调用方把 DOM 事实（属性/子控件/焦点）传进来；本函数保持纯函数。
+   */
+  function canRedrawReadOnly(s) {
+    if (!s) return false;
+    return Boolean(
+      s.markedReadOnly === true &&
+      s.markedForm !== true &&
+      s.containsForm !== true &&
+      s.containsEditable !== true &&
+      s.activeInside !== true
+    );
+  }
+
+  /**
+   * T3 渲染边界：是否允许重建表单编辑容器（innerHTML）。
+   * 有未保存草稿或焦点仍在编辑区时只允许显式强制重建（确认放弃/保存成功等）。
+   */
+  function canRedrawEditor(s) {
+    if (!s) return false;
+    return Boolean(s.force === true || (s.dirty !== true && s.activeInside !== true));
+  }
+
+  return {
+    createRevisionGate,
+    aiResultAllowed,
+    safeHref,
+    safeImageSrc,
+    canRedrawReadOnly,
+    canRedrawEditor,
+  };
 });
