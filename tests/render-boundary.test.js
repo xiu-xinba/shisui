@@ -64,3 +64,25 @@ test("render boundary source: guarded writer exists and holdings refresh keeps f
   assert.match(fn, /writeReadOnlyHtml\(\$\("#holdings-summary-slot"\)/);
   assert.ok(!fn.includes("sheet.innerHTML") && !fn.includes("#sheet"), "持仓只读刷新不得触碰编辑弹层");
 });
+
+test("render boundary markup: discipline form and research evidence are separate containers", () => {
+  assert.match(appSource, /id="discipline-evidence" data-render-readonly/);
+  assert.match(appSource, /id="discipline-card" data-render-form/);
+  assert.match(appSource, /id="research-workbench"[^>]*data-render-form/);
+  assert.match(appSource, /id="research-summary-slot"[^>]*data-render-readonly/);
+  const fn = topLevelFunction("refreshResearchReadOnly");
+  assert.match(fn, /state\.researchMode === "reports"/);
+  assert.match(fn, /writeReadOnlyHtml\(\$\("#discipline-evidence"\), rsChecklistEvidenceHtml\(model\)\)/);
+  assert.ok(!fn.includes("loadDiscipline"), "后台只读刷新不得重读或重置纪律表单");
+  assert.ok(!fn.includes("discipline-body"), "后台只读刷新不得触碰 #discipline-body");
+  assert.match(fn, /writeReadOnlyHtml\(\$\("#research-summary-slot"\)/);
+});
+
+test("render boundary source: discipline busy state keeps focus and restores same key after save", () => {
+  const fn = topLevelFunction("loadDiscipline");
+  assert.match(fn, /disciplineBusy/);
+  assert.match(fn, /setBusyButton\(b, true\)/);
+  assert.ok(!fn.includes(".disabled = true"), "不得用原生 disabled 令焦点掉到 body");
+  assert.match(fn, /loadDiscipline\(\{ focusKey: key \}\)/);
+  assert.match(fn, /focusKey/);
+});

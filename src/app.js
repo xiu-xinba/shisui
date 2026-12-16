@@ -603,8 +603,8 @@ async function loadMarket(force = false) {
   // 无旧数据时先把 loading 页顶上去；有旧数据则保持原样，避免闪白。
   if (!state.market) {
     if (currentPage === "overview") renderOverview();
-    else if (currentPage === "research") renderResearch();
-    else if (currentPage === "report") renderReportPage();
+    // 研报工作台是表单区：行情加载骨架不得重绘它。
+    else if (currentPage === "research" && state.researchMode !== "reports") renderResearch();
   }
 
   try {
@@ -627,9 +627,9 @@ async function loadMarket(force = false) {
     state.marketLoading = false;
     setStatus();
     if (currentPage === "overview") renderOverview();
-    else if (currentPage === "research") renderResearch();
+    else if (currentPage === "research") refreshResearchReadOnly();
     else if (currentPage === "holdings") refreshHoldingsReadOnly({ review: true });
-    else if (currentPage === "report") renderReportPage();
+    // 每日研判页不依赖行情快照刷新表单，不由后台重建。
     // 罗盘页只更新健康条（data_mode 随新快照变化），不重建页面以免冲掉表单草稿。
     else if (currentPage === "compass") renderCompassHealth();
     syncRetryMarketButtons();
@@ -1074,8 +1074,7 @@ function loadHoldings() {
       // T3：持仓读取完成亦属于后台刷新；走只读槽位，不碰搜索框/编辑抽屉。
       if (currentPage === "holdings") refreshHoldingsReadOnly({ review: true });
       else if (currentPage === "overview") renderOverview();
-      else if (currentPage === "research") renderResearch();
-      else if (currentPage === "report") renderReportPage();
+      else if (currentPage === "research") refreshResearchReadOnly();
     }
   })();
   return holdingsLoadPromise;
@@ -3301,7 +3300,7 @@ function researchWorkbenchHtml() {
   const busyAttr = busyAttrs(w.busy);
   const buildDisabledAttr = w.busy ? busyAttr : unavailable ? ' aria-disabled="true"' : "";
   const finSaveDisabledAttr = w.busy ? busyAttr : !w.financial ? ' aria-disabled="true"' : "";
-  return `<section id="research-workbench" class="research-workbench" aria-label="研报工作台" aria-busy="${w.busy}">
+  return `<section id="research-workbench" class="research-workbench" data-render-form aria-label="研报工作台" aria-busy="${w.busy}">
     <div class="workbench-toolbar">
       <div class="workbench-scope" role="group" aria-label="研报范围">
         ${RESEARCH_SCOPES.map(([key, label]) => `<button type="button" data-rw-scope="${key}"
@@ -3609,6 +3608,53 @@ function wireTabStrip(pane, selector, activate) {
   });
 }
 
+/** 研判摘要内容（只读槽位内部）；整页显式渲染与后台只读刷新共用同一模板。 */
+function researchSummaryInnerHtml(model, risks) {
+  return `<div class="research-summary-head">
+      ${chip(model.badge, badgeToneOf(model.badge))}
+      <span class="conclusion-meta">评估日 ${esc(model.evalDate || "—")} · 观察 ${model.marketObs.length} 条${model.conflicts.length ? ` · 冲突 ${model.conflicts.length} 条` : ""}</span>
+      ${state.market.data_mode ? `<span class="chip chip-dim">${esc(RM.dataModeLabel(state.market.data_mode))}</span>` : ""}
+      <span class="spacer"></span>
+      <button class="btn btn-ghost btn-sm" id="rs-ai">${icon("sparkle")}AI 解读</button>
+    </div>
+    <p class="research-summary-text">${esc(model.summary)}</p>
+    <details class="research-summary-details">
+      <summary>风险与口径（${risks.length} 项规则${model.conflicts.length ? ` · ${model.conflicts.length} 条冲突` : ""}）</summary>
+      ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
+      ${risks.length ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("") : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
+      <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
+    </details>`;
+}
+
+/** T3：研判页后台只读刷新。研报工作台是表单区（含 textarea/select/input），永不在后台重绘。 */
+function refreshResearchReadOnly() {
+  if (currentPage !== "research") return false;
+  if (state.researchMode === "reports") return false;
+  const pane = $("#tab-research");
+  if (!pane) return false;
+  if (!state.market) {
+    // 无行情时页面只有状态/加载骨架（没有研报工作台或纪律表单）；显式反映状态。
+    renderResearch();
+    return true;
+  }
+  const tab = RESEARCH_TABS.some(([k]) => k === state.researchTab) ? state.researchTab : "valuation";
+  if (!pane.querySelector || !pane.querySelector("#research-summary-slot")) {
+    // 从加载/错误骨架过渡到行情研判页：此前没有可编辑表单。
+    renderResearch();
+    return true;
+  }
+  if (tab === "checklist") {
+    const model = RM.researchModel(state.market);
+    // 只写只读摘要与证据；纪律表单容器的身份、按钮忙态、焦点保持不动。
+    writeReadOnlyHtml($("#research-summary-slot"), researchSummaryInnerHtml(model, state.market.risks || []));
+    writeReadOnlyHtml($("#discipline-evidence"), rsChecklistEvidenceHtml(model));
+    return true;
+  }
+  // 其余研判页签只有只读证据与操作按钮，没有需要保留草稿的文本编辑控件。
+  renderResearch();
+  return true;
+}
+
 function renderResearch() {
   const pane = $("#tab-research");
   if (!pane) return;
@@ -3649,21 +3695,8 @@ function renderResearch() {
    pane.innerHTML = frame(`
     ${pageStatusHtml(marketStatusModel())}
 
-    <section class="research-summary rs-card" aria-label="研判摘要">
-      <div class="research-summary-head">
-        ${chip(model.badge, badgeToneOf(model.badge))}
-        <span class="conclusion-meta">评估日 ${esc(model.evalDate || "—")} · 观察 ${model.marketObs.length} 条${model.conflicts.length ? ` · 冲突 ${model.conflicts.length} 条` : ""}</span>
-        ${state.market.data_mode ? `<span class="chip chip-dim">${esc(RM.dataModeLabel(state.market.data_mode))}</span>` : ""}
-        <span class="spacer"></span>
-        <button class="btn btn-ghost btn-sm" id="rs-ai">${icon("sparkle")}AI 解读</button>
-      </div>
-      <p class="research-summary-text">${esc(model.summary)}</p>
-      <details class="research-summary-details">
-        <summary>风险与口径（${risks.length} 项规则${model.conflicts.length ? ` · ${model.conflicts.length} 条冲突` : ""}）</summary>
-        ${model.conflicts.map((c) => `<div class="ov-risk warn">${esc(c)}</div>`).join("")}
-        ${risks.length ? risks.map((r) => `<div class="ov-risk warn">【${esc(r.level)}】${esc(r.text)}</div>`).join("") : `<div class="ov-risk">各风险规则均未触发，市场处于常规波动区间。</div>`}
-        <div class="rs-note">本工具只陈述证据与缺口，不提供交易建议；技术指标归入「技术观察」，与估值证据并列、互不改写。</div>
-      </details>
+    <section class="research-summary rs-card" id="research-summary-slot" data-render-readonly aria-label="研判摘要">
+      ${researchSummaryInnerHtml(model, risks)}
     </section>
 
     <div class="research-tabs-wrap">
@@ -3940,12 +3973,12 @@ function rsLeverage(model) {
   </div>`;
 }
 
-function rsChecklist(model) {
-  const review = model.review;
+/** 观察清单页只读证据：后台刷新只允许更新这一块，纪律确认表单在其外。 */
+function rsChecklistEvidenceHtml(model) {
   const obs = model.marketObs || [];
   const pe = model.peRows || [];
   const peRowsHtml = pe.map(peEvidenceRowRs).join("");
-  return `<div class="rs-section">
+  return `
     <div class="rs-grid">
       <section class="rs-card">
         <div class="rs-card-head"><span class="rs-card-title">市场观察清单</span><span class="rs-card-sub">${esc(model.ruleVersion || "规则未运行")} · 评估日 ${esc(model.evalDate || "—")}</span></div>
@@ -3971,8 +4004,13 @@ function rsChecklist(model) {
         <li>远离高估五类：小、新、差、题材、伪成长</li>
         <li>长期持有 ≠ 永不卖出：若价格明显高于有依据的估值区间，复核持有假设</li>
       </ol>
-    </section>
-    <section class="rs-card" id="discipline-card">
+    </section>`;
+}
+
+function rsChecklist(model) {
+  return `<div class="rs-section">
+    <div id="discipline-evidence" data-render-readonly>${rsChecklistEvidenceHtml(model)}</div>
+    <section class="rs-card" id="discipline-card" data-render-form>
       <div class="rs-card-head">
         <span class="rs-card-title">资金纪律确认</span>
         <span class="rs-card-sub">本地逐项确认 · 不读取银行账户或推断现金</span>
@@ -3987,8 +4025,10 @@ function rsChecklist(model) {
 let disciplineSeq = 0;
 let disciplineSaveSeq = 0;
 let disciplineLastError = null;
+let disciplineBusy = false;
 
-async function loadDiscipline() {
+/** 纪律确认表单从磁盘权威状态渲染；仅初始进入/保存完成后显式调用，后台只读刷新绝不调用。 */
+async function loadDiscipline(opts = {}) {
   const body = $("#discipline-body");
   if (!body) return;
   const seq = ++disciplineSeq;
@@ -4026,19 +4066,24 @@ async function loadDiscipline() {
   }
   body.querySelectorAll("[data-disc]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (disciplineBusy) return;
       const key = btn.dataset.disc;
+      const value = btn.dataset.v === "true";
       const saveSeq = ++disciplineSaveSeq;
-      body.querySelectorAll("[data-disc]").forEach((b) => { b.disabled = true; });
+      disciplineBusy = true;
+      // T3：忙态只用 aria-disabled + 事件守卫，不设 disabled（避免焦点被浏览器丢给 body）。
+      // 后台只读刷新不触碰本表单；成功重读后把焦点还原到同一确认键。
+      body.querySelectorAll("[data-disc]").forEach((b) => setBusyButton(b, true));
       try {
         // B4：只送 field+value，后端按磁盘最新内容读改写——连续确认两项
         // 互不覆盖；失败时明确报错，页面状态不变。
-        const saved = await inv("save_discipline", { field: key, value: btn.dataset.v === "true" });
+        const saved = await inv("save_discipline", { field: key, value });
         // 后端是唯一事实源：任何一次保存成功后都从磁盘重读当前页面，
         // 这样 A 挂起、B 成功、A 最后提交时，视图最终显示 A+B。
         // 晚到失败不得覆盖新成功提示（下方 catch 用 saveSeq 守卫）。
         // 数据重读与错误提示分开：旧成功也重读持久化状态，但不清除较新的失败提示。
         if (saveSeq === disciplineSaveSeq) disciplineLastError = null;
-        await loadDiscipline();
+        await loadDiscipline({ focusKey: key });
         // 全部确认且当前在持仓页 → 刷新组合审阅（研究优先状态可能变化）。
         const allOk = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"].every((k) => saved[k] === true);
         if (allOk && currentPage === "holdings") loadPortfolioReview();
@@ -4050,12 +4095,18 @@ async function loadDiscipline() {
           if (live) live.insertAdjacentHTML("beforeend", `<div class="rs-note err">${esc(text)}</div>`);
         }
       } finally {
-        if (saveSeq === disciplineSaveSeq && body.isConnected) {
-          body.querySelectorAll("[data-disc]").forEach((b) => { b.disabled = false; });
+        disciplineBusy = false;
+        if (saveSeq === disciplineSaveSeq) {
+          const liveBody = $("#discipline-body");
+          if (liveBody) liveBody.querySelectorAll("[data-disc]").forEach((b) => setBusyButton(b, false));
         }
       }
     });
   });
+  const focusKey = opts && opts.focusKey ? String(opts.focusKey) : "";
+  if (focusKey) {
+    Array.from(body.querySelectorAll("[data-disc]")).find((b) => b.dataset.disc === focusKey)?.focus?.({ preventScroll: true });
+  }
 }
 
 function rsHistory() {
