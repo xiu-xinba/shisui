@@ -4,14 +4,19 @@
 
 ## [Unreleased]
 
-### Fixed
+## [1.5.0.2] - 2026-12-16
 
-- **SQLite 降级不再冒充在线新数据**：`Cached` 透传 `active_source` 并新增 `DataOrigin::Sqlite`（`"sqlite"`）；PE/PB/股息/10Y 国债/两融/AH 溢价/ETF 日线 7 个入口与指数 K 线的 SourceRouter SQLite 回退统一保留 `stale=true`，降级结果不再写入当日缓存；前端 origin 标签新增「本地库（降级）」，来源说明显示「本地库降级（截至 data_date）」，数据模式把 `sqlite` 计入本地来源。
+### Changed
+
 - **Cargo profile D8050 规避项有守卫**：新增 `scripts/check_cargo_profile_guards.ps1`（纯 ASCII）断言 `src-tauri/Cargo.toml` 的 `profile.dev/test.package.libsqlite3-sys` 与 `profile.dev/test.package.ring` 四段都保留 `debug = false`；`scripts/test.ps1` 在版本一致性检查后调用它，CI 新增同名 step，输出 `CARGO_PROFILE_GUARDS_OK`。隔离副本删除段或改 `debug=true` 时脚本以 1 退出，避免被全局 `CARGO_PROFILE_*_DEBUG=0` 掩盖。
 - **契约扫描去盲区（测试侧）**：`contract-sync.test.js` 的 JS 扫描先经字符串/模板/正则感知的注释剥离，注释/字符串/模板里的伪调用不再算数；`inv/invFn/invoke` 首参必须是纯双引号字面量，`inv(cmd)`、单引号/模板/拼接首参都会进入 `errors.unresolvedInvocations`（仅显式登记的两个 `(cmd,args)=>inv(cmd,args)` 包装转发豁免）；Rust 注释剥离覆盖 `dispatch`/`wrapper!`/`generate_handler!`，被注释掉的注册会报未注册；`extractObjectKeys` 改为花括号配对解析；`index.html` 内联脚本纳入扫描。契约套件 16 项通过，参数/返回结构契约仍待办。
 - **前后端命令契约补齐注册反向闭包**：`tests/contract-sync.test.js` 抽出纯函数 `analyzeContract(snapshot)`，新增 `frontend ⊆ registered` 与 `wrapper! ⊆ registered` 两条断言；`tests/contract-allowlist.json` 保留 3 个 `desktop_only` 例外并新增初始为空的 `frontend_unregistered_allowed`/`wrapper_unregistered_allowed`（过期或掩盖已注册命令都会报错）；用内存文本变异（删除 `generate_handler!` 的 `commands::get_etf_metrics`、加入假前端调用）验证删除注册会立即失败；全程不写仓库。
+
+### Fixed
+
+- **SQLite 降级不再冒充在线新数据**：`Cached` 透传 `active_source` 并新增 `DataOrigin::Sqlite`（`"sqlite"`）；PE/PB/股息/10Y 国债/两融/AH 溢价/ETF 日线 7 个入口与指数 K 线的 SourceRouter SQLite 回退统一保留 `stale=true`，降级结果不再写入当日缓存；来源状态原因使用 `SQLITE_FALLBACK`，前端 origin 标签新增「本地库（降级）」，来源说明显示「本地库降级（截至 data_date）」，数据模式把 `sqlite` 计入本地来源。
 - **AI 模型设置「确认放弃」真正恢复已保存值**：`ai-providers-model.js` 新增纯函数 `draftFromProvider`（丢弃 Key、`isNew=false`）与 `discardDraft`（已保存档案保持选中并重置为保存值；未保存新草稿回退当前/第一个档案；空列表安全返回 null）；`app.js` 新增唯一 `discardAiDraft()`，`confirmLeaveAiDirty` 成功分支调用并在仍停留 AI 设置页时重绘表单；移除 `renderAiPackagePanel` 的无条件 `aiDirty=false`，不再出现只清标志却保留脏草稿。
-- **财报库 schema v2：同一报告期只留最新披露版本**：`CURRENT_SCHEMA_VERSION=2`；v1→v2 迁移先用 `VACUUM INTO` 做一致备份（路径不可用时中止迁移，失败事务回滚且旧表/版本 1 保留），按 `(stock_code, period_end)` 保留最新披露版本并合并重复；`report_type` 由报告期推导为 `annual/semi/q1/q3/interim` 规范枚举；`disclosed_at == period_end` 的旧回填行保守置空；`schema_migrations` 追加 2，再次打开幂等；检测到数据库版本高于程序时返回 `DATABASE_SCHEMA_TOO_NEW`。`upsert_stock_financials` 与 Pack 导入改为 `ON CONFLICT(stock_code, period_end)` 全字段 `excluded.*` 覆盖（不再 COALESCE 混版本）；在线财报四张核心表任一失败即视为不完整抓取（不解析/不落库），在线与 DB 回退共用同一规范 `report_version`。回滚须停应用后用 `shisui.db.pre-v2.bak` 替换（详见本轮验收记录）。
+- **财报库 schema v2：同一报告期只留最新披露版本**：`CURRENT_SCHEMA_VERSION=2`；v1→v2 迁移先用 `VACUUM INTO` 做一致备份（路径不可用时中止迁移，失败事务回滚且旧表/版本 1 保留），按 `(stock_code, period_end)` 保留最新披露版本并合并重复；`report_type` 由报告期推导为 `annual/semi/q1/q3/interim` 规范枚举；`disclosed_at == period_end` 的旧回填行保守置空；`schema_migrations` 追加 2，再次打开幂等；检测到数据库版本高于程序时返回 `DATABASE_SCHEMA_TOO_NEW`。`upsert_stock_financials` 与 Pack 导入改为 `ON CONFLICT(stock_code, period_end)` 全字段 `excluded.*` 覆盖（不再 COALESCE 混版本）；在线财报四张核心表任一失败即视为不完整抓取（不解析/不落库），在线与 DB 回退共用同一规范 `report_version`。回滚步骤：停止应用后删除 `shisui.db-wal`/`shisui.db-shm`，用 `<data_dir>/shisui.db.pre-v2.bak` 覆盖 `shisui.db`（详见本轮验收记录）。
 - **财报披露日（PIT）严格校验**：Pack 导入在开启事务前预检全部 `StockFinancials` 行，`disclosed_at` 缺失、非 `YYYY-MM-DD`、非法日历日或早于报告期时整包拒绝（`PACK_STOCK_FINANCIALS_DISCLOSED_AT_INVALID`，不导入任何行/watermark），不再回填为报告期末；`fetch_stock_financials_with_fetcher` 的在线与 DB 降级结果统一经 `filter_as_of(eval_date, false)` 后再落库/返回，`latest_report`、`metrics` 与多期指标只来自可见报告。新增内部定日 `fetch_stock_financials_with_fetcher_eval` 便于边界测试。
 - **估值剪刀差必须同日且可用**：新增 `valuation::valuation_scissors_from_series` / `valuation_scissors_detail_from_series`，复用 `pe_assess` 判定 000300 与 000905 的 PE；两者须同为 `Available`、`pe` 有限、`as_of` 非空且相等，任一过期/样本不足/最新日无效（含 -1 哨兵）或日期不同即缺失。`data.rs` 的 `latest_pe_point` 旧旁路、`ReviewInput`/`MarketSnapshot` 手算以及罗盘真实诊断的 `latest_pe` 全部改走同一 helper；观察/快照序列化字段不变，旧 `compute_valuation_scissors` 仅作纯计算使用。
 - **多期财务质量只按年报口径**：`compute_multi_period_quality` 在按评估日过滤后只取 `period` 以 `-12-31` 结尾的年报进入最近 5 期窗口；东财中报/季报的 YTD 累计值不再混入累计 OE、ROE 统计、连续高 ROE 期数或分红连续性，`periods_used` 表示年报期数。最新季报仍可作单期最新报告展示；只有季报没有年报时多期指标缺失并给出 `NO_ANNUAL_REPORTS_AS_OF`，无任何报告仍为 `NO_REPORTS_AS_OF`。
