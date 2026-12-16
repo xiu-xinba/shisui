@@ -1,0 +1,245 @@
+{
+  "checkedAt": "2026-12-16T10:18:55.553Z",
+  "runtime": "demo",
+  "pageUrl": "file:///D:/Desktop/code/just%20a%20demo/ashare-quant-tauri/src/index.html",
+  "viewport": {
+    "width": 1280,
+    "height": 720,
+    "deviceScaleFactor": 1
+  },
+  "browser": "Microsoft Edge headless (CDP)",
+  "checks": [
+    {
+      "name": "demo boot",
+      "ok": true,
+      "detail": {
+        "runtime": "demo",
+        "rows": 5,
+        "marketDate": "2026-11-24",
+        "title": "拾穗 · 持仓参谋"
+      }
+    },
+    {
+      "name": "holdings draft typed",
+      "ok": true,
+      "detail": {
+        "value": "3.99678",
+        "selection": [
+          4,
+          4
+        ],
+        "name": "草稿持仓-保留",
+        "focus": "hf-cost",
+        "sheetKind": "edit",
+        "maxScroll": 118,
+        "scrollTop": 30
+      }
+    },
+    {
+      "name": "holdings background refresh preserves draft/focus/selection/scroll and sheet DOM",
+      "ok": true,
+      "detail": {
+        "sameInput": true,
+        "sameSheetHtml": true,
+        "overlayOpen": true,
+        "sheetKind": "edit",
+        "activeIsInput": true,
+        "value": "3.99678",
+        "selection": [
+          4,
+          4
+        ],
+        "name": "草稿持仓-保留",
+        "scrollTop": 30,
+        "expectedScroll": 30,
+        "summaryUpdated": true
+      }
+    },
+    {
+      "name": "holdings close confirm cancel keeps draft",
+      "ok": true,
+      "detail": {
+        "closed": false,
+        "overlayOpen": true,
+        "value": "3.99678",
+        "sameInput": true,
+        "active": "hf-cost"
+      }
+    },
+    {
+      "name": "holdings close confirm accept closes sheet",
+      "ok": true,
+      "detail": {
+        "closed": true,
+        "overlayOpen": false,
+        "sheetKind": null
+      }
+    },
+    {
+      "name": "AI draft typed and state synced",
+      "ok": true,
+      "detail": {
+        "name": "草稿档案-勿覆盖",
+        "url": "https://api.deepseek.com/v1",
+        "selection": [
+          8,
+          16
+        ],
+        "dirty": true,
+        "stateDraftName": "草稿档案-勿覆盖",
+        "stateDraftUrl": "https://api.deepseek.com/v1",
+        "focus": "ai-url",
+        "maxScroll": 230,
+        "scrollTop": 40
+      }
+    },
+    {
+      "name": "AI background/readonly refresh preserves draft DOM/focus/selection/scroll",
+      "ok": true,
+      "detail": {
+        "sameNameEl": true,
+        "sameUrlEl": true,
+        "sameEditor": true,
+        "sameHtml": true,
+        "name": "草稿档案-勿覆盖",
+        "url": "https://api.deepseek.com/v1",
+        "selection": [
+          8,
+          16
+        ],
+        "expectedSelection": [
+          8,
+          16
+        ],
+        "activeIsUrl": true,
+        "focus": "ai-url",
+        "dirty": true,
+        "stateDraftName": "草稿档案-勿覆盖",
+        "stateDraftUrl": "https://api.deepseek.com/v1",
+        "scrollTop": 40,
+        "expectedScroll": 40,
+        "listHtml": 542
+      }
+    },
+    {
+      "name": "AI discard cancel keeps draft and DOM",
+      "ok": true,
+      "detail": {
+        "ok": false,
+        "dirty": true,
+        "draftName": "草稿档案-勿覆盖",
+        "nameValue": "草稿档案-勿覆盖",
+        "urlValue": "https://api.deepseek.com/v1",
+        "sameEditor": true,
+        "sameHtml": true,
+        "activeIsUrl": true
+      }
+    },
+    {
+      "name": "AI confirmed discard rolls back to persisted values and truly replaces draft DOM",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "dirty": false,
+        "draftName": "OpenCode Go（演示）",
+        "nameValue": "OpenCode Go（演示）",
+        "urlValue": "https://opencode.ai/zen/go/v1",
+        "sameEditor": true,
+        "expectedSaved": "OpenCode Go（演示）"
+      }
+    },
+    {
+      "name": "discipline click sets aria busy and keeps focus on button",
+      "ok": true,
+      "detail": {
+        "btnConnected": true,
+        "focusIsBtn": true,
+        "ariaBusy": "true",
+        "ariaDisabled": "true",
+        "nativeDisabled": false,
+        "label": "确认"
+      }
+    },
+    {
+      "name": "discipline background readonly refresh neither resets pending button nor replaces form DOM",
+      "ok": true,
+      "detail": {
+        "stillPending": true,
+        "sameButton": true,
+        "sameBodyHtml": true,
+        "focusIsSameBtn": true,
+        "ariaBusy": "true",
+        "evidenceUpdated": true,
+        "cardStillHasBtn": true
+      }
+    },
+    {
+      "name": "discipline save completes and focus returns to same confirmation key",
+      "ok": true,
+      "detail": {
+        "values": {
+          "surplus_confirmed": true
+        },
+        "saved": true,
+        "activeKey": "surplus_confirmed",
+        "focusIsSameKey": true,
+        "activeTag": "BUTTON",
+        "activeLabel": "撤销",
+        "ariaBusy": null,
+        "ariaDisabled": null,
+        "bodyHasBusy": false,
+        "oldBtnConnected": false
+      }
+    },
+    {
+      "name": "research workbench IME composition active before signal",
+      "ok": true,
+      "detail": {
+        "value": "测试草稿caiwu",
+        "selection": [
+          9,
+          9
+        ],
+        "scrollTop": 0,
+        "started": 1,
+        "updated": 1,
+        "ended": 0,
+        "focusIsTa": true,
+        "maxScroll": 0
+      }
+    },
+    {
+      "name": "research workbench textarea keeps draft/focus/selection/scroll/IME while computeSignals and market refresh finish",
+      "ok": true,
+      "detail": {
+        "sameTextarea": true,
+        "sameHtml": true,
+        "activeIsTa": true,
+        "value": "测试草稿caiwu",
+        "selection": [
+          9,
+          9
+        ],
+        "scrollTop": 0,
+        "expectedScroll": 0,
+        "started": 1,
+        "updated": 1,
+        "ended": 0,
+        "beforeValue": "测试草稿caiwu",
+        "beforeSelection": [
+          9,
+          9
+        ],
+        "scope": "stock",
+        "mode": "reports"
+      }
+    }
+  ],
+  "screenshots": [
+    "01-holdings-edit-draft-after-background.png",
+    "02-ai-draft-after-background.png",
+    "03-ai-confirmed-discard-rollback.png",
+    "04-discipline-save-after-background.png",
+    "05-research-workbench-ime-after-background.png"
+  ]
+}

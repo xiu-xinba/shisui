@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- **渲染边界硬规则（T3）**：新增 `docs/rules/render-boundary.md` 并从 `docs/PLAN.md` 链接；规定只读展示区（`data-render-readonly`）与表单编辑区（`data-render-form`）物理分离，后台行情/信号/保存后 `onChanged`/异步结果只允许经 `writeReadOnlyHtml` + `ShisuiViewGuard.canRedrawReadOnly` 重绘只读容器，禁止覆盖活动表单；明确草稿、焦点、选区、滚动与 IME 组合态的保留要求，以及离开页面/主题切换/设置分区切换的存弃约定。
+- **渲染边界测试与门禁**：`view-guard.js` 新增纯谓词 `canRedrawReadOnly`/`canRedrawEditor`；新增 `tests/render-boundary.test.js`（纯谓词与静态边界断言 8 项）与 `view-guard.test.js` 的 3 项动态回归（陈旧信号不重绘、AI 草稿回滚、持仓/研判只读刷新不碰表单）；`scripts/test.ps1` 与 CI 纳入新测试套件（Node 10 套件 / 194 项）。
+
+### Fixed
+
+- **CONTRACT-03：陈旧/不被接受的 `computeSignals` 不再重绘当前页**：`finally` 仅在 `signalGate.accept(req, holdingsRev)` 通过时结束 loading 并调用 `refreshSignalReadOnlyViews()`；被拒绝的旧请求不改业务状态、不触发任何 DOM 重绘。信号刷新只更新总览或持仓的只读槽位，不再整页重绘研报、工作台或日报页。
+- **持仓编辑抽屉与只读刷新物理分离**：持仓页的摘要、表格行、提示、组合审阅与状态改为只读槽位，搜索框/工具栏标记为表单区；`loadMarket`/`loadHoldings`/`computeSignals` 走 `refreshHoldingsReadOnly`，只写 `writeReadOnlyHtml` 守卫通过的只读容器，不清空持仓编辑抽屉（`#sheet`）的草稿/焦点/选区/滚动；搜索与清空使用实时信号视图；关闭确认取消仍保留草稿，确认后才按显式流程关闭/重建。
+- **AI 设置表单只读刷新不覆盖草稿**：模型设置只读档案清单/额度网格与 `#ai-provider-editor` 表单区分；`refreshAiSettingsReadOnly` 只更新清单/计数/额度按钮；`applyAiProvidersState` 经 `canRedrawEditor` 守卫，存在 `aiDirty` 或焦点在编辑区时默认跳过，只有加载/选中/确认放弃/保存/设为当前/复制/删除等显式状态重置才强制重建。`confirmLeaveAiDirty()` 取消保持草稿/DOM/焦点，确认放弃后 `discardAiDraft()` 并强制回显已保存值（Key 清空），修正“只清标志不回滚 DOM”的风险。
+- **纪律勾选与研报工作台不再被后台刷新重置**：观察清单拆出只读证据槽位 `#discipline-evidence` 与表单容器 `#discipline-card`；资金纪律保存使用 `aria-disabled`/`aria-busy` 忙态守卫（不设原生 `disabled` 导致焦点掉到 body），保存期间后台刷新只更新只读证据，保存完成后按磁盘重读并把焦点归还同一 `data-disc` 键。研报工作台标注 `data-render-form`，`refreshResearchReadOnly` 在 reports 模式直接跳过；行情研判页只更新只读摘要与只读证据槽位并重绑只读控件，不重建页签/表单。
+
 ## [1.5.1] - 2026-12-16
 
 ### Changed
