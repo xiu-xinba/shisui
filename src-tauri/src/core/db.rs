@@ -1806,6 +1806,132 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                         ],
                     )
                     .map_err(|e| format!("Pack 导入 stock_financials 失败：{e}"))?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO stock_financials_versions (
+                            stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                            revenue, net_profit, ocf, capex, equity, total_liabilities,
+                            total_shares, dividend_per_share, roe, source, fetched_at
+                         )
+                         SELECT stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
+                                revenue, net_profit, ocf, capex, equity, total_liabilities,
+                                total_shares, dividend_per_share, roe, source, fetched_at
+                         FROM stock_financials
+                         WHERE stock_code = ?1 AND period_end = ?2 AND disclosed_at = ?3;",
+                        params![row.symbol.as_str(), date.as_str(), json_str(row, "disclosed_at").unwrap_or_default()],
+                    )
+                    .map_err(|e| format!("Pack 导入 stock_financials_versions 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "IndexConstituents" => {
+                    let code = json_str(row, "con_code").ok_or_else(|| format!("PACK_CONSTITUENT_INVALID: missing con_code {}", row.symbol))?;
+                    let observed = json_str(row, "observed_as_of").unwrap_or_else(|| date.clone());
+                    let effective_from = json_str(row, "effective_from").unwrap_or_else(|| observed.clone());
+                    let effective_to = json_str(row, "effective_to");
+                    let announced_at = json_str(row, "announced_at");
+                    if !valid_iso_date(&observed) || !valid_iso_date(&effective_from) || observed.as_str() < effective_from.as_str() {
+                        return Err(format!("PACK_CONSTITUENT_INVALID: dates symbol={} date={date}", row.symbol));
+                    }
+                    if let Some(to) = effective_to.as_deref() { if !valid_iso_date(to) || to <= effective_from.as_str() { return Err(format!("PACK_CONSTITUENT_INVALID_INTERVAL: {}", row.symbol)); } }
+                    if let Some(a) = announced_at.as_deref() { if !valid_iso_date(a) { return Err(format!("PACK_CONSTITUENT_INVALID_ANNOUNCED_AT: {}", row.symbol)); } }
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO index_constituents (index_code, con_code, effective_from, effective_to, announced_at, observed_as_of, source, fetched_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(index_code, con_code, effective_from, observed_as_of) DO UPDATE SET effective_to=excluded.effective_to, announced_at=excluded.announced_at, source=excluded.source, fetched_at=excluded.fetched_at;",
+                        params![row.symbol.as_str(), code.as_str(), effective_from.as_str(), effective_to.as_deref(), announced_at.as_deref(), observed.as_str(), src.as_str(), fetched_at.as_str()],
+                    ).map_err(|e| format!("Pack 导入 index_constituents 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "IndexWeights" => {
+                    let code = json_str(row, "con_code").ok_or_else(|| format!("PACK_WEIGHT_INVALID: missing con_code {}", row.symbol))?;
+                    let weight_as_of = json_str(row, "weight_as_of").unwrap_or_else(|| date.clone());
+                    let observed = json_str(row, "observed_as_of").unwrap_or_else(|| weight_as_of.clone());
+                    if !valid_iso_date(&weight_as_of) || !valid_iso_date(&observed) || observed.as_str() < weight_as_of.as_str() { return Err(format!("PACK_WEIGHT_INVALID_DATE: {}", row.symbol)); }
+                    let weight = json_f64(row, "weight"); if let Some(w) = weight { if w < 0.0 || w > 100.0 { return Err(format!("PACK_WEIGHT_OUT_OF_RANGE: {}", row.symbol)); } }
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO index_weights (index_code, con_code, weight_as_of, weight, source, observed_as_of, fetched_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7)
+                         ON CONFLICT(index_code, con_code, weight_as_of) DO UPDATE SET weight=excluded.weight, source=excluded.source, observed_as_of=excluded.observed_as_of, fetched_at=excluded.fetched_at;",
+                        params![row.symbol.as_str(), code.as_str(), weight_as_of.as_str(), weight, src.as_str(), observed.as_str(), fetched_at.as_str()],
+                    ).map_err(|e| format!("Pack 导入 index_weights 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "EtfShares" => {
+                    let shares = json_str(row, "total_shares_10k").ok_or_else(|| format!("PACK_ETF_SHARES_INVALID: missing total_shares_10k {}", row.symbol))?;
+                    if !valid_decimal_nonneg(&shares) { return Err(format!("PACK_ETF_SHARES_INVALID: {}", row.symbol)); }
+                    let unit = json_str(row, "unit").unwrap_or_else(|| "10k".to_string());
+                    if unit != "10k" { return Err(format!("PACK_ETF_SHARES_UNIT_UNSUPPORTED: {unit}")); }
+                    let provisional = json_bool(row, "provisional").unwrap_or(false);
+                    let available_at = json_str(row, "available_at");
+                    if let Some(a) = available_at.as_deref() { if !valid_iso_date(a) { return Err(format!("PACK_ETF_SHARES_INVALID_AVAILABLE_AT: {}", row.symbol)); } }
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO etf_share_daily (fund_code, trade_date, total_shares_10k, unit, source, provisional, fetched_at, available_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(fund_code, trade_date) DO UPDATE SET total_shares_10k=excluded.total_shares_10k, unit=excluded.unit, source=excluded.source, provisional=excluded.provisional, fetched_at=excluded.fetched_at, available_at=excluded.available_at;",
+                        params![row.symbol.as_str(), date.as_str(), shares.as_str(), unit.as_str(), src.as_str(), if provisional { 1i64 } else { 0i64 }, fetched_at.as_str(), available_at.as_deref()],
+                    ).map_err(|e| format!("Pack 导入 etf_share_daily 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "StockDaily" => {
+                    let close = json_f64(row, "close").filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| format!("PACK_STOCK_DAILY_INVALID_CLOSE: {}", row.symbol))?;
+                    let adj_kind = json_str(row, "adj_kind").unwrap_or_else(|| "qfq".to_string());
+                    if adj_kind != "qfq" { return Err(format!("PACK_STOCK_DAILY_NOT_QFQ: {} {adj_kind}", row.symbol)); }
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO stock_daily_adj (stock_code, trade_date, close, adj_kind, source, fetched_at)
+                         VALUES (?1,?2,?3,?4,?5,?6)
+                         ON CONFLICT(stock_code, trade_date) DO UPDATE SET close=excluded.close, adj_kind=excluded.adj_kind, source=excluded.source, fetched_at=excluded.fetched_at;",
+                        params![row.symbol.as_str(), date.as_str(), close, adj_kind.as_str(), src.as_str(), fetched_at.as_str()],
+                    ).map_err(|e| format!("Pack 导入 stock_daily_adj 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "BreadthMa200" => {
+                    let expected = row.data.get("expected_count").and_then(|v| v.as_i64()).ok_or_else(|| format!("PACK_BREADTH_INVALID: expected_count {}", row.symbol))?;
+                    let eligible = row.data.get("eligible_count").and_then(|v| v.as_i64()).ok_or_else(|| format!("PACK_BREADTH_INVALID: eligible_count {}", row.symbol))?;
+                    if expected < 0 || eligible < 0 || eligible > expected { return Err(format!("PACK_BREADTH_INVALID_COUNTS: {}", row.symbol)); }
+                    let above = row.data.get("above_count").and_then(|v| v.as_i64());
+                    if let Some(a) = above { if a < 0 || a > eligible { return Err(format!("PACK_BREADTH_INVALID_ABOVE: {}", row.symbol)); } }
+                    let pct = json_f64(row, "pct");
+                    if let Some(p) = pct { if !p.is_finite() || p < 0.0 || p > 100.0 { return Err(format!("PACK_BREADTH_INVALID_PCT: {}", row.symbol)); } }
+                    let universe = json_str(row, "universe_as_of").unwrap_or_else(|| date.clone());
+                    let status = json_str(row, "status").ok_or_else(|| format!("PACK_BREADTH_INVALID: status {}", row.symbol))?;
+                    if !["available", "partial", "missing"].contains(&status.as_str()) { return Err(format!("PACK_BREADTH_INVALID_STATUS: {status}")); }
+                    let method = json_str(row, "method_version").unwrap_or_else(|| "hs300-ma200-v1".to_string());
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO index_breadth_daily (index_code, trade_date, universe_as_of, method_version, expected_count, eligible_count, above_count, pct, status, source, calculated_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                         ON CONFLICT(index_code, trade_date, universe_as_of, method_version) DO UPDATE SET expected_count=excluded.expected_count, eligible_count=excluded.eligible_count, above_count=excluded.above_count, pct=excluded.pct, status=excluded.status, source=excluded.source, calculated_at=excluded.calculated_at;",
+                        params![row.symbol.as_str(), date.as_str(), universe.as_str(), method.as_str(), expected, eligible, above, pct, status.as_str(), src.as_str(), fetched_at.as_str()],
+                    ).map_err(|e| format!("Pack 导入 index_breadth_daily 失败：{e}"))?;
+                    rows_imported += 1;
+                    datasets_set.insert(row.dataset.clone());
+                }
+                "Announcements" => {
+                    let id = json_str(row, "announcement_id").ok_or_else(|| format!("PACK_ANNOUNCEMENT_INVALID: id {}", row.symbol))?;
+                    let title = json_str(row, "title").ok_or_else(|| format!("PACK_ANNOUNCEMENT_INVALID: title {}", row.symbol))?;
+                    let at = json_str(row, "announcement_at").unwrap_or_else(|| date.clone());
+                    if !valid_iso_date(&at) { return Err(format!("PACK_ANNOUNCEMENT_INVALID_DATE: {at}")); }
+                    let org = json_str(row, "org_id");
+                    let category = json_str(row, "category");
+                    let url = json_str(row, "adjunct_url");
+                    let size = row.data.get("adjunct_size").and_then(|v| v.as_i64());
+                    if let Some(sz) = size { if sz < 0 { return Err(format!("PACK_ANNOUNCEMENT_INVALID_SIZE: {sz}")); } }
+                    let hash = json_str(row, "hash");
+                    let src = json_str(row, "source").unwrap_or_else(|| row.source.clone());
+                    tx.execute(
+                        "INSERT INTO announcements (announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                         ON CONFLICT(announcement_id) DO UPDATE SET security_code=excluded.security_code, org_id=excluded.org_id, title=excluded.title, announcement_at=excluded.announcement_at, category=excluded.category, adjunct_url=excluded.adjunct_url, adjunct_size=excluded.adjunct_size, source=excluded.source, fetched_at=excluded.fetched_at, hash=excluded.hash;",
+                        params![id.as_str(), row.symbol.as_str(), org.as_deref(), title.as_str(), at.as_str(), category.as_deref(), url.as_deref(), size, src.as_str(), fetched_at.as_str(), hash.as_deref()],
+                    ).map_err(|e| format!("Pack 导入 announcements 失败：{e}"))?;
                     rows_imported += 1;
                     datasets_set.insert(row.dataset.clone());
                 }
@@ -2116,6 +2242,7 @@ impl ShisuiDb {
         Ok(count)
     }
 
+    #[allow(dead_code)]
     pub fn query_stock_daily_adj_upto(&self, stock_code: &str, as_of: &str, limit: usize) -> Result<Vec<StockDailyAdjRow>, String> {
         if !valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
         let mut stmt = self.conn.prepare("SELECT stock_code, trade_date, close, adj_kind, source, fetched_at FROM stock_daily_adj WHERE stock_code = ?1 AND trade_date <= ?2 ORDER BY trade_date DESC LIMIT ?3;")
@@ -2338,6 +2465,47 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "缺少表 {table}");
         }
+    }
+
+    fn pack_row(dataset: &str, symbol: &str, date: &str, source: &str, pairs: &[(&str, Value)]) -> PackRow {
+        PackRow { dataset: dataset.into(), symbol: symbol.into(), date: date.into(), source: source.into(), as_of: date.into(), stale: false, reason: None, data: row_obj(pairs) }
+    }
+
+    #[test]
+    fn pack_import_accepts_research_datasets_with_pit_and_qfq_guards() {
+        let dir = TempDir::new("pack-research");
+        let make_spec = |rows_by_file: Vec<PackFileInput>| PackBuildSpec { as_of: "2026-12-16".into(), scope: "research".into(), parent: None, gaps: vec![], files: rows_by_file };
+        let file = |dataset: &str, symbol: &str, rows: Vec<PackRow>| PackFileInput { dataset: dataset.into(), symbol: symbol.into(), source: "pack".into(), provider: None, fallback_reason: None, conflict_checked: false, rows };
+        let spec = make_spec(vec![
+            file("IndexConstituents", "000300", vec![pack_row("IndexConstituents", "000300", "2026-12-15", "csindex_official", &[("con_code", json!("600519")), ("effective_from", json!("2026-12-15")), ("observed_as_of", json!("2026-12-15"))])]),
+            file("IndexWeights", "000300", vec![pack_row("IndexWeights", "000300", "2026-11-30", "csindex_official", &[("con_code", json!("600519")), ("weight", json!(2.5))])]),
+            file("EtfShares", "510300", vec![pack_row("EtfShares", "510300", "2026-12-15", "sse_official", &[("total_shares_10k", json!("5993238.77")), ("available_at", json!("2026-12-16"))])]),
+            file("StockDaily", "600519", vec![pack_row("StockDaily", "600519", "2026-12-15", "eastmoney_qfq", &[("close", json!(1525.52)), ("adj_kind", json!("qfq"))])]),
+            file("BreadthMa200", "000300", vec![pack_row("BreadthMa200", "000300", "2026-12-15", "computed", &[("expected_count", json!(300)), ("eligible_count", json!(1)), ("above_count", json!(1)), ("pct", json!(100.0)), ("status", json!("available"))])]),
+            file("Announcements", "600519", vec![pack_row("Announcements", "600519", "2026-03-21", "cninfo_public_query", &[("announcement_id", json!("A1")), ("title", json!("年度报告")), ("announcement_at", json!("2026-03-21")), ("adjunct_size", json!(100))])]),
+            file("StockFinancials", "600519", vec![pack_row("StockFinancials", "600519", "2024-12-31", "eastmoney_f10", &[("disclosed_at", json!("2025-04-03")), ("revenue", json!(500.0)), ("net_profit", json!(100.0))])]),
+        ]);
+        build_pack(&dir.0, &spec).unwrap();
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let rep = import_pack_to_db(&dir.0, &mut db).unwrap();
+        assert_eq!(rep.rows_imported, 7);
+        assert_eq!(db.query_index_constituents_at("000300", "2026-12-15", None).unwrap().len(), 1);
+        assert_eq!(db.query_index_weights_latest("000300", "2026-12-15").unwrap()[0].weight, Some(2.5));
+        assert_eq!(db.query_etf_share_history("510300", "2026-12-16", 5).unwrap()[0].total_shares_10k, "5993238.77");
+        assert_eq!(db.query_stock_daily_adj_upto("600519", "2026-12-15", 5).unwrap()[0].close, 1525.52);
+        assert_eq!(db.query_index_breadth_latest("000300", "2026-12-16").unwrap().unwrap().status, "available");
+        assert_eq!(db.query_announcements_at("600519", "2026-12-16", 5).unwrap().len(), 1);
+        let q = db.query_stock_financial_versions_at("600519", "2025-04-05").unwrap();
+        assert_eq!(q.series.reports.len(), 1, "Pack 财报导入必须同时写入版本表");
+        assert_eq!(q.series.reports[0].fields.get("net_profit").and_then(|v| v.value), Some(100.0));
+
+        let dir2 = TempDir::new("pack-research-bad-qfq");
+        let bad_spec = make_spec(vec![file("StockDaily", "600519", vec![pack_row("StockDaily", "600519", "2026-12-15", "eastmoney", &[("close", json!(1.0)), ("adj_kind", json!("none"))])])]);
+        build_pack(&dir2.0, &bad_spec).unwrap();
+        let mut db2 = ShisuiDb::open_at(&dir2.0).unwrap();
+        let err = import_pack_to_db(&dir2.0, &mut db2).err().expect("non-qfq row must fail import");
+        assert!(err.contains("NOT_QFQ"), "{err}");
+        assert!(db2.query_stock_daily_adj_upto("600519", "2026-12-15", 5).unwrap().is_empty(), "失败导入必须回滚事务");
     }
 
     #[test]
@@ -2876,7 +3044,7 @@ mod tests {
         let dir = TempDir::new("v3-research-crud");
         let mut db = ShisuiDb::open_at(&dir.0).unwrap();
         let c = ResearchIndexConstituent { index_code: "000300".into(), con_code: "600519".into(), effective_from: "2025-01-01".into(), effective_to: None, announced_at: Some("2024-12-15".into()), observed_as_of: "2025-01-01".into(), source: "csindex".into(), fetched_at: "2025-01-01T09:00:00+08:00".into() };
-        assert_eq!(db.upsert_index_constituents(&[c.clone()]).unwrap(), 1);
+        assert_eq!(db.upsert_index_constituents(std::slice::from_ref(&c)).unwrap(), 1);
         assert!(db.query_index_constituents_at("000300", "2024-12-31", None).unwrap().is_empty(), "覆盖起点前不得用当前成分回填");
         assert_eq!(db.query_index_constituents_at("000300", "2025-01-01", None).unwrap().len(), 1);
         assert!(db.query_index_constituents_at("000300", "2025-01-01", Some("2024-12-14")).unwrap().is_empty(), "公告日前不得提前知道");
@@ -2890,7 +3058,7 @@ mod tests {
         let ws = db.query_index_weights_latest("000300", "2025-02-05").unwrap();
         assert_eq!(ws[0].weight_as_of, "2025-01-31");
         let s = EtfShareDailyRow { fund_code: "510300".into(), trade_date: "2026-12-15".into(), total_shares_10k: "5993238.77".into(), unit: "10k".into(), source: "sse_official".into(), provisional: false, fetched_at: "2026-12-16T09:00:00+08:00".into(), available_at: Some("2026-12-16".into()) };
-        db.upsert_etf_share_daily(&[s.clone()]).unwrap();
+        db.upsert_etf_share_daily(std::slice::from_ref(&s)).unwrap();
         assert!(db.query_etf_share_history("510300", "2026-12-15", 5).unwrap().is_empty(), "available_at 未到不得可见");
         let hist = db.query_etf_share_history("510300", "2026-12-16", 5).unwrap();
         assert_eq!(hist.len(), 1);
