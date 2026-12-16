@@ -25,6 +25,7 @@ pub const SSE_REFERER: &str = "https://www.sse.com.cn/";
 pub const EASTMONEY_KLINE_URL: &str = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=1&end={end}&lmt={datalen}";
 pub const CNINFO_QUERY_URL: &str = "https://www.cninfo.com.cn/new/hisAnnouncement/query";
 pub const CNINFO_REFERER: &str = "https://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice";
+pub const CNINFO_TOP_SEARCH_URL: &str = "https://www.cninfo.com.cn/new/information/topSearch/query";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceSyncOutcome {
@@ -714,6 +715,31 @@ pub fn parse_cninfo_announcements_payload(text: &str, stock_code: &str, category
     Ok(by_id.into_values().collect())
 }
 
+/// 解析巨潮证券检索 JSON，取与 6 位代码完全匹配的 orgId（只用于定向公告查询，不做全市场抓取）。
+pub fn parse_cninfo_org_id_lookup(text: &str, stock_code: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("CNINFO_ORG_LOOKUP_INVALID_JSON: {e}"))?;
+    let arr = v.as_array().ok_or_else(|| "CNINFO_ORG_LOOKUP_SCHEMA_CHANGED: expected array".to_string())?;
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue; };
+        let code = obj.get("code").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if code == stock_code {
+            if let Some(org) = obj.get("orgId").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(org.to_string());
+            }
+        }
+    }
+    Err(format!("CNINFO_ORG_ID_NOT_FOUND: {stock_code}"))
+}
+
+pub fn fetch_cninfo_org_id(stock_code: &str) -> Result<String, String> {
+    if stock_code.len() != 6 || !stock_code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("CNINFO_INVALID_STOCK_CODE: {stock_code}"));
+    }
+    let text = crate::core::data::http_post_form(CNINFO_TOP_SEARCH_URL, Some(CNINFO_REFERER), &[("keyWord", stock_code), ("maxNum", "10")], "cninfo_public_query", DatasetId::Announcements)
+        .map_err(|e| format!("CNINFO_ORG_LOOKUP_FAILED: {e:#}"))?;
+    parse_cninfo_org_id_lookup(&text, stock_code)
+}
+
 pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<(String, String)>, String> {
     let code = stock_code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) { return Err(format!("CNINFO_INVALID_STOCK_CODE: {stock_code}")); }
@@ -742,7 +768,12 @@ pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Optio
 
 /// opt-in 定向公告元数据查询（仅调用方显式传入代码/日期范围；默认路径不调用）。
 pub fn fetch_cninfo_announcements(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<AnnouncementRow>, String> {
-    let pairs = build_cninfo_form(stock_code, org_id, category, start_date, end_date)?;
+    let resolved;
+    let org = match org_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(o) => Some(o),
+        None => { resolved = fetch_cninfo_org_id(stock_code)?; Some(resolved.as_str()) }
+    };
+    let pairs = build_cninfo_form(stock_code, org, category, start_date, end_date)?;
     let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let text = crate::core::data::http_post_form(CNINFO_QUERY_URL, Some(CNINFO_REFERER), &refs, "cninfo_public_query", DatasetId::Announcements)
         .map_err(|e| format!("CNINFO_FETCH_FAILED: {e:#}"))?;
@@ -1253,6 +1284,10 @@ mod tests {
         assert!(form.iter().any(|(k, v)| k == "seDate" && v == "2026-01-01~2026-03-31"));
         assert!(build_cninfo_form("000001", None, None, "2026-04-01", "2026-03-01").is_err());
         assert!(build_cninfo_form("000001;drop", None, None, "2026-03-01", "2026-04-01").is_err());
+        let lookup = r#"[{"code":"000001","orgId":"gssz0000001","category":"A股"},{"code":"159919","orgId":"other"}]"#;
+        assert_eq!(parse_cninfo_org_id_lookup(lookup, "000001").unwrap(), "gssz0000001");
+        assert!(parse_cninfo_org_id_lookup(lookup, "600519").unwrap_err().contains("CNINFO_ORG_ID_NOT_FOUND"));
+        assert!(parse_cninfo_org_id_lookup("{}", "000001").is_err());
     }
 
     #[test]
