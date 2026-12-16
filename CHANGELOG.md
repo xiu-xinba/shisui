@@ -2,25 +2,38 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本的 patch 递增习惯：没有重大内容更新时只递增最后一位。
 
-## [Unreleased]
+## [1.5.2] - 2026-12-16
+
+> 本次为 1.5.x 小版本（patch 更新）：交付研判页只读「沪深300研究」数据增量与渲染边界修复，**不占用、也不宣称完成原 1.6.0 路线图**（沪深300 完整域/历史成分官方源/全市场广度/自动化定时等仍视为未完成）。
 
 ### Added
 
-- **1.6.0 研究数据实现（已完成待确认发布；版本保持 1.5.1，功能提交仅本地未 push）**：按用户 2026-12-16 确认 Q1–Q8 实现并本地提交；未升版本、未改 installer/version.4th、未建 tag/Release、未 publish。验收见 `docs/acceptance/shisui/1.6.0-2026-12-16/report.md`。
-- **T5 纯移动**：`core/data.rs` 拆为 `core/data/{mod,http,cache,kline,macro_feeds}.rs`，外部导出保持、行为不变；独立提交先过门禁。
-- **schema v3 严格 PIT 财报版本化与新研究表**：新增 `stock_financials_versions` 与 `index_constituents`/`index_weights`/`etf_share_daily`/`stock_daily_adj`/`index_breadth_daily`/`announcements`；v2→v3 迁移前 `VACUUM INTO shisui.db.pre-v3.bak`、失败中止、事务幂等；按 `knowledge_cutoff` 查询当时已知最大披露版本，早于 v3 覆盖起点显式 `PIT_PARTIAL_RESTATEMENTS_BEFORE_V3` 并保留覆盖起点；Pack 导入支持新数据集并同时写财报版本表（非 qfq 日线拒绝并回滚事务）。
-- **沪深300数据源与只读证据**：CSIndex 当前成份/权重 `.xls` 解析（当前快照，不伪造历史）+ 手动/CSV 调整事件 PIT 校验；手动导入 `effective_from/announced_at/observed_as_of/source` 并拒绝覆盖前/公告前泄漏；SSE 官方 ETF 份额按原始十进制字符串保存（默认 510300，深市/第三方保持 missing），`estimated_net_flow_cny` 仅在相邻交易日/最终份额/无拆分合并标记/当日单位净值可用时估算并标注「份额变动估算，非官方净流入」，否则 null+原因；东财 `fqt=1` 个股前复权日线 + 沪深300 成分等权 % above MA200（≥200 有效样本，partial/missing 显式，不用缺失当未站上；全市场 A 股广度保持 missing）；巨潮公告仅 opt-in 元数据（orgId 解析、标题/公告时间 CST/公告 ID/链接/大小/元数据哈希，去重，不抓 PDF 正文）。
-- **自动化、命令与 UI**：保留单一 16:10 `Shisui Daily Report`（未新增/默认创建计划任务；08:45 晨间任务列为后续项）；新增显式 CLI `--sync-research`、`--import-constituents`、`--data-dir` 隔离；`--report` 追加只读「沪深300研究数据」段（仅本地 DB，缺失/失败不阻塞既有日报）；新增 `get_hs300_research`/`sync_research_data` 并完成 commands/wrapper/main 注册、serve 转发、demo 显式缺失/只读拒绝；研判页新增「沪深300研究」只读页签（含数据健康/缺口），控制区与只读证据槽位分离、异步刷新只写只读槽位、不覆盖表单、不接统一评分/交易指令/罗盘。
-- **1.6.0 验证**：`scripts/test.ps1 -Smoke` 通过 `TEST_OK`/`SMOKE_OK`（Rust 535 + helper 6 = 541 passed / 1 ignored；Node 10 套件 / 195 项；7 个安装器自检；`NO_HIDDEN_POWERSHELL_OK`；`VERSION_INFO_OK 1.5.1`）；隔离 live 验证与 headless Edge 7/7 + 2 截图见验收报告。
-- **渲染边界硬规则（T3）**：新增 `docs/rules/render-boundary.md` 并从 `docs/PLAN.md` 链接；规定只读展示区（`data-render-readonly`）与表单编辑区（`data-render-form`）物理分离，后台行情/信号/保存后 `onChanged`/异步结果只允许经 `writeReadOnlyHtml` + `ShisuiViewGuard.canRedrawReadOnly` 重绘只读容器，禁止覆盖活动表单；明确草稿、焦点、选区、滚动与 IME 组合态的保留要求，以及离开页面/主题切换/设置分区切换的存弃约定。
-- **渲染边界测试与门禁**：`view-guard.js` 新增纯谓词 `canRedrawReadOnly`/`canRedrawEditor`；新增 `tests/render-boundary.test.js`（纯谓词与静态边界断言 8 项）与 `view-guard.test.js` 的 3 项动态回归（陈旧信号不重绘、AI 草稿回滚、持仓/研判只读刷新不碰表单）；`scripts/test.ps1` 与 CI 纳入新测试套件（Node 10 套件 / 194 项）。
+- **研判页只读「沪深300研究」**：新增只读页签与数据健康/缺口展示，包含 PIT 成分/权重、HS300 广度、ETF 份额估算与公告/财报覆盖；不进入统一评分、不提供买卖/仓位指令、不承诺收益。新增命令 `get_hs300_research`（只读本地库）与 `sync_research_data`（显式手动同步），桌面、`--serve` 与 demo 均已适配；demo 明确显示演示/缺失状态并拒绝写入。
+- **SQLite schema v3 与严格 PIT 财报版本化**：首次用新版本启动时自动执行 v2→v3 迁移；迁移前以 `VACUUM INTO` 生成 `<数据目录>/shisui.db.pre-v3.bak` 一致备份，备份不可用或迁移失败即中止且保持 v2；事务幂等。保留同一报告期多披露/修订版本，按 `knowledge_cutoff` 查询当时已知的最大披露版本；在 v3 版本历史起点之前的截止日查询显式标注 `PIT_PARTIAL_RESTATEMENTS_BEFORE_V3`（v2 已覆盖的旧版本无法恢复），不冒充完整历史。新增成份、权重、ETF 份额、个股前复权日线、广度、公告元数据表与 Pack 导入支持。
+- **沪深300 PIT 成分与权重**：解析中证指数官网当前成份/权重 `.xls` 快照（仅当前快照，不伪造历史），支持手动/CSV 调整事件导入并校验 `effective_from/effective_to/announced_at/observed_as_of/source`；覆盖起点之前与公告日前查询保持 `missing`，禁止用当前成分回填历史；权重独立记录 `weight_as_of`，缺失不填 0。
+- **SSE 官方 ETF 份额与份额变动估算**：上交所官方查询当前唯一已确认份额源（默认 510300），份额按原始十进制字符串保存；深市官方源暂不可用保持 `missing`。`estimated_net_flow_cny` 仅在相邻交易日、最终份额、无拆分/合并标记且当日单位净值可用时按 `Δ份额(万份)×10000×当日单位净值` 计算，并明确标注「份额变动估算，非官方净流入」；否则为空并给出原因（如非相邻交易日、无净值、净值日期不符、临时份额等），不以价格静默替代净值。
+- **沪深300 成分等权 MA200 广度**：使用东财 `fqt=1` 前复权个股日线，每只至少 200 个有效收盘样本且最后样本日为目标日；输出 `above_ma200_pct`、`eligible_count/expected_count`、`missing_count`，样本不足为 `partial`/`missing` 且显式说明，缺失不计入分母、不当作“未站上”，无有效样本时占比为空；全市场 A 股广度保持 `missing`。
+- **巨潮公告元数据（默认关闭、显式 opt-in）**：按股票按需查询标题、公告时间（转 Asia/Shanghai）、公告 ID、链接、大小与元数据 SHA-256，按 `announcement_id` 去重；不下载/解析 PDF 正文、不重分发、不自动批量抓取，未启用或失败保持 `missing`。
+- **CLI 与只读报告段**：新增 `--sync-research`（可选 `--as-of`、`--sources`、`--funds`、显式 `--sources announcements --announcement-codes`、`--data-dir` 隔离）与 `--import-constituents <csv>`；`--report` 末尾追加只读「沪深300研究数据」段，仅使用本地 SQLite，新数据缺失或失败不阻塞既有日报。保留既有单一 16:10 `Shisui Daily Report` 计划任务不变。
+- **渲染边界测试与门禁**：新增渲染边界硬规则与 `render-boundary` 测试套件，纳入 `scripts/test.ps1` 与 CI。
+
+### Changed
+
+- **后台刷新不覆盖活动表单**：A 股行情/信号/持仓后台刷新只更新显式标记的只读槽位；持仓编辑抽屉、AI 设置编辑区、纪律确认表单、研报工作台保持 DOM、草稿、焦点、选区、滚动与输入法组合态，不再被后台刷新重置。
+- 内部数据层 `core/data.rs` 目录化拆分（纯移动、外部导出与行为不变），为上述研究数据接入降低冲突。
 
 ### Fixed
 
-- **CONTRACT-03：陈旧/不被接受的 `computeSignals` 不再重绘当前页**：`finally` 仅在 `signalGate.accept(req, holdingsRev)` 通过时结束 loading 并调用 `refreshSignalReadOnlyViews()`；被拒绝的旧请求不改业务状态、不触发任何 DOM 重绘。信号刷新只更新总览或持仓的只读槽位，不再整页重绘研报、工作台或日报页。
-- **持仓编辑抽屉与只读刷新物理分离**：持仓页的摘要、表格行、提示、组合审阅与状态改为只读槽位，搜索框/工具栏标记为表单区；`loadMarket`/`loadHoldings`/`computeSignals` 走 `refreshHoldingsReadOnly`，只写 `writeReadOnlyHtml` 守卫通过的只读容器，不清空持仓编辑抽屉（`#sheet`）的草稿/焦点/选区/滚动；搜索与清空使用实时信号视图；关闭确认取消仍保留草稿，确认后才按显式流程关闭/重建。
-- **AI 设置表单只读刷新不覆盖草稿**：模型设置只读档案清单/额度网格与 `#ai-provider-editor` 表单区分；`refreshAiSettingsReadOnly` 只更新清单/计数/额度按钮；`applyAiProvidersState` 经 `canRedrawEditor` 守卫，存在 `aiDirty` 或焦点在编辑区时默认跳过，只有加载/选中/确认放弃/保存/设为当前/复制/删除等显式状态重置才强制重建。`confirmLeaveAiDirty()` 取消保持草稿/DOM/焦点，确认放弃后 `discardAiDraft()` 并强制回显已保存值（Key 清空），修正“只清标志不回滚 DOM”的风险。
-- **纪律勾选与研报工作台不再被后台刷新重置**：观察清单拆出只读证据槽位 `#discipline-evidence` 与表单容器 `#discipline-card`；资金纪律保存使用 `aria-disabled`/`aria-busy` 忙态守卫（不设原生 `disabled` 导致焦点掉到 body），保存期间后台刷新只更新只读证据，保存完成后按磁盘重读并把焦点归还同一 `data-disc` 键。研报工作台标注 `data-render-form`，`refreshResearchReadOnly` 在 reports 模式直接跳过；行情研判页只更新只读摘要与只读证据槽位并重绑只读控件，不重建页签/表单。
+- **陈旧信号响应不再重绘当前页**：`computeSignals` 仅在被版本守卫接受时结束加载并刷新只读槽位；陈旧/不被接受的请求不写业务状态、不触发 DOM 重绘。
+- **持仓/AI 取消与确认回滚**：关闭编辑抽屉确认取消保留草稿；AI 设置取消离开保持草稿，确认放弃后真正回滚到已保存值（Key 清空）；纪律保存使用忙态而不丢焦点，保存完成后焦点归还同一控件的“撤销”按钮；研报工作台在输入法组合期间保持稳定。
+
+### 已知边界与未完成项
+
+- 本次不是 1.6.0：原 1.6.0 路线图（沪深300 完整域、历史成分官方源/自动化定时、全市场广度等）仍未完成，PLAN §8 清单与相关路线项保持未勾选。
+- 历史成分仅当前快照 + 手动/CSV 调整，覆盖起点前为 `missing`；未接入 Tushare 或第三方整理包；深市 ETF 官方份额暂未确认可用源；未提供 08:45 晨间同步计划任务；全市场 A 股 % above MA200 未做；公告不抓取/解析 PDF 正文。
+- 财报 v3 迁移前被 v2 覆盖的旧修订版本不可恢复，相关历史查询显式标注部分覆盖；真实用户库迁移前请保留备份（迁移会自动生成 `shisui.db.pre-v3.bak`，回退时停库后用该备份恢复）。
+- 1.5.x 既有更新/安装链路仍要求目标机器具备与当前发行包一致的 Windows 环境；真实 Tauri/WebView2 窗口、真实 OS 输入法、全量 300 股联机及真实计划任务运行等仍为验收 NOT_RUN，详见各验收记录。
+
 
 ## [1.5.1] - 2026-12-16
 

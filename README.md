@@ -33,6 +33,7 @@ A股 ETF 本地量化研判桌面软件，使用 **Rust + Tauri 2 + WebView2** �
 - **每日研判**：无界面 CLI 报告模式，可注册工作日 16:10 计划任务。
 - **桌面体验**：深色 / 浅色（左侧日期栏图标快速切换）+ 跟随系统（设置 → 外观）、密度/动效偏好、窗口位置记忆、系统托盘、单实例、关闭行为设置。
 - **一键更新**：本机更新目录 + Ed25519 签名清单 + SHA-256 校验 + 原生更新助手（`shisui-setup-helper.exe`，不调用 PowerShell）+ 可见安装窗口 `/UPDATEVIEW` → 版本回读 → 自动重启。
+- **v1.5.2 沪深300 研究数据（1.5.x 小版本，不宣称完整 1.6.0）**：研判页只读「沪深300研究」页签；schema v3 严格 PIT 财报版本与首次启动自动迁移备份；CSIndex 当前成份/权重快照+手动 CSV；SSE 官方 ETF 份额（深市 missing）与标注为估算的份额变动净流入；HS300 成分等权 % above MA200（全市场 missing）；opt-in 巨潮公告元数据（不抓 PDF）；`--sync-research`/`--import-constituents` 与 `--report` 只读研究段。原 1.6.0 路线图（完整域/历史成分官方源/全量自动化等）仍未完成。
 
 ## 运行环境
 
@@ -231,7 +232,7 @@ Shisui.exe --serve --data-dir <隔离目录> [--web-dir src] [--open]
 - 网页模式不含：截图 OCR、文件选择、研报工作台与财报、更新安装、计划任务；这些命令在 serve 下直接返回不支持。研判页「沪深300研究」只读证据通过 `/api/invoke` 读取隔离数据目录（`get_hs300_research`），手动同步走显式命令；普通浏览器 demo 明确显示演示/缺失状态且拒绝写入。
 - AI Key 由服务端按档案解析，不写入浏览器存储。
 
-### CLI 自检与研究数据命令（1.6.0 已实现，版本仍 1.5.1）
+### CLI 自检与研究数据命令（v1.5.2）
 
 ```bash
 Shisui.exe --report      # 生成当日研判报告（末尾追加只读沪深300研究数据段，仅用本地 SQLite）
@@ -243,7 +244,7 @@ Shisui.exe --import-constituents <调整事件.csv> --data-dir <隔离目录>
 
 - `--sync-research` 默认来源 `csindex,sse,breadth`；`announcements` 永不默认启用，必须显式指定 `--sources announcements --announcement-codes <6位代码,...> [--announcements-start/end]`（仅元数据，不抓 PDF）。`--data-dir` 必须显式指定隔离目录。
 - 手动成分 CSV 表头：`index_code(可省默认000300),con_code,effective_from,effective_to(可空),announced_at,observed_as_of,source`；严格校验日期/PIT，覆盖起点前或公告日前查询返回 missing，绝不用当前快照回填历史。
-- 08:45 晨间定时同步任务与 Tushare/SZSE/PDF 解析不在本轮实现，已列 PLAN 后续项；既有单一 16:10 `Shisui Daily Report` 计划任务不变。
+- 08:45 晨间定时同步任务、Tushare/SZSE/全市场广度/历史成分官方源/PDF 解析不在本轮实现，已列 PLAN 后续项；既有单一 16:10 `Shisui Daily Report` 计划任务不变。
 
 ## 测试
 
@@ -267,7 +268,7 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 
 `scripts/test.ps1` 检查内容包括：
 
-- 版本一致性检查（`installer/check_versions.ps1`）。
+- 版本一致性检查（当前发布版本 1.5.2；Cargo/tauri `1.5.2`、`installer/version.4th=0`、安装器四段 `1.5.2.0`）（`installer/check_versions.ps1`）。
 - Cargo profile 守卫：`scripts/check_cargo_profile_guards.ps1`（断言 `src-tauri/Cargo.toml` 四个逐包 profile 段保留 `debug = false`，输出 `CARGO_PROFILE_GUARDS_OK`）。
 - 运行时隐藏 PowerShell 静态守卫：`scripts/check_no_hidden_powershell.ps1`（扫描 `update.rs`、`cli.rs`、`main.rs`、`setup.nsi` 与 payload：禁止运行时 PowerShell 引用、5 个旧 `.ps1` 与 payload 内脚本；要求安装器调用原生 helper），成功输出 `NO_HIDDEN_POWERSHELL_OK`。
 - 构建原生 helper：`cargo build --offline --locked --bin shisui-setup-helper`；随后 7 个安装器自检通过 `SHISUI_HELPER_EXE` 调用该原生二进制：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`。
@@ -288,7 +289,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执
 - 股债性价比（ERP）：1/PE − 10Y 国债收益率。
 - 宏观与结构风向标：两融余额及占流通市值比（东方财富）、AH 股溢价指数（东方财富 HSAHP）、沪深300 与中证500 PE 估值剪刀差（中证 PE 现值对比）；巴菲特指数与市场供需结构暂作 Tier 2 预留。
 - 汇金、社保、ETF 份额、北向资金等无公开实时口径，界面明确标注「需人工跟踪」，不做臆测。
-- **1.6.0 研究数据（待发布）**：沪深300 PIT 成分当前快照仅来自 CSIndex 公开 `.xls` + 手动/CSV 调整事件，覆盖前 missing；权重独立 `weight_as_of`；SSE 官方 ETF 份额为当前唯一已确认份额源（默认 510300），深市 missing，净流入仅「份额变动估算，非官方净流入」；东财 `fqt=1` 前复权日线计算 HS300 成分等权 % above MA200（≥200 样本），全市场广度保持 missing；巨潮公告仅显式 opt-in 元数据（不抓 PDF）；财报 schema v3 保留版本并按 `knowledge_cutoff` 查询，v3 前历史显式部分覆盖。上述仅本地研究证据，不进入统一评分、无买卖/仓位指令、不承诺收益。
+- **v1.5.2 研究数据增量（1.5.x 小版本，不占用/不宣称完整 1.6.0；原 1.6.0 路线图未完成）**：沪深300 PIT 成分当前快照仅来自 CSIndex 公开 `.xls` + 手动/CSV 调整事件，覆盖前 missing；权重独立 `weight_as_of`；SSE 官方 ETF 份额为当前唯一已确认份额源（默认 510300），深市 missing，净流入仅「份额变动估算，非官方净流入」；东财 `fqt=1` 前复权日线计算 HS300 成分等权 % above MA200（≥200 样本），全市场广度保持 missing；巨潮公告仅显式 opt-in 元数据（不抓 PDF）；财报 schema v3 保留版本并按 `knowledge_cutoff` 查询，v3 前历史显式部分覆盖。上述仅本地研究证据，不进入统一评分、无买卖/仓位指令、不承诺收益。
 
 ## 版本记录
 
