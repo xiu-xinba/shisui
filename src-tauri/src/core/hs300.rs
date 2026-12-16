@@ -3,9 +3,10 @@
 //! 规则：缺失/未覆盖一律显式 missing/partial，不用当前快照回填历史，不猜测份额/净值/披露日。
 use crate::core::data::{normalize_date, now_cst};
 use crate::core::db::{
-    valid_iso_date, EtfShareDailyRow, IndexBreadthDailyRow, ShisuiDb, ResearchIndexConstituent,
-    ResearchIndexWeight, StockDailyAdjRow,
+    valid_iso_date, AnnouncementRow, EtfShareDailyRow, IndexBreadthDailyRow, ShisuiDb,
+    ResearchIndexConstituent, ResearchIndexWeight, StockDailyAdjRow,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::core::source_registry::DatasetId;
 use calamine::Reader;
@@ -655,9 +656,127 @@ pub fn sync_hs300_breadth(db: &mut ShisuiDb, as_of: &str) -> SourceSyncOutcome {
     SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: calc.status != "missing", rows: calc.eligible_count as usize, as_of: Some(as_of.into()), status: calc.status, error: if errs.is_empty() { None } else { Some(errs.join("; ")) } }
 }
 
+fn announcement_ms_to_cst_date(ms: i64) -> Option<String> {
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)?;
+    let cst = dt.with_timezone(&crate::core::data::cst_offset());
+    Some(cst.format("%Y-%m-%d").to_string())
+}
+
+fn metadata_fingerprint(id: &str, title: &str, at: &str, url: &str, size: Option<i64>) -> String {
+    let mut h = Sha256::new();
+    h.update(id.as_bytes());
+    h.update(b"|");
+    h.update(title.as_bytes());
+    h.update(b"|");
+    h.update(at.as_bytes());
+    h.update(b"|");
+    h.update(url.as_bytes());
+    h.update(b"|");
+    h.update(size.unwrap_or(-1).to_string().as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 解析巨潮公告查询 JSON 元数据：只保留标题/公告时间(Asia/Shanghai)/公告 ID/链接/大小/元数据哈希；
+/// 不下载或解析 PDF 正文。字段缺失显式失败；空结果返回空 vec 由上层标 missing。
+pub fn parse_cninfo_announcements_payload(text: &str, stock_code: &str, category: Option<&str>) -> Result<Vec<AnnouncementRow>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("CNINFO_SCHEMA_CHANGED: invalid json: {e}"))?;
+    let arr = match v.get("announcements") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(a)) => a,
+        Some(_) => return Err("CNINFO_SCHEMA_CHANGED: announcements not array".to_string()),
+    };
+    let fetched_at = fetched_at_now();
+    let mut by_id: BTreeMap<String, AnnouncementRow> = BTreeMap::new();
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| "CNINFO_SCHEMA_CHANGED: announcement item".to_string())?;
+        let id = match obj.get("announcementId") {
+            Some(serde_json::Value::String(s)) => s.trim().to_string(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => return Err("CNINFO_SCHEMA_CHANGED: announcementId".to_string()),
+        };
+        if id.is_empty() { return Err("CNINFO_SCHEMA_CHANGED: empty announcementId".to_string()); }
+        let title = obj.get("announcementTitle").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| "CNINFO_SCHEMA_CHANGED: announcementTitle".to_string())?.to_string();
+        let time_raw = obj.get("announcementTime").ok_or_else(|| "CNINFO_SCHEMA_CHANGED: announcementTime".to_string())?;
+        let ms = time_raw.as_i64().or_else(|| time_raw.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| "CNINFO_SCHEMA_CHANGED: announcementTime".to_string())?;
+        let announcement_at = announcement_ms_to_cst_date(ms).ok_or_else(|| format!("CNINFO_INVALID_ANNOUNCEMENT_TIME: {ms}"))?;
+        let adjunct_url = obj.get("adjunctUrl").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let adjunct_size = match obj.get("adjunctSize") {
+            Some(serde_json::Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).filter(|v| *v >= 0),
+            Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok().filter(|v| *v >= 0),
+            _ => None,
+        };
+        let org_id = obj.get("orgId").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let cat = category.map(str::to_string).or_else(|| obj.get("announcementType").and_then(|x| x.as_str()).map(str::to_string));
+        let url_for_hash = adjunct_url.clone().unwrap_or_default();
+        let hash = Some(metadata_fingerprint(&id, &title, &announcement_at, &url_for_hash, adjunct_size));
+        by_id.insert(id.clone(), AnnouncementRow { announcement_id: id, security_code: stock_code.trim().to_string(), org_id, title, announcement_at, category: cat, adjunct_url, adjunct_size, source: "cninfo_public_query".to_string(), fetched_at: fetched_at.clone(), hash });
+    }
+    Ok(by_id.into_values().collect())
+}
+
+pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<(String, String)>, String> {
+    let code = stock_code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) { return Err(format!("CNINFO_INVALID_STOCK_CODE: {stock_code}")); }
+    if !valid_iso_date(start_date) || !valid_iso_date(end_date) || start_date > end_date { return Err("CNINFO_INVALID_DATE_RANGE".to_string()); }
+    let stock = match org_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(org) => format!("{code},{org}"),
+        None => code.to_string(),
+    };
+    let se_date = format!("{start_date}~{end_date}");
+    Ok(vec![
+        ("stock".into(), stock),
+        ("tabName".into(), "fulltext".into()),
+        ("pageSize".into(), "30".into()),
+        ("pageNum".into(), "1".into()),
+        ("column".into(), "szse".into()),
+        ("category".into(), category.unwrap_or("").to_string()),
+        ("plate".into(), String::new()),
+        ("seDate".into(), se_date),
+        ("searchkey".into(), String::new()),
+        ("secid".into(), String::new()),
+        ("sortName".into(), String::new()),
+        ("sortType".into(), String::new()),
+        ("isHLtitle".into(), "true".into()),
+    ])
+}
+
+/// opt-in 定向公告元数据查询（仅调用方显式传入代码/日期范围；默认路径不调用）。
+pub fn fetch_cninfo_announcements(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<AnnouncementRow>, String> {
+    let pairs = build_cninfo_form(stock_code, org_id, category, start_date, end_date)?;
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let text = crate::core::data::http_post_form(CNINFO_QUERY_URL, Some(CNINFO_REFERER), &refs, "cninfo_public_query", DatasetId::Announcements)
+        .map_err(|e| format!("CNINFO_FETCH_FAILED: {e:#}"))?;
+    parse_cninfo_announcements_payload(&text, stock_code, category)
+}
+
+/// 仅由显式 opt-in 路径调用；codes 为空不发起任何网络请求。
+pub fn sync_cninfo_announcements_for_codes(db: &mut ShisuiDb, stock_codes: &[String], start_date: &str, end_date: &str) -> Vec<SourceSyncOutcome> {
+    let mut out = Vec::new();
+    for code in stock_codes {
+        match fetch_cninfo_announcements(code, None, None, start_date, end_date).and_then(|rows| {
+            if rows.is_empty() { return Err(format!("CNINFO_EMPTY_FOR_QUERY: {code}")); }
+            let latest = rows.iter().map(|r| r.announcement_at.clone()).max();
+            let n = db.upsert_announcements(&rows)?;
+            Ok((n, latest))
+        }) {
+            Ok((rows, as_of)) => {
+                let _ = db.record_sync_success(DatasetId::Announcements.as_str(), code, as_of.as_deref(), "cninfo_public_query");
+                out.push(SourceSyncOutcome { source: format!("cninfo_public_query:{code}"), dataset: "Announcements".into(), ok: true, rows, as_of, status: "available".into(), error: None });
+            }
+            Err(e) => {
+                let _ = db.record_sync_failure(DatasetId::Announcements.as_str(), code, "cninfo_public_query", &e);
+                out.push(SourceSyncOutcome { source: format!("cninfo_public_query:{code}"), dataset: "Announcements".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(e) });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
@@ -809,5 +928,29 @@ mod tests {
         let mut bad_map = BTreeMap::new();
         bad_map.insert("600519".to_string(), bad_adj);
         assert_eq!(compute_ma200_breadth_from_series(&constituents[..1], &bad_map, &as_of).status, "missing");
+    }
+
+    #[test]
+    fn cninfo_metadata_parser_uses_cst_dates_dedupes_ids_and_never_fetches_pdf() {
+        let t1 = chrono::Utc.with_ymd_and_hms(2026, 3, 20, 16, 30, 0).unwrap().timestamp_millis();
+        let t2 = chrono::Utc.with_ymd_and_hms(2026, 3, 20, 15, 59, 59).unwrap().timestamp_millis();
+        let payload = format!(r#"{{"totalAnnouncement":3,"announcements":[{{"announcementId":"A1","announcementTitle":"2025年年度报告","announcementTime":{t1},"adjunctUrl":"finalpage/2026-03-21/A1.PDF","adjunctSize":1975076,"orgId":"gssz0000001","announcementType":"category_ndbg_szsh"}},{{"announcementId":"A2","announcementTitle":"临时公告","announcementTime":{t2}}},{{"announcementId":"A1","announcementTitle":"2025年年度报告（更新）","announcementTime":{t1},"adjunctUrl":"finalpage/2026-03-21/A1.PDF","adjunctSize":1975076}}]}}"#);
+        let rows = parse_cninfo_announcements_payload(&payload, "000001", None).unwrap();
+        assert_eq!(rows.len(), 2, "announcement_id 去重");
+        let a1 = rows.iter().find(|r| r.announcement_id == "A1").unwrap();
+        assert_eq!(a1.announcement_at, "2026-03-21", "UTC 16:30 必须换算到 Asia/Shanghai 次日");
+        assert_eq!(a1.adjunct_url.as_deref(), Some("finalpage/2026-03-21/A1.PDF"));
+        assert_eq!(a1.adjunct_size, Some(1975076));
+        assert_eq!(a1.hash.as_ref().unwrap().len(), 64);
+        let a2 = rows.iter().find(|r| r.announcement_id == "A2").unwrap();
+        assert_eq!(a2.announcement_at, "2026-03-20");
+        assert!(parse_cninfo_announcements_payload(r#"{"announcements":null}"#, "000001", None).unwrap().is_empty());
+        let bad = format!(r#"{{"announcements":[{{"announcementId":"A1","announcementTime":{t1}}}]}}"#);
+        assert!(parse_cninfo_announcements_payload(&bad, "000001", None).is_err());
+        let form = build_cninfo_form("000001", Some("gssz0000001"), Some("category_ndbg_szsh"), "2026-01-01", "2026-03-31").unwrap();
+        assert!(form.iter().any(|(k, v)| k == "stock" && v == "000001,gssz0000001"));
+        assert!(form.iter().any(|(k, v)| k == "seDate" && v == "2026-01-01~2026-03-31"));
+        assert!(build_cninfo_form("000001", None, None, "2026-04-01", "2026-03-01").is_err());
+        assert!(build_cninfo_form("000001;drop", None, None, "2026-03-01", "2026-04-01").is_err());
     }
 }
