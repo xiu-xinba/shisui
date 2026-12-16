@@ -1,6 +1,6 @@
 # 原生安装/更新链去隐藏 PowerShell 验收记录（1.5.1.0 / v1.5.1）
 
-> 状态：实现、全量门禁、隔离发布构建与归档校验已完成；用户已确认版号 **1.5.1.0** 并授权推送和发布。发布结果见文末“发布记录”（执行后回填）。
+> 状态：实现、全量门禁、发布构建与归档校验、**发布（v1.5.1）** 均已完成（2026-12-16）；发布结果见 §8，真实 HIPS/真实安装器端到端等 NOT_RUN 见 §7。
 > 约定：只记录本轮实际执行且能看到输出的检查；未执行项明确标 `NOT_RUN`。版号按仓库既有四段约定落为 Cargo/tauri `1.5.1`、`installer/version.4th=0`（安装器/PE 四段 `1.5.1.0`；发布包和标签为 `Shisui-Setup-1.5.1.exe` / `v1.5.1`）。
 
 ## 1. 结论摘要
@@ -119,7 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 - 结果：`TEST_OK`、`SMOKE_OK`；版本一致性 `OK`；`CARGO_PROFILE_GUARDS_OK`；`NO_HIDDEN_POWERSHELL_OK`。
 - 安装器自检：`SETUP_FLOW_SELFTEST_OK`、`C2_SELFTEST_OK`、`UPDATEVIEW_SELFTEST_OK`、`C2_MANIFEST_SELFTEST_OK`、`C2_RETIRE_SELFTEST_OK`、`C2_CONFLICT_SELFTEST_OK`、`RELEASE_CHAIN_SELFTEST_OK`。
 - Rust：`cargo clippy --offline --locked --all-targets -- -D warnings` 通过；`cargo test --offline --locked` 主程序 `518 passed; 0 failed; 1 ignored`，helper `6 passed; 0 failed`（合计 524 passed / 1 ignored）。
-- Node：9 个套件合计 183 passed / 0 failed（11 个语法检查通过）；`smoke_release.ps1` 验证 `--version-info` 为本次版本 / serve 隔离与安全头 / 罗盘三态。
+- Node：9 个套件合计 183 passed / 0 failed（11 个语法检查通过）；`smoke_release.ps1` 输出 `VERSION_INFO_OK 1.5.1`、`SERVE_*_OK`、`COMPASS_*_OK`、`SMOKE_OK`。
 - 修复过程中额外验证：`cargo test` 首轮曾因 helper 暂存写入 `%TEMP%` 被拒（AccessDenied）失败；改为由 `-StagingDir`/结果目录指定 updates 目录后通过。`retire_old_selftest` 首轮暴露 `std::fs::rename` 在 Windows 替换了同名恢复件文件（旧 PowerShell 会拒绝），改为 `MoveFileW` 后退出码 2 且保留旧入口；同轮还修正 PS 5.1 空 `-PreviousDir` 参数和尾部反斜杠命令行转义对自检调用的影响。
 
 ### 6.3 隔离发布构建与归档核验
@@ -128,7 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 - `9ee636e` 隔离构建（1.5.0.2 版号，仅验证原生打包）：`RELEASE_OK`；`Shisui-Setup-1.5.0.2.exe` 27,346,623 B，SHA-256 `6d2aa49b46b123d8ab97dace9ef2dad5f5184ead37d3740700f559d0db412bbc`；payload exe SHA-256 `24a234d75d58e26de502c53608962ba2684e605919704c01ef2bb7a90ed241c8`；helper SHA-256 `139a9850fd4c3d2218a60b4c211ab48c7f342368896429787584a2ee3a3e09d6`；归档 `ARCHIVE_CHECK=OK`、`INSTALL_FILES=652`、许可证 `shipped=355 copied=346 declared_only=9 build_only=21`。
 - 归档解包逐项检查（独立目录 `target\release-isolated-9ee636e\extracted-check`）：`ARCHIVE_HELPER` 存在且 SHA-256 相同；`ARCHIVE_PS1_COUNT=0`；`.shisui-files` 同时包含 `Shisui.exe` 与 `shisui-setup-helper.exe`；动态清单直方 661 项。
 - release GUI-subsystem helper 行为探测：`task-migrate -SelfTestQuery` 经重定向 stdout 捕获 `QUERY_CLASSIFY_OK`、exit 0；`update-agent` 以不正确模拟安装包（fake）启动：日志记录暂存 SHA-256 与 `/UPDATEVIEW` 启动参数，因不是合法可执行文件失败（`启动安装器失败... (os error 216)`），退出 1，写 `status=failed` 的 `update_result.json`，未写 success；暂存副本被删除。以上在隔离 `target\release-agent-probe` 等目录执行，未触碰真实更新源。
-- 1.5.1 正式版号隔离构建/门禁结果见文末“发布记录”（构建在发布提交上进行，构建时工作区干净）。
+- 1.5.1 正式版号门禁（全量 `TEST_OK`/`SMOKE_OK`，见 §6.2）与正式发布构建结果见文末“发布记录”（构建在发布提交 `003b1f0` 上进行，构建时工作区干净）。
 
 ## 7. 未执行 / NOT_RUN 与复测步骤
 
@@ -151,7 +151,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -Nod
 
 ## 8. 发布记录（发布后回填）
 
-<!-- RELEASE_FACTS -->
+- **发布提交**：`003b1f0`（`003b1f0fcd03554fa05e5d94fb06c46a1fd252fd`，`chore(release): prepare 1.5.1.0 (v1.5.1)`），发布构建时工作区干净（`SOURCE_CLEAN=True`）。
+- **正式构建产物**（`dist`）：`Shisui-Setup-1.5.1.exe`，27,347,309 字节，SHA-256 `0e803cb0d3ee116631e77b4eb6782af9a756e46ae916ac99677f2cd4ed456793`；`build-manifest-1.5.1.json` 记录同一哈希/大小、内嵌主程序 SHA-256 `fcc3855b603730d481c4913d3b75a3f6f1da9a0220eb01e6d56064650d6be990`、原生 helper SHA-256 `7587cf378616d680327357faf9f06eac550c8f285ac316e646008d8eef115922`；`ARCHIVE_CHECK=OK`、`INSTALL_FILES=652`、`LICENSE_SHIPPED_CRATES=355`。安装器 FileVersion `1.5.1.0`，payload 主程序 FileVersion `1.5.1`。
+- **本机已签名更新源**：`installer/publish_update.ps1 -ExpectedCommit 003b1f0... -DistDir target\publish-dist-1.5.1` 成功；`%APPDATA%\ashare-quant\updates\latest.json` 已原子切换到 `version="1.5.1"`、`file="Shisui-Setup-1.5.1.exe"`、`sha256=0e803cb0...`、`setup_size=27347309`、`build_source_commit=003b1f0...`，Ed25519 签名 128 hex；目标目录中安装包副本存在且实测 SHA-256 与清单一致。
+- **远端推送**：`git push origin main` 成功（`3a5c6f6..003b1f0`）；annotated tag `v1.5.1`（tag 对象 `f6f4b9991c02f19b74971c687ca7c142bcc0905b`）已推送并指向 `003b1f0`。
+- **GitHub Release**：`https://github.com/xiu-xinba/shisui/releases/tag/v1.5.1` 已发布（非 draft、非 prerelease；`releases/latest` API 返回 `v1.5.1`）；资产 `Shisui-Setup-1.5.1.exe` 27,347,309 字节，GitHub digest `sha256:0e803cb0d3ee116631e77b4eb6782af9a756e46ae916ac99677f2cd4ed456793`，下载地址 `https://github.com/xiu-xinba/shisui/releases/download/v1.5.1/Shisui-Setup-1.5.1.exe`。
+- **GitHub Actions**：push 触发的 CI run `49755961943`（`https://github.com/xiu-xinba/shisui/actions/runs/49755961943`，head `003b1f0`）**成功**（`conclusion=success`，job `test` 用时 6m38s；版本一致性、Cargo profile 守卫、运行时隐藏 PowerShell 守卫、原生 helper 构建、许可证检查、7 项安装器自检、clippy、Rust tests、artifact build、runtime smoke、全部前端语法与 Node 测试步骤均通过；仅有 Node.js 20 actions 弃用注解，非阻断）。
+- **仍为 NOT_RUN 的发布外验证**：§7 所列真实 HIPS 弹窗、真实安装器原位升级/卸载、首次旧版助手转换、第二用户与正式代码签名；发布与本地门禁不替代这些人工复测。
+
 
 ## 9. 相关提交
 
