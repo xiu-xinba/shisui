@@ -420,9 +420,9 @@ GPT 复检报告结论 `CHANGES_REQUIRED`。总部署抽查 P1 代码路径：P1
 - CLI-01：抽取纯函数 `classify_headless_args(&[String]) -> HeadlessInvocation`，`run_if_headless` 只执行分类结果；补 10 个单测（无参数 None、`--version-info` 缺路径 exit 2、全部模式优先级、`skip(1)` 程序名语义、仅未知参数 None），不执行真实 report/AI/quota I/O。
 - 验收（2026-12-16）：`cargo check` 0 warning；clippy `--all-targets -- -D warnings` 0；`cargo test --locked` **509 passed / 0 failed / 1 ignored**（较基线 +10）；`scripts/test.ps1 -Smoke` → `TEST_OK`、`SMOKE_OK`（版本 1.5.0.1，`VERSION_INFO_OK`/serve 拒绝与 CAS 冒烟通过）；未改版本号。
 
-### T3. 渲染边界硬规则（待开始）
+### T3. 渲染边界硬规则（进行中，2026-12-16）
 
-- 在 `docs/rules/` 写入规则：只读展示区与表单编辑区物理分离；后台刷新只允许重绘只读容器，禁止覆盖活动表单。
+- 硬规则：[render-boundary.md](rules/render-boundary.md)（只读展示区与表单编辑区物理分离；后台刷新只允许重绘只读容器，禁止覆盖活动表单；草稿/焦点/选区/滚动/IME 保留；陈旧/不被接受的异步结果不得重绘；离开/主题/分区切换存弃约定）。
 - 先在持仓编辑抽屉、AI 设置表单、纪律勾选三处落实。
 - 验收：草稿保留、焦点保持、加载中按钮不失焦的人工复核 + 现有 node 测试。
 
