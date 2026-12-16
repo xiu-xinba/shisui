@@ -14,6 +14,7 @@ T3 与 CONTRACT-03 已完成并通过本地门禁、真实 Node 套件与 headle
 - 持仓编辑抽屉、AI 设置表单、纪律确认表单三处已按 `data-render-readonly`（只读）与 `data-render-form`（表单）物理分离并通过真实浏览器验证：草稿、焦点、选区、滚动与（工作台）IME 组合态保持；AI 放弃确认取消保持原稿，确认后真正回滚到已保存值。
 - 门禁：`scripts/test.ps1 -Smoke` → `TEST_OK`、`SMOKE_OK`、`VERSION_INFO_OK 1.5.1`；Rust 518 + 6 = **524 passed / 1 ignored**；Node **10 套件 / 194 项全过**（较基线 183 增加 11 项）；7 个安装器自检、隐藏 PowerShell 静态守卫通过。
 - 浏览器：Microsoft Edge `159.0.4402.55`（headless/CDP，`file://` demo，viewport 1280×720；持仓滚动验收临时缩至 1280×500 后恢复）**14/14 checks PASS**，5 张截图存档。
+- 用户复核（2026-12-16）：已查看本验收报告与 5 张截图，确认三处表单的草稿、焦点与选区保持符合预期。
 
 ## 2. 改动与提交（均为独立提交）
 
