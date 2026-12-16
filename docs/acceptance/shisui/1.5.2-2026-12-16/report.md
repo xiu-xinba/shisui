@@ -62,3 +62,28 @@
 
 - 本轮不补做前序欠账（上证50 研究卡、§8 11 项、历史 NOT_RUN、数据层 P2/P3 收口、`recover/qoder-floating-ui` 分支评审、T4/T6）；原 1.6.0 路线图仍未完成。
 - 请用户用 1.5.1 应用内更新到 1.5.2（原生更新链条正式升级），保留 `update.log` 与 `update_result.json` 供复核；不要替用户对真实数据目录执行迁移/演练（本次仅对只读副本执行，原库 SHA-256 未变）。
+
+## 5. 用户实测补记（2026-12-16）
+
+- 性质与来源：**用户实测 + 总部署对本机只读核对**（只读查询/读取，未修改任何文件；未由代理对真实数据目录执行迁移或安装）；用户反馈「从 1.5.1 桌面版应用内升级到 1.5.2 完成，使用暂未发现问题」。
+- 注册表卸载项（只读）：`DisplayVersion=1.5.2.0`，`InstallLocation=E:\Shisui`。
+- `%APPDATA%\ashare-quant\updates\update.log` 尾部（21:35）关键序列：
+
+```text
+update-agent started app_pid=26244 target=1.5.2
+waiting for app pid=26244 to exit -> app process exited
+staged installer ...\Shisui-Setup-e425c1ed0bdb51032a35a35557de8ed8.exe sha256=55c4ea0f2da34f1f61c196fd75208f5a50886ea7a3ac5d9961f3a0100537ea0e
+starting installer [...] ["/UPDATEVIEW", "/D=E:\Shisui"]
+installer exited code=Some(0)
+installed FileVersion=1.5.2.0 target=1.5.2
+runtime reported version=1.5.2 target=1.5.2
+update verified; writing success result -> restarting app
+```
+
+- `updates\update_result.json`：`{"message":"更新完成，正在重启应用。","status":"success","version":"1.5.2"}`。
+- 真实库 `%APPDATA%\ashare-quant\shisui.db`（只读 immutable 打开）：`integrity_check=ok`、`schema_migrations=[1,2,3]`；既有行数保持（`index_daily` 8098、`index_valuation` 535、`macro_series` 1725、`etf_daily_nav` 7232、`sync_watermark` 17；新研究表 0 行）；`shisui.db.pre-v3.bak` 存在、`integrity_check=ok`、max migration=2。
+- 结论：**已覆盖（用户实测）**「1.5.1 原生 update-agent 全链应用内升级」「真实 /UPDATEVIEW 原位升级（1.5.1→1.5.2）」「真实用户库 v2→v3 自动迁移」三项；账本对应 C-16、C-23 状态更新为已覆盖。
+- 边界（仍为 NOT_RUN / 未由此关闭）：
+  - 仅单次实机升级，**无更新窗口逐步截图**；不是自动化更新 E2E 或多次/跨版本矩阵。
+  - 仍不含 `/S` 静默安装/升级、卸载、失败回滚/真实降级演练、第二 Windows 用户/共享主机权限、DPI 缩放、非 UTC+8 机器日期语义；真实安装矩阵其余项（B-09、C-01 等）保持仍开放。
+  - 上述真实库核对为只读；本补记不改真实数据目录，建议保留 `shisui.db.pre-v3.bak`、`update.log` 与 `update_result.json`。
