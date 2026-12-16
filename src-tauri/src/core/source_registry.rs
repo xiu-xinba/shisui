@@ -25,6 +25,12 @@ pub enum DatasetId {
     EtfDaily,
     EtfNav,
     StockFinancials,
+    IndexConstituents,
+    IndexWeights,
+    EtfShares,
+    StockDaily,
+    BreadthMa200,
+    Announcements,
 }
 
 impl DatasetId {
@@ -42,6 +48,12 @@ impl DatasetId {
             DatasetId::EtfDaily => "EtfDaily",
             DatasetId::EtfNav => "EtfNav",
             DatasetId::StockFinancials => "StockFinancials",
+            DatasetId::IndexConstituents => "IndexConstituents",
+            DatasetId::IndexWeights => "IndexWeights",
+            DatasetId::EtfShares => "EtfShares",
+            DatasetId::StockDaily => "StockDaily",
+            DatasetId::BreadthMa200 => "BreadthMa200",
+            DatasetId::Announcements => "Announcements",
         }
     }
 
@@ -59,6 +71,12 @@ impl DatasetId {
             DatasetId::EtfDaily => "ETF 日线成交额",
             DatasetId::EtfNav => "ETF 净值与分红",
             DatasetId::StockFinancials => "个股多期财报",
+            DatasetId::IndexConstituents => "指数成分快照",
+            DatasetId::IndexWeights => "指数权重快照",
+            DatasetId::EtfShares => "ETF 份额",
+            DatasetId::StockDaily => "个股前复权日线",
+            DatasetId::BreadthMa200 => "沪深300 MA200 广度",
+            DatasetId::Announcements => "公告元数据",
         }
     }
 
@@ -76,6 +94,12 @@ impl DatasetId {
             DatasetId::EtfDaily,
             DatasetId::EtfNav,
             DatasetId::StockFinancials,
+            DatasetId::IndexConstituents,
+            DatasetId::IndexWeights,
+            DatasetId::EtfShares,
+            DatasetId::StockDaily,
+            DatasetId::BreadthMa200,
+            DatasetId::Announcements,
         ]
     }
 }

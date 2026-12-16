@@ -11,6 +11,7 @@ pub mod etf_metrics;
 pub mod etf_registry;
 pub mod financial_fetch;
 pub mod holdings_import;
+pub mod hs300;
 pub mod ocr;
 pub mod pack;
 pub mod pack_cmd;

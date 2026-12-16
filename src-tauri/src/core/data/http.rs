@@ -101,6 +101,75 @@ pub fn http_text_gbk(
     let (text, _, _) = encoding_rs::GBK.decode(&raw);
     Ok(text.into_owned())
 }
+#[allow(dead_code)]
+/// 二进制响应（如 CSIndex .xls）：同样走出站 SSRF 守卫/体积上限/原始归档；不转文本。
+pub fn http_bytes(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<Vec<u8>> {
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let mut req = guarded_agent()
+        .get(url)
+        .set("User-Agent", UA)
+        .timeout(Duration::from_secs(20));
+    if let Some(r) = referer {
+        req = req.set("Referer", r);
+    }
+    let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
+    Ok(raw)
+}
+
+#[allow(dead_code)]
+fn form_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+/// 定向 POST 表单（CNINFO 公告查询 opt-in）：只允许显式 URL + 调用方传入字段，不跟随重定向到内网。
+pub fn http_post_form(
+    url: &str,
+    referer: Option<&str>,
+    form: &[(&str, &str)],
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
+    crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut req = guarded_agent()
+        .post(url)
+        .set("User-Agent", UA)
+        .set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        .set("X-Requested-With", "XMLHttpRequest")
+        .timeout(Duration::from_secs(20));
+    if let Some(r) = referer {
+        req = req.set("Referer", r);
+    }
+    let resp = req.send_string(&body).map_err(|e| anyhow!("{url}: {e}"))?;
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
+    let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    archive_http(source, dataset, url, &content_type, &raw);
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 /// ETF 与指数共用 K 线通道：按代码前缀判断归档数据集（只影响 raw 标签）。
 pub fn kline_dataset(symbol: &str) -> crate::core::source_registry::DatasetId {
     use crate::core::source_registry::DatasetId;
