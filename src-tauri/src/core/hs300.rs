@@ -76,7 +76,7 @@ fn normalize_code_cell(raw: &str) -> Option<String> {
     Some(digits)
 }
 
-fn find_header<'a>(range: &'a calamine::Range<calamine::Data>) -> Option<(usize, &'a [calamine::Data])> {
+fn find_header(range: &calamine::Range<calamine::Data>) -> Option<(usize, &[calamine::Data])> {
     for (idx, row) in range.rows().take(25).enumerate() {
         let joined = row.iter().map(cell_text).collect::<Vec<_>>().join("|").to_lowercase();
         if joined.contains("成份券代码") || joined.contains("成分券代码") || joined.contains("constituent code") || joined.contains("证券代码") {
@@ -1054,6 +1054,25 @@ pub fn sync_research_data(db: &mut ShisuiDb, opts: &SyncResearchOptions) -> Sync
     }
     let ok = !results.is_empty() && results.iter().all(|r| r.ok);
     SyncResearchReport { ok, as_of, generated_at: fetched_at_now(), results }
+}
+
+/// Tauri/--serve 只读命令：不联网、不写库；as_of 缺省取本地最新完整交易日。
+pub fn get_hs300_research(as_of: Option<String>, knowledge_cutoff: Option<String>) -> Result<Hs300Evidence, String> {
+    let data_dir = crate::core::store::data_dir();
+    let db = ShisuiDb::open_at(&data_dir)?;
+    let as_of = as_of.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| crate::core::data::current_kline_target().format("%Y-%m-%d").to_string());
+    build_hs300_evidence(&db, &as_of, knowledge_cutoff.as_deref())
+}
+
+/// UI 手动同步：仅 hs300 默认范围（csindex+sse+breadth）；公告永不由此入口自动触发。
+pub fn sync_research_data_for_ui(scope: Option<String>) -> Result<SyncResearchReport, String> {
+    if let Some(s) = scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if s != "hs300" { return Err(format!("UNSUPPORTED_RESEARCH_SCOPE: {s}")); }
+    }
+    let data_dir = crate::core::store::data_dir();
+    let mut db = ShisuiDb::open_at(&data_dir)?;
+    let report = sync_research_data(&mut db, &SyncResearchOptions::default());
+    Ok(report)
 }
 
 #[cfg(test)]

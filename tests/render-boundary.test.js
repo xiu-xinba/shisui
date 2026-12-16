@@ -103,3 +103,29 @@ test("render boundary markup: AI editor is a protected form region and readonly 
   assert.match(leave, /discardAiDraft\(\)/);
   assert.match(leave, /forceEditor: true/);
 });
+
+test("1.6.0 HS300 UI: readonly evidence tab loads via new command and sync never overwrites forms", () => {
+  assert.match(appSource, /\["hs300", "沪深300研究"\]/);
+  const load = topLevelFunction("loadHs300Research");
+  assert.match(load, /inv\("get_hs300_research", \{\}\)/);
+  assert.match(load, /updateHs300ReadOnly\(\)/);
+  const update = topLevelFunction("updateHs300ReadOnly");
+  assert.match(update, /currentPage !== "research" \|\| state\.researchMode !== "hs300"/);
+  assert.match(update, /writeReadOnlyHtml\(el, hs300EvidenceHtml\(\)\)/);
+  const sync = topLevelFunction("syncHs300Research");
+  assert.match(sync, /inv\("sync_research_data", \{ scope: "hs300" \}\)/);
+  assert.match(sync, /aria-disabled/);
+  assert.match(sync, /updateHs300ReadOnly|loadHs300Research/);
+  const ro = topLevelFunction("refreshResearchReadOnly");
+  assert.match(ro, /researchMode === "hs300"\) return true/);
+  assert.match(appSource, /id="hs300-controls" data-render-form/);
+  assert.match(appSource, /id="hs300-research-readonly" data-render-readonly/);
+  assert.match(appSource, /份额变动估算，非官方净流入/);
+  assert.match(appSource, /全市场 A 股广度保持 missing/);
+  assert.match(appSource, /estimated_net_flow_cny/);
+  const adapter = fs.readFileSync(path.join(__dirname, "..", "src", "web-adapter.js"), "utf8");
+  assert.match(adapter, /get_hs300_research: \(args\) => demoHs300Evidence\(args\)/);
+  assert.match(adapter, /demo: true/);
+  assert.match(adapter, /DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB/);
+  assert.match(adapter, /sync_research_data: "网页预览不写入本机研究数据库/);
+});

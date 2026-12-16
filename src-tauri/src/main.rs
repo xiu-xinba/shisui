@@ -1700,6 +1700,8 @@ fn main() {
             commands::get_app_status,
             commands::get_pack_status,
             commands::get_data_health,
+            commands::get_hs300_research,
+            commands::sync_research_data,
             commands::get_compass_readiness,
             commands::get_compass_assessment,
             commands::get_compass_walkforward_report,

@@ -156,6 +156,16 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         "get_app_status" => out(crate::get_app_status().await?),
         "get_pack_status" => out(crate::core::pack_cmd::get_pack_status()?),
         "get_data_health" => out(crate::core::pack_cmd::get_data_health().await?),
+        "get_hs300_research" => {
+            let as_of: Option<String> = opt(&args, &["as_of", "asOf"], "as_of")?;
+            let cutoff: Option<String> = opt(&args, &["knowledge_cutoff", "knowledgeCutoff"], "knowledge_cutoff")?;
+            out(crate::core::hs300::get_hs300_research(as_of, cutoff)?)
+        }
+        "sync_research_data" => {
+            let scope: Option<String> = opt(&args, &["scope"], "scope")?;
+            let report = tokio::task::spawn_blocking(move || crate::core::hs300::sync_research_data_for_ui(scope)).await.map_err(|e| format!("RESEARCH_SYNC_THREAD_FAILED: {e}"))??;
+            out(report)
+        }
         "get_compass_readiness" => out(crate::core::compass::readiness()),
         "get_compass_assessment" => {
             let index_code: String = req(&args, &["index_code", "indexCode"], "index_code")?;
@@ -272,6 +282,8 @@ wrapper!(fetch_quotas);
 wrapper!(get_app_status);
 wrapper!(get_pack_status);
 wrapper!(get_data_health);
+wrapper!(get_hs300_research, as_of: Option<String>, knowledge_cutoff: Option<String>);
+wrapper!(sync_research_data, scope: Option<String>);
 wrapper!(get_compass_readiness);
 wrapper!(get_compass_assessment, index_code: String);
 wrapper!(get_compass_walkforward_report);

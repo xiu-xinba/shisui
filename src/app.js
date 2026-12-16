@@ -139,6 +139,7 @@ const state = {
   holdingsSort: { key: "default", dir: "asc" },
   researchMode: "market",
   researchTab: "valuation",
+  hs300: { loading: false, loaded: false, data: null, error: null, seq: 0, syncing: false, syncMsg: "" },
   detailCode: null,
   detailSheetOpen: false,
   sheetKind: null,
@@ -604,7 +605,7 @@ async function loadMarket(force = false) {
   if (!state.market) {
     if (currentPage === "overview") renderOverview();
     // 研报工作台是表单区：行情加载骨架不得重绘它。
-    else if (currentPage === "research" && state.researchMode !== "reports") renderResearch();
+    else if (currentPage === "research" && state.researchMode === "market") renderResearch();
   }
 
   try {
@@ -3249,7 +3250,7 @@ const RESEARCH_TABS = [
   ["checklist", "观察清单"],
 ];
 
-const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"]];
+const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"], ["hs300", "沪深300研究"]];
 const RESEARCH_SCOPES = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
 const EVIDENCE_STATUS = {
   available: "可用", stale: "已过期", missing: "缺失", insufficient_sample: "样本不足",
@@ -3653,12 +3654,146 @@ function wireResearchSectionBody(pane, tab) {
   });
 }
 
+/** 1.6.0：沪深300研究只读页签。异步加载/同步只写只读槽位，不触碰任何页面表单。 */
+function hs300StatusLabel(status) {
+  return ({ available: "可用", partial: "部分可用", stale: "陈旧", missing: "缺失", insufficient_sample: "样本不足" })[status] || String(status || "missing");
+}
+
+function hs300StatusMark(status) {
+  const cls = status === "available" ? "ok" : status === "stale" || status === "partial" ? "no" : "na";
+  return `<span class="check-item ${cls}" title="状态 ${esc(status)}"><span class="ck-ico">${status === "available" ? icon("check") : status === "missing" ? "?" : icon("alert")}</span><span class="ck-t">${esc(hs300StatusLabel(status))}</span></span>`;
+}
+
+function hs300EvidenceHtml() {
+  const h = state.hs300;
+  if (!h.data) {
+    if (h.error) return `<div class="rs-card" role="alert"><strong>研究证据读取失败：</strong>${esc(h.error)}。页面不会代填或显示演示数字。</div>`;
+    return `<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取本地沪深300研究证据…</div>`;
+  }
+  const ev = h.data;
+  const items = Array.isArray(ev.constituents?.items) ? ev.constituents.items : [];
+  const weights = Array.isArray(ev.weights?.items) ? ev.weights.items : [];
+  const funds = Array.isArray(ev.etf_shares?.funds) ? ev.etf_shares.funds : [];
+  const anns = Array.isArray(ev.announcements?.items) ? ev.announcements.items : [];
+  const gaps = Array.isArray(ev.gaps) ? ev.gaps : [];
+  const notes = Array.isArray(ev.notes) ? ev.notes : [];
+  const b = ev.breadth || {};
+  const fi = ev.financials_pit || {};
+  const demo = ev.demo === true;
+  const pct = b.above_ma200_pct == null ? "missing" : Number(b.above_ma200_pct).toFixed(2) + "%";
+  const flow = (v) => v == null ? "null" : Number(v).toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  const notice = demo
+    ? '<div class="notice" role="status"><strong>演示/缺失状态：</strong>网页预览不读取本机 SQLite 研究库；以下全部为显式缺失，不是真实证据。</div>'
+    : (h.error ? `<div class="notice" role="status">刷新失败，保留上次证据：${esc(h.error)}</div>` : "");
+  const itemRows = items.slice(0, 300).map((x) => `<tr><td>${esc(x.code)}</td><td>${esc(x.effective_from)} ~ ${esc(x.effective_to || "—")}</td><td>${esc(x.announced_at || "—")}</td><td>${esc(x.observed_as_of)}</td><td>${esc(x.source)}</td></tr>`).join("");
+  return `
+    ${notice}
+    <div class="rs-card" data-hs300-summary>
+      <div class="page-sub">证据日 as_of：<strong>${esc(ev.as_of)}</strong> · 知识截止 knowledge_cutoff：<strong>${esc(ev.knowledge_cutoff)}</strong> · 生成：${esc(ev.generated_at)} ${demo ? " · 演示" : ""}</div>
+      <div class="check-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-top:8px">
+        <div>成分：${hs300StatusMark(ev.constituents?.status)} <span class="ck-d">count=${Number(ev.constituents?.count || 0)} · coverage_start=${esc(ev.constituents?.coverage_start || "missing")} · reason=${esc(ev.constituents?.reason || "—")}</span></div>
+        <div>权重：${hs300StatusMark(ev.weights?.status)} <span class="ck-d">weight_as_of=${esc(ev.weights?.weight_as_of || "missing")} · ${Number(ev.weights?.weighted_count || 0)}/${Number(ev.weights?.count || 0)} · reason=${esc(ev.weights?.reason || "—")}</span></div>
+        <div>广度：${hs300StatusMark(b.status)} <span class="ck-d">above_ma200_pct=${esc(pct)} · eligible/expected=${Number(b.eligible_count || 0)}/${Number(b.expected_count || 0)} · missing=${Number(b.missing_count || 0)}</span></div>
+        <div>ETF 份额：${hs300StatusMark(ev.etf_shares?.status)} <span class="ck-d">深市：${esc(ev.etf_shares?.szse_status || "missing")}（${esc(ev.etf_shares?.szse_reason || "—")}）</span></div>
+        <div>公告元数据：${hs300StatusMark(ev.announcements?.status)} <span class="ck-d">count=${Number(ev.announcements?.count || 0)} · reason=${esc(ev.announcements?.reason || "—")}</span></div>
+        <div>财报 PIT：${hs300StatusMark(fi.status)} <span class="ck-d">coverage_start=${esc(fi.coverage_start || "missing")} · partial=${fi.coverage_partial ? "true" : "false"} · reason=${esc(fi.reason || "—")}</span></div>
+      </div>
+    </div>
+    <div class="rs-card" data-hs300-breadth>
+      <h3>广度（${esc(b.method_version || "hs300-ma200-v1")}）</h3>
+      <p><strong>沪深300 成分等权 % above MA200：${esc(pct)}</strong>；status=${esc(b.status || "missing")}；eligible/expected=${Number(b.eligible_count || 0)}/${Number(b.expected_count || 0)}；above_count=${b.above_count == null ? "missing" : esc(String(b.above_count))}；missing_count=${Number(b.missing_count || 0)}。</p>
+      <p class="page-sub">trade_date=${esc(b.trade_date || "missing")} · latest_available_trade_date=${esc(b.latest_available_trade_date || "—")} · source=${esc(b.source || "—")} · reason=${esc(b.reason || "—")}。东财前复权 fqt=1，每只 ≥200 个有效收盘样本；缺失不计入分母、不当作未站上；全市场 A 股广度保持 missing。</p>
+    </div>
+    <div class="rs-card" data-hs300-etf>
+      <h3>ETF 份额与份额变动估算</h3>
+      <p class="page-sub">${esc(ev.etf_shares?.note || "份额变动估算，非官方净流入")}；整体 status=${esc(ev.etf_shares?.status || "missing")}；reason=${esc(ev.etf_shares?.reason || "—")}；深市 status=missing（未确认可用官方源）。</p>
+      ${funds.map((f) => `<div class="check-item" style="display:block"><strong>${esc(f.fund_code)}</strong> · status=${esc(f.status)} · date=${esc(f.trade_date || "missing")} · 份额(万份)=${esc(f.total_shares_10k || "missing")} · share_delta_10k=${esc(f.share_delta_10k || "null")} · 当日单位净值=${f.unit_nav == null ? "missing" : esc(String(f.unit_nav))} · nav_date=${esc(f.nav_date || "missing")} · estimated_net_flow_cny=${flow(f.estimated_net_flow_cny)} · reason=${esc(f.reason || "—")}</div>`).join("") || '<p class="page-sub">无基金记录（missing）。</p>'}
+    </div>
+    <div class="rs-card" data-hs300-announcements>
+      <h3>公告元数据（opt-in；不抓 PDF 正文）</h3>
+      <p>status=${esc(ev.announcements?.status || "missing")} · count=${Number(ev.announcements?.count || 0)} · knowledge_cutoff=${esc(ev.announcements?.knowledge_cutoff || ev.knowledge_cutoff)} · reason=${esc(ev.announcements?.reason || "—")}</p>
+      ${anns.slice(0, 10).map((a) => `<div class="check-item" style="display:block">${esc(a.announcement_at)} · ${esc(a.security_code)} · ${esc(a.title)} · id=${esc(a.announcement_id)} · size=${a.adjunct_size == null ? "missing" : esc(String(a.adjunct_size))} · url=${esc(a.adjunct_url || "missing")} · hash=${esc(a.hash || "—")}</div>`).join("")}
+    </div>
+    <div class="rs-card" data-hs300-financials>
+      <h3>财报严格 PIT 版本（schema v3）</h3>
+      <p>status=${esc(fi.status || "missing")} · sample=${esc(fi.sample_code || "—")} · reports_count=${Number(fi.reports_count || 0)} · latest_disclosed_at=${esc(fi.latest_disclosed_at || "missing")} · coverage_start=${esc(fi.coverage_start || "missing")} · knowledge_cutoff=${esc(fi.knowledge_cutoff || ev.knowledge_cutoff)} · coverage_partial=${fi.coverage_partial ? "true" : "false"} · reason=${esc(fi.reason || "—")}</p>
+      <p class="page-sub">v3 版本历史起点之前被 v2 覆盖的旧版本不可恢复，对应 cutoff 必须显示 PIT_PARTIAL_RESTATEMENTS_BEFORE_V3；默认展示仍取最新可用版本。</p>
+    </div>
+    <div class="rs-card" data-hs300-details>
+      <details><summary>成分快照明细（${items.length} 条）</summary>
+        ${items.length ? `<table><thead><tr><th>代码</th><th>生效区间</th><th>公告日</th><th>观测日</th><th>来源</th></tr></thead><tbody>${itemRows}</tbody></table>` : '<p class="page-sub">无成分记录（missing）。</p>'}
+      </details>
+      <details><summary>权重快照明细（${weights.length} 条；weight_as_of=${esc(ev.weights?.weight_as_of || "missing")}）</summary>
+        ${weights.length ? `<table><thead><tr><th>代码</th><th>权重</th><th>weight_as_of</th><th>observed_as_of</th></tr></thead><tbody>${weights.slice(0, 300).map((w) => `<tr><td>${esc(w.code)}</td><td>${w.weight == null ? "missing" : esc(String(w.weight))}</td><td>${esc(w.weight_as_of)}</td><td>${esc(w.observed_as_of)}</td></tr>`).join("")}</tbody></table>` : '<p class="page-sub">无权重记录（missing）。</p>'}
+      </details>
+    </div>
+    <div class="rs-card" data-hs300-gaps>
+      <h3>数据健康与缺口</h3>
+      <ul>${gaps.length ? gaps.map((g) => `<li>${esc(g)}</li>`).join("") : "<li>无显式缺口</li>"}</ul>
+      <ul class="page-sub">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+    </div>`;
+}
+
+function wireHs300Research() {
+  $("#hs300-sync")?.addEventListener("click", syncHs300Research);
+}
+
+function updateHs300ReadOnly() {
+  if (currentPage !== "research" || state.researchMode !== "hs300") return;
+  const el = $("#hs300-research-readonly");
+  if (!el) return;
+  writeReadOnlyHtml(el, hs300EvidenceHtml());
+}
+
+async function loadHs300Research() {
+  const seq = ++state.hs300.seq;
+  state.hs300.loading = true;
+  updateHs300ReadOnly();
+  try {
+    const data = await inv("get_hs300_research", {});
+    if (seq !== state.hs300.seq) return;
+    if (currentPage !== "research" || state.researchMode !== "hs300") return;
+    state.hs300.data = data;
+    state.hs300.error = null;
+    state.hs300.loaded = true;
+    state.hs300.loading = false;
+    updateHs300ReadOnly();
+  } catch (e) {
+    if (seq !== state.hs300.seq) return;
+    state.hs300.loading = false;
+    state.hs300.error = String(e);
+    updateHs300ReadOnly();
+  }
+}
+
+async function syncHs300Research() {
+  if (state.hs300.syncing) return;
+  state.hs300.syncing = true;
+  const btn = $("#hs300-sync");
+  const st = $("#hs300-sync-status");
+  if (btn) { btn.setAttribute("aria-busy", "true"); btn.setAttribute("aria-disabled", "true"); }
+  if (st) st.textContent = "正在手动同步 CSIndex / SSE / 广度（仅本地写入；失败不会代填）…";
+  try {
+    const rep = await inv("sync_research_data", { scope: "hs300" });
+    const failed = (rep && Array.isArray(rep.results) ? rep.results : []).filter((r) => !r.ok);
+    if (st) st.textContent = rep && rep.ok ? `同步完成（as_of ${rep.as_of || "—"}）；正在刷新只读证据。` : `同步存在失败/缺失（${failed.length} 项）；正在刷新只读证据。`;
+    await loadHs300Research();
+  } catch (e) {
+    if (st) st.textContent = `同步失败：${String(e)}（保留既有本地证据，不代填）`;
+  } finally {
+    state.hs300.syncing = false;
+    const b = $("#hs300-sync");
+    if (b) { b.removeAttribute("aria-busy"); b.removeAttribute("aria-disabled"); }
+  }
+}
+
 /*** T3：研判页后台只读刷新。研报工作台是表单区（含 textarea/select/input），永不在后台重绘。 */
 function refreshResearchReadOnly() {
   if (currentPage !== "research") return false;
   if (state.researchMode === "reports") return false;
   const pane = $("#tab-research");
   if (!pane) return false;
+  if (state.researchMode === "hs300") return true; // 只读页签由显式加载/手动同步更新，后台行情/持仓刷新不触碰它
   if (!state.market) {
     // 无行情时页面只有状态/加载骨架（没有研报工作台或纪律表单）；显式反映状态。
     renderResearch();
@@ -3717,6 +3852,23 @@ function renderResearch() {
     pane.innerHTML = frame(researchWorkbenchHtml());
     wireMode();
     wireResearchWorkbench();
+    return;
+  }
+  if (mode === "hs300") {
+    pane.innerHTML = frame(`
+      <div class="rs-card" id="hs300-controls" data-render-form>
+        <div class="page-sub">沪深300研究只读证据（本地 SQLite；不联网；缺失/未覆盖显式显示，不构成评分、买卖指令或收益承诺）。</div>
+        <div class="setting-actions" style="margin-top:8px">
+          <button type="button" class="btn btn-ghost btn-sm" id="hs300-sync">手动同步研究数据（CSIndex / SSE / 广度）</button>
+          <span class="settings-status" id="hs300-sync-status" role="status" aria-live="polite" aria-atomic="true">${esc(state.hs300.syncMsg || "")}</span>
+        </div>
+        <div class="page-sub" style="margin-top:6px">公告仅支持显式 CLI opt-in 元数据查询，不抓 PDF；08:45 晨间计划任务默认不创建；保留既有单一 16:10 Shisui Daily Report 任务。</div>
+      </div>
+      <section id="hs300-research-readonly" data-render-readonly aria-label="沪深300研究只读证据">${hs300EvidenceHtml()}</section>
+      <div class="sample-note">证据口径：沪深300 PIT 成分等权 % above MA200（东财前复权 fqt=1、≥200 个有效收盘样本）；ETF 份额仅 SSE 官方已确认源，深市暂 missing；estimated_net_flow_cny 为「份额变动估算，非官方净流入」，缺净值/非相邻交易日/拆分标记时为空；财报按 schema v3 保留版本并按 knowledge_cutoff 查询，v3 前历史仅部分覆盖；仅本地证据，不接入统一评分/不做交易指令。</div>`);
+    wireMode();
+    wireHs300Research();
+    loadHs300Research();
     return;
   }
   if (!state.market) {

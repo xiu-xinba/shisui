@@ -622,7 +622,26 @@
     fetch_stock_financials: "网页预览不支持在线拉取个股财报",
     get_data_source_tokens: "网页预览不读写扩展数据源密钥",
     set_data_source_token: "网页预览不读写扩展数据源密钥",
+    sync_research_data: "网页预览不写入本机研究数据库（仅显示演示/缺失状态）",
   };
+
+  function demoHs300Evidence(args) {
+    const asOf = String((args && (args.as_of ?? args.asOf)) || "2026-11-24");
+    const cutoff = String((args && (args.knowledge_cutoff ?? args.knowledgeCutoff)) || asOf);
+    const missingNote = "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB：网页预览不读取本机 SQLite 研究库，以下全部为演示缺失状态，不代填数字。";
+    return {
+      demo: true,
+      index_code: "000300", as_of: asOf, knowledge_cutoff: cutoff, generated_at: "网页预览（演示/缺失）",
+      constituents: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", coverage_start: null, observed_as_of: null, source: null, count: 0, items: [] },
+      weights: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", weight_as_of: null, observed_as_of: null, source: null, count: 0, weighted_count: 0, total_weight: null, items: [] },
+      breadth: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", trade_date: null, latest_available_trade_date: null, universe_as_of: null, method_version: "hs300-ma200-v1", expected_count: 0, eligible_count: 0, above_count: null, missing_count: 0, above_ma200_pct: null, source: null },
+      etf_shares: { status: "missing", reason: missingNote, note: "份额变动估算，非官方净流入；演示模式不计算。", as_of: asOf, szse_status: "missing", szse_reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", funds: [{ fund_code: "510300", status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", trade_date: null, total_shares_10k: null, source: null, provisional: false, share_delta_10k: null, estimated_net_flow_cny: null, unit_nav: null, nav_date: null }] },
+      announcements: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", security_code: null, knowledge_cutoff: cutoff, count: 0, items: [] },
+      financials_pit: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", coverage_start: "", knowledge_cutoff: cutoff, coverage_partial: false, coverage_reason: null, sample_code: null, reports_count: 0, latest_disclosed_at: null },
+      gaps: ["constituents: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "breadth: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "etf_shares: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "announcements: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "financials_pit: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB"],
+      notes: [missingNote, "广度口径：沪深300 PIT 成分等权 % above MA200；全市场 A 股广度本轮不做，保持 missing。", "份额变动估算，非官方净流入。", "仅展示研究证据/缺口，不构成统一评分、买卖指令或收益承诺。"],
+    };
+  }
 
   const HANDLERS = {
     load_holdings: () => loadHoldings(),
@@ -676,6 +695,7 @@
       return fixtures().buildCompassAssessment(String(code ?? ""));
     },
     get_compass_walkforward_report: () => fixtures().buildCompassWalkforward(),
+    get_hs300_research: (args) => demoHs300Evidence(args),
     dev_ocr_test: () => null,
   };
 
