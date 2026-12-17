@@ -2,6 +2,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本的 patch 递增习惯：没有重大内容更新时只递增最后一位。
 
+## [Unreleased]
+
+> 1.6.x 独立批次（上证50 最小研究卡）的本地开发提交：**版本仍为 1.5.2，未发布、未更新安装器/更新源**；以下内容尚未随任何安装包或 tag 发布。
+
+### Added
+
+- **上证50 最小研究卡（只读）**：静态官方 000016 名单快照 `2026-12-16`（CSIndex `000016cons.xls`，50 只唯一代码/名称，来源 URL/获取时间/SHA-256 记于验收记录），随仓库 `docs/reference/sse50-constituents-2026-12-16.csv`；`sse50-card/v1` 五类行业模板（银行/保险/券商/周期/消费）+ 不确定时「待归类」；校验拒绝重复/缺失/非法行。更新名单只走人工提交。
+- **上证50 专用手工财报 CSV 导入**：冻结 15 列 `stock_code,period_end,disclosed_at,report_type,currency,unit,revenue,net_profit,operating_cash_flow,capex,equity,total_liabilities,total_shares,dividend_per_share,roe`；dry-run 只读预览 + 逐行错误 + 版本差异动作（insert/new_version/update_same_version）；确认导入复用现有 `research::normalize_financial` 与 schema v3 `stock_financials_versions` 事务（保留版本与 PIT、同事务回滚）；不改现有财报导入行为。仅 Tauri 桌面可用，`--serve`/demo 禁用并标「仅桌面版」。
+- **四类只读证据卡**：质量卡（3–5 年年报、ROE/累计经营盈余/杠杆/分红事实、金融模板豁免与原因码）、估值卡（只用本地可见 PE/PB/股息率 + as_of + source，30 天过期视同暂无，不联网）、风险卡（模板特定风险清单与缺失原因，不猜测）、缺口卡（缺失字段/过期/无 PIT/待归类/模板不适用聚合）。结论只用「值得研究/需要更多证据/不在能力圈」，不评分、不提供交易方向/目标/仓位类内容。
+- **研判页新增「上证50研究」子页签**（与「沪深300研究」并列，不新增顶级导航）：只读静态名单 + 四张卡；独立 CSV 表单与只读槽位分离，T3 后台刷新不覆盖表单；`get_sse50_research` 只读命令同步 commands.rs/wrapper/main.rs 与 demo 缺失分支；`preview_sse50_financials_csv`/`import_sse50_financials_csv` 仅 Tauri 注册，dispatch 与 web-adapter 显式 unsupported，`research-model` desktop-only 策略覆盖。
+
+### Notes
+
+- 验收记录：[sse50-minimal-2026-12-17](docs/acceptance/shisui/sse50-minimal-2026-12-17/report.md)。本地测试门禁通过（Rust 550 passed / helper 6 / Node 199 passed），隔离 debug `--serve` 真实入口通过只读/本地估值/桌面专用拒绝探针；**真实 Tauri/WebView2 新页签视觉交互与桌面 CSV 确认导入写盘的 GUI 路径为 NOT_RUN**，需后续在可用桌面/发布前验收；安装版 1.5.2 未替换。
+
+
 ## [1.5.2] - 2026-12-16
 
 > 本次为 1.5.x 小版本（patch 更新）：交付研判页只读「沪深300研究」数据增量与渲染边界修复，**不占用、也不宣称完成原 1.6.0 路线图**（沪深300 完整域/历史成分官方源/全市场广度/自动化定时等仍视为未完成）。
