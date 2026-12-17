@@ -623,6 +623,8 @@
     get_data_source_tokens: "网页预览不读写扩展数据源密钥",
     set_data_source_token: "网页预览不读写扩展数据源密钥",
     sync_research_data: "网页预览不写入本机研究数据库（仅显示演示/缺失状态）",
+    preview_sse50_financials_csv: "网页预览不能校验本机 CSV 财报",
+    import_sse50_financials_csv: "网页预览不能导入本机 CSV 财报",
   };
 
   function demoHs300Evidence(args) {
@@ -640,6 +642,26 @@
       financials_pit: { status: "missing", reason: "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", coverage_start: "", knowledge_cutoff: cutoff, coverage_partial: false, coverage_reason: null, sample_code: null, reports_count: 0, latest_disclosed_at: null },
       gaps: ["constituents: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "breadth: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "etf_shares: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "announcements: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB", "financials_pit: missing: DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB"],
       notes: [missingNote, "广度口径：沪深300 PIT 成分等权 % above MA200；全市场 A 股广度本轮不做，保持 missing。", "份额变动估算，非官方净流入。", "仅展示研究证据/缺口，不构成统一评分、买卖指令或收益承诺。"],
+    };
+  }
+
+  function demoSse50Evidence(args) {
+    const asOf = String((args && (args.as_of ?? args.asOf)) || "2026-12-17");
+    const cutoff = String((args && (args.knowledge_cutoff ?? args.knowledgeCutoff)) || asOf);
+    const missing = "DEMO_PREVIEW_NO_LOCAL_RESEARCH_DB";
+    const missingCard = (kind, title) => ({
+      kind, title, conclusion: "不在能力圈", facts: [], gaps: [{ field: "research", reason: missing, message: "网页预览不读取本机 SQLite/静态名单；请在桌面版查看" }],
+      notes: ["演示/缺失状态：不代填任何财务或估值数字。"],
+    });
+    return {
+      demo: true, index_code: "000016", index_name: "上证50", as_of: asOf, knowledge_cutoff: cutoff,
+      generated_at: "网页预览（演示/缺失）", rule_version: "sse50-card/v1", universe_as_of: "2026-12-16",
+      selected_code: "—", constituents: [], templates: [],
+      stock: {
+        code: "—", name: "演示缺失", industry_template: "待归类", template_known: false, universe_source_note: missing,
+        financials: { status: "missing", reports_count: 0, annual_reports_used: 0, latest_disclosed_at: null, coverage_start: "", knowledge_cutoff: cutoff, coverage_partial: false, coverage_reason: null },
+        cards: { quality: missingCard("quality", "质量卡"), valuation: missingCard("valuation", "估值卡"), risk: missingCard("risk", "风险卡"), gap: missingCard("gap", "缺口卡") },
+      },
     };
   }
 
@@ -696,6 +718,7 @@
     },
     get_compass_walkforward_report: () => fixtures().buildCompassWalkforward(),
     get_hs300_research: (args) => demoHs300Evidence(args),
+    get_sse50_research: (args) => demoSse50Evidence(args),
     dev_ocr_test: () => null,
   };
 

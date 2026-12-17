@@ -173,6 +173,13 @@ struct ParsedFinancialRow {
     report: crate::core::research::FinancialReport,
 }
 
+struct ParsedImport {
+    total_rows: usize,
+    rows: Vec<ParsedFinancialRow>,
+    errors: Vec<Sse50ImportError>,
+    bad_rows: BTreeSet<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_import_error(
     errors: &mut Vec<Sse50ImportError>, bad_rows: &mut BTreeSet<usize>, row: usize,
@@ -244,7 +251,7 @@ fn convert_to_financial_report(row: &Sse50PreviewRow, template: &str) -> Result<
     Ok(report)
 }
 
-fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<(usize, Vec<ParsedFinancialRow>, Vec<Sse50ImportError>, BTreeSet<usize>), String> {
+fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<ParsedImport, String> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let header = lines.next().ok_or("SSE50_IMPORT_HEADER_INVALID:empty")?;
     let heads = parse_csv_line(header).map_err(|_| "SSE50_IMPORT_HEADER_INVALID:quote")?;
@@ -325,29 +332,29 @@ fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<(usize, Vec<ParsedFin
         };
         rows.push(ParsedFinancialRow { preview, report });
     }
-    Ok((raw.len(), rows, errors, bad_rows))
+    Ok(ParsedImport { total_rows: raw.len(), rows, errors, bad_rows })
 }
 
 /// Dry-run：只读校验 + 逐行错误 + 与现有 schema v3 版本对比；绝不写库。
 pub fn preview_sse50_financials_csv(db: &ShisuiDb, text: &str) -> Result<Sse50ImportPreview, String> {
-    let (total_rows, parsed, errors, bad_rows) = parse_sse50_import(db, text)?;
-    let rows: Vec<Sse50PreviewRow> = parsed.into_iter().map(|r| r.preview).collect();
-    let valid_rows = rows.len();
+    let parsed = parse_sse50_import(db, text)?;
+    let valid_rows = parsed.rows.len();
+    let rows: Vec<Sse50PreviewRow> = parsed.rows.into_iter().map(|r| r.preview).collect();
     Ok(Sse50ImportPreview {
-        total_rows, valid_rows, error_rows: bad_rows.len(), can_import: total_rows > 0 && errors.is_empty() && valid_rows == total_rows,
-        errors, rows,
+        total_rows: parsed.total_rows, valid_rows, error_rows: parsed.bad_rows.len(), can_import: parsed.total_rows > 0 && parsed.errors.is_empty() && valid_rows == parsed.total_rows,
+        errors: parsed.errors, rows,
     })
 }
 
 /// SSE50 专用导入：先整批校验，复用 schema v3 版本写入（stock_financials + stock_financials_versions 同事务）。
 /// 任何行错误整批拒绝；数据库中途失败由事务整体回滚。现有财报导入函数行为不变。
 pub fn import_sse50_financials_csv(db: &mut ShisuiDb, text: &str) -> Result<Sse50ImportCommit, String> {
-    let (total_rows, parsed, errors, bad_rows) = parse_sse50_import(db, text)?;
-    if !errors.is_empty() || !bad_rows.is_empty() || total_rows == 0 || parsed.len() != total_rows {
-        let first = errors.first().map(|e| format!("row {} {} {} {}", e.row, e.field, e.reason, e.message)).unwrap_or_default();
-        return Err(format!("SSE50_IMPORT_HAS_ERRORS:rows={} error_rows={} first={}", total_rows, bad_rows.len(), first));
+    let parsed = parse_sse50_import(db, text)?;
+    if !parsed.errors.is_empty() || !parsed.bad_rows.is_empty() || parsed.total_rows == 0 || parsed.rows.len() != parsed.total_rows {
+        let first = parsed.errors.first().map(|e| format!("row {} {} {} {}", e.row, e.field, e.reason, e.message)).unwrap_or_default();
+        return Err(format!("SSE50_IMPORT_HAS_ERRORS:rows={} error_rows={} first={}", parsed.total_rows, parsed.bad_rows.len(), first));
     }
-    let reports: Vec<_> = parsed.iter().map(|r| r.report.clone()).collect();
+    let reports: Vec<_> = parsed.rows.iter().map(|r| r.report.clone()).collect();
     let imported_rows = db.upsert_stock_financials(&reports, SSE50_IMPORT_SOURCE).map_err(|e| format!("SSE50_IMPORT_TRANSACTION_FAILED:{e}"))?;
     Ok(Sse50ImportCommit { imported_rows, message: format!("已导入 {imported_rows} 行到 schema v3（保留版本/PIT）；请刷新证据卡") })
 }
@@ -584,7 +591,7 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
     for f in &code_facts {
         match chrono::NaiveDate::parse_from_str(f.as_of.trim(), "%Y-%m-%d") {
             Ok(d) => {
-                let cutoff_d = chrono::NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").unwrap_or_else(|_| chrono::NaiveDate::MIN);
+                let cutoff_d = chrono::NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
                 if d <= cutoff_d {
                     if visible.is_none_or(|prev| f.as_of.as_str() > prev.as_of.as_str()) { visible = Some(f); }
                 } else { future_seen = true; }
@@ -601,8 +608,8 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
         gaps.push(gap("valuation", reason, message));
         return Sse50CardView { kind: "valuation".into(), title: title.into(), conclusion: "需要更多证据".into(), facts, gaps, notes: vec![format!("估值事实仅取本地导入/已有记录（PE/PB/股息率 + as_of + source），不发起网络请求；as_of={as_of}。")] };
     };
-    let as_of_date = chrono::NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d").unwrap_or_else(|_| chrono::NaiveDate::MIN);
-    let fact_date = chrono::NaiveDate::parse_from_str(fact.as_of.trim(), "%Y-%m-%d").unwrap_or_else(|_| chrono::NaiveDate::MIN);
+    let as_of_date = chrono::NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
+    let fact_date = chrono::NaiveDate::parse_from_str(fact.as_of.trim(), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
     let stale = (as_of_date - fact_date).num_days() > VALUATION_MAX_AGE_DAYS;
     if stale {
         let message = format!("估值事实日期 {} 距评估日 {} 超过 {} 天，已过期；视同暂无，不冒充最新", fact.as_of, as_of, VALUATION_MAX_AGE_DAYS);
@@ -733,7 +740,7 @@ pub fn build_sse50_evidence(
     let template = constituent.industry_template.clone();
     let template_known = is_known_template(&template);
     let templates = template_definitions();
-    let q = db.query_stock_financial_versions_at(&selected, cutoff)?;
+    let q = db.query_stock_financial_versions_at(selected, cutoff)?;
     let mut series = q.series.clone();
     series.industry = Some(template.clone());
     series.is_financial_sector = Some(is_financial_template(&template));
@@ -747,7 +754,7 @@ pub fn build_sse50_evidence(
         coverage_partial: q.coverage_partial, coverage_reason: q.coverage_reason.clone(),
     };
     let quality = build_quality_card(&template, &metrics, reports, !reports.is_empty());
-    let valuation = build_valuation_card(&selected, &template, as_of, cutoff, valuation_facts);
+    let valuation = build_valuation_card(selected, &template, as_of, cutoff, valuation_facts);
     let risk = build_risk_card(&template, &metrics, reports, &templates);
     let mut gap_list = Vec::new();
     if !template_known { gap_list.push(gap("template", "TEMPLATE_UNCLASSIFIED", "行业模板为「待归类」，显示缺口而不猜测模板")); }
@@ -858,6 +865,7 @@ mod tests {
         p
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sse50_row(code: &str, period: &str, disclosed: &str, rtype: &str, unit: &str, revenue: &str, np: &str, ocf: &str, capex: &str, equity: &str, liab: &str, shares: &str, dps: &str, roe: &str) -> String {
         format!("{code},{period},{disclosed},{rtype},CNY,{unit},{revenue},{np},{ocf},{capex},{equity},{liab},{shares},{dps},{roe}")
     }
@@ -899,7 +907,7 @@ mod tests {
         let dir = sse50_temp("versions");
         let mut db = ShisuiDb::open_at(&dir).unwrap();
         let first = sse50_bank_row("2025-03-20", "20");
-        let commit1 = import_sse50_financials_csv(&mut db, &sse50_csv(&[first.clone()])).unwrap();
+        let commit1 = import_sse50_financials_csv(&mut db, &sse50_csv(std::slice::from_ref(&first))).unwrap();
         assert_eq!(commit1.imported_rows, 1);
         let early = db.query_stock_financial_versions_at("600036", "2025-06-01").unwrap();
         assert_eq!(early.series.reports.len(), 1);
@@ -919,7 +927,7 @@ mod tests {
         let pv_repeat = preview_sse50_financials_csv(&db, &sse50_csv(&[first])).unwrap();
         assert_eq!(pv_repeat.rows[0].action, "update_same_version");
         let revision = sse50_bank_row("2025-08-15", "22");
-        let pv_revision = preview_sse50_financials_csv(&db, &sse50_csv(&[revision.clone()])).unwrap();
+        let pv_revision = preview_sse50_financials_csv(&db, &sse50_csv(std::slice::from_ref(&revision))).unwrap();
         assert_eq!(pv_revision.rows[0].action, "new_version");
         let commit2 = import_sse50_financials_csv(&mut db, &sse50_csv(&[revision])).unwrap();
         assert_eq!(commit2.imported_rows, 1);

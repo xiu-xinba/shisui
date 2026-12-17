@@ -17,6 +17,7 @@ if (!RM) throw new Error("research-model.js 未加载");
 // 与 commands.rs 的 serve unsupported 列表一致；Tauri 三态均保持原可用行为。
 const researchActionPolicy = (cmd) => RM.researchActionPolicy(RUNTIME, cmd);
 const researchBlockedAttr = (cmd) => (researchActionPolicy(cmd).blocked ? ' aria-disabled="true" data-desktop-only="true" title="仅桌面版"' : "");
+const actionAttrs = (cmd, normal = "") => (researchActionPolicy(cmd).blocked ? researchBlockedAttr(cmd) : normal);
 const researchButtonLabel = (cmd, label) => (researchActionPolicy(cmd).blocked ? label + "（仅桌面版）" : label);
 const VM = window.ShisuiViewGuard;
 if (!VM) throw new Error("view-guard.js 未加载");
@@ -145,6 +146,7 @@ const state = {
   researchMode: "market",
   researchTab: "valuation",
   hs300: { loading: false, loaded: false, data: null, error: null, seq: 0, syncing: false, syncMsg: "" },
+  sse50: { loading: false, loaded: false, data: null, error: null, seq: 0, importName: "", importText: "", preview: null, previewError: "", importMessage: "", importBusy: false, importing: false },
   detailCode: null,
   detailSheetOpen: false,
   sheetKind: null,
@@ -3256,7 +3258,7 @@ const RESEARCH_TABS = [
   ["checklist", "观察清单"],
 ];
 
-const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"], ["hs300", "沪深300研究"]];
+const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"], ["hs300", "沪深300研究"], ["sse50", "上证50研究"]];
 const RESEARCH_SCOPES = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
 const EVIDENCE_STATUS = {
   available: "可用", stale: "已过期", missing: "缺失", insufficient_sample: "样本不足",
@@ -3812,12 +3814,245 @@ async function syncHs300Research() {
 }
 
 /*** T3：研判页后台只读刷新。研报工作台是表单区（含 textarea/select/input），永不在后台重绘。 */
+/** 1.6.x：上证50研究只读子页签。只读槽位与手工 CSV 表单分开；后台刷新不触碰表单。 */
+function sse50ConclusionClass(c) {
+  return c === "值得研究" ? "ok" : c === "不在能力圈" ? "na" : "no";
+}
+
+function sse50FactHtml(f) {
+  const cls = f.status === "available" ? "ok" : f.status === "not_applicable" ? "na" : "no";
+  const reason = f.reason ? " <code>" + esc(f.reason) + "</code>" : "";
+  const ref = f.reference ? " · 参考 " + esc(f.reference) : "";
+  const asOf = f.as_of ? " · as_of " + esc(f.as_of) : "";
+  const source = f.source ? " · 来源 " + esc(f.source) : "";
+  const msg = f.message ? '<div class="ck-d">' + esc(f.message) + "</div>" : "";
+  return '<div class="check-item ' + cls + '" data-sse50-fact="' + esc(f.key) + '" data-status="' + esc(f.status) + '"><div><strong>' + esc(f.label) + "</strong>：" + esc(f.value) + reason + ref + asOf + source + "</div>" + msg + "</div>";
+}
+
+function sse50GapsHtml(gaps) {
+  if (!gaps || !gaps.length) return '<div class="page-sub">暂无显式缺口</div>';
+  return "<ul>" + gaps.map(function (g) {
+    return "<li><code>" + esc(g.field) + "</code> · <code>" + esc(g.reason) + "</code>：" + esc(g.message) + "</li>";
+  }).join("") + "</ul>";
+}
+
+function sse50CardHtml(card) {
+  const facts = (card.facts || []).map(sse50FactHtml).join("");
+  const gapBlock = (card.gaps || []).length ? '<div class="rs-card-head"><span class="rs-card-title">缺口与原因码</span></div>' + sse50GapsHtml(card.gaps) : "";
+  const notes = (card.notes || []).map(function (n) { return "<div>" + esc(n) + "</div>"; }).join("");
+  return '<section class="rs-card" data-sse50-card="' + esc(card.kind || "") + '" data-conclusion="' + esc(card.conclusion || "") + '">' +
+    '<div class="rs-card-head"><span class="rs-card-title">' + esc(card.title || "") + '</span><span class="chip ' + sse50ConclusionClass(card.conclusion) + '">' + esc(card.conclusion || "") + "</span></div>" +
+    (facts ? '<div class="check-list">' + facts + "</div>" : "") + gapBlock +
+    (notes ? '<div class="rs-note">' + notes + "</div>" : "") + "</section>";
+}
+
+function sse50EvidenceHtml() {
+  const s = state.sse50;
+  if (!s.data) {
+    if (s.error) return '<div class="rs-card" role="alert"><strong>上证50研究证据读取失败：</strong>' + esc(s.error) + "。页面不会代填或显示演示数字。</div>";
+    return '<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取本地上证50研究证据…</div>';
+  }
+  const ev = s.data;
+  const stock = ev.stock || {};
+  const cards = stock.cards || {};
+  const pit = stock.financials || {};
+  const list = Array.isArray(ev.constituents) ? ev.constituents : [];
+  const countBy = {};
+  list.forEach(function (c) { countBy[c.industry_template] = (countBy[c.industry_template] || 0) + 1; });
+  const templateSummary = (ev.templates || []).map(function (t) { return t.label + " " + (countBy[t.label] || 0); }).join(" · ");
+  const buttons = list.map(function (c) {
+    const active = c.code === ev.selected_code;
+    return '<button type="button" class="btn btn-sm ' + (active ? "btn-primary" : "btn-ghost") + '" data-sse50-code="' + esc(c.code) + '" aria-pressed="' + (active ? "true" : "false") + '">' + esc(c.code) + " " + esc(c.name) + " · " + esc(c.industry_template) + "</button>";
+  }).join("");
+  const refreshNote = s.error ? '<div class="notice" role="status">刷新失败，保留上次证据：' + esc(s.error) + "</div>" : "";
+  const demoNotice = ev.demo ? '<div class="notice" role="status"><strong>演示/缺失状态：</strong>网页预览不读取本机 SQLite 与静态名单；以下为显式缺失，不是真实证据。</div>' : "";
+  const pitText = "schema v3 财报：" + esc(pit.status || "missing") + " · 可见版本 " + Number(pit.reports_count || 0) + " 条 · 年报期数 " + Number(pit.annual_reports_used || 0) + " · 最近披露 " + esc(pit.latest_disclosed_at || "暂无") + " · v3 覆盖起点 " + esc(pit.coverage_start || "暂无") + " · coverage_partial=" + (pit.coverage_partial ? "true" : "false") + (pit.coverage_reason ? " · " + esc(pit.coverage_reason) : "");
+  const templateLabel = stock.industry_template || "待归类";
+  const templateHint = stock.template_known ? templateLabel : templateLabel + "（未映射五类模板）";
+  return refreshNote + demoNotice +
+    '<div class="rs-card" data-sse50-summary>' +
+      '<div class="page-sub">上证50研究只读证据 · 规则 ' + esc(ev.rule_version || "sse50-card/v1") + " · as_of <strong>" + esc(ev.as_of || "—") + "</strong> · knowledge_cutoff <strong>" + esc(ev.knowledge_cutoff || "—") + "</strong> · 生成 " + esc(ev.generated_at || "—") + (ev.demo ? " · 演示" : "") + "</div>" +
+      "<p><strong>" + esc(stock.name || "—") + "（" + esc(stock.code || ev.selected_code || "—") + "）</strong> · 行业模板：" + esc(templateHint) + " · 名单快照 " + esc(ev.universe_as_of || "—") + " · 来源：" + esc(stock.universe_source_note || "—") + "</p>" +
+      "<p class=\"page-sub\">" + pitText + "</p>" +
+      '<p class="page-sub">规则版本 ' + esc(ev.rule_version || "sse50-card/v1") + " · 名单来源：中证指数官网 000016cons.xls 2026-12-16 快照；五类模板为展示与证据筛选器，不产生统一结论分数。</p>" +
+    "</div>" +
+    '<div class="rs-card" data-sse50-list><div class="rs-card-head"><span class="rs-card-title">上证50 静态名单（' + list.length + " 只）</span><span class=\"rs-card-sub\">" + esc(templateSummary || "暂无模板计数") + (countBy["待归类"] ? " · 待归类 " + countBy["待归类"] : "") + '</span></div><div class="page-sub">点击证券查看四张只读研究卡；名单只随仓库人工更新，不自动改变。</div>' + (buttons ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">' + buttons + "</div>" : '<div class="ov-empty">演示/缺失状态：本地静态名单不可用。</div>') + "</div>" +
+    '<div class="rs-grid" data-sse50-cards>' + sse50CardHtml(cards.quality || {}) + sse50CardHtml(cards.valuation || {}) + sse50CardHtml(cards.risk || {}) + sse50CardHtml(cards.gap || {}) + "</div>" +
+    '<div class="sample-note">只读研究卡仅陈列本地事实与显式缺口；不联网抓取实时估值、不自动更新名单、不构成投资建议。缺失值显示「暂无」并附原因码；模板规则版本 ' + esc(ev.rule_version || "sse50-card/v1") + "。</div>";
+}
+
+function sse50PreviewResultHtml() {
+  const s = state.sse50;
+  if (s.previewError) return '<div class="notice" role="alert"><strong>校验失败：</strong>' + esc(s.previewError) + "</div>";
+  if (!s.preview) return '<div class="page-sub">尚未预览：选择 CSV 后先执行 dry-run 校验；dry-run 不写库。仅支持桌面版。</div>';
+  const pv = s.preview;
+  const actions = { insert: "新增报告期", new_version: "新增披露版本", update_same_version: "更新同披露日版本" };
+  const errors = (pv.errors || []).length ? '<div class="notice" role="alert"><strong>逐行错误（整批不可导入）：</strong><ul>' + pv.errors.map(function (e) {
+    return "<li>第 " + esc(e.row) + " 行 · " + esc(e.stock_code || "—") + " · " + esc(e.field) + " · <code>" + esc(e.reason) + "</code>：" + esc(e.message) + "</li>";
+  }).join("") + "</ul></div>" : "";
+  const rows = (pv.rows || []).map(function (r) {
+    return "<tr><td>" + esc(r.row) + "</td><td>" + esc(r.stock_code) + " " + esc(r.name) + "</td><td>" + esc(r.period_end) + "</td><td>" + esc(r.disclosed_at) + "</td><td>" + esc(r.report_type) + "</td><td>" + esc(r.unit) + "</td><td>" + esc(actions[r.action] || r.action || "—") + "</td></tr>";
+  }).join("");
+  const table = rows ? '<div style="overflow:auto"><table><thead><tr><th>行</th><th>证券</th><th>报告期</th><th>披露日</th><th>类型</th><th>单位</th><th>版本差异</th></tr></thead><tbody>' + rows + "</tbody></table></div>" : "";
+  return '<div class="page-sub" data-sse50-preview-summary>总行 ' + Number(pv.total_rows || 0) + " · 有效 " + Number(pv.valid_rows || 0) + " · 错误行 " + Number(pv.error_rows || 0) + " · <strong>" + (pv.can_import ? "可确认导入" : "整批拒绝（修正后重试）") + "</strong></div>" + errors + table;
+}
+
+function sse50ImportFormHtml() {
+  const s = state.sse50;
+  const message = s.importMessage || (s.importName ? "已选择 " + s.importName : "尚未选择 CSV 文件");
+  return '<section class="rs-card" id="sse50-import-form" data-render-form aria-label="上证50手工财报CSV导入">' +
+    '<div class="rs-card-head"><span class="rs-card-title">手工财报 CSV 导入</span><span class="rs-card-sub">仅桌面版 · 先 dry-run 后确认</span></div>' +
+    '<p class="page-sub">固定 15 列：' + esc((RM.SSE50_FINANCIAL_COLUMNS || ["stock_code","period_end","disclosed_at","report_type","currency","unit","revenue","net_profit","operating_cash_flow","capex","equity","total_liabilities","total_shares","dividend_per_share","roe"]).join(", ")) + "。披露日必须合法且不早于报告期末；按 disclosed_at 保留版本/PIT。仅导入上证50静态名单内证券。</p>" +
+    '<div class="setting-actions" style="margin-top:8px"><input type="file" id="sse50-file" accept=".csv,text/csv" aria-label="选择上证50财报 CSV"><button type="button" class="btn btn-ghost btn-sm" id="sse50-preview-btn"' + actionAttrs("preview_sse50_financials_csv") + ">" + researchButtonLabel("preview_sse50_financials_csv", "预览校验") + '</button><button type="button" class="btn btn-primary btn-sm" id="sse50-import-btn"' + actionAttrs("import_sse50_financials_csv") + ">" + researchButtonLabel("import_sse50_financials_csv", "确认导入") + "</button></div>" +
+    '<div class="page-sub" id="sse50-import-status" role="status" aria-live="polite">' + esc(message) + "</div>" +
+    '<div id="sse50-preview-result" data-render-form aria-live="polite">' + sse50PreviewResultHtml() + "</div>" +
+    '<div class="rs-note">数据全程本机处理：dry-run 只读校验不写库；确认导入整批事务写入 schema v3（任何行错误整批拒绝）；不发起网络请求。</div></section>';
+}
+
+function updateSse50ImportUi() {
+  const s = state.sse50;
+  const status = $("#sse50-import-status");
+  if (status) status.textContent = s.importMessage || (s.importName ? "已选择 " + s.importName : "尚未选择 CSV 文件");
+  const result = $("#sse50-preview-result");
+  if (result) result.innerHTML = sse50PreviewResultHtml();
+  const pbtn = $("#sse50-preview-btn");
+  const ibtn = $("#sse50-import-btn");
+  const busy = s.importBusy || s.importing;
+  if (pbtn) setBusyButton(pbtn, busy);
+  if (ibtn) setBusyButton(ibtn, busy);
+}
+
+function wireSse50Research() {
+  const blockedByDesktopOnly = (cmd) => {
+    const policy = researchActionPolicy(cmd);
+    if (!policy.blocked) return false;
+    state.sse50.importMessage = policy.label + "：该操作依赖本机 CSV 文件与财报写盘，请在桌面版使用。";
+    state.sse50.previewError = state.sse50.importMessage;
+    updateSse50ImportUi();
+    return true;
+  };
+  $("#sse50-research-readonly")?.addEventListener("click", (event) => {
+    const button = event.target && event.target.closest ? event.target.closest("[data-sse50-code]") : null;
+    if (!button || state.sse50.loading) return;
+    const code = button.dataset.sse50Code;
+    if (!code || (state.sse50.data && state.sse50.data.selected_code === code)) return;
+    loadSse50Research(code);
+  });
+  $("#sse50-file")?.addEventListener("change", async (event) => {
+    const input = event.target;
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file) return;
+    state.sse50.preview = null;
+    state.sse50.previewError = "";
+    if (file.size > 2 * 1024 * 1024) {
+      state.sse50.importName = file.name;
+      state.sse50.importText = "";
+      state.sse50.importMessage = "文件超过 2 MiB 上限，未读取。";
+      state.sse50.previewError = state.sse50.importMessage;
+      updateSse50ImportUi();
+      return;
+    }
+    try {
+      state.sse50.importText = await file.text();
+      state.sse50.importName = file.name;
+      state.sse50.importMessage = "已选择 " + file.name + "；请先点击「预览校验」执行 dry-run（不写库）。";
+    } catch (e) {
+      state.sse50.importText = "";
+      state.sse50.importName = "";
+      state.sse50.previewError = "读取本地 CSV 失败：" + String(e);
+    }
+    updateSse50ImportUi();
+  });
+  $("#sse50-preview-btn")?.addEventListener("click", async () => {
+    if (state.sse50.importBusy || state.sse50.importing) return;
+    if (blockedByDesktopOnly("preview_sse50_financials_csv")) return;
+    if (!state.sse50.importText) {
+      state.sse50.importMessage = "请先选择本地 CSV 文件。";
+      updateSse50ImportUi();
+      return;
+    }
+    state.sse50.importBusy = true;
+    state.sse50.importMessage = "正在本地 dry-run 校验 CSV（不写库）…";
+    updateSse50ImportUi();
+    try {
+      const pv = await inv("preview_sse50_financials_csv", { text: state.sse50.importText });
+      state.sse50.preview = pv;
+      state.sse50.previewError = "";
+      state.sse50.importMessage = pv.can_import ? "dry-run 完成：全部行通过；尚未写入，请核对预览后点击「确认导入」。" : "dry-run 完成：存在逐行错误，整批不可导入；未写库。";
+    } catch (e) {
+      state.sse50.preview = null;
+      state.sse50.previewError = String(e);
+      state.sse50.importMessage = "dry-run 失败：未写库。";
+    } finally {
+      state.sse50.importBusy = false;
+      updateSse50ImportUi();
+    }
+  });
+  $("#sse50-import-btn")?.addEventListener("click", async () => {
+    if (state.sse50.importBusy || state.sse50.importing) return;
+    if (blockedByDesktopOnly("import_sse50_financials_csv")) return;
+    if (!state.sse50.preview || !state.sse50.preview.can_import) {
+      state.sse50.importMessage = "请先完成无错误的 dry-run 预览，再确认导入；本次未写入。";
+      updateSse50ImportUi();
+      return;
+    }
+    state.sse50.importing = true;
+    state.sse50.importMessage = "正在事务导入 schema v3（保留版本/PIT）…";
+    updateSse50ImportUi();
+    try {
+      const commit = await inv("import_sse50_financials_csv", { text: state.sse50.importText });
+      state.sse50.importMessage = commit && commit.message ? commit.message : "已导入 schema v3；请刷新证据卡。";
+      state.sse50.preview = null;
+      state.sse50.previewError = "";
+      const selected = state.sse50.data && state.sse50.data.selected_code ? state.sse50.data.selected_code : undefined;
+      await loadSse50Research(selected);
+    } catch (e) {
+      state.sse50.importMessage = "导入失败：" + String(e) + "；事务已回滚，未保留部分写入。";
+      state.sse50.previewError = state.sse50.importMessage;
+    } finally {
+      state.sse50.importing = false;
+      updateSse50ImportUi();
+    }
+  });
+  updateSse50ImportUi();
+}
+
+async function loadSse50Research(code) {
+  const seq = ++state.sse50.seq;
+  state.sse50.loading = true;
+  updateSse50ReadOnly();
+  try {
+    const data = await inv("get_sse50_research", code ? { code } : {});
+    if (seq !== state.sse50.seq) return;
+    if (currentPage !== "research" || state.researchMode !== "sse50") return;
+    state.sse50.data = data;
+    state.sse50.error = null;
+    state.sse50.loaded = true;
+    state.sse50.loading = false;
+    updateSse50ReadOnly();
+  } catch (e) {
+    if (seq !== state.sse50.seq) return;
+    state.sse50.loading = false;
+    state.sse50.error = String(e);
+    updateSse50ReadOnly();
+  }
+}
+
+function updateSse50ReadOnly() {
+  if (currentPage !== "research" || state.researchMode !== "sse50") return;
+  const el = $("#sse50-research-readonly");
+  if (!el) return;
+  writeReadOnlyHtml(el, sse50EvidenceHtml());
+}
+
 function refreshResearchReadOnly() {
   if (currentPage !== "research") return false;
   if (state.researchMode === "reports") return false;
   const pane = $("#tab-research");
   if (!pane) return false;
   if (state.researchMode === "hs300") return true; // 只读页签由显式加载/手动同步更新，后台行情/持仓刷新不触碰它
+  if (state.researchMode === "sse50") return true; // 上证50只读槽位与 CSV 表单分离：后台刷新不重绘页签，也不触碰表单
   if (!state.market) {
     // 无行情时页面只有状态/加载骨架（没有研报工作台或纪律表单）；显式反映状态。
     renderResearch();
@@ -3893,6 +4128,14 @@ function renderResearch() {
     wireMode();
     wireHs300Research();
     loadHs300Research();
+    return;
+  }
+  if (mode === "sse50") {
+    pane.innerHTML = frame('<section id="sse50-research-readonly" data-render-readonly aria-label="上证50研究只读证据">' + sse50EvidenceHtml() + '</section>' + sse50ImportFormHtml());
+    wireMode();
+    wireSse50Research();
+    updateSse50ReadOnly();
+    loadSse50Research();
     return;
   }
   if (!state.market) {

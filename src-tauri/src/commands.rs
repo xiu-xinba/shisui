@@ -161,6 +161,12 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             let cutoff: Option<String> = opt(&args, &["knowledge_cutoff", "knowledgeCutoff"], "knowledge_cutoff")?;
             out(crate::core::hs300::get_hs300_research(as_of, cutoff)?)
         }
+        "get_sse50_research" => {
+            let as_of: Option<String> = opt(&args, &["as_of", "asOf"], "as_of")?;
+            let cutoff: Option<String> = opt(&args, &["knowledge_cutoff", "knowledgeCutoff"], "knowledge_cutoff")?;
+            let code: Option<String> = opt(&args, &["code"], "code")?;
+            out(crate::core::sse50::get_sse50_research(as_of, cutoff, code)?)
+        }
         "sync_research_data" => {
             let scope: Option<String> = opt(&args, &["scope"], "scope")?;
             let report = tokio::task::spawn_blocking(move || crate::core::hs300::sync_research_data_for_ui(scope)).await.map_err(|e| format!("RESEARCH_SYNC_THREAD_FAILED: {e}"))??;
@@ -224,7 +230,8 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         | "read_ocr_preview" | "build_research_snapshot" | "generate_research_report"
         | "save_research_bundle" | "export_research_bundle" | "export_evidence_pack"
         | "import_research_bundle" | "parse_financial_text" | "save_financial_report"
-        | "prepare_update" | "install_update" | "exit_app" | "hide_to_tray" => {
+        | "prepare_update" | "install_update" | "exit_app" | "hide_to_tray"
+        | "preview_sse50_financials_csv" | "import_sse50_financials_csv" => {
             unsupported(cmd)
         }
         other => Err(format!("未知命令：{other}")),
@@ -283,6 +290,7 @@ wrapper!(get_app_status);
 wrapper!(get_pack_status);
 wrapper!(get_data_health);
 wrapper!(get_hs300_research, as_of: Option<String>, knowledge_cutoff: Option<String>);
+wrapper!(get_sse50_research, as_of: Option<String>, knowledge_cutoff: Option<String>, code: Option<String>);
 wrapper!(sync_research_data, scope: Option<String>);
 wrapper!(get_compass_readiness);
 wrapper!(get_compass_assessment, index_code: String);

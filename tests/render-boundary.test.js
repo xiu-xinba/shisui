@@ -153,3 +153,33 @@ test("browse-mode research actions: host-file/write buttons are desktop-only dis
   assert.match(setBusy, /setAttribute\("aria-disabled", "true"\)/);
   assert.match(appSource, /const blockedByDesktopOnly = \(cmd\) => \{[\s\S]{0,400}?changeStatus\(policy\.label \+ "：该操作依赖本机文件或研报写盘，请在桌面版使用。"/);
 });
+
+test("1.6.x SSE50 UI: research subtab uses readonly slot plus separate desktop-only CSV form and T3 guard", () => {
+  assert.match(appSource, /\["sse50", "上证50研究"\]/);
+  assert.match(appSource, /id="sse50-research-readonly" data-render-readonly/);
+  assert.match(appSource, /id="sse50-import-form"[\s\S]{0,120}?data-render-form/);
+  assert.match(appSource, /data-sse50-code/);
+  assert.match(appSource, /actionAttrs\("preview_sse50_financials_csv"\)/);
+  assert.match(appSource, /actionAttrs\("import_sse50_financials_csv"\)/);
+  assert.match(appSource, /researchButtonLabel\("preview_sse50_financials_csv", "预览校验"/);
+  assert.match(appSource, /researchButtonLabel\("import_sse50_financials_csv", "确认导入"/);
+  const load = topLevelFunction("loadSse50Research");
+  assert.match(load, /inv\("get_sse50_research"/);
+  assert.match(load, /updateSse50ReadOnly\(\)/);
+  const update = topLevelFunction("updateSse50ReadOnly");
+  assert.match(update, /currentPage !== "research" \|\| state\.researchMode !== "sse50"/);
+  assert.match(update, /writeReadOnlyHtml\(el, sse50EvidenceHtml\(\)\)/);
+  const ro = topLevelFunction("refreshResearchReadOnly");
+  assert.match(ro, /researchMode === "sse50"\) return true/);
+  const wire = topLevelFunction("wireSse50Research");
+  assert.match(wire, /blockedByDesktopOnly\("preview_sse50_financials_csv"\)/);
+  assert.match(wire, /blockedByDesktopOnly\("import_sse50_financials_csv"\)/);
+  assert.match(wire, /inv\("preview_sse50_financials_csv"/);
+  assert.match(wire, /inv\("import_sse50_financials_csv"/);
+  assert.match(wire, /state\.sse50\.preview = /);
+  assert.match(appSource, /id="sse50-preview-result"[\s\S]{0,240}?data-render-form/);
+  const adapter = fs.readFileSync(path.join(__dirname, "..", "src", "web-adapter.js"), "utf8");
+  assert.match(adapter, /get_sse50_research: \(args\) => demoSse50Evidence\(args\)/);
+  assert.match(adapter, /preview_sse50_financials_csv: "网页预览不能校验本机 CSV 财报/);
+  assert.match(adapter, /import_sse50_financials_csv: "网页预览不能导入本机 CSV 财报/);
+});

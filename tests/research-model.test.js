@@ -1042,3 +1042,19 @@ test("researchActionPolicy blocks only host-file/write research commands outside
     assert.equal(fetchPolicy.blocked, false, "online financial fetch is not a host-file/write action");
   }
 });
+
+test("SSE50 CSV preview/import are host-write actions: blocked and labelled 仅桌面版 outside Tauri", () => {
+  for (const cmd of ["preview_sse50_financials_csv", "import_sse50_financials_csv"]) {
+    assert.ok(RM.RESEARCH_DESKTOP_ONLY_COMMANDS.includes(cmd), `${cmd} must be registered in desktop-only policy`);
+    for (const runtime of ["serve", "demo"]) {
+      const policy = RM.researchActionPolicy(runtime, cmd);
+      assert.equal(policy.blocked, true, `${runtime} ${cmd} must be blocked`);
+      assert.equal(policy.desktopOnly, true);
+      assert.equal(policy.label, "仅桌面版");
+    }
+    const policy = RM.researchActionPolicy("tauri", cmd);
+    assert.equal(policy.blocked, false, `tauri ${cmd} must remain available`);
+    assert.equal(policy.desktopOnly, false);
+    assert.equal(policy.label, "");
+  }
+});

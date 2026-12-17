@@ -1006,6 +1006,8 @@
     "import_research_bundle",
     "parse_financial_text",
     "save_financial_report",
+    "preview_sse50_financials_csv",
+    "import_sse50_financials_csv",
   ]);
   function researchActionPolicy(runtime, cmd) {
     const desktopOnly = runtime !== "tauri" && RESEARCH_DESKTOP_ONLY_COMMANDS.includes(cmd);
