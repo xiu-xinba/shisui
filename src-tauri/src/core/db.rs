@@ -2019,6 +2019,19 @@ impl ShisuiDb {
             .unwrap_or_default())
     }
 
+
+    /// SSE50 专用导入预览：列出某证券/报告期已存在的披露版本日，用于 dry-run 差异提示。
+    pub fn stock_financial_version_disclosures(&self, stock_code: &str, period_end: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT disclosed_at FROM stock_financials_versions WHERE stock_code = ?1 AND period_end = ?2 AND disclosed_at != '' ORDER BY disclosed_at ASC;")
+            .map_err(|e| format!("准备财报版本日期查询失败：{e}"))?;
+        let rows = stmt
+            .query_map(params![stock_code, period_end], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("查询财报版本日期失败：{e}"))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取财报版本日期失败：{e}"))
+    }
+
     /// 严格 PIT 财报版本查询：返回 `knowledge_cutoff` 当日/之前已知的最大披露版本。
     /// v3 版本起点之前的 cutoff 必须显式标注部分覆盖（旧版本无法从 v2 恢复）。
     pub fn query_stock_financial_versions_at(
@@ -3087,4 +3100,3 @@ mod tests {
         assert_eq!(db.query_announcements_at("000001", "2026-04-01", 10).unwrap().len(), 2);
     }
 }
-
