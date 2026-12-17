@@ -23,6 +23,7 @@ pub mod research;
 pub mod research_cmd;
 pub mod signals;
 pub mod source_registry;
+pub mod sse50;
 pub mod store;
 pub mod trading_calendar;
 pub mod update;
