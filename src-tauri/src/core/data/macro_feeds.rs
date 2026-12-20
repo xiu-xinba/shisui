@@ -175,7 +175,7 @@ pub fn breadth_legu() -> Result<Breadth> {
     }
     Ok(breadth)
 }
-pub fn breadth_online() -> Result<(Breadth, String)> {
+pub fn breadth_online_cached() -> Result<Cached<(Breadth, String)>> {
     use crate::core::source_registry::{DatasetId, SourceRouter};
     let router = SourceRouter::global();
     let outcome = router
@@ -200,9 +200,13 @@ pub fn breadth_online() -> Result<(Breadth, String)> {
                 };
                 if let Some(meta) = last.meta_json.as_deref() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(meta) {
-                        let adv = v.get("adv").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                        let dec = v.get("dec").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                        let flat = v.get("flat").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let (Some(adv), Some(dec), Some(flat)) = (
+                            v.get("adv").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()),
+                            v.get("dec").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()),
+                            v.get("flat").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()),
+                        ) else {
+                            return Ok(None);
+                        };
                         let b = Breadth {
                             adv,
                             dec,
@@ -234,38 +238,57 @@ pub fn breadth_online() -> Result<(Breadth, String)> {
     } else {
         record_stale_route("Breadth", "cn", &outcome);
     }
-    Ok(outcome.value)
+    let stale = outcome.stale;
+    let active_source = outcome.active_source.clone();
+    Ok(Cached::from_route(outcome.value, stale, active_source))
 }
-/// 在线失败时读取最后有效 breadth 缓存；坏缓存跳过，无缓存返回 None。
-/// 缓存命中必须标 stale + cache_date，后续再按核心日期做 H3 stale/missing 判定。
-pub fn breadth_with_cache_in(
+/// 在线失败时读取最后有效 breadth 缓存；SQLite 降级保留 `stale=true` 与 `DataOrigin::Sqlite` 且不污染当日缓存。
+pub fn breadth_with_cache_cached_in(
     dir: &std::path::Path,
-    fetch: impl FnOnce() -> Result<(Breadth, String)>,
+    fetch: impl FnOnce() -> Result<Cached<(Breadth, String)>>,
 ) -> BreadthOutcome {
-    let fetched = fetch().and_then(|(breadth, source)| {
+    let fetched = fetch().and_then(|cached| {
+        let (breadth, source) = cached.value;
         if breadth_counts_ok(&breadth) {
-            Ok((breadth, source))
+            Ok(Cached {
+                value: (breadth, source),
+                stale: cached.stale,
+                cache_date: cached.cache_date,
+                origin: cached.origin,
+                active_source: cached.active_source,
+            })
         } else {
             Err(anyhow!("BREADTH_ALL_ZERO：涨跌平全零，即使带日期也视为缺失"))
         }
     });
     match fetched {
-        Ok((breadth, source)) => {
-            let file = dir.join(format!("breadth_{}.json", today_yyyymmdd()));
-            let payload = BreadthCacheFile {
-                breadth: breadth.clone(),
-                source: source.clone(),
-            };
-            if let Ok(text) = serde_json::to_string(&payload) {
-                let _ = write_cache_atomic(&file, &text);
+        Ok(cached) => {
+            let (breadth, source) = cached.value;
+            let is_fresh_online = cached.origin == DataOrigin::Online && !cached.stale;
+            if is_fresh_online {
+                let file = dir.join(format!("breadth_{}.json", today_yyyymmdd()));
+                let payload = BreadthCacheFile {
+                    breadth: breadth.clone(),
+                    source: source.clone(),
+                };
+                if let Ok(text) = serde_json::to_string(&payload) {
+                    let _ = write_cache_atomic(&file, &text);
+                }
             }
+            let cache_date = if is_fresh_online {
+                None
+            } else {
+                cached
+                    .cache_date
+                    .or_else(|| (!breadth.date.trim().is_empty()).then(|| breadth.date.replace('-', "")))
+            };
             BreadthOutcome {
                 breadth: Some(breadth),
                 source,
-                stale: false,
-                cache_date: None,
+                stale: !is_fresh_online,
+                cache_date,
                 error: String::new(),
-                origin: DataOrigin::Online,
+                origin: cached.origin,
             }
         }
         Err(e) => {
@@ -316,8 +339,15 @@ pub fn breadth_with_cache_in(
         }
     }
 }
+#[cfg(test)]
+pub fn breadth_with_cache_in(
+    dir: &std::path::Path,
+    fetch: impl FnOnce() -> Result<(Breadth, String)>,
+) -> BreadthOutcome {
+    breadth_with_cache_cached_in(dir, || fetch().map(Cached::plain_online))
+}
 pub fn breadth_with_cache() -> BreadthOutcome {
-    breadth_with_cache_in(&cache_dir(), breadth_online)
+    breadth_with_cache_cached_in(&cache_dir(), breadth_online_cached)
 }
 /// 供罗盘等核心模块复用同一套 breadth 校验/缓存/stale 语义。
 pub fn breadth_current() -> BreadthOutcome {
@@ -442,24 +472,18 @@ pub fn indicator_row(date: String, pe: Option<f64>, dy: Option<f64>) -> Option<(
 }
 pub fn csindex_indicator_uncached(code: &str) -> Result<Vec<(String, f64, f64)>> {
     use calamine::Reader;
+    if !valid_csindex_code(code) {
+        return Err(anyhow!("CSIndex 代码不合法：{code}"));
+    }
     let url = format!(
         "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/{code}indicator.xls"
     );
-    let resp = ureq::get(&url)
-        .set("User-Agent", UA)
-        .timeout(Duration::from_secs(20))
-        .call()
-        .map_err(|e| anyhow!("{url}: {e}"))?;
-    let content_type = resp.header("content-type").unwrap_or("").to_string();
-    let bytes = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
-        .map_err(|e| anyhow!("{url}: {e}"))?;
-    archive_http(
+    let bytes = http_bytes(
+        &url,
+        Some("https://www.csindex.com.cn/"),
         "csindex",
         crate::core::source_registry::DatasetId::IndexDividend,
-        &url,
-        &content_type,
-        &bytes,
-    );
+    )?;
     let mut wb = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
         .map_err(|e| anyhow!("xls 解析失败: {e}"))?;
     let range = wb
@@ -582,7 +606,10 @@ pub fn parse_lsjz_nav_rows(text: &str) -> Result<Vec<crate::core::etf_metrics::N
         .pointer("/Data/LSJZList")
         .and_then(|x| x.as_array())
         .ok_or_else(|| anyhow!("lsjz 无 Data.LSJZList"))?;
+    let today = now_cst().date_naive();
     let mut by_date: BTreeMap<chrono::NaiveDate, (f64, bool)> = BTreeMap::new();
+    let mut conflicts: std::collections::BTreeSet<chrono::NaiveDate> =
+        std::collections::BTreeSet::new();
     for r in rows {
         let Some(date_str) = r.get("FSRQ").and_then(|x| x.as_str()).map(normalize_date) else {
             continue;
@@ -590,6 +617,9 @@ pub fn parse_lsjz_nav_rows(text: &str) -> Result<Vec<crate::core::etf_metrics::N
         let Ok(d) = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") else {
             continue;
         };
+        if d > today {
+            continue;
+        }
         let nav = r
             .get("DWJZ")
             .and_then(|x| {
@@ -600,7 +630,16 @@ pub fn parse_lsjz_nav_rows(text: &str) -> Result<Vec<crate::core::etf_metrics::N
         let Some(nav_val) = nav else { continue };
         let fhsp = r.get("FHSP").and_then(|x| x.as_str()).unwrap_or("").trim();
         let is_div = !fhsp.is_empty();
-        by_date.insert(d, (nav_val, is_div));
+        if let Some((prev_nav, prev_div)) = by_date.get(&d) {
+            if (*prev_nav - nav_val).abs() > 1e-9 || *prev_div != is_div {
+                conflicts.insert(d);
+            }
+        } else {
+            by_date.insert(d, (nav_val, is_div));
+        }
+    }
+    for d in conflicts {
+        by_date.remove(&d);
     }
     if by_date.is_empty() {
         return Err(anyhow!("lsjz 无有效净值记录"));
@@ -810,8 +849,35 @@ pub fn etf_nav_rows(
             },
         )
         .map_err(|e| anyhow!("{e}"))?;
+    let stale = outcome.stale;
+    let active_source = outcome.active_source.clone();
+    if stale {
+        record_stale_route(DatasetId::EtfNav.as_str(), code, &outcome);
+    }
     let (rows, divs) = outcome.value;
-    Ok((rows, divs, outcome.stale))
+    if !stale {
+        if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+            let db_rows: Vec<crate::core::db::EtfDailyNavRow> = rows
+                .iter()
+                .map(|(d, nav, is_div)| crate::core::db::EtfDailyNavRow {
+                    fund_code: code.to_string(),
+                    trade_date: d.format("%Y-%m-%d").to_string(),
+                    close: None,
+                    amount_yi: None,
+                    unit_nav: Some(*nav),
+                    acc_nav: None,
+                    is_dividend_day: Some(*is_div),
+                    premium_pct: None,
+                    source: active_source.clone(),
+                    fetched_at: now_cst().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                })
+                .collect();
+            let _ = db.upsert_etf_daily_nav(code, &db_rows, &active_source);
+            let last = db_rows.last().map(|r| r.trade_date.as_str());
+            let _ = db.record_sync_success(DatasetId::EtfNav.as_str(), code, last, &active_source);
+        }
+    }
+    Ok((rows, divs, stale))
 }
 /// 纯解析蛋卷单个指数估值快照：`(YYYY-MM-DD, pe, pb, dividend_yield_pct)`。
 pub fn parse_danjuan_detail(
@@ -983,27 +1049,50 @@ pub fn index_pe_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
             )
             .map_err(|e| anyhow!("{e}"))?;
 
+        let mut seen_online_dates: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut combined: Vec<(String, f64)> = Vec::new();
         for (raw_d, v) in &outcome.value {
             let d = normalize_date(raw_d);
             if d.len() == 10 {
-                merged.insert(d, *v);
+                seen_online_dates.insert(d.clone());
+                combined.push((d, *v));
             }
         }
+        for (d, v) in &merged {
+            if !seen_online_dates.contains(d) {
+                combined.push((d.clone(), *v));
+            }
+        }
+        combined.sort_by(|a, b| a.0.cmp(&b.0));
         if !outcome.stale {
             if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
-                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
-                    .value
-                    .iter()
-                    .filter_map(|(raw_d, pe)| {
-                        let d = normalize_date(raw_d);
-                        (d.len() == 10 && *pe > 0.0).then_some((d, Some(*pe), None, None))
+                let mut online_by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+                for (raw_d, pe) in &outcome.value {
+                    let d = normalize_date(raw_d);
+                    if d.len() == 10 {
+                        online_by_date.entry(d).or_default().push(*pe);
+                    }
+                }
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = online_by_date
+                    .into_iter()
+                    .filter_map(|(d, vals)| {
+                        let valid: Vec<f64> = vals
+                            .into_iter()
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v <= crate::core::valuation::PE_MAX)
+                            .collect();
+                        if !valid.is_empty() && valid.iter().all(|v| (*v - valid[0]).abs() < 1e-9) {
+                            Some((d, Some(valid[0]), None, None))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
                 let _ = db.record_sync_success(
                     DatasetId::IndexPe.as_str(),
                     code,
-                    merged.keys().next_back().map(String::as_str),
+                    db_rows.last().map(|r| r.0.as_str()),
                     &outcome.active_source,
                 );
             }
@@ -1012,11 +1101,7 @@ pub fn index_pe_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
         }
         let stale = outcome.stale;
         let active_source = outcome.active_source.clone();
-        Ok(Cached::from_route(
-            merged.into_iter().collect(),
-            stale,
-            active_source,
-        ))
+        Ok(Cached::from_route(combined, stale, active_source))
     })
 }
 /// 统一获取指数 PB 序列（danjuan 历史+快照，写入/读取 SQLite `index_valuation` 增量库）。
@@ -1059,27 +1144,50 @@ pub fn index_pb_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
                 }
             }
         }
+        let mut seen_online_dates: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut combined: Vec<(String, f64)> = Vec::new();
         for (raw_d, v) in &outcome.value {
             let d = normalize_date(raw_d);
             if d.len() == 10 {
-                merged.insert(d, *v);
+                seen_online_dates.insert(d.clone());
+                combined.push((d, *v));
             }
         }
+        for (d, v) in &merged {
+            if !seen_online_dates.contains(d) {
+                combined.push((d.clone(), *v));
+            }
+        }
+        combined.sort_by(|a, b| a.0.cmp(&b.0));
         if !outcome.stale {
             if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
-                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
-                    .value
-                    .iter()
-                    .filter_map(|(raw_d, pb)| {
-                        let d = normalize_date(raw_d);
-                        (d.len() == 10 && *pb > 0.0).then_some((d, None, Some(*pb), None))
+                let mut online_by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+                for (raw_d, pb) in &outcome.value {
+                    let d = normalize_date(raw_d);
+                    if d.len() == 10 {
+                        online_by_date.entry(d).or_default().push(*pb);
+                    }
+                }
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = online_by_date
+                    .into_iter()
+                    .filter_map(|(d, vals)| {
+                        let valid: Vec<f64> = vals
+                            .into_iter()
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 200.0)
+                            .collect();
+                        if !valid.is_empty() && valid.iter().all(|v| (*v - valid[0]).abs() < 1e-9) {
+                            Some((d, None, Some(valid[0]), None))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
                 let _ = db.record_sync_success(
                     DatasetId::IndexPb.as_str(),
                     code,
-                    merged.keys().next_back().map(String::as_str),
+                    db_rows.last().map(|r| r.0.as_str()),
                     &outcome.active_source,
                 );
             }
@@ -1088,11 +1196,7 @@ pub fn index_pb_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
         }
         let stale = outcome.stale;
         let active_source = outcome.active_source.clone();
-        Ok(Cached::from_route(
-            merged.into_iter().collect(),
-            stale,
-            active_source,
-        ))
+        Ok(Cached::from_route(combined, stale, active_source))
     })
 }
 /// 统一获取指数股息率序列（csindex indicator.xls / danjuan 备源 + SQLite 持久化与降级）。
@@ -1149,27 +1253,50 @@ pub fn index_dividend_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>
                 }
             }
         }
+        let mut seen_online_dates: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut combined: Vec<(String, f64)> = Vec::new();
         for (raw_d, v) in &outcome.value {
             let d = normalize_date(raw_d);
             if d.len() == 10 {
-                merged.insert(d, *v);
+                seen_online_dates.insert(d.clone());
+                combined.push((d, *v));
             }
         }
+        for (d, v) in &merged {
+            if !seen_online_dates.contains(d) {
+                combined.push((d.clone(), *v));
+            }
+        }
+        combined.sort_by(|a, b| a.0.cmp(&b.0));
         if !outcome.stale {
             if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
-                let db_rows: Vec<crate::core::db::IndexValuationPoint> = outcome
-                    .value
-                    .iter()
-                    .filter_map(|(raw_d, dy)| {
-                        let d = normalize_date(raw_d);
-                        (d.len() == 10 && *dy >= 0.0).then_some((d, None, None, Some(*dy)))
+                let mut online_by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+                for (raw_d, dy) in &outcome.value {
+                    let d = normalize_date(raw_d);
+                    if d.len() == 10 {
+                        online_by_date.entry(d).or_default().push(*dy);
+                    }
+                }
+                let db_rows: Vec<crate::core::db::IndexValuationPoint> = online_by_date
+                    .into_iter()
+                    .filter_map(|(d, vals)| {
+                        let valid: Vec<f64> = vals
+                            .into_iter()
+                            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= crate::core::valuation::YIELD_MAX)
+                            .collect();
+                        if !valid.is_empty() && valid.iter().all(|v| (*v - valid[0]).abs() < 1e-9) {
+                            Some((d, None, None, Some(valid[0])))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 let _ = db.upsert_index_valuation(code, &db_rows, &outcome.active_source);
                 let _ = db.record_sync_success(
                     DatasetId::IndexDividend.as_str(),
                     code,
-                    merged.keys().next_back().map(String::as_str),
+                    db_rows.last().map(|r| r.0.as_str()),
                     &outcome.active_source,
                 );
             }
@@ -1178,28 +1305,38 @@ pub fn index_dividend_series_for(code: &str) -> Result<Cached<Vec<(String, f64)>
         }
         let stale = outcome.stale;
         let active_source = outcome.active_source.clone();
-        Ok(Cached::from_route(
-            merged.into_iter().collect(),
-            stale,
-            active_source,
-        ))
+        Ok(Cached::from_route(combined, stale, active_source))
     })
 }
 pub fn ah_premium_from_series(series: &[(String, f64)]) -> Result<AhPremiumInfo> {
-    let (as_of, value) = series
+    let mut parsed: Vec<(chrono::NaiveDate, f64)> = series
+        .iter()
+        .filter_map(|(raw_d, v)| {
+            let d = chrono::NaiveDate::parse_from_str(&normalize_date(raw_d), "%Y-%m-%d").ok()?;
+            v.is_finite().then_some((d, *v))
+        })
+        .collect();
+    parsed.sort_by_key(|(d, _)| *d);
+    let (eval_date, value) = parsed
         .last()
-        .cloned()
+        .copied()
         .ok_or_else(|| anyhow!("AH_PREMIUM_PARSE_FAILED"))?;
-    let vals: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
+    let start_date = eval_date
+        .checked_sub_months(chrono::Months::new(60))
+        .unwrap_or(eval_date - chrono::Duration::days(365 * 5));
+    let vals: Vec<f64> = parsed
+        .into_iter()
+        .filter(|(d, _)| *d >= start_date && *d <= eval_date)
+        .map(|(_, v)| v)
+        .collect();
     let ah_premium_pct = if vals.len() >= 250 {
-        let less_or_eq = vals.iter().filter(|&&v| v <= value).count();
-        Some((less_or_eq as f64) / (vals.len() as f64))
+        Some(valuation::percentile_rank(&vals, value))
     } else {
         None
     };
     Ok(AhPremiumInfo {
         value,
-        as_of,
+        as_of: eval_date.format("%Y-%m-%d").to_string(),
         source: "东方财富 HSAHP".into(),
         ah_premium_pct,
         sample_days: vals.len(),
@@ -2727,14 +2864,22 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
     } else {
         breadth_date.clone()
     };
-    // 本次抓取是否用到了旧日期缓存/Pack；回退日期在 source_note 里如实标注。
-    let stale = !stale_dates.is_empty() || breadth_outcome.stale || pack_used;
+    // 本次抓取是否用到了旧日期缓存/Pack/SQLite 降级；回退日期在 source_note 里如实标注。
+    let sqlite_used = sources.iter().any(|s| s.origin == "sqlite");
+    let stale = !stale_dates.is_empty()
+        || breadth_outcome.stale
+        || pack_used
+        || sources.iter().any(|s| s.stale);
     if stale {
         let shown: Vec<String> = stale_dates.iter().map(|d| format_cache_date(d)).collect();
         if !shown.is_empty() {
             notes.push(format!("部分数据为旧缓存（{}）", shown.join(", ")));
         }
+        if sqlite_used {
+            notes.push("部分数据降级自本地数据库".to_string());
+        }
     }
+    let degraded_note = sqlite_used.then(|| "部分行情/估值源已降级读取本地 SQLite 历史库".to_string());
     let (pack_id, pack_as_of) = if pack_used {
         match &pack_attempt {
             Ok(loaded) => {
@@ -2807,7 +2952,7 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
         valuation_scissors: valuation_scissors.as_ref().and_then(|s| {
             compute_valuation_scissors("000300", s.core_pe, "000905", s.style_pe, &s.as_of)
         }),
-        degraded_note: None,
+        degraded_note,
     })
 }
 pub fn csindex_pe_series(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
@@ -2857,7 +3002,7 @@ pub fn bond10_series_with(force: bool) -> Result<Cached<Vec<(String, f64)>>> {
                 let db_rows: Vec<(String, Option<f64>)> = outcome
                     .value
                     .iter()
-                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0 && *v <= crate::core::valuation::YIELD_MAX)
                     .map(|(d, v)| (normalize_date(d), Some(*v)))
                     .filter(|(d, _)| d.len() == 10)
                     .collect();

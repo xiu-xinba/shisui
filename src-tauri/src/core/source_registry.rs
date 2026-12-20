@@ -384,22 +384,25 @@ impl SourceRouter {
         self.breaker.is_open(dataset, source_id, now_unix_secs())
     }
 
+    pub fn record_source_success(&self, dataset: DatasetId, source_id: &str) {
+        self.breaker.record_success(dataset, source_id);
+    }
+
+    pub fn record_source_failure(&self, dataset: DatasetId, source_id: &str) {
+        self.breaker.record_failure(dataset, source_id, now_unix_secs());
+    }
+
     pub fn ordered_sources(&self, dataset: DatasetId, preferred: Option<&[&str]>) -> Vec<&'static str> {
         let registered: Vec<&'static str> = sources_for(dataset).into_iter().map(|s| s.id).collect();
         let Some(pref) = preferred else {
             return registered;
         };
-        let mut out = Vec::with_capacity(registered.len());
+        let mut out = Vec::with_capacity(pref.len().min(registered.len()));
         for id in pref {
             if let Some(found) = registered.iter().copied().find(|r| r == id) {
                 if !out.contains(&found) {
                     out.push(found);
                 }
-            }
-        }
-        for r in registered {
-            if !out.contains(&r) {
-                out.push(r);
             }
         }
         out
@@ -896,6 +899,10 @@ mod tests {
         assert_eq!(degraded.value, "db_cached_breadth");
         assert_eq!(degraded.active_source, "sqlite_local");
         assert!(degraded.stale);
+
+        // preferred 是显式白名单：未列出的 csindex/cnindex 不得被重新追加，以免误触跨标的熔断。
+        let restricted = router.ordered_sources(DatasetId::IndexDaily, Some(&["sina", "tencent"]));
+        assert_eq!(restricted, vec!["sina", "tencent"]);
 
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();

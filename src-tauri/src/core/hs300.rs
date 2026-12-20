@@ -17,7 +17,31 @@ pub const BREADTH_METHOD_VERSION: &str = "hs300-ma200-v1";
 pub const BREADTH_MA_WINDOW: usize = 200;
 /// 已登记且经本次 SSE 探测确认可用的沪市 HS300 ETF；深市 159919 因官方接口不可用保持 missing。
 pub const DEFAULT_FUND_CODES: &[&str] = &["510300"];
-pub const FLOW_NOTE: &str = "份额变动估算，非官方净流入；仅相邻交易日、份额与当日单位净值均可用且无拆分/合并标记时计算；null 表示缺失";
+pub const FLOW_NOTE: &str = "份额变动估算，非官方净流入；仅相邻交易日、份额与当日单位净值均可用时计算（当前未自动接入拆分/合并事件检测，异常跳变请人工核对）；null 表示缺失";
+const MAX_XLS_BYTES: usize = 10 * 1024 * 1024;
+const MAX_XLS_ROWS: usize = 10_000;
+const MAX_XLS_COLS: usize = 100;
+const MAX_CSV_ROWS: usize = 10_000;
+const MAX_SYNC_CODES: usize = 50;
+const MAX_CNINFO_PAGES: u32 = 5;
+const CNINFO_PAGE_SIZE: u32 = 30;
+static RESEARCH_SYNC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct SyncFlightGuard;
+impl SyncFlightGuard {
+    fn acquire() -> Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        if RESEARCH_SYNC_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("RESEARCH_SYNC_BUSY: 已有研究数据同步任务正在运行".to_string());
+        }
+        Ok(Self)
+    }
+}
+impl Drop for SyncFlightGuard {
+    fn drop(&mut self) {
+        RESEARCH_SYNC_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 pub const CSINDEX_CONS_URL: &str = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/{code}cons.xls";
 pub const CSINDEX_WEIGHT_URL: &str = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/closeweight/{code}closeweight.xls";
 pub const SSE_ETF_SHARE_URL: &str = "https://query.sse.com.cn/commonQuery.do?isPagination=true&sqlId=COMMON_SSE_ZQPZ_ETFZL_ETFJBXX_JJGM_MOREN_L&SEC_CODE={code}&pageHelp.pageSize=30";
@@ -109,10 +133,16 @@ pub fn parse_csindex_cons_xls(index_code: &str, bytes: &[u8]) -> Result<CsindexC
     if index_code.trim().is_empty() || !index_code.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("CSINDEX_INVALID_INDEX_CODE".to_string());
     }
+    if bytes.len() > MAX_XLS_BYTES {
+        return Err("CSINDEX_XLS_TOO_LARGE: limit=10MiB".to_string());
+    }
     let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
         .map_err(|e| format!("CSINDEX_XLS_PARSE_FAILED: {e}"))?;
     let range = wb.worksheet_range_at(0).ok_or_else(|| "CSINDEX_XLS_NO_SHEET".to_string())?
         .map_err(|e| format!("CSINDEX_XLS_READ_FAILED: {e}"))?;
+    if range.height() > MAX_XLS_ROWS || range.width() > MAX_XLS_COLS {
+        return Err(format!("CSINDEX_XLS_DIMENSION_LIMIT: {}x{}", range.height(), range.width()));
+    }
     let (hdr_idx, headers) = find_header(&range).ok_or_else(|| "CSINDEX_XLS_SCHEMA_CHANGED: 缺少成份券代码表头".to_string())?;
     let code_idx = header_col(headers, &["成份券代码", "成分券代码", "constituent code", "证券代码"]).ok_or_else(|| "CSINDEX_XLS_SCHEMA_CHANGED: code".to_string())?;
     let date_idx = header_col(headers, &["日期", "date", "样本日期"]);
@@ -151,10 +181,16 @@ pub fn parse_csindex_weight_xls(index_code: &str, bytes: &[u8], fallback_date: O
     if index_code.trim().is_empty() || !index_code.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("CSINDEX_INVALID_INDEX_CODE".to_string());
     }
+    if bytes.len() > MAX_XLS_BYTES {
+        return Err("CSINDEX_WEIGHT_XLS_TOO_LARGE: limit=10MiB".to_string());
+    }
     let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
         .map_err(|e| format!("CSINDEX_WEIGHT_XLS_PARSE_FAILED: {e}"))?;
     let range = wb.worksheet_range_at(0).ok_or_else(|| "CSINDEX_WEIGHT_XLS_NO_SHEET".to_string())?
         .map_err(|e| format!("CSINDEX_WEIGHT_XLS_READ_FAILED: {e}"))?;
+    if range.height() > MAX_XLS_ROWS || range.width() > MAX_XLS_COLS {
+        return Err(format!("CSINDEX_WEIGHT_XLS_DIMENSION_LIMIT: {}x{}", range.height(), range.width()));
+    }
     let (hdr_idx, headers) = find_header(&range).ok_or_else(|| "CSINDEX_WEIGHT_XLS_SCHEMA_CHANGED: 缺少代码表头".to_string())?;
     let code_idx = header_col(headers, &["成份券代码", "成分券代码", "constituent code", "证券代码"]).ok_or_else(|| "CSINDEX_WEIGHT_XLS_SCHEMA_CHANGED: code".to_string())?;
     let date_idx = header_col(headers, &["日期", "date", "样本日期"]);
@@ -183,7 +219,7 @@ pub fn parse_csindex_weight_xls(index_code: &str, bytes: &[u8], fallback_date: O
     Ok(CsindexWeightSnapshot { weight_as_of: dates.last().cloned(), rows })
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
+fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -194,6 +230,7 @@ fn parse_csv_line(line: &str) -> Vec<String> {
                 if chars.peek() == Some(&'"') { cur.push('"'); chars.next(); } else { quoted = false; }
             } else { cur.push(ch); }
         } else if ch == '"' {
+            if !cur.trim().is_empty() { return Err("CONSTITUENTS_CSV_INVALID_QUOTE".to_string()); }
             quoted = true;
         } else if ch == ',' {
             out.push(cur.trim().to_string());
@@ -202,16 +239,19 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             cur.push(ch);
         }
     }
+    if quoted { return Err("CONSTITUENTS_CSV_UNCLOSED_QUOTE".to_string()); }
     out.push(cur.trim().to_string());
-    out
+    Ok(out)
 }
 
 /// 手动/CSV 调整事件导入（Q2）：必须给出 announced_at / observed_as_of / source，
 /// 严格校验日期；只入库，不自动补全未覆盖的历史区间。
 pub fn parse_constituents_csv(text: &str) -> Result<Vec<ResearchIndexConstituent>, String> {
+    if text.len() > 4 * 1024 * 1024 { return Err("CONSTITUENTS_CSV_TOO_LARGE: limit=4MiB".to_string()); }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
     let header_line = lines.next().ok_or_else(|| "CONSTITUENTS_CSV_EMPTY".to_string())?;
-    let headers: Vec<String> = parse_csv_line(header_line).into_iter().map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase()).collect();
+    let headers: Vec<String> = parse_csv_line(header_line)?.into_iter().map(|h| h.trim().to_lowercase()).collect();
     let need = |name: &str| -> Result<usize, String> {
         headers.iter().position(|h| h == name).ok_or_else(|| format!("CONSTITUENTS_CSV_HEADER_MISSING: {name}"))
     };
@@ -225,7 +265,8 @@ pub fn parse_constituents_csv(text: &str) -> Result<Vec<ResearchIndexConstituent
     let fetched_at = fetched_at_now();
     let mut rows = Vec::new();
     for (n, line) in lines.enumerate() {
-        let cols = parse_csv_line(line);
+        if n >= MAX_CSV_ROWS { return Err(format!("CONSTITUENTS_CSV_TOO_MANY_ROWS: limit={MAX_CSV_ROWS}")); }
+        let cols = parse_csv_line(line)?;
         let get = |i: usize| cols.get(i).map(|s| s.as_str()).unwrap_or("");
         let index_code = if i_index == usize::MAX { HS300_CODE.to_string() } else { get(i_index).to_string() };
         let con_code = get(i_code).to_string();
@@ -272,7 +313,10 @@ pub fn fetch_csindex_weight_bytes(index_code: &str) -> Result<Vec<u8>, String> {
 pub fn sync_csindex_snapshot(db: &mut ShisuiDb) -> Vec<SourceSyncOutcome> {
     let mut out = Vec::new();
     match fetch_csindex_cons_bytes(HS300_CODE).and_then(|b| parse_csindex_cons_xls(HS300_CODE, &b)).and_then(|snap| {
-        let n = db.upsert_index_constituents(&snap.rows)?;
+        let n = match snap.snapshot_date.as_deref() {
+            Some(date) => db.sync_csindex_constituents_snapshot(HS300_CODE, date, &snap.rows)?,
+            None => db.upsert_index_constituents(&snap.rows)?,
+        };
         Ok((n, snap.snapshot_date))
     }) {
         Ok((rows, as_of)) => {
@@ -621,18 +665,20 @@ pub fn sync_hs300_breadth(db: &mut ShisuiDb, as_of: &str) -> SourceSyncOutcome {
         }
         Err(e) => return SourceSyncOutcome { source: "eastmoney_qfq+csindex_pit".into(), dataset: "BreadthMa200".into(), ok: false, rows: 0, as_of: Some(as_of.into()), status: "missing".into(), error: Some(e) },
     };
-    let mut series_by_code: BTreeMap<String, Vec<StockDailyAdjRow>> = BTreeMap::new();
+    let mut fetched_rows: Vec<(String, Vec<StockDailyAdjRow>)> = Vec::new();
     let mut fetch_errors = 0usize;
     let mut last_err: Option<String> = None;
     for (idx, row) in constituents.iter().enumerate() {
         match fetch_stock_daily_qfq(&row.con_code, 320, as_of) {
-            Ok(rows) => {
-                if let Err(e) = db.upsert_stock_daily_adj(&rows) { fetch_errors += 1; last_err = Some(e); }
-                else { series_by_code.insert(row.con_code.clone(), rows); }
-            }
+            Ok(rows) => fetched_rows.push((row.con_code.clone(), rows)),
             Err(e) => { fetch_errors += 1; last_err = Some(e); }
         }
         if idx + 1 < constituents.len() { std::thread::sleep(std::time::Duration::from_millis(30)); }
+    }
+    let mut series_by_code: BTreeMap<String, Vec<StockDailyAdjRow>> = BTreeMap::new();
+    for (code, rows) in fetched_rows {
+        if let Err(e) = db.upsert_stock_daily_adj(&rows) { fetch_errors += 1; last_err = Some(e); }
+        else { series_by_code.insert(code, rows); }
     }
     let calc = compute_ma200_breadth_from_series(&constituents, &series_by_code, as_of);
     let db_row = IndexBreadthDailyRow {
@@ -740,7 +786,17 @@ pub fn fetch_cninfo_org_id(stock_code: &str) -> Result<String, String> {
     parse_cninfo_org_id_lookup(&text, stock_code)
 }
 
-pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<(String, String)>, String> {
+fn cninfo_column_for_code(code: &str) -> &'static str {
+    if code.starts_with("92") || code.starts_with('4') || code.starts_with('8') {
+        "bjse"
+    } else if code.starts_with('6') || code.starts_with('5') || code.starts_with('9') {
+        "sse"
+    } else {
+        "szse"
+    }
+}
+
+pub fn build_cninfo_form_page(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str, page_num: u32) -> Result<Vec<(String, String)>, String> {
     let code = stock_code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) { return Err(format!("CNINFO_INVALID_STOCK_CODE: {stock_code}")); }
     if !valid_iso_date(start_date) || !valid_iso_date(end_date) || start_date > end_date { return Err("CNINFO_INVALID_DATE_RANGE".to_string()); }
@@ -752,9 +808,9 @@ pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Optio
     Ok(vec![
         ("stock".into(), stock),
         ("tabName".into(), "fulltext".into()),
-        ("pageSize".into(), "30".into()),
-        ("pageNum".into(), "1".into()),
-        ("column".into(), "szse".into()),
+        ("pageSize".into(), CNINFO_PAGE_SIZE.to_string()),
+        ("pageNum".into(), page_num.max(1).to_string()),
+        ("column".into(), cninfo_column_for_code(code).into()),
         ("category".into(), category.unwrap_or("").to_string()),
         ("plate".into(), String::new()),
         ("seDate".into(), se_date),
@@ -766,6 +822,11 @@ pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Optio
     ])
 }
 
+#[cfg(test)]
+pub fn build_cninfo_form(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<(String, String)>, String> {
+    build_cninfo_form_page(stock_code, org_id, category, start_date, end_date, 1)
+}
+
 /// opt-in 定向公告元数据查询（仅调用方显式传入代码/日期范围；默认路径不调用）。
 pub fn fetch_cninfo_announcements(stock_code: &str, org_id: Option<&str>, category: Option<&str>, start_date: &str, end_date: &str) -> Result<Vec<AnnouncementRow>, String> {
     let resolved;
@@ -773,11 +834,29 @@ pub fn fetch_cninfo_announcements(stock_code: &str, org_id: Option<&str>, catego
         Some(o) => Some(o),
         None => { resolved = fetch_cninfo_org_id(stock_code)?; Some(resolved.as_str()) }
     };
-    let pairs = build_cninfo_form(stock_code, org, category, start_date, end_date)?;
-    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let text = crate::core::data::http_post_form(CNINFO_QUERY_URL, Some(CNINFO_REFERER), &refs, "cninfo_public_query", DatasetId::Announcements)
-        .map_err(|e| format!("CNINFO_FETCH_FAILED: {e:#}"))?;
-    parse_cninfo_announcements_payload(&text, stock_code, category)
+    let mut by_id: BTreeMap<String, AnnouncementRow> = BTreeMap::new();
+    for page_num in 1..=MAX_CNINFO_PAGES {
+        let pairs = build_cninfo_form_page(stock_code, org, category, start_date, end_date, page_num)?;
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let text = crate::core::data::http_post_form(CNINFO_QUERY_URL, Some(CNINFO_REFERER), &refs, "cninfo_public_query", DatasetId::Announcements)
+            .map_err(|e| format!("CNINFO_FETCH_FAILED: {e:#}"))?;
+        let has_more = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("hasMore").and_then(|h| h.as_bool()))
+            .unwrap_or(false);
+        let rows = parse_cninfo_announcements_payload(&text, stock_code, category)?;
+        let count = rows.len();
+        for row in rows {
+            by_id.insert(row.announcement_id.clone(), row);
+        }
+        if !has_more && count < CNINFO_PAGE_SIZE as usize {
+            break;
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    Ok(by_id.into_values().collect())
 }
 
 /// 仅由显式 opt-in 路径调用；codes 为空不发起任何网络请求。
@@ -1055,6 +1134,16 @@ pub struct SyncResearchReport {
 
 /// 统一同步入口：默认 csindex + sse + breadth；公告仅在显式 sources 包含 announcements 且提供 codes 时运行。
 pub fn sync_research_data(db: &mut ShisuiDb, opts: &SyncResearchOptions) -> SyncResearchReport {
+    let _sync_guard = match SyncFlightGuard::acquire() {
+        Ok(g) => g,
+        Err(e) => return SyncResearchReport { ok: false, as_of: opts.as_of.clone().unwrap_or_default(), generated_at: fetched_at_now(), results: vec![SourceSyncOutcome { source: "sync".into(), dataset: "all".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(e) }] },
+    };
+    if opts.fund_codes.as_ref().is_some_and(|v| v.len() > MAX_SYNC_CODES) {
+        return SyncResearchReport { ok: false, as_of: opts.as_of.clone().unwrap_or_default(), generated_at: fetched_at_now(), results: vec![SourceSyncOutcome { source: "sync".into(), dataset: "EtfShares".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("TOO_MANY_FUND_CODES: limit={MAX_SYNC_CODES}")) }] };
+    }
+    if opts.announcement_codes.len() > MAX_SYNC_CODES {
+        return SyncResearchReport { ok: false, as_of: opts.as_of.clone().unwrap_or_default(), generated_at: fetched_at_now(), results: vec![SourceSyncOutcome { source: "sync".into(), dataset: "Announcements".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("TOO_MANY_ANNOUNCEMENT_CODES: limit={MAX_SYNC_CODES}")) }] };
+    }
     let as_of = match opts.as_of.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) if valid_iso_date(s) => s.to_string(),
         Some(s) => return SyncResearchReport { ok: false, as_of: s.to_string(), generated_at: fetched_at_now(), results: vec![SourceSyncOutcome { source: "sync".into(), dataset: "all".into(), ok: false, rows: 0, as_of: None, status: "missing".into(), error: Some(format!("INVALID_AS_OF: {s}")) }] },
@@ -1282,6 +1371,12 @@ mod tests {
         let form = build_cninfo_form("000001", Some("gssz0000001"), Some("category_ndbg_szsh"), "2026-01-01", "2026-03-31").unwrap();
         assert!(form.iter().any(|(k, v)| k == "stock" && v == "000001,gssz0000001"));
         assert!(form.iter().any(|(k, v)| k == "seDate" && v == "2026-01-01~2026-03-31"));
+        assert!(form.iter().any(|(k, v)| k == "column" && v == "szse"));
+        let sh_form = build_cninfo_form("600519", None, None, "2026-01-01", "2026-03-31").unwrap();
+        assert!(sh_form.iter().any(|(k, v)| k == "column" && v == "sse"));
+        let bj_form = build_cninfo_form("920001", None, None, "2026-01-01", "2026-03-31").unwrap();
+        assert!(bj_form.iter().any(|(k, v)| k == "column" && v == "bjse"));
+        assert!(parse_constituents_csv("index_code,con_code,effective_from,announced_at,observed_as_of,source\n000300,\"600519,2025-01-02,2024-12-20,2025-01-02,x\n").is_err());
         assert!(build_cninfo_form("000001", None, None, "2026-04-01", "2026-03-01").is_err());
         assert!(build_cninfo_form("000001;drop", None, None, "2026-03-01", "2026-04-01").is_err());
         let lookup = r#"[{"code":"000001","orgId":"gssz0000001","category":"A股"},{"code":"159919","orgId":"other"}]"#;

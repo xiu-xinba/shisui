@@ -158,13 +158,10 @@ pub enum Lookup {
 
 /// 以 6 位基金代码查映射（代码规范化去引号/空白）。
 pub fn lookup(fund_code: &str) -> Lookup {
-    let code: String = fund_code
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
+    let code = fund_code.trim().trim_matches('"').trim_matches('\'');
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Lookup::Unknown;
+    }
     let Some(entry) = registry().iter().find(|e| e.fund_code == code) else {
         return Lookup::Unknown;
     };

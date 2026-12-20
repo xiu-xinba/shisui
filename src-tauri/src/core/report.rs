@@ -74,7 +74,7 @@ fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnap
         &data_dir,
         store::load_holdings,
         data::holding_quotes,
-        data::sina_kline,
+        |symbol, datalen| data::sina_kline_with(symbol, datalen, true),
     )
 }
 
@@ -155,7 +155,7 @@ where
 
     // B3.2：日报与桌面共用 holding_quotes；技术观察的 250 条只用于指标。
     let codes: Vec<String> = results.iter().map(|r| r.holding.code.trim().to_string()).collect();
-    let quote_map: std::collections::BTreeMap<String, data::QuotePoint> = holding_quotes(&codes, false)
+    let quote_map: std::collections::BTreeMap<String, data::QuotePoint> = holding_quotes(&codes, true)
         .into_iter()
         .map(|q| (q.code.clone(), q))
         .collect();
@@ -354,7 +354,7 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     let _ = writeln!(out, "| 核心行情日 | {} |", if snap.core_date.is_empty() { "—" } else { &snap.core_date });
     let _ = writeln!(out, "| 数据日期 | {} |", snap.trade_date);
     let temperature_missing =
-        snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature <= 0.0;
+        snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature < 0.0;
     if temperature_missing || snap.temperature_stale {
         let fallback = if snap.temperature_stale {
             "TEMPERATURE_INPUT_STALE"
@@ -1514,7 +1514,7 @@ mod hs300_report_tests {
         std::fs::create_dir_all(dir.join("cache")).unwrap();
         let target = data::current_kline_target();
         let target_text = target.format("%Y-%m-%d").to_string();
-        let today = chrono::Local::now().format("%Y%m%d").to_string();
+        let today = data::today_yyyymmdd();
         // 短缓存（供 holding_quotes / 桌面现价与日报共享报价）末价 5；
         // 长缓存（供 250 日技术观察）末价 4，故意与短缓存不同以捕获旧 4 元回退。
         let short = serde_json::json!([{"date": target_text, "close": 5.0, "volume": 100.0}]);
@@ -1569,7 +1569,7 @@ mod hs300_report_tests {
                     ..Default::default()
                 }])
             },
-            |codes, force| data::holding_quotes_with_cache_dir(&cache_dir, codes, force),
+            |codes, _force| data::holding_quotes_with_cache_dir(&cache_dir, codes, false),
             |symbol, datalen| data::sina_kline_with_cache_dir(&cache_dir, symbol, datalen, false),
         )
         .expect("offline report core");

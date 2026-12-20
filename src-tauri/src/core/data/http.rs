@@ -54,6 +54,7 @@ pub fn guarded_agent() -> ureq::Agent {
         .get_or_init(|| {
             ureq::AgentBuilder::new()
                 .resolver(crate::core::ai_endpoint::DataResolver)
+                .redirects(0)
                 .build()
         })
         .clone()
@@ -203,12 +204,26 @@ pub fn target_trading_day(
     match calendar.is_trading_day(as_of) {
         DayStatus::Trading if after_close => as_of,
         DayStatus::Trading | DayStatus::Closed => {
-            calendar.previous_trading_day(as_of).unwrap_or(as_of)
+            calendar.previous_trading_day(as_of).unwrap_or_else(|| {
+                let mut day = as_of.pred_opt().unwrap_or(as_of);
+                while crate::core::trading_calendar::is_weekend(day)
+                    || matches!(calendar.is_trading_day(day), DayStatus::Closed)
+                {
+                    match day.pred_opt() {
+                        Some(prev) => day = prev,
+                        None => break,
+                    }
+                }
+                day
+            })
         }
         DayStatus::Unknown => {
-            // 日历未覆盖该年份（如 2027+）：至少排除周末，否则周末会被当成目标交易日，
-            // 整条序列因缺该日行而被判不完整。节假日仍无法识别，属已知缺口。
-            let mut day = as_of;
+            // 日历未覆盖该年份（如 2027+）：排除周末；盘前还需回退到上一工作日。
+            let mut day = if after_close {
+                as_of
+            } else {
+                as_of.pred_opt().unwrap_or(as_of)
+            };
             while crate::core::trading_calendar::is_weekend(day) {
                 match day.pred_opt() {
                     Some(prev) => day = prev,
@@ -228,13 +243,54 @@ pub fn cst_offset() -> chrono::FixedOffset {
 pub fn now_cst() -> chrono::DateTime<chrono::FixedOffset> {
     chrono::Utc::now().with_timezone(&cst_offset())
 }
-/// 当前应作为“最新完整交易日”的目标日（收盘前为上一交易日）。
-pub fn current_kline_target() -> chrono::NaiveDate {
+/// 指定日历目录与时刻的“最新完整交易日”目标日（合并上年与当年日历，正确处理跨年）。
+pub(crate) fn kline_target_in(
+    cal_dir: &std::path::Path,
+    now: chrono::DateTime<chrono::FixedOffset>,
+) -> chrono::NaiveDate {
     use chrono::Timelike;
+    let year = chrono::Datelike::year(&now);
+    let calendar = crate::core::trading_calendar::TradingCalendar::load_years(cal_dir, [year - 1, year]);
+    let as_of = now.date_naive();
+    let after_close = now.hour() >= 15;
+    target_trading_day(&calendar, as_of, after_close)
+}
+/// 当前应作为“最新完整交易日”的目标日（收盘前为上一交易日；跨年初同时合并上年日历）。
+pub fn current_kline_target() -> chrono::NaiveDate {
     let now = now_cst();
-    let calendar = crate::core::trading_calendar::TradingCalendar::load(
-        &crate::core::trading_calendar::calendar_dir(),
-        chrono::Datelike::year(&now),
-    );
-    target_trading_day(&calendar, now.date_naive(), now.hour() >= 15)
+    let cal_dir = crate::core::trading_calendar::calendar_dir();
+    kline_target_in(&cal_dir, now)
+}
+
+#[cfg(test)]
+mod kline_target_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn kline_target_handles_cross_year_without_returning_closed_holiday() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("http-cal-cross-year-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cal_2025 = r#"{"year":2025,"market":"cn","source":"exchange_notice","source_urls":["https://www.sse.com.cn/"],"published_at":"2024-12-20","generated_at":"2024-12-20T00:00:00Z","inferred":false,"open_days":["2025-12-31"]}"#;
+        let cal_2026 = r#"{"year":2026,"market":"cn","source":"exchange_notice","source_urls":["https://www.sse.com.cn/"],"published_at":"2025-12-20","generated_at":"2025-12-20T00:00:00Z","inferred":false,"open_days":["2026-01-05"]}"#;
+        std::fs::write(dir.join("2025.json"), cal_2025).unwrap();
+        std::fs::write(dir.join("2026.json"), cal_2026).unwrap();
+
+        let jan5_preclose = cst_offset().with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+        let jan2_holiday = cst_offset().with_ymd_and_hms(2026, 1, 2, 10, 0, 0).unwrap();
+        let expected = chrono::NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        assert_eq!(kline_target_in(&dir, jan5_preclose), expected);
+        assert_eq!(kline_target_in(&dir, jan2_holiday), expected);
+
+        // 即使缺少 2025.json，也不得把 2026-01-02（已知休市日）当作目标日。
+        std::fs::remove_file(dir.join("2025.json")).unwrap();
+        let no_prev = kline_target_in(&dir, jan5_preclose);
+        assert_ne!(no_prev, chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
+        assert_eq!(no_prev, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

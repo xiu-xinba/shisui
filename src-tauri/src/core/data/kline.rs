@@ -9,7 +9,6 @@ use std::time::Duration;
 use super::valuation;
 use super::*;
 
-#[cfg(test)]
 pub fn kline_latest_date(points: &[IndexPoint]) -> Option<chrono::NaiveDate> {
     points
         .iter()
@@ -184,7 +183,13 @@ pub fn eastmoney_secid(symbol: &str) -> Option<String> {
             return Some(format!("0.{code}"));
         }
     } else if s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()) {
-        if s.starts_with("51") || s.starts_with("56") || s.starts_with("58") || s.starts_with("60") || s.starts_with("68") {
+        if matches!(s.as_str(), "000001" | "000016" | "000300" | "000688" | "000905" | "000922")
+            || s.starts_with("51")
+            || s.starts_with("56")
+            || s.starts_with("58")
+            || s.starts_with("60")
+            || s.starts_with("68")
+        {
             return Some(format!("1.{s}"));
         }
         return Some(format!("0.{s}"));
@@ -344,7 +349,9 @@ pub fn cnindex_kline_uncached(code: &str, datalen: u32) -> Result<Vec<IndexPoint
     )?;
     parse_cnindex_kline_payload(&text, datalen)
 }
-/// 指数日线路由：借助 `SourceRouter` + 熔断跳过；全源失败自动回退 SQLite `index_daily`。
+/// 指数日线路由：与 `run_kline_chain_at` 共用 `want_len`、最优不完整候选排序；
+/// 上游尚未发布目标日（`incomplete`）属于业务滞后，不计入网络故障熔断计数，
+/// 且返回 `stale=true` 避免覆写当日已存在的完整好缓存。
 pub fn routed_kline_uncached(
     symbol: &str,
     datalen: u32,
@@ -353,108 +360,179 @@ pub fn routed_kline_uncached(
     let cs_code = csindex_index_code(symbol);
     let pure_code = symbol.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
     let router = crate::core::source_registry::SourceRouter::global();
-    let preferred: Option<&[&str]> = if cs_code.is_some() {
-        Some(&["csindex", "sina", "tencent"])
+    let preferred: &[&str] = if cs_code.is_some() {
+        &["csindex", "sina", "tencent"]
     } else if pure_code == "399006" {
-        Some(&["sina", "tencent", "cnindex"])
+        &["sina", "tencent", "cnindex"]
     } else {
-        Some(&["sina", "tencent"])
+        &["sina", "tencent"]
     };
+    let dataset = kline_dataset(symbol);
+    let want_len = datalen.max(1) as usize;
+    // 盘中（收盘前）上游会带当日未完成 bar；请求少量余量后再按目标日截断，
+    // 避免 60/2500 等恰好等于窗口长度的序列截断后变 59/2499 导致分位缺失。
+    let fetch_len = if target.is_some() && datalen > 0 {
+        datalen.saturating_add(5)
+    } else {
+        datalen
+    };
+    let candidates = router.ordered_sources(dataset, Some(preferred));
 
-    let mut incomplete_best: Option<(Vec<IndexPoint>, String)> = None;
-    let route_res = router.route(
-        kline_dataset(symbol),
-        symbol,
-        preferred,
-        |src| {
-            let mut points = match src {
-                "csindex" => {
-                    let Some(c) = cs_code else {
-                        return Err("csindex 未覆盖该代码".to_string());
-                    };
-                    csindex_kline_uncached(c, datalen).map_err(|e| format!("{e:#}"))?
-                }
-                "sina" => sina_kline_primary(symbol, datalen).map_err(|e| format!("{e:#}"))?,
-                "tencent" => tencent_kline_uncached(symbol, datalen).map_err(|e| format!("{e:#}"))?,
-                "cnindex" => cnindex_kline_uncached(pure_code, datalen).map_err(|e| format!("{e:#}"))?,
-                other => return Err(format!("未知 K 线源：{other}")),
-            };
-            if points.is_empty() {
-                return Err("空数据".to_string());
-            }
-            if let Some(tgt) = target {
-                truncate_to_target(&mut points, tgt);
-                if points.is_empty() {
-                    return Err("截断到目标日后无数据".to_string());
-                }
-                if let Some(reason) = kline_incomplete_reason(&points, tgt) {
-                    if incomplete_best.is_none() {
-                        incomplete_best = Some((points, format!("{src}: {reason}")));
-                    }
-                    return Err(reason);
-                }
-            }
-            let src_static: &'static str = match src {
-                "csindex" => "csindex",
-                "sina" => "sina",
-                "tencent" => "tencent",
-                "cnindex" => "cnindex",
-                _ => "online",
-            };
-            mark_kline_last(&mut points, src_static, None);
-            Ok(points)
-        },
-        || {
-            let db = crate::core::db::ShisuiDb::open()?;
-            let mut rows = db.query_index_daily(symbol, Some(datalen as usize))?;
-            if rows.is_empty() {
-                return Ok(None);
-            }
-            let last_date = rows.last().map(|r| r.date.clone()).unwrap_or_default();
-            mark_kline_last(&mut rows, "sqlite_local", Some("ALL_ONLINE_SOURCES_FAILED".to_string()));
-            Ok(Some((rows, last_date)))
-        },
-    );
+    let mut errors: Vec<String> = Vec::new();
+    let mut incomplete: Vec<(usize, &'static str, Vec<IndexPoint>, String, chrono::NaiveDate)> =
+        Vec::new();
+    let mut short_complete: Option<(usize, usize, &'static str, Vec<IndexPoint>)> = None;
+    let mut selected: Option<(&'static str, Vec<IndexPoint>, Option<String>)> = None;
 
-    match route_res {
-        Ok(mut outcome) => {
-            if !outcome.stale {
-                if let Some(reason) = outcome.fallback_reason.clone() {
-                    if let Some(last) = outcome.value.last_mut() {
-                        last.fallback_reason = Some(reason);
-                    }
-                }
-                if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
-                    let _ = db.upsert_index_daily(
-                        symbol,
-                        &outcome.value,
-                        Some("unadjusted_price_only_no_dividends"),
-                        &outcome.active_source,
-                    );
-                    let last_date = outcome.value.last().map(|p| p.date.as_str());
-                    let _ = db.record_sync_success(
-                        kline_dataset(symbol).as_str(),
-                        symbol,
-                        last_date,
-                        &outcome.active_source,
-                    );
-                }
-            } else {
-                record_stale_route(kline_dataset(symbol).as_str(), symbol, &outcome);
-            }
-            let stale = outcome.stale;
-            let active_source = outcome.active_source.clone();
-            Ok(Cached::from_route(outcome.value, stale, active_source))
+    for (order, src) in candidates.into_iter().enumerate() {
+        if router.is_source_open(dataset, src) {
+            errors.push(format!("{src}: 熔断冷却中"));
+            continue;
         }
-        Err(e) => {
-            if let Some((mut pts, reason)) = incomplete_best {
-                mark_kline_last(&mut pts, "incomplete", Some(reason));
-                Ok(Cached::plain_online(pts))
-            } else {
-                Err(anyhow!("{e}"))
+        let fetched = match src {
+            "csindex" => {
+                let Some(c) = cs_code else {
+                    continue;
+                };
+                csindex_kline_uncached(c, fetch_len).map_err(|e| format!("{e:#}"))
+            }
+            "sina" => sina_kline_primary(symbol, fetch_len).map_err(|e| format!("{e:#}")),
+            "tencent" => tencent_kline_uncached(symbol, fetch_len).map_err(|e| format!("{e:#}")),
+            "cnindex" => cnindex_kline_uncached(pure_code, fetch_len).map_err(|e| format!("{e:#}")),
+            other => {
+                errors.push(format!("未知 K 线源：{other}"));
+                continue;
+            }
+        };
+        match fetched {
+            Ok(mut points) if !points.is_empty() => {
+                router.record_source_success(dataset, src);
+                if let Some(tgt) = target {
+                    truncate_to_target(&mut points, tgt);
+                    if points.is_empty() {
+                        errors.push(format!("{src}: 截断到目标日后无数据"));
+                        continue;
+                    }
+                    if let Some(reason) = kline_incomplete_reason(&points, tgt) {
+                        errors.push(format!("{src}: {reason}"));
+                        if let Some(latest) = kline_latest_date(&points) {
+                            incomplete.push((order, src, points, reason, latest));
+                        }
+                        continue;
+                    }
+                }
+                if points.len() >= want_len {
+                    let fb = (!errors.is_empty()).then(|| errors.join("；"));
+                    mark_kline_last(&mut points, src, fb.clone());
+                    selected = Some((src, points, fb));
+                    break;
+                }
+                let longer = short_complete
+                    .as_ref()
+                    .is_none_or(|(_, len, _, _)| points.len() > *len);
+                if longer {
+                    short_complete = Some((order, points.len(), src, points));
+                }
+            }
+            Ok(_) => {
+                router.record_source_failure(dataset, src);
+                errors.push(format!("{src}: 空数据"));
+            }
+            Err(e) => {
+                router.record_source_failure(dataset, src);
+                errors.push(format!("{src}: {e}"));
             }
         }
     }
+
+    if selected.is_none() {
+        if let Some((order, _, src, mut points)) = short_complete {
+            let fb = if order == 0 || errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("；"))
+            };
+            mark_kline_last(&mut points, src, fb.clone());
+            selected = Some((src, points, fb));
+        }
+    }
+
+    if let Some((active_source, points, _)) = selected {
+        if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+            let _ = db.upsert_index_daily(
+                symbol,
+                &points,
+                Some("unadjusted_price_only_no_dividends"),
+                active_source,
+            );
+            let last_date = points.last().map(|p| p.date.as_str());
+            let _ = db.record_sync_success(dataset.as_str(), symbol, last_date, active_source);
+        }
+        return Ok(Cached::from_route(points, false, active_source.to_string()));
+    }
+
+    // 全部在线源均未返回目标日完整序列时，优先尝试 SQLite，其次返回最接近目标日的不完整序列（标 stale=true 不覆写好缓存）。
+    if let Some(tgt) = target {
+        let mut best: Option<IncompleteKline> = None;
+        for (order, provider, points, reason, latest) in incomplete {
+            let distance = (latest - tgt).num_days().abs();
+            let future = latest > tgt;
+            let replace = match &best {
+                None => true,
+                Some((best_distance, best_future, best_order, _, _, _, _)) => {
+                    (distance, future, order) < (*best_distance, *best_future, *best_order)
+                }
+            };
+            if replace {
+                best = Some((distance, future, order, provider, points, reason, latest));
+            }
+        }
+        if let Some((_, _, _, provider, mut points, reason, latest)) = best {
+            let fb = if errors.is_empty() {
+                Some(reason)
+            } else {
+                Some(format!("{reason}；其他源：{}", errors.join("；")))
+            };
+            mark_kline_last(&mut points, provider, fb);
+            return Ok(Cached {
+                value: points,
+                stale: true,
+                cache_date: Some(latest.format("%Y%m%d").to_string()),
+                origin: DataOrigin::Online,
+                active_source: Some(provider.to_string()),
+            });
+        }
+    }
+
+    if let Ok(db) = crate::core::db::ShisuiDb::open() {
+        if let Ok(mut rows) = db.query_index_daily(symbol, Some(want_len)) {
+            if !rows.is_empty() {
+                let last_date = rows.last().map(|r| r.date.clone()).unwrap_or_default();
+                let reason = if errors.is_empty() {
+                    "ALL_ONLINE_SOURCES_FAILED".to_string()
+                } else {
+                    errors.join("；")
+                };
+                mark_kline_last(&mut rows, "sqlite_local", Some(reason.clone()));
+                let outcome = crate::core::source_registry::RouteOutcome {
+                    value: rows,
+                    active_source: "sqlite_local".to_string(),
+                    stale: true,
+                    fallback_reason: Some(reason),
+                    degraded_note: Some(format!("SQLITE_FALLBACK:{last_date}")),
+                    attempts: Vec::new(),
+                };
+                record_stale_route(dataset.as_str(), symbol, &outcome);
+                return Ok(Cached::from_route(
+                    outcome.value,
+                    true,
+                    outcome.active_source,
+                ));
+            }
+        }
+    }
+
+    Err(anyhow!("全部 K 线源失败：{}", errors.join("；")))
 }
 // ---------- 新浪：K线 ----------
 /// K 线请求 URL 的生产构造（测试断言 symbol→URL 的生产路径映射，如
@@ -691,8 +769,11 @@ pub fn parse_eastmoney_kline_series(body: &str) -> Result<Vec<(String, f64)>> {
 pub fn kline_provider_label(points: &[IndexPoint]) -> &'static str {
     match points.last().and_then(|p| p.provider.as_deref()) {
         Some("csindex") => "中证/CSIndex",
+        Some("cnindex") => "国证指数",
+        Some("eastmoney") => "东财K线",
         Some("sina") => "新浪K线",
         Some("tencent") => "腾讯K线",
+        Some("incomplete") => "在线（当日未更新）",
         Some("sqlite_local") => "本地 SQLite（降级）",
         _ => "缓存（来源未记录）",
     }
@@ -832,6 +913,11 @@ pub fn csindex_kline_with(
         return Err(anyhow!("CSIndex 代码不合法：{code}"));
     }
     let target = kline_target_for(datalen);
+    let fetch_len = if target.is_some() && datalen > 0 {
+        datalen.saturating_add(5)
+    } else {
+        datalen
+    };
     let mut cached = cached_json_with_validated(
         &format!("kline_csindex_{code}_{datalen}"),
         force,
@@ -840,8 +926,41 @@ pub fn csindex_kline_with(
             None => true,
         },
         Some(KLINE_REFETCH_TTL),
-        || csindex_kline_uncached(code, datalen),
+        || csindex_kline_uncached(code, fetch_len),
     )?;
     mark_kline_target_stale(&mut cached, target);
     Ok(cached)
+}
+
+#[cfg(test)]
+mod intraday_headroom_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_to_target_with_headroom_preserves_full_60_bar_window() {
+        let target = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let mut pts = Vec::new();
+        let mut d = target - chrono::Duration::days(100);
+        while d <= target + chrono::Duration::days(1) {
+            pts.push(IndexPoint {
+                date: d.format("%Y-%m-%d").to_string(),
+                open: Some(4.0),
+                high: Some(4.1),
+                low: Some(3.9),
+                close: 4.0,
+                volume: 1000.0,
+                amount_yi: Some(1.0),
+                change_pct: None,
+                provider: Some("sina".to_string()),
+                fallback_reason: None,
+            });
+            d += chrono::Duration::days(1);
+        }
+        // 取末尾 65 根（模拟 datalen=60 + headroom=5，含 1 根盘中未来日）
+        let mut fetched = pts.split_off(pts.len() - 65);
+        assert_eq!(fetched.len(), 65);
+        truncate_to_target(&mut fetched, target);
+        assert!(fetched.len() >= 60, "截断当日行后仍应保留 >= 60 根完整 bar，实际 {}", fetched.len());
+        assert_eq!(fetched.last().unwrap().date, "2026-12-16");
+    }
 }

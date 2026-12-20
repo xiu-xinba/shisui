@@ -197,7 +197,7 @@ pub fn cached_json_in_route_validated<T: Serialize + serde::de::DeserializeOwned
     // 当日缓存缺失/损坏/未通过校验（或强刷绕过）：重新抓取。写入失败不影响本次返回值，
     // 旧文件原样保留。
     let fetched = fetch()?;
-    if fetched.origin == DataOrigin::Online && !fetched.stale {
+    if fetched.origin == DataOrigin::Online && !fetched.stale && accept(&fetched.value) {
         if let Ok(text) = serde_json::to_string(&fetched.value) {
             let _ = write_cache_atomic(&file, &text);
         }
@@ -206,6 +206,16 @@ pub fn cached_json_in_route_validated<T: Serialize + serde::de::DeserializeOwned
 }
 /// 抓取失败后的回退：同 key 的旧日期缓存，从新到旧逐个尝试解析。
 /// 不会破坏任何已有文件；一个都不可用时返回原始抓取错误。
+fn strict_cache_date_suffix(name: &str, prefix: &str) -> Option<String> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".json")?;
+    if rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        chrono::NaiveDate::parse_from_str(rest, "%Y%m%d").ok()?;
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn fallback_cache_in<T: serde::de::DeserializeOwned>(
     dir: &std::path::Path,
     key: &str,
@@ -216,12 +226,8 @@ pub fn fallback_cache_in<T: serde::de::DeserializeOwned>(
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(".json") {
-                let stem = name.trim_end_matches(".json").to_string();
-                let date = stem.rsplit('_').next().unwrap_or_default().to_string();
-                if !date.is_empty() && date.chars().all(|c| c.is_ascii_digit()) {
-                    candidates.push((date, ent.path()));
-                }
+            if let Some(date) = strict_cache_date_suffix(&name, &prefix) {
+                candidates.push((date, ent.path()));
             }
         }
     }
@@ -345,12 +351,8 @@ where
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(".json") {
-                let stem = name.trim_end_matches(".json").to_string();
-                let date = stem.rsplit('_').next().unwrap_or_default().to_string();
-                if !date.is_empty() && date.chars().all(|c| c.is_ascii_digit()) {
-                    candidates.push((date, ent.path()));
-                }
+            if let Some(date) = strict_cache_date_suffix(&name, &prefix) {
+                candidates.push((date, ent.path()));
             }
         }
     }

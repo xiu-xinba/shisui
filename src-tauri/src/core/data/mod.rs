@@ -302,7 +302,6 @@ pub struct MarketSnapshot {
 type KlineFetch<'a> = Box<dyn FnOnce() -> Result<Vec<IndexPoint>> + 'a>;
 #[cfg(test)]
 type KlineAttempt<'a> = (&'static str, KlineFetch<'a>);
-#[cfg(test)]
 type IncompleteKline = (
     i64,
     bool,
@@ -2687,5 +2686,56 @@ mod cache_tests {
             pack_bond(&loaded).is_none(),
             "unchecked legacy Bond10 must degrade instead of being served as valid"
         );
+    }
+
+    #[test]
+    fn assemble_market_marks_stale_true_when_sqlite_fallback_has_no_cache_date() {
+        let mk_pts = |close: f64| {
+            vec![IndexPoint {
+                date: "2026-12-16".into(),
+                open: Some(close),
+                high: Some(close),
+                low: Some(close),
+                close,
+                volume: 1000.0,
+                amount_yi: Some(10.0),
+                change_pct: None,
+                provider: Some("sqlite".into()),
+                fallback_reason: Some("SQLITE_FALLBACK".into()),
+            }]
+        };
+        let online = OnlineMarketData {
+            hs300_result: Ok(Cached::from_route(mk_pts(4000.0), true, "sqlite".into())),
+            quotes_result: Err(anyhow!("offline")),
+            breadth_result: BreadthOutcome {
+                breadth: None,
+                source: "sqlite".into(),
+                stale: false,
+                cache_date: None,
+                error: "offline".into(),
+                origin: DataOrigin::Sqlite,
+            },
+            sh_index_result: Ok(Cached::from_route(mk_pts(3400.0), true, "sqlite".into())),
+            valuation_fetches: (1..VALUATION_SYMBOLS.len()).map(|_| Err(anyhow!("offline"))).collect(),
+            pe_results: vec![],
+            bond_result: Err(anyhow!("offline")),
+            margin_result: Err(anyhow!("offline")),
+            ah_premium_result: Err(anyhow!("offline")),
+            dividend_result: Err(anyhow!("offline")),
+            etf_result: Err(anyhow!("offline")),
+            spread_a_result: Err(anyhow!("offline")),
+            spread_b_result: Err(anyhow!("offline")),
+        };
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("assemble-sqlite-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let snap = assemble_market(online, &tmp).expect("assemble succeeds");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(snap.stale, "SQLite 降级（即使 cache_date 为 None、pack_used=false）必须把 MarketSnapshot.stale 置为 true");
+        assert!(snap.degraded_note.is_some(), "SQLite 降级应填充 degraded_note");
+        assert!(snap.source_note.contains("本地数据库"), "source_note={}", snap.source_note);
     }
 }
