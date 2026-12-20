@@ -13,9 +13,20 @@
 - **四类只读证据卡**：质量卡（3–5 年年报、ROE/累计经营盈余/杠杆/分红事实、金融模板豁免与原因码）、估值卡（只用本地可见 PE/PB/股息率 + as_of + source，30 天过期视同暂无，不联网）、风险卡（模板特定风险清单与缺失原因，不猜测）、缺口卡（缺失字段/过期/无 PIT/待归类/模板不适用聚合）。结论只用「值得研究/需要更多证据/不在能力圈」，不评分、不提供交易方向/目标/仓位类内容。
 - **研判页新增「上证50研究」子页签**（与「沪深300研究」并列，不新增顶级导航）：只读静态名单 + 四张卡；独立 CSV 表单与只读槽位分离，T3 后台刷新不覆盖表单；`get_sse50_research` 只读命令同步 commands.rs/wrapper/main.rs 与 demo 缺失分支；`preview_sse50_financials_csv`/`import_sse50_financials_csv` 仅 Tauri 注册，dispatch 与 web-adapter 显式 unsupported，`research-model` desktop-only 策略覆盖。
 
+### Fixed
+
+- **全面审查 P0+P1 修复批（23 项，本地提交未发布，版本保持 1.5.2）**：
+  - **前端交互与 T3 边界（`P0-01`、`P1-06`..`P1-08`）**：修复 `bindAiEditor(panel)` → `bindAiEditor(editor)`；拆分 `#sse50-picker-slot` 到 `#sse50-research-readonly` 外并修复搜索清空、AI 提供商重绘与错误横幅焦点归还；离开 `holdings` 时清空/隐藏 `#detail-panel` 并限定 `#etf-verify` 查询作用域；新增 `.sse50-fact*`、`.hs300-*` 及 `.check-item.with-action` 替代旧类复用（窄屏可换行不隐藏）。
+  - **安全与数据目录隔离（`P1-01`、`P1-03`）**：统一 `store::is_disallowed_local_path` / `normalize_path_for_compare` / `is_same_or_inside_dir`，在 `create_dir_all` 前后校验真实 `%APPDATA%\ashare-quant` 及其子目录/尾斜杠变体；`import_pack_to_db_at` 限制在 `data_dir` 内并拒绝 disallowed 路径；`--serve` 阻止外部 `pack_dir`/`packDir`；补充更新包路径越界、AI 端点/请求头收敛、预览文件体积限制、`schtasks` 绝对路径与 `dev_ocr_test` debug-only 防护。
+  - **安装器、原生助手与发布构建（`P1-02`、`P1-04`、`P1-05`）**：`task_migrate.rs` 通过 `system32_exe` 解析 `%SystemRoot%\System32`；新增 `prune-obsolete` 清理多跳升级遗留文件/空目录并补全自检 #18；`conflict_check.rs` 允许现代升级中的 `使用说明.txt` 与 `task_setup.log`；`build.rs` 与 `check_versions.ps1` 严格校验 `version.4th` 与 UTF-8 BOM；`build_release.ps1` / `publish_update.ps1` 加入 `--version-info` 运行时版本校验。
+  - **Core 数据、Pack 与 SQLite 并发/PIT（`P1-09`..`P1-14`）**：SQLite 降级传播 `stale` 与 `degraded_note`；K 线抓取预留 `datalen.saturating_add(5)` 余量；`kline_target_in` 跨年加载交易日历并跳过休市日；增量 Pack 保留 `conflict_checked` 的 `false`；`sync_csindex_constituents_snapshot` 关闭移出成分并修正 `query_index_constituents_at` 按 `(index_code, con_code)` 分区防止已关闭行复活；`open_at` 前置 `PRAGMA busy_timeout = 5000` 并加 `MIGRATE_LOCK`，备份改用 `atomic_backup_to`；`migrate()` 标为 `#[cfg(test)]`。
+  - **罗盘、研报与财报抓取（`P1-15`..`P1-20`）**：`check_completed_macd` 拒绝未收完周/月 bar；`pe_series_outcome` 与 `precompute_pe_days` 排除越界/冲突/混合无效日；`SamplingMode::QuarterlyEnd` 强制非重叠 `horizon` 间隔；移除用实时 `meta.total_shares`（`f84`）回填历史报告总股本的行为；保持 SQLite schema v3，在线解析 `TOTAL_ASSETS` 写入 `total_assets`，缺失时在 `compute_multi_period_quality` 回退代理负债率并附明确警告；分红表失败时通过 `upsert_stock_financials_with_options(..., !bonus_available)` 使用 `COALESCE` 保留已有 `dividend_per_share`。
+  - **冒烟、静态守卫与 CI（`P1-21`、`P1-22`）**：`report.rs` 离线测试改用 `data::today_yyyymmdd()` 且固定 `force = false` 避免联网读实盘价；`serve.rs` `open_browser` 在 Windows 上改用 `%SystemRoot%\explorer.exe`；`smoke_release.ps1` 输出 `SMOKE_EXE` 绝对路径与 SHA-256 并使用 UTC+8 缓存日期；`check_no_hidden_powershell.ps1` 升级为递归扫描 `src-tauri/src/**/*.rs` + `build.rs` + `setup.nsi`、状态机剥离注释/字符串与 payload ASCII+UTF-16LE 扫描；CI 第 124 行显式传入 `-ExePath`。
+
 ### Notes
 
 - 验收记录：[sse50-minimal-2026-12-17](docs/acceptance/shisui/sse50-minimal-2026-12-17/report.md)。本地测试门禁通过（Rust 550 passed / helper 6 / Node 199 passed），隔离 debug `--serve` 真实入口通过只读/本地估值/桌面专用拒绝探针；**真实 Tauri/WebView2 新页签视觉交互与桌面 CSV 确认导入写盘的 GUI 路径为 NOT_RUN**，需后续在可用桌面/发布前验收；安装版 1.5.2 未替换。
+- P0+P1 审查修复验收记录：[audit-p0-p1-2026-12-20](docs/acceptance/shisui/audit-p0-p1-2026-12-20/report.md)。隔离 `$env:APPDATA` 下 `scripts/test.ps1 -Smoke` 通过（Rust 568 passed / 1 ignored + helper 10 passed / Node 205 passed / `clippy -D warnings` 0 错误 / `NO_HIDDEN_POWERSHELL_OK` / `SMOKE_OK` / `TEST_OK`）；**真实 Tauri GUI 点检、真实 NSIS `/S` 与 `/UPDATEVIEW` 安装/升级/卸载矩阵、真实公网数据源联调仍为 NOT_RUN**；剩余 P2/P3 问题留待下一步处理。
 
 
 ## [1.5.2] - 2026-12-16

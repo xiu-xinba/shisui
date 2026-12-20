@@ -127,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File installer/publish_update.ps1 `
 | --- | --- | --- |
 | 指数/ETF 日线与快照 | 新浪财经 | 按交易日；停牌/接口失败时如实显示缺失或旧缓存 |
 | PE 序列、沪深300 股息率 | 中证指数官网 | 近 10 个自然年、≥500 有效样本；同日冲突或最新域外值 → 当期估值未知 |
-| 10 年期国债 | 东方财富公开接口（中债尚未接入） | 只与同日序列对齐；无共同日 → 缺口 |
+| 10 年期国债 | 东方财富公开接口（中债尚未接入） | 按同日或 ≤7 天共同日对齐（超出窗口 → 缺口） |
 | 两融余额与占比 | 东方财富 | 数据日期随行展示（含融资余额/流通市值比四档观测）；失败时缺失 |
 | AH 股溢价指数（HSAHP） | 东方财富 | 日频收盘观测；失败或非正值保持缺失 |
 | 涨跌家数 | 东方财富 / 乐咕（备用） | 双源均失败时缺失 |
@@ -271,25 +271,25 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 
 - 版本一致性检查（当前发布版本 1.5.2；Cargo/tauri `1.5.2`、`installer/version.4th=0`、安装器四段 `1.5.2.0`）（`installer/check_versions.ps1`）。
 - Cargo profile 守卫：`scripts/check_cargo_profile_guards.ps1`（断言 `src-tauri/Cargo.toml` 四个逐包 profile 段保留 `debug = false`，输出 `CARGO_PROFILE_GUARDS_OK`）。
-- 运行时隐藏 PowerShell 静态守卫：`scripts/check_no_hidden_powershell.ps1`（扫描 `update.rs`、`cli.rs`、`main.rs`、`setup.nsi` 与 payload：禁止运行时 PowerShell 引用、5 个旧 `.ps1` 与 payload 内脚本；要求安装器调用原生 helper），成功输出 `NO_HIDDEN_POWERSHELL_OK`。
+- 运行时隐藏 PowerShell 静态守卫：`scripts/check_no_hidden_powershell.ps1`（递归扫描 `src-tauri/src/**/*.rs`、`src-tauri/build.rs`、`installer/setup.nsi` 与 payload 的非注释/非测试代码，payload 同时按 ASCII 与 UTF-16LE 扫描：禁止运行时 PowerShell/脚本宿主引用、5 个旧 `.ps1` 与 payload 内脚本；要求安装器调用原生 helper），成功输出 `NO_HIDDEN_POWERSHELL_OK`。
 - 构建原生 helper：`cargo build --offline --locked --bin shisui-setup-helper`；随后 7 个安装器自检通过 `SHISUI_HELPER_EXE` 调用该原生二进制：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`。
 - 发布路径边界自检：`Test-ReleasePathGuard`（`installer/release_common.ps1`）。
 - Rust lint：`cargo clippy --offline --locked --all-targets -- -D warnings`。
-- Rust 单元测试：`cargo test --offline --locked`（当前主程序 535 项 + 原生 helper 6 项 = 541 passed、1 ignored）。
-- 前端 JS 语法检查（`node --check`）与 Node 测试套件（`node --test`）：文件清单与数量以 `scripts/test.ps1` 的 `$nodeCheckFiles` / `$nodeTestFiles` 为准（当前 11 个语法检查、10 个套件 / 195 项；2026-12-16 起包含 `tests/contract-sync.test.js` 与 `tests/render-boundary.test.js`，其中 render-boundary 新增 1.6.0 HS300 只读页签断言）。
+- Rust 单元测试：`cargo test --offline --locked`（当前主程序 568 项 + 原生 helper 10 项 = 578 passed、1 ignored）。
+- 前端 JS 语法检查（`node --check`）与 Node 测试套件（`node --test`）：文件清单与数量以 `scripts/test.ps1` 的 `$nodeCheckFiles` / `$nodeTestFiles` 为准（当前 11 个语法检查、10 个套件 / 205 项；2026-12-16 起包含 `tests/contract-sync.test.js` 与 `tests/render-boundary.test.js`，其中 render-boundary 新增 1.6.0 HS300 只读页签断言）。
 - 传入 `-Smoke` 时额外执行：`cargo build --offline --locked` 与 `scripts/smoke_release.ps1`（校验版本信息、`--serve` 隔离/拒绝/令牌 API、罗盘三态）。
 
 GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执行版本检查、Cargo profile 守卫（`scripts/check_cargo_profile_guards.ps1`）、运行时隐藏 PowerShell 静态守卫（`scripts/check_no_hidden_powershell.ps1`）、原生 helper 构建（`cargo build --locked --bin shisui-setup-helper`）、许可证完整性检查（`THIRD_PARTY_NOTICES.md` 与 `licenses/`）、上述 7 个安装器自检、`cargo clippy --locked`、`cargo test --locked`、`cargo build --locked`、`scripts/smoke_release.ps1`，以及前端语法检查与 Node 测试套件（清单同 `scripts/test.ps1`，当前 11 个语法检查、10 个 Node 套件）；当前只做验证，不打包、不安装、不上传产物。
 
 ## 数据源说明
 
-- 指数日线主源：中证指数（000001/000016/000300/000905）→ 新浪 → 腾讯；其余指数与 ETF 为 新浪 → 腾讯。
+- 指数日线主源：中证指数（000001/000016/000300/000905）→ 新浪 → 腾讯 → 东方财富（备源）；其余指数与 ETF 为 新浪 → 腾讯 → 东方财富。
 - 涨跌家数：东方财富 push2ex；不可达时切乐咕 HTML。
 - PE 分位：中证指数官网日频序列，近 10 年自然年窗口（≥500 样本）。
-- 股息率 / 股息率差：中证估值文件，近期约 20 个交易日口径；股息率差为股息率减 10Y 国债收益率（7 日共同日对齐）。
+- 股息率 / 股息率差：中证估值文件（保留原始序列与同日冲突检测）；股息率差为股息率减 10Y 国债收益率（≤7 日共同日对齐）。
 - 股债性价比（ERP）：1/PE − 10Y 国债收益率。
-- 宏观与结构风向标：两融余额及占流通市值比（东方财富）、AH 股溢价指数（东方财富 HSAHP）、沪深300 与中证500 PE 估值剪刀差（中证 PE 现值对比）；巴菲特指数与市场供需结构暂作 Tier 2 预留。
-- 汇金、社保、ETF 份额、北向资金等无公开实时口径，界面明确标注「需人工跟踪」，不做臆测。
+- 宏观与结构风向标：两融余额及占流通市值比（东方财富）、AH 股溢价指数（东方财富 HSAHP，5 年窗口分位）、沪深300 与中证500 PE 估值剪刀差（中证 PE 现值对比）；巴菲特指数与市场供需结构暂作 Tier 2 预留。
+- 汇金、社保、北向资金等无公开实时口径，界面明确标注「需人工跟踪」，不做臆测；ETF 份额仅接入 SSE 官方源（默认 510300，深市 missing）。
 - **v1.5.2 研究数据增量（1.5.x 小版本，不占用/不宣称完整 1.6.0；原 1.6.0 路线图未完成）**：沪深300 PIT 成分当前快照仅来自 CSIndex 公开 `.xls` + 手动/CSV 调整事件，覆盖前 missing；权重独立 `weight_as_of`；SSE 官方 ETF 份额为当前唯一已确认份额源（默认 510300），深市 missing，净流入仅「份额变动估算，非官方净流入」；东财 `fqt=1` 前复权日线计算 HS300 成分等权 % above MA200（≥200 样本），全市场广度保持 missing；巨潮公告仅显式 opt-in 元数据（不抓 PDF）；财报 schema v3 保留版本并按 `knowledge_cutoff` 查询，v3 前历史显式部分覆盖。上述仅本地研究证据，不进入统一评分、无买卖/仓位指令、不承诺收益。
 
 ## 版本记录

@@ -1,4 +1,10 @@
-# 拾穗更新机制 · Agent 记忆
+# 拾穗更新机制 · Agent 记忆（历史记录）
+
+> [!WARNING]
+> **历史文档声明（2026-12-19）**：下文 §1/§4/§5/§6/§7 保留的是 **2026-11-21（1.2.30）** 的历史操作记录，**不再代表当前 1.5.2 实现**：
+> - 运行期更新/安装/迁移/冲突预检已全部改为原生 Rust 二进制 `shisui-setup-helper.exe`（位于 `src-tauri/src/bin/shisui-setup-helper/`），原 5 个运行期 `.ps1` 脚本（`task_migrate.ps1`、`check_install_conflict.ps1`、`write_pending.ps1`、`retire_old_uninstaller.ps1`、`uninstall_manifest.ps1`）已移除。
+> - 安装器使用可视进度模式（`/UPDATEVIEW`），不再使用旧版 PowerShell 静默助手。
+> - 当前版本、构建/测试与发布流程以 `README.md`、`installer/UPDATE_SIGNING.md` 和 `scripts/test.ps1` 为准。
 
 > 来源：Zcode 项目记忆 `C:\Users\31948\.zcode\cli\memories\projects\just-a-demo-135dd444c9780061\memory\one-click-updater.md`、`installer-upgrade-requirements.md`、`versioning-release-policy.md`、`ascii-paths-preference.md`，以及 2026-11-21 本机真实更新记录。
 > 本文件供后续会话快速恢复上下文；不是用户文档。
