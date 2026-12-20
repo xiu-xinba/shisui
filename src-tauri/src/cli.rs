@@ -126,7 +126,7 @@ fn run_ai_test() {
             e
         ),
     };
-    let _ = std::fs::write(dir.join("ai_test.txt"), &text);
+    let _ = core::store::write_atomic(&dir.join("ai_test.txt"), text.as_bytes());
     if text.starts_with("ERROR") {
         std::process::exit(1);
     }
@@ -138,18 +138,33 @@ fn run_quota_test() {
     let _ = std::fs::create_dir_all(&dir);
     let cards = core::quota::fetch_quotas();
     let text = serde_json::to_string_pretty(&cards).unwrap_or_else(|_| "[]".to_string());
-    let _ = std::fs::write(dir.join("quota_test.json"), text);
+    let _ = core::store::write_atomic(&dir.join("quota_test.json"), text.as_bytes());
+}
+
+fn is_same_or_real_dir(dir: &std::path::Path, real: &std::path::Path) -> bool {
+    core::store::is_same_or_inside_dir(dir, real)
+}
+
+fn resolve_isolated_data_dir(argv: &[String]) -> Result<std::path::PathBuf, String> {
+    let raw = arg_value(argv, "--data-dir")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("必须显式指定 --data-dir <隔离目录>（不得默认写入真实 APPDATA）")?;
+    let path = std::path::Path::new(&raw);
+    let real = core::store::default_app_data_dir();
+    let allow_real = has_mode_flag(argv, "--allow-real-data-dir");
+    if is_same_or_real_dir(path, &real) && !allow_real {
+        return Err("拒绝使用真实 %APPDATA%\\ashare-quant 目录或其子目录；请指定隔离 --data-dir，或显式传入 --allow-real-data-dir".to_string());
+    }
+    std::fs::create_dir_all(path).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    if is_same_or_real_dir(&canon, &real) && !allow_real {
+        return Err("拒绝使用真实 %APPDATA%\\ashare-quant 目录或其子目录；请指定隔离 --data-dir，或显式传入 --allow-real-data-dir".to_string());
+    }
+    Ok(canon)
 }
 
 fn run_compass_walkforward(argv: &[String]) -> Result<(), String> {
-    let data_dir = argv
-        .iter()
-        .position(|a| a == "--data-dir")
-        .and_then(|i| argv.get(i + 1))
-        .ok_or("必须指定 --data-dir（不得写真实 APPDATA）")?;
-    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
-    let data_dir = std::fs::canonicalize(data_dir)
-        .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    let data_dir = resolve_isolated_data_dir(argv)?;
     if !core::store::set_data_dir_override(data_dir) {
         return Err("数据目录覆盖已被设置，不能重复指定".to_string());
     }
@@ -273,9 +288,7 @@ fn csv_arg(value: Option<String>) -> Vec<String> {
 }
 
 fn apply_data_dir_arg(argv: &[String]) -> Result<(), String> {
-    let Some(dir) = arg_value(argv, "--data-dir") else { return Ok(()); };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
-    let canonical = std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
+    let canonical = resolve_isolated_data_dir(argv)?;
     if !core::store::set_data_dir_override(canonical) {
         return Err("数据目录覆盖已被设置，不能重复指定".to_string());
     }
@@ -527,5 +540,22 @@ mod tests {
             classify_headless_args(&args(&["Shisui.exe", "--unknown", "--port", "1234"])),
             HeadlessInvocation::None
         );
+    }
+
+    #[test]
+    fn isolated_data_dir_rejects_trailing_slash_dot_and_subdirectory_of_real_appdata() {
+        let real = std::path::PathBuf::from(r"C:\nonexistent-shisui-appdata-test\ashare-quant");
+        let trailing = std::path::PathBuf::from(r"C:\nonexistent-shisui-appdata-test\ashare-quant\");
+        let fwd = std::path::PathBuf::from("C:/nonexistent-shisui-appdata-test/ashare-quant");
+        let dotdot = std::path::PathBuf::from(r"C:\nonexistent-shisui-appdata-test\x\..\ashare-quant");
+        let sub = real.join("cache");
+        assert!(is_same_or_real_dir(&trailing, &real));
+        assert!(is_same_or_real_dir(&fwd, &real));
+        assert!(is_same_or_real_dir(&dotdot, &real));
+        assert!(is_same_or_real_dir(&sub, &real));
+        assert!(!is_same_or_real_dir(
+            std::path::Path::new(r"C:\nonexistent-shisui-appdata-test\isolated"),
+            &real
+        ));
     }
 }

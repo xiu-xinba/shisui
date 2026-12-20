@@ -269,9 +269,15 @@ pub fn check() -> UpdateInfo {
         info.notes = Some(format!("已是最新版本 v{current}"));
         return info;
     }
-    let file_path = updates_dir().join(&m.file);
-    if !file_path.is_file() {
-        info.error = Some("更新清单指向的安装包不存在".into());
+    let dir = updates_dir();
+    let file_path = dir.join(&m.file);
+    let inside = dir
+        .canonicalize()
+        .ok()
+        .zip(file_path.canonicalize().ok())
+        .is_some_and(|(d, f)| f.starts_with(&d));
+    if !inside || !file_path.is_file() {
+        info.error = Some("更新清单指向的安装包不存在或越界".into());
         return info;
     }
     info.size = file_path.metadata().ok().map(|x| x.len());

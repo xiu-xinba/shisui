@@ -222,7 +222,7 @@ pub fn safe_agent() -> ureq::Agent {
         .build()
 }
 
-fn url_parts(raw: &str) -> Option<(&'static str, String, u16)> {
+pub(crate) fn url_parts(raw: &str) -> Option<(&'static str, String, u16)> {
     let lower = raw.to_ascii_lowercase();
     let (scheme, rest) = if lower.starts_with("https://") {
         ("https", &raw[8..])

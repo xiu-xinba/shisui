@@ -149,8 +149,22 @@ fn window(label: &str, used: f64, reset: Option<i64>, detail: Option<String>) ->
 
 // ---------- HTTP ----------
 
+fn quota_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .resolver(crate::core::ai_endpoint::SafeResolver)
+                .redirects(0)
+                .build()
+        })
+        .clone()
+}
+
 fn http_get(url: &str, headers: &[(&str, String)]) -> Result<(u16, String), String> {
-    let mut req = ureq::get(url)
+    let target = crate::core::ai_endpoint::validate_ai_target(url, !headers.is_empty())?;
+    let mut req = quota_agent()
+        .get(&target)
         .timeout(Duration::from_secs(20))
         .set("User-Agent", UA);
     for (k, v) in headers {
@@ -565,9 +579,9 @@ fn copilot_card_with_override(overridden: bool) -> QuotaCard {
                 };
                 if let Some(snapshots) = v["quota_snapshots"].as_object() {
                     for (key, s) in snapshots {
-                        let remaining = s["percent_remaining"].as_f64().unwrap_or(0.0);
-                        let count = s["quota_remaining"].as_f64().unwrap_or(0.0);
                         let unlimited = s["unlimited"].as_bool().unwrap_or(false);
+                        let remaining_opt = s["percent_remaining"].as_f64().filter(|v| v.is_finite());
+                        let count = s["quota_remaining"].as_f64().unwrap_or(0.0);
                         if is_free && key == "premium_interactions" && count <= 0.0 {
                             continue;
                         }
@@ -582,7 +596,15 @@ fn copilot_card_with_override(overridden: bool) -> QuotaCard {
                         } else {
                             format!("剩余 {count:.0}")
                         };
-                        let mut w = window(label, 100.0 - remaining, None, Some(detail));
+                        let mut w = if unlimited {
+                            let used = remaining_opt.map(|r| 100.0 - r).unwrap_or(0.0);
+                            let mut item = window(label, used, None, Some(detail));
+                            item.remaining_pct = remaining_opt.unwrap_or(100.0);
+                            item
+                        } else {
+                            let remaining = remaining_opt.unwrap_or(0.0);
+                            window(label, 100.0 - remaining, None, Some(detail))
+                        };
                         w.reset_text = reset_text.clone();
                         card.windows.push(w);
                     }

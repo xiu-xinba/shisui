@@ -463,21 +463,26 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
         if input.source.trim().is_empty() {
             return Err(format!("{dataset}/{symbol} 缺 source"));
         }
-        let entry = files
-            .entry((dataset.clone(), symbol.clone()))
-            .or_insert_with(|| BuildFile {
+        let entry = match files.entry((dataset.clone(), symbol.clone())) {
+            std::collections::btree_map::Entry::Vacant(v) => v.insert(BuildFile {
                 dataset: dataset.clone(),
                 symbol: symbol.clone(),
                 source: input.source.clone(),
-                provider: None,
-                fallback_reason: None,
-                conflict_checked: false,
+                provider: input.provider.clone(),
+                fallback_reason: input.fallback_reason.clone(),
+                conflict_checked: input.conflict_checked,
                 rows: BTreeMap::new(),
-            });
-        entry.source = input.source.clone();
-        entry.provider = input.provider.clone();
-        entry.fallback_reason = input.fallback_reason.clone();
-        entry.conflict_checked = input.conflict_checked;
+            }),
+            std::collections::btree_map::Entry::Occupied(o) => {
+                let e = o.into_mut();
+                e.source = input.source.clone();
+                e.provider = input.provider.clone();
+                e.fallback_reason = input.fallback_reason.clone();
+                // 增量合并不得将父包或前序输入“未检测”洗白为“已检测”。
+                e.conflict_checked = e.conflict_checked && input.conflict_checked;
+                e
+            }
+        };
 
         for row in &input.rows {
             validate_date(&row.date, "pack row.date")?;
@@ -494,7 +499,12 @@ fn build_into(root: &Path, staging: &Path, spec: &PackBuildSpec) -> Result<PackM
                 return Err(format!("{dataset}/{symbol} 存在空日期行"));
             }
             validate_row_data(&row)?;
-            // 确定契约：后出现的同 dataset/symbol/date 行覆盖先前行。
+            if let Some(prev) = entry.rows.get(&row.date) {
+                let differs = prev.data != row.data || prev.stale != row.stale || prev.reason != row.reason;
+                if differs {
+                    entry.conflict_checked = false;
+                }
+            }
             entry.rows.insert(row.date.clone(), row);
         }
     }
@@ -784,6 +794,9 @@ fn load_from_pack_root(root_path: &Path) -> Result<LoadedPack, String> {
 
 /// 从任意 pack 目录读取并完整校验（支持单个 `packs/<pack_id>`、`pack` 根目录或含 `pack/` 的 `data_dir`）。
 pub fn load_pack_from_dir(dir: &Path) -> Result<(PackManifest, BTreeMap<String, Vec<PackRow>>), String> {
+    if crate::core::store::is_disallowed_local_path(dir, None) {
+        return Err("PACK_DIR_DISALLOWED：拒绝访问网络共享或设备路径（UNC）".to_string());
+    }
     if !dir.is_dir() {
         return Err(format!("PACK_DIR_MISSING：目录不存在：{}", dir.display()));
     }
@@ -1444,6 +1457,63 @@ mod tests {
         let err = load_current(&data).unwrap_err();
         assert!(err.contains("manifest_path"), "{err}");
         assert!(manifest.pack_id.starts_with("pack-"));
+    }
+
+    #[test]
+    fn incremental_pack_preserves_false_conflict_checked_from_legacy_parent() {
+        let data = scratch("incr-conflict-checked");
+        let parent_spec = PackBuildSpec {
+            as_of: "2026-11-26".into(),
+            parent: None,
+            scope: "test".into(),
+            files: vec![PackFileInput {
+                dataset: "Bond10".into(),
+                symbol: "cn".into(),
+                source: "eastmoney".into(),
+                provider: None,
+                fallback_reason: None,
+                conflict_checked: false,
+                rows: vec![PackRow {
+                    dataset: "Bond10".into(),
+                    symbol: "cn".into(),
+                    date: "2026-11-26".into(),
+                    source: "eastmoney".into(),
+                    as_of: "2026-11-26".into(),
+                    stale: false,
+                    reason: None,
+                    data: serde_json::json!({ "yield": 1.85 }).as_object().unwrap().clone(),
+                }],
+            }],
+            gaps: vec![],
+        };
+        let parent = build_pack(&data, &parent_spec).unwrap();
+        let child_spec = PackBuildSpec {
+            as_of: "2026-11-27".into(),
+            parent: Some(parent.pack_id.clone()),
+            scope: "test".into(),
+            files: vec![PackFileInput {
+                dataset: "Bond10".into(),
+                symbol: "cn".into(),
+                source: "eastmoney".into(),
+                provider: None,
+                fallback_reason: None,
+                conflict_checked: true,
+                rows: vec![PackRow {
+                    dataset: "Bond10".into(),
+                    symbol: "cn".into(),
+                    date: "2026-11-27".into(),
+                    source: "eastmoney".into(),
+                    as_of: "2026-11-27".into(),
+                    stale: false,
+                    reason: None,
+                    data: serde_json::json!({ "yield": 1.86 }).as_object().unwrap().clone(),
+                }],
+            }],
+            gaps: vec![],
+        };
+        let child = build_pack(&data, &child_spec).unwrap();
+        let bond_meta = child.files.iter().find(|f| f.dataset == "Bond10").unwrap();
+        assert_eq!(bond_meta.conflict_checked, Some(false), "增量构建不得把父包未检测洗白为已检测");
     }
 }
 

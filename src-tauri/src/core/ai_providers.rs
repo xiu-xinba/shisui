@@ -299,8 +299,8 @@ pub fn save_provider_to(path: &Path, input: ProviderInput) -> Result<ProvidersVi
     if base_url.is_empty() {
         return Err("请填写 API Base URL".to_string());
     }
-    let validated = ai_endpoint::validate_base_url(&base_url)?;
     let api_key = input.api_key.trim().to_string();
+    let validated = ai_endpoint::validate_ai_target(&base_url, !api_key.is_empty())?;
     let input_id = input.id.trim().to_string();
 
     let _guard = FILE_LOCK.lock().map_err(|_| "档案写入锁异常".to_string())?;

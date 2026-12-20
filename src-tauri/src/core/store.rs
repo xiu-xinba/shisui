@@ -72,6 +72,110 @@ pub fn default_app_data_dir() -> PathBuf {
     PathBuf::from(base).join("ashare-quant")
 }
 
+fn is_verbatim_disk_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 7
+        && bytes.starts_with(br"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && (bytes[6] == b'\\' || bytes[6] == b'/')
+}
+
+/// 拒绝空路径、NUL 字节、UNC 网络共享与非磁盘设备前缀路径（先于任何 filesystem 访问执行）。
+pub fn is_disallowed_local_path(path: &Path, raw_hint: Option<&str>) -> bool {
+    use std::path::{Component, Prefix};
+    let hint = raw_hint.or_else(|| path.to_str());
+    if let Some(raw) = hint {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with("//") {
+            return true;
+        }
+        if trimmed.starts_with(r"\\") && !is_verbatim_disk_str(trimmed) {
+            return true;
+        }
+    }
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            return !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+        }
+    }
+    false
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if is_verbatim_disk_str(&text) {
+        PathBuf::from(&text[4..])
+    } else {
+        path
+    }
+}
+
+/// 规范化路径用于目录相等/包含比较（不创建目标目录）：
+/// 展开相对路径、消去 `.`/`..`、对最深已存在祖先 canonicalize 后拼回尾段，
+/// 并剥离 Windows `\\?\` 前缀且在 Windows 上统一小写。
+pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let mut cursor = lexical.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let resolved = loop {
+        if cursor.exists() {
+            if let Ok(canon) = std::fs::canonicalize(cursor) {
+                let mut base = strip_verbatim_prefix(canon);
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                break base;
+            }
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) if parent != cursor => {
+                tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => break strip_verbatim_prefix(lexical),
+        }
+    };
+    #[cfg(windows)]
+    {
+        let normalized = resolved.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let trimmed = normalized.trim_end_matches('\\');
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            PathBuf::from(format!("{trimmed}\\"))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// 判断 `candidate` 是否与 `base` 为同一目录或位于其子目录下。
+pub fn is_same_or_inside_dir(candidate: &Path, base: &Path) -> bool {
+    let cand = normalize_path_for_compare(candidate);
+    let root = normalize_path_for_compare(base);
+    cand == root || cand.starts_with(&root)
+}
+
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = DATA_DIR_OVERRIDE.get() {
         let _ = std::fs::create_dir_all(dir);

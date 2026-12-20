@@ -347,7 +347,11 @@ fn register_dev_ocr_test_path(raw: Option<String>) -> Option<String> {
 
 #[tauri::command]
 fn dev_ocr_test() -> Option<String> {
-    register_dev_ocr_test_path(std::env::var("OCR_TEST_IMAGE").ok())
+    if cfg!(debug_assertions) {
+        register_dev_ocr_test_path(std::env::var("OCR_TEST_IMAGE").ok())
+    } else {
+        None
+    }
 }
 
 /// Enter 进入全屏前的入口：进全屏前先落盘窗口化几何，避免全屏中退出丢失位置。
@@ -886,6 +890,10 @@ fn copy_preview_image(
     let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
     let dest = preview_dir.join(format!("{PREVIEW_PREFIX}{nanos}_{seq}.{ext}"));
 
+    let meta = std::fs::metadata(source).map_err(|e| format!("读取 OCR 预览图元信息失败：{e}"))?;
+    if !meta.is_file() || meta.len() > 20 * 1024 * 1024 {
+        return Err("OCR 预览图超过 20MB 或不是普通文件".to_string());
+    }
     std::fs::copy(source, &dest).map_err(|e| format!("复制 OCR 预览图失败：{e}"))?;
     let keep_ref = keep.and_then(|path| validated_preview_keep(preview_dir, path));
     let mut protected: Vec<&Path> = vec![dest.as_path(), source];
@@ -1047,8 +1055,12 @@ fn ai_http_call(
         let mut req = agent
             .request(&method, &target)
             .set("User-Agent", AI_UA)
-            .set("x-opencode-session", &ai_session_id())
             .timeout(timeout);
+        if core::ai_endpoint::url_parts(&target)
+            .is_some_and(|(_, h, _)| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+        {
+            req = req.set("x-opencode-session", &ai_session_id());
+        }
         if has_key {
             req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
         }
@@ -1287,14 +1299,35 @@ fn task_enabled_from_xml(xml: &str) -> bool {
     if xml.trim().is_empty() {
         return false;
     }
-    !xml.contains("<Enabled>false</Enabled>")
+    let lower = xml.to_ascii_lowercase();
+    if let Some(start) = lower.find("<enabled>") {
+        let rest = &lower[start + "<enabled>".len()..];
+        if let Some(end) = rest.find("</enabled>") {
+            return rest[..end].trim() != "false";
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn schtasks_exe() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from);
+    if let Some(r) = root {
+        let p = r.join("System32").join("schtasks.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("schtasks.exe")
 }
 
 fn schtasks_query() -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let output = match std::process::Command::new("schtasks")
+        let output = match std::process::Command::new(schtasks_exe())
             .args(["/Query", "/TN", "Shisui Daily Report", "/XML"])
             .creation_flags(0x08000000)
             .output()
@@ -1336,12 +1369,15 @@ fn app_status() -> AppStatus {
     let latest_report = latest.map(|n| reports.join(n).display().to_string());
     let latest_report_date =
         latest.map(|n| n.trim_start_matches("report_").trim_end_matches(".md").to_string());
-    let last_run = std::fs::read_to_string(reports.join("last_run.txt"))
-        .ok()
-        .map(|s| s.trim().to_string());
-    let last_error = std::fs::read_to_string(reports.join("last_error.txt"))
-        .ok()
-        .map(|s| s.trim().to_string());
+    let read_small_text = |path: PathBuf| -> Option<String> {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        std::fs::read_to_string(&path).ok().map(|s| s.trim().to_string())
+    };
+    let last_run = read_small_text(reports.join("last_run.txt"));
+    let last_error = read_small_text(reports.join("last_error.txt"));
     AppStatus {
         // 四段感知：.N 小步更新后侧栏/关于页如实显示 1.3.10.N（current_version）。
         version: core::update::current_version(),
@@ -1484,7 +1520,7 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let tr = format!("\"{}\" --report", exe.display());
         let args = weekly_task_create_args(DAILY_TASK_NAME, &tr);
-        let out = std::process::Command::new("schtasks")
+        let out = std::process::Command::new(schtasks_exe())
             .args(&args)
             .creation_flags(0x08000000)
             .output()
@@ -1498,7 +1534,7 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
             ))
         }
     } else {
-        let out = std::process::Command::new("schtasks")
+        let out = std::process::Command::new(schtasks_exe())
             .args(["/Delete", "/F", "/TN", DAILY_TASK_NAME])
             .creation_flags(0x08000000)
             .output()

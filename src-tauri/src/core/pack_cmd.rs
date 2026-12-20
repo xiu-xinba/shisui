@@ -215,6 +215,10 @@ fn bond_series_by_date(
     let mut conflicts = BTreeSet::new();
     for (date, value) in series {
         let date = normalize_row_date(date)?;
+        if !value.is_finite() || *value <= 0.0 || *value > crate::core::valuation::YIELD_MAX {
+            conflicts.insert(date);
+            continue;
+        }
         match by_date.get(&date) {
             Some(previous) if (*previous - *value).abs() < 1e-9 => {}
             Some(_) => {
@@ -224,6 +228,9 @@ fn bond_series_by_date(
                 by_date.insert(date, *value);
             }
         }
+    }
+    for bad_date in &conflicts {
+        by_date.remove(bad_date);
     }
     Ok((by_date, conflicts.into_iter().collect()))
 }
@@ -583,14 +590,45 @@ fn get_data_health_blocking() -> Result<DataHealth, String> {
     Ok(health)
 }
 
-pub fn import_pack_to_db(pack_dir: Option<String>) -> Result<crate::core::db::PackImportReport, String> {
-    let data_dir = store::data_dir();
+pub(crate) fn import_pack_to_db_at(
+    data_dir: &std::path::Path,
+    pack_dir: Option<String>,
+) -> Result<crate::core::db::PackImportReport, String> {
     let target = match pack_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => std::path::PathBuf::from(p),
+        Some(raw) => {
+            let p = std::path::Path::new(raw);
+            if store::is_disallowed_local_path(p, Some(raw)) {
+                return Err("PACK_DIR_DISALLOWED：拒绝访问网络共享或设备路径（UNC）".to_string());
+            }
+            if !store::is_same_or_inside_dir(p, data_dir) {
+                return Err("PACK_DIR_OUTSIDE_DATA_DIR：pack_dir 必须位于当前数据目录内".to_string());
+            }
+            let buf = p.to_path_buf();
+            if buf.exists() {
+                let canon_target = std::fs::canonicalize(&buf)
+                    .map_err(|e| format!("PACK_DIR_MISSING：{e}"))?;
+                if store::is_disallowed_local_path(&canon_target, None) {
+                    return Err("PACK_DIR_DISALLOWED：拒绝访问网络共享或设备路径（UNC）".to_string());
+                }
+                let canon_data = std::fs::canonicalize(data_dir)
+                    .map_err(|e| format!("数据目录不可访问：{e}"))?;
+                if !canon_target.starts_with(&canon_data) {
+                    return Err("PACK_DIR_OUTSIDE_DATA_DIR：pack_dir 解析后超出当前数据目录".to_string());
+                }
+                canon_target
+            } else {
+                buf
+            }
+        }
         None => data_dir.join("pack"),
     };
-    let mut db = crate::core::db::ShisuiDb::open_at(&data_dir)?;
+    let mut db = crate::core::db::ShisuiDb::open_at(data_dir)?;
     crate::core::db::import_pack_to_db(&target, &mut db)
+}
+
+pub fn import_pack_to_db(pack_dir: Option<String>) -> Result<crate::core::db::PackImportReport, String> {
+    let data_dir = store::data_dir();
+    import_pack_to_db_at(&data_dir, pack_dir)
 }
 
 pub async fn get_data_health() -> Result<DataHealth, String> {
@@ -982,5 +1020,22 @@ mod tests {
         assert!(!status.initialized);
         assert!(!status.current_valid);
         assert_eq!(status.error.as_deref(), Some("PACK_NOT_INITIALIZED"));
+    }
+
+    #[test]
+    fn import_pack_to_db_rejects_unc_and_external_paths() {
+        let data = scratch("pack-import-guard");
+        let outside = scratch("pack-import-outside");
+        let unc_err = import_pack_to_db_at(&data, Some(r"\\attacker.invalid\share\pack".to_string()))
+            .expect_err("UNC path must be rejected before filesystem access");
+        assert!(unc_err.contains("PACK_DIR_DISALLOWED"), "{unc_err}");
+
+        let ext_err = import_pack_to_db_at(&data, Some(outside.to_string_lossy().to_string()))
+            .expect_err("external pack_dir outside data_dir must be rejected");
+        assert!(ext_err.contains("PACK_DIR_OUTSIDE_DATA_DIR"), "{ext_err}");
+
+        // 默认 None 应指向 data_dir/pack 并安全报缺失而非越界错误
+        let none_err = import_pack_to_db_at(&data, None).expect_err("missing default pack dir");
+        assert!(!none_err.contains("PACK_DIR_OUTSIDE_DATA_DIR"), "{none_err}");
     }
 }

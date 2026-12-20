@@ -171,8 +171,8 @@ async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
         Ok(b) => b,
         Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
     };
-    // GET /：index.html 注入 token meta。
-    if rel.is_empty() || rel == "index.html" {
+    // GET /：index.html 注入 token meta（Windows 路径大小写不敏感）。
+    if rel.is_empty() || rel.eq_ignore_ascii_case("index.html") {
         let mut html = String::from_utf8_lossy(&body).into_owned();
         let meta = format!(
             "<meta name=\"shisui-serve-token\" content=\"{}\">",
@@ -289,7 +289,8 @@ async fn handle(
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !content_type.to_ascii_lowercase().starts_with("application/json") {
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
             return Ok(early_reject(
                 req,
                 text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "仅接受 application/json"),
@@ -297,18 +298,24 @@ async fn handle(
         }
         let (mut body, mut size) = (Vec::new(), 0usize);
         let mut incoming = req.into_body();
-        while let Some(frame) = incoming.frame().await {
-            let frame = match frame {
-                Ok(f) => f,
-                Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "读取请求体失败")),
-            };
-            if let Some(data) = frame.data_ref() {
-                size += data.len();
-                if size > MAX_BODY {
-                    return Ok(text(StatusCode::PAYLOAD_TOO_LARGE, "请求体超过 2MB"));
+        let read_res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(frame) = incoming.frame().await {
+                let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "读取请求体失败"))?;
+                if let Some(data) = frame.data_ref() {
+                    size += data.len();
+                    if size > MAX_BODY {
+                        return Err((StatusCode::PAYLOAD_TOO_LARGE, "请求体超过 2MB"));
+                    }
+                    body.extend_from_slice(data);
                 }
-                body.extend_from_slice(data);
             }
+            Ok::<(), (StatusCode, &str)>(())
+        })
+        .await;
+        match read_res {
+            Ok(Ok(())) => {}
+            Ok(Err((code, msg))) => return Ok(text(code, msg)),
+            Err(_) => return Ok(text(StatusCode::REQUEST_TIMEOUT, "读取请求体超时")),
         }
         let text_body = match String::from_utf8(body) {
             Ok(s) => s,
@@ -336,8 +343,26 @@ async fn handle(
         // P1a.1：serve 不操作真实计划任务；桌面端 dispatch 分支保持可用。
         // P1-01：serve 只接受带 revision 的保存；未受检的 save_holdings 会静默覆盖
         // 另一个标签页刚写入的持仓。
-        let result = if cmd == "set_daily_task" || cmd == "save_holdings" {
+        let has_external_pack_dir = cmd == "import_pack_to_db"
+            && args
+                .get("pack_dir")
+                .or_else(|| args.get("packDir"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+        let result = if matches!(
+            cmd.as_str(),
+            "set_daily_task"
+                | "save_holdings"
+                | "open_folder"
+                | "reveal_report"
+                | "run_report_now"
+                | "check_update"
+                | "prepare_update"
+                | "install_update"
+        ) {
             Err(format!("--serve 模式暂不支持：{cmd}"))
+        } else if has_external_pack_dir {
+            Err("--serve 模式暂不支持：import_pack_to_db 外部目录".to_string())
         } else {
             crate::commands::dispatch(&cmd, args).await
         };
@@ -760,9 +785,9 @@ fn parse_args(raw: &[String]) -> Result<ServeArgs, String> {
 fn open_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let explorer = std::path::PathBuf::from(root).join("explorer.exe");
+        let _ = std::process::Command::new(explorer).arg(url).spawn();
     }
     #[cfg(not(windows))]
     {
@@ -782,14 +807,19 @@ fn resolve_data_dir(
                 .to_string(),
         );
     };
+    if crate::core::store::is_same_or_inside_dir(selected, real_app) {
+        return Err(
+            "SERVE_DATA_DIR_IS_REAL_APPDATA：--serve 不得使用真实 %APPDATA%\\ashare-quant 或其子目录；请指定隔离目录"
+                .to_string(),
+        );
+    }
     std::fs::create_dir_all(selected)
         .map_err(|e| format!("创建 --data-dir 失败：{e}"))?;
     let dir = std::fs::canonicalize(selected)
         .map_err(|e| format!("canonicalize --data-dir 失败：{e}"))?;
-    let real = std::fs::canonicalize(real_app).unwrap_or_else(|_| real_app.to_path_buf());
-    if dir == real {
+    if crate::core::store::is_same_or_inside_dir(&dir, real_app) {
         return Err(
-            "SERVE_DATA_DIR_IS_REAL_APPDATA：--serve 不得使用真实 %APPDATA%\\ashare-quant；请指定隔离目录"
+            "SERVE_DATA_DIR_IS_REAL_APPDATA：--serve 不得使用真实 %APPDATA%\\ashare-quant 或其子目录；请指定隔离目录"
                 .to_string(),
         );
     }
@@ -1448,5 +1478,40 @@ Host: 127.0.0.1
         if std::env::var_os("SHISUI_SERVE_ALLOW_UNVERIFIED_PEER").is_none() {
             assert!(!peer_is_current_user(addr, addr));
         }
+    }
+
+    #[test]
+    fn serve_rejects_external_pack_dir_in_import_pack_to_db() {
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "import_pack_to_db",
+            serde_json::json!({ "pack_dir": r"\\attacker.invalid\share\pack" }),
+        );
+        assert_eq!(status, 200);
+        let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"].as_str().unwrap_or("").contains("import_pack_to_db"),
+            "unexpected error: {value}"
+        );
+    }
+
+    #[test]
+    fn serve_rejects_real_appdata_subdirectory_and_trailing_slash_without_creating_it() {
+        let base = std::env::temp_dir().join(format!("shisui-serve-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_real = base.join("ashare-quant");
+        let sub = fake_real.join("sub");
+        let err = resolve_data_dir(Some(&sub), &fake_real).expect_err("sub dir must be rejected");
+        assert!(err.contains("SERVE_DATA_DIR_IS_REAL_APPDATA"), "{err}");
+        assert!(!fake_real.exists(), "拒绝时不得提前创建真实目录");
+
+        let trailing = PathBuf::from(format!("{}\\", fake_real.display()));
+        let err2 = resolve_data_dir(Some(&trailing), &fake_real).expect_err("trailing slash must be rejected");
+        assert!(err2.contains("SERVE_DATA_DIR_IS_REAL_APPDATA"), "{err2}");
+        assert!(!fake_real.exists(), "拒绝时不得提前创建真实目录");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

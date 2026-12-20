@@ -145,7 +145,7 @@ pub fn review(input: &PortfolioInput) -> PortfolioReview {
         } else {
             None
         };
-        if binding.status != "verified" {
+        if positive_finite_shares && binding.status != "verified" {
             unverified_count += 1;
         }
         match market_value {

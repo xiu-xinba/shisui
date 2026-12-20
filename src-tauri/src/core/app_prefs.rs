@@ -102,12 +102,19 @@ fn lock_prefs() -> std::sync::MutexGuard<'static, ()> {
     PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// B4：路径可注入的读取/写入，测试可在临时目录验证多字段并发语义。
-fn load_from(path: &Path) -> AppPrefs {
+/// 严格读取应用偏好：仅文件不存在时返回默认值；损坏或 I/O 错误直接报错，禁止后续写入静默覆写原文件。
+fn try_load_from(path: &Path) -> Result<AppPrefs, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => AppPrefs::default(),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("应用偏好文件损坏（{}），拒绝覆写：{e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppPrefs::default()),
+        Err(e) => Err(format!("读取应用偏好失败（{}），拒绝覆写：{e}", path.display())),
     }
+}
+
+/// B4：路径可注入的只读获取（损坏时回退默认值，仅用于展示，不用于回写）。
+fn load_from(path: &Path) -> AppPrefs {
+    try_load_from(path).unwrap_or_default()
 }
 
 fn load() -> AppPrefs {
@@ -140,7 +147,7 @@ fn set_discipline_field_in(
     value: bool,
 ) -> Result<DisciplinePrefs, String> {
     let _guard = lock_prefs();
-    let mut all = load_from(path);
+    let mut all = try_load_from(path)?;
     let mut d = all.discipline.unwrap_or_default();
     match field.trim() {
         "surplus_confirmed" => d.surplus_confirmed = Some(value),
@@ -165,7 +172,7 @@ pub fn set_discipline_field(field: &str, value: bool) -> Result<DisciplinePrefs,
 
 fn set_close_action_in(path: &Path, action: Option<CloseAction>) -> Result<(), String> {
     let _guard = lock_prefs();
-    let mut all = load_from(path);
+    let mut all = try_load_from(path)?;
     all.close_action = action;
     save_to(path, &all)
 }
@@ -182,7 +189,7 @@ pub fn start_hidden() -> bool {
 /// 设置「启动时最小化到托盘」；读改写 + 原子落盘，与关闭偏好互不覆盖。
 pub fn set_start_hidden(value: bool) -> Result<(), String> {
     let _guard = lock_prefs();
-    let mut all = load_from(&prefs_path());
+    let mut all = try_load_from(&prefs_path())?;
     all.start_hidden = value;
     save_to(&prefs_path(), &all)
 }
@@ -213,7 +220,7 @@ pub fn set_data_token_in(
     token: &str,
 ) -> Result<DataSourceTokensView, String> {
     let _guard = lock_prefs();
-    let mut all = load_from(path);
+    let mut all = try_load_from(path)?;
     let mut tokens = all.data_tokens.unwrap_or_default();
     let cleaned = token.trim();
     let val = (!cleaned.is_empty()).then(|| cleaned.to_string());

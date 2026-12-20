@@ -99,6 +99,8 @@ fn write_pair_atomic(
     meta: &Path,
     bin_bytes: &[u8],
     meta_bytes: &[u8],
+    sha: &str,
+    len: u64,
 ) -> Result<(), String> {
     let bin_tmp = write_temp(bin, bin_bytes)?;
     let meta_tmp = match write_temp(meta, meta_bytes) {
@@ -116,9 +118,10 @@ fn write_pair_atomic(
     if let Err(e) = std::fs::rename(&meta_tmp, meta) {
         let _ = std::fs::remove_file(&bin_tmp);
         let _ = std::fs::remove_file(&meta_tmp);
-        // 不留下“只有 bin”的半套；旧配对也一并移除，等待下次修复。
-        let _ = std::fs::remove_file(bin);
-        let _ = std::fs::remove_file(meta);
+        // 仅当目标 meta 仍不存在或校验失败时清理半套，避免并发共享冲突误删另一线程已写好的完整对。
+        if !archive_is_current(bin, meta, sha, len) {
+            let _ = std::fs::remove_file(bin);
+        }
         return Err(format!("落盘 raw meta 失败：{e}"));
     }
     Ok(())
@@ -198,7 +201,7 @@ where
     };
     let text = serde_json::to_string_pretty(&meta_value)
         .map_err(|e| format!("raw meta 序列化失败：{e}"))?;
-    write_pair_atomic(&bin, &meta, bytes, text.as_bytes())?;
+    write_pair_atomic(&bin, &meta, bytes, text.as_bytes(), &sha, bytes.len() as u64)?;
     let _ = cleanup_with(root, now.date_naive(), KEEP_DAYS, MAX_BYTES);
     Ok(Some(bin))
 }
