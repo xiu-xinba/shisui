@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::winutil::{display_path, file_version, find_process_name, random_hex, terminate_pid, trim_dir, version_parts};
+use crate::winutil::{
+    display_path, file_version, open_process_for_wait, process_image_path, random_hex,
+    terminate_handle, trim_dir, version_parts, wait_process_exit,
+};
 use crate::Opts;
 
 const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -51,24 +54,37 @@ fn write_result(path: &Path, status: &str, version: &str, message: &str) -> Resu
     Ok(())
 }
 
-fn wait_for_app_exit(pid: u32, log: &Path) {
-    log_line(log, &format!("waiting for app pid={pid} to exit"));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match find_process_name(pid) {
-            Some(name) if name.eq_ignore_ascii_case("Shisui.exe") => {
-                if Instant::now() >= deadline {
-                    log_line(log, &format!("app pid={pid} still running after 30s; terminating"));
-                    terminate_pid(pid);
-                    std::thread::sleep(Duration::from_millis(500));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            _ => break,
-        }
+fn process_path_matches_target(actual: &str, expected: &Path) -> bool {
+    let actual_norm = display_path(Path::new(actual)).replace('/', "\\").to_ascii_lowercase();
+    let expected_norm = display_path(expected).replace('/', "\\").to_ascii_lowercase();
+    if expected_norm.trim().is_empty() {
+        return Path::new(&actual_norm)
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Shisui.exe"));
     }
-    log_line(log, "app process exited or is no longer Shisui.exe");
+    actual_norm == expected_norm
+}
+
+fn wait_for_app_exit(pid: u32, exe: &Path, log: &Path) {
+    log_line(log, &format!("waiting for app pid={pid} to exit"));
+    let Some(handle) = open_process_for_wait(pid) else {
+        log_line(log, "app process handle unavailable (already exited)");
+        return;
+    };
+    let actual = process_image_path(&handle).unwrap_or_default();
+    if !process_path_matches_target(&actual, exe) {
+        log_line(
+            log,
+            &format!("app pid={pid} image mismatch (actual={actual}), skipping wait/terminate"),
+        );
+        return;
+    }
+    if !wait_process_exit(&handle, 30_000) {
+        log_line(log, &format!("app pid={pid} still running after 30s; terminating handle"));
+        terminate_handle(&handle);
+        let _ = wait_process_exit(&handle, 5_000);
+    }
+    log_line(log, "app process exited");
 }
 
 struct Staged {
@@ -197,16 +213,48 @@ fn validate_runtime_version(reported: &str, target: &str) -> Result<(), String> 
     Ok(())
 }
 
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("子进程超过 {} 秒未退出，已终止", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待子进程失败：{e}"));
+            }
+        }
+    }
+}
+
 fn verify_installed(exe: &Path, target: &str, log: &Path, staging_dir: &Path) -> Result<(), String> {
     let installed = file_version(exe).map_err(|e| format!("读取安装后程序版本失败：{e}"))?;
     log_line(log, &format!("installed FileVersion={installed} target={target}"));
     validate_installed_version(&installed, target)?;
     let version_file = staging_dir.join(format!("shisui-version-{}.txt", random_hex(12)));
     let _ = fs::remove_file(&version_file);
-    let status = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(["--version-info", &version_file.to_string_lossy()])
-        .status()
+        .spawn()
         .map_err(|e| format!("运行安装后程序 --version-info 失败：{e}"))?;
+    let status = match wait_child_with_timeout(&mut child, Duration::from_secs(15)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_file(&version_file);
+            return Err(format!("运行版本回读超时或失败：{e}"));
+        }
+    };
     if status.code() != Some(0) {
         let _ = fs::remove_file(&version_file);
         return Err(format!("运行版本回读退出码 {:?}", status.code()));
@@ -236,7 +284,7 @@ pub fn run(opts: &Opts) -> i32 {
         .or_else(|| result.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir);
     log_line(&log, &format!("update-agent started app_pid={app_pid} target={version} installer={installer}"));
-    wait_for_app_exit(app_pid, &log);
+    wait_for_app_exit(app_pid, &exe, &log);
     let outcome: Result<(), String> = (|| {
         let staged = stage_installer(Path::new(&installer), &expected_sha, &log, &staging_dir)?;
         let res = launch_installer(&staged.path, &exe, &log);
@@ -361,5 +409,38 @@ mod tests {
             Some(r"/D=C:\Program Files\Shisui")
         );
         assert_eq!(installer_d_raw_arg("  "), None);
+    }
+
+    #[test]
+    fn process_path_matching_guards_against_pid_reuse() {
+        assert!(process_path_matches_target(
+            r"\\?\E:\Shisui\Shisui.exe",
+            Path::new(r"e:\shisui\shisui.exe")
+        ));
+        assert!(!process_path_matches_target(
+            r"C:\Windows\System32\notepad.exe",
+            Path::new(r"E:\Shisui\Shisui.exe")
+        ));
+        assert!(process_path_matches_target(
+            r"E:\Any\Shisui.exe",
+            Path::new("")
+        ));
+        assert!(!process_path_matches_target(
+            r"E:\Any\Other.exe",
+            Path::new("")
+        ));
+    }
+
+    #[test]
+    fn wait_child_with_timeout_kills_hung_process() {
+        let mut child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let err = wait_child_with_timeout(&mut child, Duration::from_millis(120))
+            .expect_err("hung child must time out and be killed");
+        assert!(err.contains("超过"), "{err}");
     }
 }

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::install_ops::{is_dir, is_file, read_utf8, sha256_file};
+use crate::install_ops::{is_file, read_utf8, sha256_file};
 use crate::winutil::{file_version, full_path, version_matches_three};
 use crate::Opts;
 
@@ -58,8 +58,26 @@ pub fn check_install_conflict(opts: &Opts) -> i32 {
         Ok(v) => v,
         Err(e) => { println!("CONFLICT={e}"); return 2; }
     };
-    if !is_dir(Path::new(&root)) { println!("OK"); return 0; }
     let root_path = Path::new(&root);
+    let root_meta = match fs::symlink_metadata(root_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("OK");
+            return 0;
+        }
+        Err(e) => {
+            println!("CONFLICT=读取安装目录失败：{e}");
+            return 2;
+        }
+    };
+    if crate::winutil::is_reparse(&root_meta) {
+        println!("CONFLICT=安装根目录是符号链接/重解析点");
+        return 2;
+    }
+    if !root_meta.is_dir() {
+        println!("CONFLICT=安装目标已存在同名非目录项");
+        return 2;
+    }
     let owned: i32 = opts.value("owned").and_then(|v| v.parse().ok()).unwrap_or(0);
     let legacy_owned: i32 = opts.value("legacyowned").and_then(|v| v.parse().ok()).unwrap_or(0);
     let pending_version = opts.value("pendingversion").unwrap_or_default();
@@ -114,9 +132,18 @@ pub fn check_install_conflict(opts: &Opts) -> i32 {
         return 2;
     }
     if owned == 0 && !marker && !pending_ok {
-        let first = fs::read_dir(root_path).ok().and_then(|mut it| it.next()).and_then(|e| e.ok());
-        if let Some(entry) = first {
-            println!("CONFLICT={}", entry.file_name().to_string_lossy());
+        let mut entries = match fs::read_dir(root_path) {
+            Ok(it) => it,
+            Err(e) => {
+                println!("CONFLICT=读取安装目录失败：{e}");
+                return 2;
+            }
+        };
+        if let Some(entry_res) = entries.next() {
+            match entry_res {
+                Ok(entry) => println!("CONFLICT={}", entry.file_name().to_string_lossy()),
+                Err(e) => println!("CONFLICT=读取安装目录项失败：{e}"),
+            }
             return 2;
         }
         println!("OK");
@@ -218,4 +245,41 @@ fn first_unexpected_file(root: &Path, dir: &Path, allowed: &HashSet<String>) -> 
         if let Some(found) = first_unexpected_file(root, &sub, allowed)? { return Ok(Some(found)); }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_opts(pairs: &[(&str, &str)]) -> Opts {
+        let mut args = vec!["check-install-conflict".to_string()];
+        for (k, v) in pairs {
+            args.push(format!("-{k}"));
+            args.push((*v).to_string());
+        }
+        crate::parse_opts(&args[1..]).expect("parse opts")
+    }
+
+    #[test]
+    fn rejects_non_dir_target_and_accepts_missing_or_empty_dir() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("conflict-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("does-not-exist");
+        assert_eq!(check_install_conflict(&test_opts(&[("Root", missing.to_str().unwrap())])), 0);
+
+        let empty = base.join("empty-dir");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(check_install_conflict(&test_opts(&[("Root", empty.to_str().unwrap())])), 0);
+
+        let file_target = base.join("not-a-dir");
+        fs::write(&file_target, b"occupied").unwrap();
+        assert_eq!(check_install_conflict(&test_opts(&[("Root", file_target.to_str().unwrap())])), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, GetFullPathNameW, MoveFileW, SetFileAttributesW,
     VerQueryValueW, FILE_ATTRIBUTE_HIDDEN, VS_FIXEDFILEINFO,
@@ -15,7 +15,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
 
 pub fn wide_null(text: &str) -> Vec<u16> {
     std::ffi::OsStr::new(text)
@@ -169,6 +172,42 @@ pub fn list_processes() -> Result<Vec<(u32, String)>, String> {
         }
         let _ = CloseHandle(snap);
         Ok(out)
+    }
+}
+
+pub struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn open_process_for_wait(pid: u32) -> Option<ProcessHandle> {
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+    unsafe { OpenProcess(access, false, pid).ok().map(ProcessHandle) }
+}
+
+pub fn process_image_path(h: &ProcessHandle) -> Option<String> {
+    let mut buf = vec![0u16; 32768];
+    let mut size = buf.len() as u32;
+    let pwstr = windows::core::PWSTR(buf.as_mut_ptr());
+    unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, pwstr, &mut size).ok()? };
+    Some(String::from_utf16_lossy(&buf[..size as usize]))
+}
+
+pub fn wait_process_exit(h: &ProcessHandle, timeout_ms: u32) -> bool {
+    unsafe { WaitForSingleObject(h.0, timeout_ms) == WAIT_OBJECT_0 }
+}
+
+pub fn terminate_handle(h: &ProcessHandle) {
+    unsafe {
+        let _ = TerminateProcess(h.0, 1);
     }
 }
 

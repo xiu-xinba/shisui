@@ -292,15 +292,24 @@ pub fn apply_migration(xml: &str, new_target: &str) -> Result<(String, Migration
         }
         if exec_index == 0 { first_arguments = "--report".to_string(); }
     }
-    // Enabled is informational for the self-test only; read it from the first Settings block.
+    // Enabled is informational for the self-test only; read it strictly from <Settings><Enabled>.
+    let mut stack: Vec<String> = Vec::new();
     for k in 0..events.len() {
-        if let Event::Start(e) = &events[k] {
-            if local_start(e) == "Enabled" {
-                if let Some(Event::Text(t)) = events.get(k + 1) {
-                    first_enabled = t.xml10_content().into_owned();
+        match &events[k] {
+            Event::Start(e) => {
+                let name = local_start(e);
+                if name == "Enabled" && stack.last().is_some_and(|p| p == "Settings") {
+                    if let Some(Event::Text(t)) = events.get(k + 1) {
+                        first_enabled = t.xml10_content().into_owned();
+                    }
+                    break;
                 }
-                break;
+                stack.push(name);
             }
+            Event::End(_) => {
+                stack.pop();
+            }
+            _ => {}
         }
     }
     changes.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -474,5 +483,17 @@ mod tests {
         let path = std::path::Path::new(&p);
         assert!(path.is_absolute(), "must be absolute, got {p}");
         assert!(p.to_ascii_lowercase().ends_with(r"\system32\schtasks.exe"), "got {p}");
+    }
+
+    #[test]
+    fn apply_migration_reads_enabled_from_settings_not_trigger() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task>
+  <Triggers><CalendarTrigger><Enabled>true</Enabled></CalendarTrigger></Triggers>
+  <Settings><Enabled>false</Enabled></Settings>
+  <Actions><Exec><Command>C:\Old\CangMou.exe</Command><Arguments>--old</Arguments></Exec></Actions>
+</Task>"#;
+        let (_out, res) = apply_migration(xml, r"E:\Shisui\Shisui.exe").expect("migrate xml");
+        assert_eq!(res.first_enabled, "false");
     }
 }

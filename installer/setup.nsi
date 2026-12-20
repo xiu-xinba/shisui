@@ -83,6 +83,7 @@ VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION4}"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_components
 !insertmacro MUI_PAGE_COMPONENTS
 !define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_directory
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDirConflict
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_PRE ui.maybe_skip_finish
@@ -323,7 +324,11 @@ Function CheckVCRuntime
   ${EndIf}
   ${IfNot} ${FileExists} "$R7\vcruntime140.dll"
   ${OrIfNot} ${FileExists} "$R7\msvcp140.dll"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "未检测到 Microsoft Visual C++ 2015-2022 Redistributable（vcruntime140.dll / msvcp140.dll）。$\r$\n$\r$\nOCR 截图识别可能无法使用。建议安装 Microsoft Visual C++ 2015-2022 Redistributable（x64）后重新运行程序。$\r$\n$\r$\n安装程序将继续。" /SD IDOK
+    ${If} $UpdateView == 1
+      DetailPrint "警告：未检测到 Microsoft Visual C++ 2015-2022 Redistributable，OCR 截图识别可能无法使用；更新将继续。"
+    ${Else}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "未检测到 Microsoft Visual C++ 2015-2022 Redistributable（vcruntime140.dll / msvcp140.dll）。$\r$\n$\r$\nOCR 截图识别可能无法使用。建议安装 Microsoft Visual C++ 2015-2022 Redistributable（x64）后重新运行程序。$\r$\n$\r$\n安装程序将继续。" /SD IDOK
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -331,6 +336,9 @@ FunctionEnd
 ; 注意：tasklist 的输出编码在 NSIS/nsExec 下不可靠，改用原生 helper 的进程快照退出码检测。
 Function CloseRunningApps
   IfSilent close_silent
+  ${If} $UpdateView == 1
+    Goto close_silent
+  ${EndIf}
 
   nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name Shisui'
   Pop $0
@@ -449,7 +457,6 @@ Function .onVerifyInstDir
   ${If} $0 == "\"
     Abort
   ${EndIf}
-  Call CheckInstallDirConflict
 FunctionEnd
 
 Section "主程序（必需）" SecMain
@@ -869,7 +876,7 @@ Section "Uninstall"
   ${If} ${FileExists} "$INSTDIR\.shisui-files"
     ${IfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
       DetailPrint "现代安装缺少 .shisui-dirs，拒绝走旧版删除分支。"
-      MessageBox MB_OK|MB_ICONSTOP "安装清单不完整（缺少 .shisui-dirs），已停止卸载以避免误删。请修复清单后重试。"
+      MessageBox MB_OK|MB_ICONSTOP "安装清单不完整（缺少 .shisui-dirs），已停止卸载以避免误删。请修复清单后重试。" /SD IDOK
       Abort
     ${EndIf}
     InitPluginsDir
@@ -878,15 +885,11 @@ Section "Uninstall"
     Pop $1
     ${If} $0 != 0
       DetailPrint "卸载清单校验/删除失败（exit $0）：$1"
-      MessageBox MB_OK|MB_ICONSTOP "卸载清单校验失败，已停止删除以避免误删：$1"
+      MessageBox MB_OK|MB_ICONSTOP "卸载清单校验失败，已停止删除以避免误删：$1" /SD IDOK
       Abort
     ${EndIf}
     Delete "$INSTDIR\.shisui-files"
     Delete "$INSTDIR\.shisui-dirs"
-  ${ElseIf} ${FileExists} "$INSTDIR\.shisui-owned"
-    DetailPrint "现代安装标记存在但文件清单缺失，拒绝走旧版删除分支。"
-    MessageBox MB_OK|MB_ICONSTOP "检测到现代安装标记但缺少卸载清单，已停止卸载以避免误删。请修复 .shisui-files/.shisui-dirs 后重试。"
-    Abort
   ${Else}
     ; 真旧版没有清单：只删除明确已知的本程序文件；assets/licenses 只删已知正文，
     ; 其余内容与目录保留。

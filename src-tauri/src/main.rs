@@ -1318,17 +1318,41 @@ fn decode_schtasks_output(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-/// 任务 XML 中明确写了 <Enabled>false</Enabled> 才算禁用。
-/// schtasks 查询失败或输出为空时由调用方返回 false；正常 XML 缺少 Enabled 元素时视为启用。
+/// 任务 XML 中明确在 `<Settings><Enabled>` 下写了 `false` 才算禁用（忽略触发器里的 `<Enabled>`）。
+/// schtasks 查询失败或输出为空时由调用方返回 false；正常 XML 缺少 `<Settings><Enabled>` 元素时视为启用。
 fn task_enabled_from_xml(xml: &str) -> bool {
+    use quick_xml::events::Event;
     if xml.trim().is_empty() {
         return false;
     }
-    let lower = xml.to_ascii_lowercase();
-    if let Some(start) = lower.find("<enabled>") {
-        let rest = &lower[start + "<enabled>".len()..];
-        if let Some(end) = rest.find("</enabled>") {
-            return rest[..end].trim() != "false";
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut stack: Vec<String> = Vec::new();
+    let mut in_settings_enabled = false;
+    let mut enabled_buf = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let raw = e.local_name().as_ref().to_ascii_lowercase();
+                if raw == "enabled" && stack.last().is_some_and(|p| p == "settings") {
+                    in_settings_enabled = true;
+                    enabled_buf.clear();
+                }
+                stack.push(raw);
+            }
+            Ok(Event::Text(t)) if in_settings_enabled => {
+                enabled_buf.push_str(t.xml10_content().as_ref());
+            }
+            Ok(Event::End(e)) => {
+                let raw = e.local_name().as_ref().to_ascii_lowercase();
+                if in_settings_enabled && raw == "enabled" {
+                    return !enabled_buf.trim().eq_ignore_ascii_case("false");
+                }
+                if let Some(pos) = stack.iter().rposition(|s| s == &raw) {
+                    stack.truncate(pos);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
     true
@@ -1967,6 +1991,14 @@ mod task_status_tests {
 
         assert_eq!(decode_schtasks_output(&raw), xml);
         assert!(task_enabled_from_xml(&decode_schtasks_output(&raw)));
+    }
+
+    #[test]
+    fn trigger_enabled_true_does_not_mask_settings_enabled_false() {
+        let xml = r#"<Task><Triggers><CalendarTrigger><Enabled>true</Enabled></CalendarTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"#;
+        assert!(!task_enabled_from_xml(xml));
+        let xml2 = r#"<Task><Triggers><CalendarTrigger><Enabled>false</Enabled></CalendarTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
+        assert!(task_enabled_from_xml(xml2));
     }
 }
 
