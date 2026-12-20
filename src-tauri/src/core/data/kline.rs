@@ -398,6 +398,7 @@ pub fn routed_kline_uncached(
             }
             "sina" => sina_kline_primary(symbol, fetch_len).map_err(|e| format!("{e:#}")),
             "tencent" => tencent_kline_uncached(symbol, fetch_len).map_err(|e| format!("{e:#}")),
+            "eastmoney" => eastmoney_kline_uncached(symbol, fetch_len).map_err(|e| format!("{e:#}")),
             "cnindex" => cnindex_kline_uncached(pure_code, fetch_len).map_err(|e| format!("{e:#}")),
             other => {
                 errors.push(format!("未知 K 线源：{other}"));

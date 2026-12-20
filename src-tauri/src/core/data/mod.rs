@@ -651,6 +651,8 @@ mod tests {
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 0}]}}),
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"1": 5}]}}),
             serde_json::json!({"data": {"qdate": 20261125, "fenbu": [{"not-a-key": 3}]}}),
+            serde_json::json!({"data": {"fenbu": [{"1": 5, "-1": 3, "0": 2}]}}),
+            serde_json::json!({"data": {"qdate": 0, "fenbu": [{"1": 5, "-1": 3, "0": 2}]}}),
             serde_json::json!({"data": {}}),
         ] {
             assert!(parse_breadth_em(&bad).is_err(), "应判缺失：{bad}");

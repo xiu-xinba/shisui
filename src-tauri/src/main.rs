@@ -516,7 +516,7 @@ async fn get_portfolio_review(
         let eval = core::data::now_cst().date_naive();
         let mut available_valuation_indexes: Vec<String> = Vec::new();
         for idx in &bound_indexes {
-            if let Ok(c) = core::data::csindex_pe_series(idx) {
+            if let Ok(c) = core::data::index_pe_series_for(idx) {
                 if core::valuation::pe_assess(idx, "", Some(&c.value), eval).status
                     == core::valuation::Status::Available
                 {

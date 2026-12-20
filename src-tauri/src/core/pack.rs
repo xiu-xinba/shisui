@@ -823,9 +823,11 @@ pub fn load_pack_from_dir(dir: &Path) -> Result<(PackManifest, BTreeMap<String, 
 /// 当前指针/当前 JSONL 损坏时不得阻断回滚：从历史包中选最新且完整校验通过者。
 pub fn rollback(data_dir: &Path) -> Result<PackManifest, String> {
     let root = canonical_dir(&pack_root(data_dir), "pack 根目录")?;
-    let current_id = load_current(data_dir)
-        .ok()
-        .map(|current| current.current.pack_id);
+    let current = load_current(data_dir).ok();
+    let current_id = current.as_ref().map(|c| c.current.pack_id.as_str());
+    let current_key = current
+        .as_ref()
+        .map(|c| (c.manifest.created_at.as_str(), c.manifest.pack_id.as_str()));
     let packs = packs_dir(&root)?;
     let mut candidates: Vec<(String, String, PackManifest)> = Vec::new();
     let entries = std::fs::read_dir(&packs)
@@ -834,7 +836,7 @@ pub fn rollback(data_dir: &Path) -> Result<PackManifest, String> {
         let name = entry.file_name().to_string_lossy().to_string();
         if !valid_id(&name)
             || !name.starts_with("pack-")
-            || current_id.as_deref() == Some(name.as_str())
+            || current_id == Some(name.as_str())
         {
             continue;
         }
@@ -843,6 +845,12 @@ pub fn rollback(data_dir: &Path) -> Result<PackManifest, String> {
             continue;
         }
         if let Ok((manifest, _)) = verify_pack_dir(&path, &name) {
+            if let Some(cur_key) = current_key {
+                let cand_key = (manifest.created_at.as_str(), manifest.pack_id.as_str());
+                if cand_key >= cur_key {
+                    continue;
+                }
+            }
             candidates.push((manifest.created_at.clone(), manifest.pack_id.clone(), manifest));
         }
     }
@@ -1514,6 +1522,24 @@ mod tests {
         let child = build_pack(&data, &child_spec).unwrap();
         let bond_meta = child.files.iter().find(|f| f.dataset == "Bond10").unwrap();
         assert_eq!(bond_meta.conflict_checked, Some(false), "增量构建不得把父包未检测洗白为已检测");
+    }
+
+    #[test]
+    fn rollback_walks_back_monotonically_across_three_packs() {
+        let data = scratch("rollback-monotonic");
+        let first = build_pack(&data, &full_spec("2026-11-25")).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = build_pack(&data, &full_spec("2026-11-26")).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let third = build_pack(&data, &full_spec("2026-11-27")).unwrap();
+        assert_eq!(load_current(&data).unwrap().current.pack_id, third.pack_id);
+
+        let r1 = rollback(&data).expect("首次回滚应到 second");
+        assert_eq!(r1.pack_id, second.pack_id);
+        let r2 = rollback(&data).expect("再次回滚应单调退到 first，不得乒乓回 third");
+        assert_eq!(r2.pack_id, first.pack_id);
+        assert!(rollback(&data).is_err(), "已到最旧包时不得跳回较新包");
+        assert_eq!(load_current(&data).unwrap().current.pack_id, first.pack_id);
     }
 }
 

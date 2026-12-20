@@ -375,38 +375,39 @@ pub fn assemble_pack_spec(input: PackAssemblyInput) -> Result<pack::PackBuildSpe
     let margin_status = source_status(&input.snapshot, "margin");
     match &input.snapshot.margin {
         Some(margin) if margin_status.map(|s| s.origin.as_str()) != Some("pack") => {
-            let mut data = serde_json::to_value(margin)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            data.insert("as_of".into(), Value::from(margin.as_of.clone()));
-            let stale = margin_status.map(|s| s.stale).unwrap_or(false);
-            files.push(pack::PackFileInput {
-                dataset: "Margin".into(),
-                symbol: "cn".into(),
-                source: "eastmoney".into(),
-                provider: Some("eastmoney".into()),
-                fallback_reason: None,
-                conflict_checked: false,
-                rows: vec![pack::PackRow {
+            if margin.as_of.trim().is_empty() {
+                gaps.push("Margin：缺少有效日期，不写入 Pack".to_string());
+            } else {
+                let norm_margin_date = normalize_row_date(&margin.as_of)?;
+                let mut data = serde_json::to_value(margin)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                data.insert("as_of".into(), Value::from(norm_margin_date.clone()));
+                let stale = margin_status.map(|s| s.stale).unwrap_or(false);
+                files.push(pack::PackFileInput {
                     dataset: "Margin".into(),
                     symbol: "cn".into(),
-                    date: if margin.as_of.is_empty() {
-                        as_of.clone()
-                    } else {
-                        normalize_row_date(&margin.as_of)?
-                    },
                     source: "eastmoney".into(),
-                    as_of: as_of.clone(),
-                    stale,
-                    reason: if stale {
-                        Some("CACHE_FALLBACK".into())
-                    } else {
-                        None
-                    },
-                    data,
-                }],
-            });
+                    provider: Some("eastmoney".into()),
+                    fallback_reason: None,
+                    conflict_checked: false,
+                    rows: vec![pack::PackRow {
+                        dataset: "Margin".into(),
+                        symbol: "cn".into(),
+                        date: norm_margin_date,
+                        source: "eastmoney".into(),
+                        as_of: as_of.clone(),
+                        stale,
+                        reason: if stale {
+                            Some("CACHE_FALLBACK".into())
+                        } else {
+                            None
+                        },
+                        data,
+                    }],
+                });
+            }
         }
         Some(_) => gaps.push("Margin：本地 Pack 不可作为刷新来源".to_string()),
         None => gaps.push("Margin：数据缺失".to_string()),
@@ -1037,5 +1038,23 @@ mod tests {
         // 默认 None 应指向 data_dir/pack 并安全报缺失而非越界错误
         let none_err = import_pack_to_db_at(&data, None).expect_err("missing default pack dir");
         assert!(!none_err.contains("PACK_DIR_OUTSIDE_DATA_DIR"), "{none_err}");
+    }
+
+    #[test]
+    fn margin_with_empty_as_of_is_skipped_as_gap() {
+        let mut inp = input();
+        if let Some(m) = inp.snapshot.margin.as_mut() {
+            m.as_of = "   ".into();
+        }
+        let spec = assemble_pack_spec(inp).expect("empty margin.as_of should not abort pack");
+        assert!(
+            !spec.files.iter().any(|f| f.dataset == "Margin"),
+            "缺少有效日期的两融数据不得伪造日期写入 Pack"
+        );
+        assert!(
+            spec.gaps.iter().any(|g| g.contains("Margin")),
+            "应显式记录 Margin 缺口：{:?}",
+            spec.gaps
+        );
     }
 }

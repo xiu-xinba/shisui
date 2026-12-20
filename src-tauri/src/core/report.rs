@@ -786,7 +786,7 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
             if review_index_codes.contains(idx) {
                 continue;
             }
-            if let Ok(c) = data::csindex_pe_series(idx) {
+            if let Ok(c) = data::index_pe_series_for(idx) {
                 if crate::core::valuation::pe_assess(idx, "", Some(&c.value), eval).status
                     == Status::Available
                 {
@@ -818,12 +818,29 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
                 .quoted_pnl_pct
                 .map(|p| format!("（{:+.2}%）", p * 100.0))
                 .unwrap_or_default();
+            if pf.non_positive_cost_count > 0 {
+                let _ = writeln!(
+                    out,
+                    "- 正成本口径持仓成本合计（{} 只，另 {} 只零/负摊薄成本仅计入上方组合汇总）：{}；浮动盈亏：{:+.2} 元{pct_str}",
+                    pf.pnl_calculable_count,
+                    pf.non_positive_cost_count,
+                    money(pf.quoted_cost_basis),
+                    pnl
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- 可计算持仓成本合计（{} 只）：{}；浮动盈亏：{:+.2} 元{pct_str}",
+                    pf.pnl_calculable_count,
+                    money(pf.quoted_cost_basis),
+                    pnl
+                );
+            }
+        } else if pf.non_positive_cost_count > 0 {
             let _ = writeln!(
                 out,
-                "- 可计算持仓成本合计（{} 只）：{}；浮动盈亏：{:+.2} 元{pct_str}",
-                pf.pnl_calculable_count,
-                money(pf.quoted_cost_basis),
-                pnl
+                "- 正成本口径成本/收益率：不适用（{} 只零/负摊薄成本仅计入上方组合汇总）",
+                pf.non_positive_cost_count
             );
         }
         for warn in &pf.concentration_warnings {
@@ -1317,6 +1334,27 @@ mod tests {
         assert!((pct - 250.0 / 4750.0).abs() < 1e-12);
         assert_eq!(t.excluded, 0);
         assert_eq!(t.failed, 0);
+    }
+
+    #[test]
+    fn report_discloses_positive_cost_scope_when_negative_diluted_cost_present() {
+        let mixed = vec![
+            ok_row("510300", -1.0, 1000.0, 4.0, TechTone::Strong),
+            ok_row("159919", 3.0, 1000.0, 4.0, TechTone::Neutral),
+        ];
+        let md = render("2026-11-18", &snapshot_with_review(), &mixed);
+        assert!(md.contains("- 持仓成本：2,000 元"), "组合汇总应包含负摊薄成本：{md}");
+        assert!(
+            md.contains("正成本口径持仓成本合计（1 只，另 1 只零/负摊薄成本仅计入上方组合汇总）：3,000 元；浮动盈亏：+1000.00 元（+33.33%）"),
+            "组合覆盖与研究优先须显式说明正成本口径与零/负摊薄成本差异：{md}"
+        );
+
+        let neg_only = vec![ok_row("510300", -1.0, 1000.0, 4.0, TechTone::Strong)];
+        let md_neg = render("2026-11-18", &snapshot_with_review(), &neg_only);
+        assert!(
+            md_neg.contains("正成本口径成本/收益率：不适用（1 只零/负摊薄成本仅计入上方组合汇总）"),
+            "仅负摊薄成本时也须显式披露正成本口径不适用：{md_neg}"
+        );
     }
 
     #[test]

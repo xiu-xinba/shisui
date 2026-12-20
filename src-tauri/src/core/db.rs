@@ -1942,9 +1942,10 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                             total_liabilities = excluded.total_liabilities,
                             total_shares = excluded.total_shares,
                             dividend_per_share = excluded.dividend_per_share,
-                            roe = excluded.roe,
-                            source = excluded.source,
-                            fetched_at = excluded.fetched_at;",
+                             roe = excluded.roe,
+                             source = excluded.source,
+                             fetched_at = excluded.fetched_at
+                         WHERE excluded.disclosed_at >= stock_financials.disclosed_at;",
                         params![
                             row.symbol,
                             date,
@@ -1967,17 +1968,45 @@ pub fn import_pack_to_db(pack_dir: &Path, db: &mut ShisuiDb) -> Result<PackImpor
                     )
                     .map_err(|e| format!("Pack 导入 stock_financials 失败：{e}"))?;
                     tx.execute(
-                        "INSERT OR IGNORE INTO stock_financials_versions (
+                        "INSERT INTO stock_financials_versions (
                             stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
                             revenue, net_profit, ocf, capex, equity, total_liabilities,
                             total_shares, dividend_per_share, roe, source, fetched_at
-                         )
-                         SELECT stock_code, period_end, report_type, disclosed_at, industry, is_financial_sector,
-                                revenue, net_profit, ocf, capex, equity, total_liabilities,
-                                total_shares, dividend_per_share, roe, source, fetched_at
-                         FROM stock_financials
-                         WHERE stock_code = ?1 AND period_end = ?2 AND disclosed_at = ?3;",
-                        params![row.symbol.as_str(), date.as_str(), json_str(row, "disclosed_at").unwrap_or_default()],
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                         ON CONFLICT(stock_code, period_end, disclosed_at) DO UPDATE SET
+                            report_type = excluded.report_type,
+                            industry = excluded.industry,
+                            is_financial_sector = excluded.is_financial_sector,
+                            revenue = excluded.revenue,
+                            net_profit = excluded.net_profit,
+                            ocf = excluded.ocf,
+                            capex = excluded.capex,
+                            equity = excluded.equity,
+                            total_liabilities = excluded.total_liabilities,
+                            total_shares = excluded.total_shares,
+                            dividend_per_share = excluded.dividend_per_share,
+                            roe = excluded.roe,
+                            source = excluded.source,
+                            fetched_at = excluded.fetched_at;",
+                        params![
+                            row.symbol,
+                            date,
+                            report_type,
+                            disclosed_at,
+                            json_str(row, "industry"),
+                            is_fin,
+                            json_f64(row, "revenue"),
+                            json_f64(row, "net_profit"),
+                            json_f64(row, "ocf"),
+                            json_f64(row, "capex"),
+                            json_f64(row, "equity"),
+                            json_f64(row, "total_liabilities"),
+                            json_f64(row, "total_shares"),
+                            json_f64(row, "dividend_per_share"),
+                            json_f64(row, "roe"),
+                            row.source,
+                            fetched_at
+                        ],
                     )
                     .map_err(|e| format!("Pack 导入 stock_financials_versions 失败：{e}"))?;
                     rows_imported += 1;
@@ -3442,5 +3471,63 @@ mod tests {
         ShisuiDb::verify_backup_integrity(&bak).unwrap();
         let has_tmp = std::fs::read_dir(&dir.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!has_tmp, "不得残留临时备份文件");
+    }
+
+    #[test]
+    fn pack_import_stock_financials_preserves_newer_disclosure_and_syncs_versions() {
+        let dir_new = TempDir::new("pack-fin-newer");
+        let dir_old = TempDir::new("pack-fin-older");
+        let make_fin_spec = |as_of: &str, disclosed_at: &str, net_profit: f64| PackBuildSpec {
+            as_of: as_of.into(),
+            scope: "research".into(),
+            parent: None,
+            gaps: vec![],
+            files: vec![PackFileInput {
+                dataset: "StockFinancials".into(),
+                symbol: "600519".into(),
+                source: "eastmoney_f10".into(),
+                provider: None,
+                fallback_reason: None,
+                conflict_checked: false,
+                rows: vec![pack_row(
+                    "StockFinancials",
+                    "600519",
+                    "2024-12-31",
+                    "eastmoney_f10",
+                    &[
+                        ("disclosed_at", json!(disclosed_at)),
+                        ("revenue", json!(500.0)),
+                        ("net_profit", json!(net_profit)),
+                    ],
+                )],
+            }],
+        };
+
+        build_pack(&dir_new.0, &make_fin_spec("2025-04-20", "2025-04-20", 120.0)).unwrap();
+        build_pack(&dir_old.0, &make_fin_spec("2025-04-03", "2025-04-03", 100.0)).unwrap();
+
+        let mut db = ShisuiDb::open_at(&dir_new.0).unwrap();
+        import_pack_to_db(&dir_new.0, &mut db).unwrap();
+        let after_new = db.query_stock_financials("600519", None).unwrap();
+        assert_eq!(after_new.reports.len(), 1);
+        assert_eq!(after_new.reports[0].disclosed_at, "2025-04-20");
+        assert_eq!(after_new.reports[0].fields["net_profit"].value, Some(120.0));
+
+        // 随后导入同一报告期较早披露版本：主表不得回退，版本表应同时保留新旧两个披露版本。
+        import_pack_to_db(&dir_old.0, &mut db).unwrap();
+        let main_row = db.query_stock_financials("600519", None).unwrap();
+        assert_eq!(main_row.reports.len(), 1);
+        assert_eq!(main_row.reports[0].disclosed_at, "2025-04-20", "旧披露不得覆盖主表较新版本");
+        assert_eq!(main_row.reports[0].fields["net_profit"].value, Some(120.0));
+
+        let at_old = db.query_stock_financial_versions_at("600519", "2025-04-10").unwrap();
+        assert_eq!(at_old.series.reports.len(), 1);
+        assert_eq!(at_old.series.reports[0].disclosed_at, "2025-04-03");
+        assert_eq!(at_old.series.reports[0].fields["net_profit"].value, Some(100.0));
+
+        let at_new = db.query_stock_financial_versions_at("600519", "2025-04-25").unwrap();
+        assert_eq!(at_new.series.reports.len(), 1);
+        assert_eq!(at_new.series.reports[0].disclosed_at, "2025-04-20");
+        assert_eq!(at_new.series.reports[0].fields["net_profit"].value, Some(120.0));
     }
 }

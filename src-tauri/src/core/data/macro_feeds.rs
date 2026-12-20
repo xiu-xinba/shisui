@@ -38,6 +38,9 @@ pub fn parse_breadth_em(v: &Value) -> Result<Breadth> {
     } else {
         String::new()
     };
+    if !is_iso_date(&date) {
+        return Err(anyhow!("push2ex 缺少有效交易日期（qdate={qdate}）"));
+    }
     let fenbu = data["fenbu"]
         .as_array()
         .ok_or_else(|| anyhow!("push2ex 无 fenbu"))?;
@@ -169,6 +172,9 @@ pub fn breadth_legu() -> Result<Breadth> {
     let dec = cap("下跌").ok_or_else(|| anyhow!("legu 无下跌家数"))?;
     let flat = cap("平盘").ok_or_else(|| anyhow!("legu 无平盘家数"))?;
     let date = parse_legu_date(&html).unwrap_or_default();
+    if !is_iso_date(&date) {
+        return Err(anyhow!("legu 缺少有效交易日期"));
+    }
     let breadth = Breadth { adv, dec, flat, date };
     if !breadth_counts_ok(&breadth) {
         return Err(anyhow!("legu 涨跌家数全零（即使带日期也视为缺失）"));
@@ -2962,7 +2968,7 @@ pub fn csindex_pe_series_with(
     code: &str,
     force: bool,
 ) -> Result<Cached<Vec<(String, f64)>>> {
-    cached_json_with(&format!("pe_{code}"), force, || {
+    cached_json_with(&format!("csindex_pe_{code}"), force, || {
         csindex_pe_series_with_start(code, "20050101")
     })
 }
