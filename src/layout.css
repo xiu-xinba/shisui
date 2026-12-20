@@ -846,7 +846,7 @@ div.hold-empty {
 .data-path-row { grid-column: 1 / -1; align-items: flex-start; }
 .data-path-row .data-copy { margin-top: 6px; }
 /* 弹层底部操作区：滚动时贴底可见，内容停在操作区上方。 */
-.sheet > .sheet-actions, .sheet .sheet-actions {
+.sheet > .sheet-actions, .sheet-body > .sheet-actions {
   position: sticky;
   bottom: 0;
   z-index: 2;
@@ -856,6 +856,15 @@ div.hold-empty {
   margin-bottom: -22px;
   border-top: 1px solid var(--hairline);
 }
+.notice { padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius-control); background: var(--surface-2); color: var(--label-2); font-size: 13px; margin-bottom: 10px; }
+.page-sub { font-size: 12px; color: var(--label-3); line-height: 1.5; margin: 4px 0; overflow-wrap: anywhere; }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+.table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.idx-chart-box { height: 250px; min-height: 180px; width: 100%; }
+.chip.ok { color: var(--accent-ink); border-color: var(--accent-ink); background: var(--selection); }
+.chip.no { color: var(--red, #c0392b); border-color: currentColor; }
+.chip.na { color: var(--label-3); border-color: var(--hairline); }
+.rs-kv .v, .settings-status, .update-result { overflow-wrap: anywhere; }
 /* 软件更新：四步流程条（只做视觉指引，不改变更新状态机）。 */
 ol.update-steps-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; padding: 0; list-style: none; color: var(--label-3); font-size: 11px; }
 ol.update-steps-bar li { padding: 3px 7px; border: 1px solid var(--hairline); border-radius: var(--radius-control); }

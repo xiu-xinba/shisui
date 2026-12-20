@@ -42,12 +42,15 @@
     return api;
   }
 
+  let cachedStorage = null;
   function storage() {
+    if (cachedStorage) return cachedStorage;
     try {
       const area = window.localStorage;
       const probe = "__shisui_web_probe__";
       area.setItem(probe, "1");
       area.removeItem(probe);
+      cachedStorage = area;
       return area;
     } catch (e) {
       throw "浏览器本地存储不可用；请允许此页面使用本地存储，或改用桌面版。";
@@ -152,12 +155,20 @@
     return fallbackRevision(text);
   }
 
+  function withHoldingsLock(fn) {
+    const locks = locksApi();
+    if (!locks) return fn();
+    return locks.request(HOLDINGS_LOCK_NAME, fn);
+  }
+
   async function loadHoldingsState() {
-    const raw = ensureHoldingsRaw();
-    return {
-      holdings: parseHoldingsRaw(raw),
-      revision: await holdingsRevision(raw),
-    };
+    return withHoldingsLock(async () => {
+      const raw = ensureHoldingsRaw();
+      return {
+        holdings: parseHoldingsRaw(raw),
+        revision: await holdingsRevision(raw),
+      };
+    });
   }
 
   const HOLDINGS_LOCK_NAME = "shisui.web.holdings";
@@ -174,16 +185,7 @@
     if (!rows) throw "缺少持仓数据";
     const rawExpected = args ? (args.expected_revision ?? args.expectedRevision) : undefined;
     const expected = typeof rawExpected === "string" ? rawExpected : "";
-    const locks = locksApi();
-    // 跨标签页串行化：标签页之间是真正并行的，单靠标签页内的同步重读挡不住
-    // “A 已重读、B 整段完成”的交错；整段读-校验-写必须落在同一把锁里。
-    if (!locks) return saveHoldingsCheckedUnlocked(rows, expected);
-    return locks.request(HOLDINGS_LOCK_NAME, async () => {
-      // 锁只保证访问顺序，不保证另一个渲染进程的 localStorage 写入已同步到本进程。
-      // 同一毫秒内紧接着读取仍可能拿到旧值；让出一个短任务后再做读-校验-写。
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      return saveHoldingsCheckedUnlocked(rows, expected);
-    });
+    return withHoldingsLock(async () => saveHoldingsCheckedUnlocked(rows, expected));
   }
 
   async function saveHoldingsCheckedUnlocked(rows, expected) {
@@ -203,8 +205,10 @@
     const rows = args && Array.isArray(args.holdings) ? args.holdings : null;
     if (!rows) throw "缺少持仓数据";
     const clean = rows.map(normalizeStoredHolding);
-    writeJson(KEYS.holdings, clean);
-    return { ok: true };
+    return withHoldingsLock(async () => {
+      writeJson(KEYS.holdings, clean);
+      return { ok: true };
+    });
   }
 
   function prefs() {
@@ -554,6 +558,7 @@
     fileTokens.delete(token);
     const file = entry.file;
     if (file.size === 0) throw "持仓文件为空";
+    if (file.size > 5 * 1024 * 1024) throw "持仓文件超过 5MB 上限，拒绝导入";
     const buffer = await file.arrayBuffer();
     const api = importer();
     const text = api.decodeBytes(buffer);
@@ -689,7 +694,7 @@
     exit_fullscreen: () => exitFullscreen(),
     clear_data_cache: () => null,
     check_update: () => ({
-      current: "1.5.0-web",
+      current: "1.5.2-web",
       available: false,
       latest: null,
       notes: "网页预览不检查更新；请在桌面版检查。",
@@ -741,10 +746,14 @@
 
   function resetDemoData() {
     if (serveLocalOnly) throw "本地服务模式不提供演示数据重置";
-    const area = storage();
-    Object.values(KEYS).forEach((key) => area.removeItem(key));
-    fileTokens.clear();
-    return null;
+    const clear = () => {
+      const area = storage();
+      Object.values(KEYS).forEach((key) => area.removeItem(key));
+      fileTokens.clear();
+      return null;
+    };
+    const locks = locksApi();
+    return locks ? locks.request(HOLDINGS_LOCK_NAME, clear) : clear();
   }
 
   window.ShisuiWebAdapter = { invoke, resetDemoData };

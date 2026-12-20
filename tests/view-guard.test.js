@@ -129,7 +129,7 @@ test("updateIdentityDiffers detects version/file/size/sha changes and tolerates 
   assert.equal(UU.updateIdentityDiffers(withSha, { version: "1.4.0.8", file: "x.exe", size: 100, sha256: "bbb" }), true, "sha 变化");
   assert.equal(UU.updateIdentityDiffers(withSha, { version: "1.4.0.8", file: "x.exe", size: 100, sha256: "AAA" }), false, "sha 大小写不敏感");
   assert.equal(UU.updateIdentityDiffers(shown, { version: "" }), true, "prepare 返回空版本视为不同");
-  assert.deepEqual(UU.updateIdentityOf({ latest: "1.4.0.8", file: "a.exe", size: 100 }), { version: "1.4.0.8", file: "a.exe", size: 100, sha: "" });
+  assert.deepEqual(UU.updateIdentityOf({ latest: "1.4.0.8", file: "a.exe", size: 100 }), { version: "1.4.0.8", file: "a.exe", size: 100, sha: "", reconfirmed: false });
 });
 
 test("safeHref only allows absolute http and https links", () => {
@@ -1203,7 +1203,7 @@ test("Task 7: CSS 缺陷修复与样式归属契约验证", () => {
   assert.doesNotMatch(cardAiRule, /overflow\s*:\s*hidden/, ".settings-card-ai 不得设置 overflow: hidden");
 
   // 2. .sheet sticky 底部 22px 贴底
-  const sheetActionsRule = layout.match(/\.sheet\s*>\s*\.sheet-actions,\s*\.sheet\s+\.sheet-actions\s*\{[^}]*\}/)?.[0] || "";
+  const sheetActionsRule = layout.match(/\.sheet\s*>\s*\.sheet-actions,\s*\.sheet-body\s*>\s*\.sheet-actions\s*\{[^}]*\}/)?.[0] || "";
   assert.match(sheetActionsRule, /padding-bottom\s*:\s*22px|padding\s*:[^;]*\b22px\s*;/);
   assert.match(sheetActionsRule, /margin-bottom\s*:\s*-22px/);
   const importConfirmRule = layout.match(/\.import-confirm\s*\{[^}]*\}/)?.[0] || "";
@@ -1615,4 +1615,267 @@ test("T3: holdings/research readonly refresh keeps form containers intact", asyn
   assert.equal(renders, 0, "研报工作台在后台刷新时必须完全跳过");
   assert.equal(draft.value, "draft-financial-text");
   ctx.renderResearch = orig;
+});
+
+/* ---------- Batch 1 TDD Regression Tests (P0-01, P1-06, P1-07, P1-08) ---------- */
+
+test("P0-01: bindAiEditor handles save, set-active, delete, and fetch-models without ReferenceError", async () => {
+  const { ctx, getEl, getState, setInvoke, setConfirm } = await loadTask6AppHarness();
+  const st = getState();
+  const p1 = { id: "p1", name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o", has_key: true };
+  const p2 = { id: "p2", name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat", has_key: true };
+  let providers = [p1, p2];
+  let activeId = "p1";
+  const view = () => ({ active_id: activeId, providers: providers.map((x) => ({ ...x })) });
+  st.aiProviders = view();
+  st.aiProvidersError = "";
+  st.aiSelectedId = "p2";
+  st.aiDraft = AP.normalizeDraft({ ...p2, api_key: "", isNew: false });
+  st.aiDirty = true;
+  setConfirm(async () => true);
+  setInvoke(async (cmd, args) => {
+    if (cmd === "save_ai_provider") {
+      providers = providers.map((x) => x.id === args.provider.id ? { ...x, name: args.provider.name, base_url: args.provider.base_url, model: args.provider.model } : x);
+      return view();
+    }
+    if (cmd === "set_active_ai_provider") {
+      activeId = args.id;
+      return view();
+    }
+    if (cmd === "delete_ai_provider") {
+      providers = providers.filter((x) => x.id !== args.id);
+      if (activeId === args.id) activeId = providers[0]?.id || "";
+      return view();
+    }
+    if (cmd === "fetch_ai_models") return ["deepseek-chat", "deepseek-reasoner"];
+    return null;
+  });
+
+  vm.runInContext('currentPage = "settings"; state.settingsSection = "ai";', ctx);
+  const editor = getEl("#ai-provider-editor");
+  const nameInput = getEl("#ai-name");
+  const urlInput = getEl("#ai-url");
+  const keyInput = getEl("#ai-key");
+  const modelInput = getEl("#ai-model");
+  const saveBtn = getEl("#ai-save");
+  const activeBtn = getEl("#ai-set-active");
+  const delBtn = getEl("#ai-delete");
+  const fetchBtn = getEl("#ai-fetch-models");
+  const statusEl = getEl("#ai-editor-status");
+  const noteEl = getEl("#ai-model-list-note");
+  editor.isConnected = true;
+  statusEl.isConnected = true;
+  noteEl.isConnected = true;
+  urlInput.isConnected = true;
+  nameInput.value = "DeepSeek-Updated";
+  urlInput.value = p2.base_url;
+  modelInput.value = p2.model;
+  keyInput.value = "";
+  const doc = vm.runInContext("document", ctx);
+  doc.activeElement = fetchBtn;
+  editor.contains = (el) => el === fetchBtn;
+
+  ctx.bindAiEditor(editor);
+
+  await fetchBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.doesNotMatch(noteEl.textContent || "", /ReferenceError/, "fetch models 不得抛 ReferenceError");
+
+  await saveBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.doesNotMatch(statusEl.textContent || "", /ReferenceError/, "save 不得抛 ReferenceError");
+  assert.equal(st.aiDirty, false, "保存成功后 aiDirty 应复位为 false");
+  assert.equal(st.aiDraft.name, "DeepSeek-Updated");
+
+  ctx.bindAiEditor(editor);
+  await activeBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.doesNotMatch(statusEl.textContent || "", /ReferenceError/, "set-active 不得抛 ReferenceError");
+  assert.equal(st.aiProviders.active_id, "p2");
+
+  ctx.bindAiEditor(editor);
+  await delBtn.dispatch("click");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.doesNotMatch(statusEl.textContent || "", /ReferenceError/, "delete 不得抛 ReferenceError");
+  assert.equal(st.aiProviders.providers.length, 1);
+});
+
+test("P1-06: explicit user actions inside readonly containers are not blocked by activeInside", async () => {
+  const { ctx, getEl, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  const doc = vm.runInContext("document", ctx);
+
+  // (a) SSE50 stock switch while focus is on a stock button
+  st.researchMode = "sse50";
+  vm.runInContext('currentPage = "research";', ctx);
+  const sseRo = getEl("#sse50-research-readonly");
+  const ssePicker = getEl("#sse50-picker-slot");
+  const sseBtn = { dataset: { sse50Code: "600036" }, closest: (s) => (s === "[data-sse50-code]" ? sseBtn : null) };
+  const origWriteReadOnly = sseRo;
+  void origWriteReadOnly;
+  sseRo.contains = (el) => el === sseBtn;
+  ssePicker.contains = (el) => el === sseBtn;
+  // Note: makeEl in loadTask6AppHarness returns a stub whose activeElement is checked via writeReadOnlyHtml
+  sseRo.contains = function (el) { return el === sseBtn; };
+  sseRo.querySelector = () => null;
+  doc.activeElement = sseBtn;
+  sseRo.innerHTML = "OLD_SSE50_CARDS";
+  // Ensure VG.canRedrawReadOnly sees activeInside=true when btn lives inside sseRo
+  assert.equal(VG.canRedrawReadOnly({ activeInside: sseRo.contains(doc.activeElement) }), false);
+  setInvoke(async (cmd, args) => {
+    if (cmd === "get_sse50_research") {
+      const code = args.code || "600519";
+      return {
+        as_of: "2026-12-16",
+        knowledge_cutoff: "2026-12-16",
+        rule_version: "sse50-card/v1",
+        selected_code: code,
+        constituents: [
+          { code: "600519", name: "贵州茅台", industry_template: "消费" },
+          { code: "600036", name: "招商银行", industry_template: "银行" },
+        ],
+        templates: [{ label: "银行" }, { label: "消费" }],
+        stock: {
+          code,
+          name: code === "600036" ? "招商银行" : "贵州茅台",
+          industry_template: code === "600036" ? "银行" : "消费",
+          template_known: true,
+          financials: { status: "missing", reports_count: 0 },
+          cards: {
+            quality: { kind: "quality", title: "质量卡", conclusion: "需要更多证据", facts: [{ key: "roe", label: "ROE", value: "暂无", status: "missing" }] },
+            valuation: { kind: "valuation", title: "估值卡", conclusion: "需要更多证据", facts: [] },
+            risk: { kind: "risk", title: "风险卡", conclusion: "需要更多证据", facts: [] },
+            gap: { kind: "gap", title: "缺口卡", conclusion: "需要更多证据", facts: [] },
+          },
+        },
+      };
+    }
+    return null;
+  });
+  await ctx.loadSse50Research("600036");
+  // After fix, picker is in #sse50-picker-slot (outside #sse50-research-readonly), so test also asserts sseRo does NOT contain data-sse50-code!
+  assert.doesNotMatch(sseRo.innerHTML, /data-sse50-code=/, "SSE50 成分选择器按钮应移出 #sse50-research-readonly 避免焦点自锁");
+  assert.match(sseRo.innerHTML, /招商银行/, "焦点在成分股按钮上点击换股时，只读证据卡必须更新");
+
+  // (b) Holdings empty-search clear button inside #hold-rows
+  st.holdingsLoadState = "ready";
+  st.holdingsLoaded = true;
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: 3.5, shares: 100 }];
+  st.holdingsSearch = "zzzzzz";
+  vm.runInContext('currentPage = "holdings";', ctx);
+  const holdRows = getEl("#hold-rows");
+  const holdSearch = getEl("#holdings-search");
+  const clearBtn = getEl("#hold-empty-clear");
+  holdRows.contains = (el) => el === clearBtn;
+  holdSearch.focus = () => { doc.activeElement = holdSearch; };
+  doc.activeElement = clearBtn;
+  holdRows.innerHTML = "NO_MATCH";
+  ctx.holdingsClearSearch();
+  assert.match(holdRows.innerHTML, /510300/, "点击空搜索区「清除搜索」后应立即恢复全部持仓行");
+
+  // (c) AI provider explicit selection updates .selected highlight even with focus inside list
+  st.aiProviders = {
+    active_id: "p1",
+    providers: [
+      { id: "p1", name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o", has_key: true },
+      { id: "p2", name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat", has_key: true },
+    ],
+  };
+  st.aiSelectedId = "p1";
+  st.aiDirty = false;
+  vm.runInContext('currentPage = "settings"; state.settingsSection = "ai";', ctx);
+  const listEl = getEl("#ai-provider-list");
+  const cardBtn = { dataset: { providerId: "p2" }, closest: (s) => (s === "[data-provider-id]" ? cardBtn : null) };
+  listEl.contains = (el) => el === cardBtn;
+  doc.activeElement = cardBtn;
+  listEl.innerHTML = "OLD_LIST";
+  await ctx.selectAiProvider("p2");
+  assert.match(listEl.innerHTML, /data-provider-id="p2"[^>]*selected|selected[^>]*data-provider-id="p2"/, "显式切换 AI 档案后左侧列表 .selected 必须更新");
+
+  // (d) Holdings status retry button inside #holdings-status-slot clears error banner after recovery
+  st.marketError = "网络超时";
+  st.market = null;
+  vm.runInContext('currentPage = "holdings";', ctx);
+  const statusSlot = getEl("#holdings-status-slot");
+  const retryInBanner = getEl("#hold-retry-in-banner");
+  const ctxRetry = getEl("#tab-holdings .context-bar [data-retry-market]");
+  statusSlot.contains = (el) => el === retryInBanner;
+  statusSlot.innerHTML = '<div class="page-status">FAILED</div>';
+  doc.activeElement = retryInBanner;
+  ctxRetry.focus = () => { doc.activeElement = ctxRetry; };
+  st.marketError = null;
+  st.market = { trade_date: "2026-12-16", sources: [], risks: [], idx_points: [], data_mode: "live" };
+  ctx.refreshHoldingsReadOnly();
+  assert.equal(statusSlot.innerHTML, "", "行情恢复后，焦点在状态横幅重试按钮上也必须清除失败横幅");
+});
+
+test("P1-07: opening holding detail modal from overview scopes #etf-verify to #sheet and clears #detail-panel on navigate", async () => {
+  const { ctx, getEl, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+  st.rows = [{ code: "510300", name: "沪深300ETF", cost: 3.5, shares: 100 }];
+  st.holdingsLoadState = "ready";
+  st.holdingsLoaded = true;
+  st.signalsRev = st.holdingsRev;
+  st.signals = [];
+  const stalePanelVerify = { id: "etf-verify", innerHTML: "STALE_PANEL", isConnected: true, querySelector: () => null };
+  const sheetVerifyBody = { innerHTML: "LOADING_BODY", isConnected: true };
+  const sheetVerifySub = { textContent: "读取中…", isConnected: true };
+  const sheetVerify = {
+    id: "etf-verify",
+    innerHTML: "LOADING_SHEET",
+    isConnected: true,
+    querySelector: (sel) => (sel === "#etf-verify-body" ? sheetVerifyBody : sel === "#etf-verify-sub" ? sheetVerifySub : null),
+  };
+  const dp = getEl("#detail-panel");
+  const sheet = getEl("#sheet");
+  const doc = vm.runInContext("document", ctx);
+  const origGetById = doc.getElementById;
+  doc.getElementById = (id) => (id === "etf-verify" ? stalePanelVerify : origGetById(id));
+  sheet.querySelector = (sel) => (sel === "#etf-verify" ? sheetVerify : getEl(sel));
+  dp.innerHTML = '<section id="etf-verify">STALE_PANEL</section>';
+  dp.hidden = false;
+  setInvoke(async (cmd) => {
+    if (cmd === "get_etf_metrics") {
+      return {
+        binding: { status: "verified", index_name: "沪深300", fund_name: "华泰柏瑞沪深300ETF" },
+        metrics: {
+          rule_version: "v1",
+          premium: { status: "missing", reason: "MISSING", detail: "" },
+          tracking: { status: "missing", reason: "MISSING", detail: "" },
+        },
+      };
+    }
+    return null;
+  });
+
+  vm.runInContext('currentPage = "holdings";', ctx);
+  await ctx.navigate("overview");
+  assert.equal(dp.innerHTML, "", "离开持仓页时必须清空 #detail-panel");
+  assert.equal(dp.hidden, true, "离开持仓页时必须隐藏 #detail-panel");
+
+  ctx.openHoldingDetailSheet(0);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.notEqual(sheetVerifyBody.innerHTML, "LOADING_BODY", "弹层内的 #etf-verify .etf-verify-body 必须收到核验结果");
+  assert.equal(stalePanelVerify.innerHTML, "STALE_PANEL", "不得把结果误写入隐藏的 #detail-panel");
+  doc.getElementById = origGetById;
+});
+
+test("P1-08: SSE50 facts, HS300 summary metrics, and discipline rows avoid broken .check-item/.ck-d reuse", async () => {
+  const { ctx } = await loadTask6AppHarness();
+  const factHtml = ctx.sse50FactHtml({
+    key: "roe",
+    label: "ROE 中位数",
+    value: "18.5%",
+    status: "available",
+    message: "近5年年报",
+  });
+  assert.doesNotMatch(factHtml, /class="check-item/, "SSE50 事实项不得复用 22px 三列 .check-item");
+  assert.doesNotMatch(factHtml, /class="ck-d"/, "SSE50 说明不得复用 ≤680px 隐藏的 .ck-d");
+  assert.match(factHtml, /class="sse50-fact\b/);
+
+  const hsHtml = ctx.hs300EvidenceHtml();
+  assert.doesNotMatch(hsHtml, /class="ck-d"/, "HS300 摘要统计不得复用 nowrap/隐藏的 .ck-d");
+
+  const appSource = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
+  assert.match(appSource, /class="check-item with-action \$\{cls\}"/, "资金纪律行应使用 .check-item.with-action 四列布局");
 });

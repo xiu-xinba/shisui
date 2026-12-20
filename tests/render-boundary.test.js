@@ -177,7 +177,10 @@ test("1.6.x SSE50 UI: research subtab uses readonly slot plus separate desktop-o
   assert.match(wire, /inv\("preview_sse50_financials_csv"/);
   assert.match(wire, /inv\("import_sse50_financials_csv"/);
   assert.match(wire, /state\.sse50\.preview = /);
-  assert.match(appSource, /id="sse50-preview-result"[\s\S]{0,240}?data-render-form/);
+  // #sse50-preview-result 位于带 data-render-form 的 #sse50-import-form 内，不再重复标 data-render-form 或外层 aria-live。
+  assert.match(appSource, /id="sse50-preview-result">/);
+  assert.doesNotMatch(appSource, /id="sse50-preview-result"[^>]*data-render-form/);
+  assert.doesNotMatch(appSource, /id="sse50-preview-result"[^>]*aria-live=/);
   const adapter = fs.readFileSync(path.join(__dirname, "..", "src", "web-adapter.js"), "utf8");
   assert.match(adapter, /get_sse50_research: \(args\) => demoSse50Evidence\(args\)/);
   assert.match(adapter, /preview_sse50_financials_csv: "网页预览不能校验本机 CSV 财报/);

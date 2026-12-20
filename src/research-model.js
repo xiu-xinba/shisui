@@ -14,7 +14,9 @@
   "use strict";
 
   function fmtPct(v) {
-    return `${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}%`;
+    if (v == null || !Number.isFinite(Number(v))) return "—";
+    const n = Number(v);
+    return `${n >= 0 ? "+" : ""}${(n * 100).toFixed(2)}%`;
   }
 
   /** 状态文案（与 Rust 端 status_label 一致）。 */

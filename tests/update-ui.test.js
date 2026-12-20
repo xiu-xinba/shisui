@@ -385,3 +385,37 @@ test("Task 7: 四步流程条使用 ol.update-steps-bar 且保留版本对比栏
   assert.doesNotMatch(h.bodyEl.innerHTML, /<ol class="update-flow"/);
   assert.match(h.bodyEl.innerHTML, /<div class="update-flow">/);
 });
+
+test("reconfirm 后若同版本同文件同大小但 sha256 变化，必须二次拦截且不得安装", async () => {
+  let prepareCall = 0;
+  let installed = false;
+  const h = createUpdateHarness({
+    invokeImpl: async (cmd) => {
+      if (cmd === "prepare_update") {
+        prepareCall += 1;
+        return {
+          version: "1.4.0.11",
+          file: "Shisui-Setup-1.4.0.11.exe",
+          size: 2048,
+          sha256: prepareCall === 1 ? "a".repeat(64) : "b".repeat(64),
+          notes: "reconfirm test",
+        };
+      }
+      if (cmd === "install_update") {
+        installed = true;
+        return "started";
+      }
+      return null;
+    },
+  });
+  h.controller.renderSheet(h.state.updateInfo, 1);
+  await h.controller.startInstall(1);
+  await flushMicrotasks();
+  assert.equal(installed, false, "首次切换 B1 应触发 reconfirm");
+  assert.equal(h.state.updateInfo.sha256, "a".repeat(64), "reconfirm 必须保留 sha256");
+
+  await h.controller.startInstall(1);
+  await flushMicrotasks();
+  assert.equal(installed, false, "B1 -> B2 同版本同大小不同 sha256 必须二次拦截");
+  assert.equal(h.state.updateInfo.sha256, "b".repeat(64));
+});

@@ -475,7 +475,14 @@ async function navigate(page, opts = {}) {
   if (page === "research") state.researchMode = researchMode;
   // 离开持仓页时收起非模态详情面板，避免后台残留内容（含侧栏图实例）。
   if (page !== "holdings" && state.detailCode != null) state.detailCode = null;
-  if (page !== "holdings") disposePanelChart();
+  if (page !== "holdings") {
+    disposePanelChart();
+    const dp = $("#detail-panel");
+    if (dp) {
+      dp.innerHTML = "";
+      dp.hidden = true;
+    }
+  }
   if (page !== "research" && state.idxChart) {
     try { state.idxChart.dispose(); } catch (e) {}
     state.idxChart = null;
@@ -539,12 +546,12 @@ document.addEventListener("click", (e) => {
   }
 });
 
-/** 诊断复制脱敏：遮蔽盘符与 UNC 路径本身，保留同一行后面的错误说明。 */
+/** 诊断复制脱敏：遮蔽盘符（反斜杠与正斜杠）与 UNC 路径本身，保留同一行后面的错误说明。 */
 function redactDiagnosticText(raw) {
   return String(raw ?? "").split(/\r?\n/).map((line) =>
     line
       .replace(/\\\\[^\r\n]*?(?=:\s|$)/g, "[本地路径]")
-      .replace(/[A-Za-z]:\\[^\r\n]*?(?=:\s|$)/g, "[本地路径]")
+      .replace(/[A-Za-z]:[\\/][^\r\n]*?(?=:\s|$)/g, "[本地路径]")
   ).join("\n");
 }
 
@@ -890,12 +897,14 @@ function renderOverview() {
       : "暂无需要关注的事项：技术观察已覆盖全部持仓，可以继续观察或刷新行情。";
 
   const coverageNote = `${stats.pnlCount} 只可计算 · 缺成本 ${stats.missingCost} · 成本不可用 ${stats.costNotUsable || 0} · 缺价 ${stats.missingPrice}`;
-  const breadthCount = (finiteNumber(m.adv) ?? 0) + (finiteNumber(m.dec) ?? 0);
+  const advNum = finiteNumber(m.adv);
+  const decNum = finiteNumber(m.dec);
+  const breadthCount = advNum !== null && decNum !== null ? advNum + decNum : null;
   const breadthReasonText = evidenceNoteText(ev.breadth.reason, "涨跌家数不可用");
   const breadthNote = breadthUnavailable
     ? ` · ${breadthReasonText}`
-    : breadthCount > 0
-      ? ` · 上涨占比 ${((finiteNumber(m.adv) ?? 0) / breadthCount * 100).toFixed(0)}%`
+    : breadthCount !== null && breadthCount > 0
+      ? ` · 上涨占比 ${(advNum / breadthCount * 100).toFixed(0)}%`
       : " · 涨跌家数缺失";
   const temperatureReasonText = evidenceNoteText(ev.temperature.reason, "行情数据缺失");
   const breadthReasonAlreadyShown = breadthUnavailable &&
@@ -1280,7 +1289,10 @@ function holdingsRowHtml(item) {
 function holdingsClearSearch() {
   state.holdingsSearch = "";
   const input = $("#holdings-search");
-  if (input) input.value = "";
+  if (input) {
+    input.value = "";
+    input.focus?.({ preventScroll: true });
+  }
   renderHoldingsRows();
   requestAnimationFrame(() => $("#holdings-search")?.focus({ preventScroll: true }));
 }
@@ -1485,7 +1497,13 @@ function refreshHoldingsReadOnly(opts = {}) {
     return true;
   }
   const hv = holdingsSignalView();
-  writeReadOnlyHtml($("#holdings-status-slot"), pageStatusHtml(marketStatusModel()));
+  const statusSlot = $("#holdings-status-slot");
+  const statusHtml = pageStatusHtml(marketStatusModel());
+  if (!statusHtml && statusSlot && document.activeElement && statusSlot.contains?.(document.activeElement)) {
+    const fallbackFocus = $("#tab-holdings .context-bar [data-retry-market]") || $("#holdings-search");
+    fallbackFocus?.focus?.({ preventScroll: true });
+  }
+  writeReadOnlyHtml(statusSlot, statusHtml);
   writeReadOnlyHtml($("#holdings-summary-slot"), holdingsSummaryHtml(hv.stats));
   renderHoldingsRows(hv.sigByCode);
   writeReadOnlyHtml($("#hold-notes-slot"), holdingsNotesSlotInner(hv.holdNotesText, hv.holdNotesHtml, hv.holdNotesRepeated));
@@ -1753,7 +1771,7 @@ function openHoldingForm(index) {
     <div class="form-row"><label for="hf-code">ETF 代码（6 位数字）</label><input id="hf-code" inputmode="numeric" placeholder="510300" aria-describedby="hf-error" value="${esc(r.code)}"></div>
     <div class="form-row"><label for="hf-name">名称</label><input id="hf-name" placeholder="沪深300ETF" aria-describedby="hf-error" value="${esc(r.name)}"></div>
     <div class="form-row"><label for="hf-cost">成本价</label><input id="hf-cost" inputmode="decimal" placeholder="3.900" aria-describedby="hf-error" value="${esc(costInput)}"></div>
-    <div class="form-row"><label for="hf-shares">份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" aria-describedby="hf-error" value="${r.shares ? esc(String(Number(r.shares))) : ""}"></div>
+    <div class="form-row"><label for="hf-shares">份额</label><input id="hf-shares" inputmode="decimal" placeholder="1000" aria-describedby="hf-error" value="${editing && Number.isFinite(Number(r.shares)) ? esc(String(Number(r.shares))) : ""}"></div>
     <div class="settings-status">代码需为 6 位数字；保存后自动刷新信号。</div>
     <div class="sheet-actions">
       ${editing ? `<button class="btn btn-ghost" id="hf-delete">${icon("trash")}删除</button>` : ""}
@@ -1804,12 +1822,18 @@ function openHoldingForm(index) {
   };
   const setBusy = (on, label) => {
     if (saveBtn && saveBtn.isConnected) {
-      saveBtn.disabled = on;
+      saveBtn.setAttribute("aria-disabled", on ? "true" : "false");
+      if (on) saveBtn.setAttribute("aria-busy", "true");
+      else saveBtn.removeAttribute("aria-busy");
       if (on && label) saveBtn.textContent = label;
       else if (!on) saveBtn.innerHTML = saveHtml;
     }
-    if (deleteBtn && deleteBtn.isConnected) deleteBtn.disabled = on;
-    if (cancelBtn && cancelBtn.isConnected) cancelBtn.disabled = on;
+    if (deleteBtn && deleteBtn.isConnected) {
+      deleteBtn.setAttribute("aria-disabled", on ? "true" : "false");
+    }
+    if (cancelBtn && cancelBtn.isConnected) {
+      cancelBtn.setAttribute("aria-disabled", on ? "true" : "false");
+    }
   };
 
   // 用户主动关闭时先过这里：保存/删除中拒绝关闭；有改动才弹未保存确认。
@@ -2009,7 +2033,7 @@ function renderDetailPanel() {
       initHoldingChart("holding-chart", v, "panel");
     });
   }
-  const verifyBox = document.getElementById("etf-verify");
+  const verifyBox = panel.querySelector?.("#etf-verify") || null;
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
@@ -2193,7 +2217,7 @@ function openHoldingDetailSheet(index) {
       initHoldingChart("holding-chart", v, "sheet");
     });
   }
-  const verifyBox = document.getElementById("etf-verify");
+  const verifyBox = sheetEl.querySelector?.("#etf-verify") || null;
   if (verifyBox) loadEtfVerify(String(r.code), verifyBox);
 }
 
@@ -3346,7 +3370,7 @@ function researchWorkbenchHtml() {
       <div class="workbench-actions">
         <label class="sr-only" for="rw-fin-code">股票代码</label>
         <input id="rw-fin-code" type="text" inputmode="numeric" maxlength="6" placeholder="股票代码（如 600519）" value="${esc(w.stockCode || "")}">
-        <button type="button" class="btn btn-ghost btn-sm" id="rw-fin-fetch"${busyAttr}>自动拉取近 5 年财报</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rw-fin-fetch"${actionAttrs("fetch_stock_financials")}>${researchButtonLabel("fetch_stock_financials", "自动拉取近 5 年财报")}</button>
       </div>
       <label class="sr-only" for="rw-fin-text">财报文本</label>
       <textarea id="rw-fin-text" spellcheck="false" placeholder="粘贴财报文本，保留报告期、币种和单位。">${esc(w.financialText)}</textarea>
@@ -3717,12 +3741,12 @@ function hs300EvidenceHtml() {
     <div class="rs-card" data-hs300-summary>
       <div class="page-sub">证据日 as_of：<strong>${esc(ev.as_of)}</strong> · 知识截止 knowledge_cutoff：<strong>${esc(ev.knowledge_cutoff)}</strong> · 生成：${esc(ev.generated_at)} ${demo ? " · 演示" : ""}</div>
       <div class="check-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-top:8px">
-        <div>成分：${hs300StatusMark(ev.constituents?.status)} <span class="ck-d">count=${Number(ev.constituents?.count || 0)} · coverage_start=${esc(ev.constituents?.coverage_start || "missing")} · reason=${esc(ev.constituents?.reason || "—")}</span></div>
-        <div>权重：${hs300StatusMark(ev.weights?.status)} <span class="ck-d">weight_as_of=${esc(ev.weights?.weight_as_of || "missing")} · ${Number(ev.weights?.weighted_count || 0)}/${Number(ev.weights?.count || 0)} · reason=${esc(ev.weights?.reason || "—")}</span></div>
-        <div>广度：${hs300StatusMark(b.status)} <span class="ck-d">above_ma200_pct=${esc(pct)} · eligible/expected=${Number(b.eligible_count || 0)}/${Number(b.expected_count || 0)} · missing=${Number(b.missing_count || 0)}</span></div>
-        <div>ETF 份额：${hs300StatusMark(ev.etf_shares?.status)} <span class="ck-d">深市：${esc(ev.etf_shares?.szse_status || "missing")}（${esc(ev.etf_shares?.szse_reason || "—")}）</span></div>
-        <div>公告元数据：${hs300StatusMark(ev.announcements?.status)} <span class="ck-d">count=${Number(ev.announcements?.count || 0)} · reason=${esc(ev.announcements?.reason || "—")}</span></div>
-        <div>财报 PIT：${hs300StatusMark(fi.status)} <span class="ck-d">coverage_start=${esc(fi.coverage_start || "missing")} · partial=${fi.coverage_partial ? "true" : "false"} · reason=${esc(fi.reason || "—")}</span></div>
+        <div class="hs300-row">成分：${hs300StatusMark(ev.constituents?.status)} <span class="hs300-meta">count=${Number(ev.constituents?.count || 0)} · coverage_start=${esc(ev.constituents?.coverage_start || "missing")} · reason=${esc(ev.constituents?.reason || "—")}</span></div>
+        <div class="hs300-row">权重：${hs300StatusMark(ev.weights?.status)} <span class="hs300-meta">weight_as_of=${esc(ev.weights?.weight_as_of || "missing")} · ${Number(ev.weights?.weighted_count || 0)}/${Number(ev.weights?.count || 0)} · reason=${esc(ev.weights?.reason || "—")}</span></div>
+        <div class="hs300-row">广度：${hs300StatusMark(b.status)} <span class="hs300-meta">above_ma200_pct=${esc(pct)} · eligible/expected=${Number(b.eligible_count || 0)}/${Number(b.expected_count || 0)} · missing=${Number(b.missing_count || 0)}</span></div>
+        <div class="hs300-row">ETF 份额：${hs300StatusMark(ev.etf_shares?.status)} <span class="hs300-meta">深市：${esc(ev.etf_shares?.szse_status || "missing")}（${esc(ev.etf_shares?.szse_reason || "—")}）</span></div>
+        <div class="hs300-row">公告元数据：${hs300StatusMark(ev.announcements?.status)} <span class="hs300-meta">count=${Number(ev.announcements?.count || 0)} · reason=${esc(ev.announcements?.reason || "—")}</span></div>
+        <div class="hs300-row">财报 PIT：${hs300StatusMark(fi.status)} <span class="hs300-meta">coverage_start=${esc(fi.coverage_start || "missing")} · partial=${fi.coverage_partial ? "true" : "false"} · reason=${esc(fi.reason || "—")}</span></div>
       </div>
     </div>
     <div class="rs-card" data-hs300-breadth>
@@ -3733,12 +3757,12 @@ function hs300EvidenceHtml() {
     <div class="rs-card" data-hs300-etf>
       <h3>ETF 份额与份额变动估算</h3>
       <p class="page-sub">${esc(ev.etf_shares?.note || "份额变动估算，非官方净流入")}；整体 status=${esc(ev.etf_shares?.status || "missing")}；reason=${esc(ev.etf_shares?.reason || "—")}；深市 status=missing（未确认可用官方源）。</p>
-      ${funds.map((f) => `<div class="check-item" style="display:block"><strong>${esc(f.fund_code)}</strong> · status=${esc(f.status)} · date=${esc(f.trade_date || "missing")} · 份额(万份)=${esc(f.total_shares_10k || "missing")} · share_delta_10k=${esc(f.share_delta_10k || "null")} · 当日单位净值=${f.unit_nav == null ? "missing" : esc(String(f.unit_nav))} · nav_date=${esc(f.nav_date || "missing")} · estimated_net_flow_cny=${flow(f.estimated_net_flow_cny)} · reason=${esc(f.reason || "—")}</div>`).join("") || '<p class="page-sub">无基金记录（missing）。</p>'}
+      ${funds.map((f) => `<div class="hs300-meta-block"><strong>${esc(f.fund_code)}</strong> · status=${esc(f.status)} · date=${esc(f.trade_date || "missing")} · 份额(万份)=${esc(f.total_shares_10k == null ? "missing" : String(f.total_shares_10k))} · share_delta_10k=${esc(f.share_delta_10k == null ? "null" : String(f.share_delta_10k))} · 当日单位净值=${f.unit_nav == null ? "missing" : esc(String(f.unit_nav))} · nav_date=${esc(f.nav_date || "missing")} · estimated_net_flow_cny=${flow(f.estimated_net_flow_cny)} · reason=${esc(f.reason || "—")}</div>`).join("") || '<p class="page-sub">无基金记录（missing）。</p>'}
     </div>
     <div class="rs-card" data-hs300-announcements>
       <h3>公告元数据（opt-in；不抓 PDF 正文）</h3>
       <p>status=${esc(ev.announcements?.status || "missing")} · count=${Number(ev.announcements?.count || 0)} · knowledge_cutoff=${esc(ev.announcements?.knowledge_cutoff || ev.knowledge_cutoff)} · reason=${esc(ev.announcements?.reason || "—")}</p>
-      ${anns.slice(0, 10).map((a) => `<div class="check-item" style="display:block">${esc(a.announcement_at)} · ${esc(a.security_code)} · ${esc(a.title)} · id=${esc(a.announcement_id)} · size=${a.adjunct_size == null ? "missing" : esc(String(a.adjunct_size))} · url=${esc(a.adjunct_url || "missing")} · hash=${esc(a.hash || "—")}</div>`).join("")}
+      ${anns.slice(0, 10).map((a) => `<div class="hs300-meta-block">${esc(a.announcement_at)} · ${esc(a.security_code)} · ${esc(a.title)} · id=${esc(a.announcement_id)} · size=${a.adjunct_size == null ? "missing" : esc(String(a.adjunct_size))} · url=${esc(a.adjunct_url || "missing")} · hash=${esc(a.hash || "—")}</div>`).join("")}
     </div>
     <div class="rs-card" data-hs300-financials>
       <h3>财报严格 PIT 版本（schema v3）</h3>
@@ -3747,10 +3771,10 @@ function hs300EvidenceHtml() {
     </div>
     <div class="rs-card" data-hs300-details>
       <details><summary>成分快照明细（${items.length} 条）</summary>
-        ${items.length ? `<table><thead><tr><th>代码</th><th>生效区间</th><th>公告日</th><th>观测日</th><th>来源</th></tr></thead><tbody>${itemRows}</tbody></table>` : '<p class="page-sub">无成分记录（missing）。</p>'}
+        ${items.length ? `<div class="table-scroll"><table><thead><tr><th>代码</th><th>生效区间</th><th>公告日</th><th>观测日</th><th>来源</th></tr></thead><tbody>${itemRows}</tbody></table></div>` : '<p class="page-sub">无成分记录（missing）。</p>'}
       </details>
       <details><summary>权重快照明细（${weights.length} 条；weight_as_of=${esc(ev.weights?.weight_as_of || "missing")}）</summary>
-        ${weights.length ? `<table><thead><tr><th>代码</th><th>权重</th><th>weight_as_of</th><th>observed_as_of</th></tr></thead><tbody>${weights.slice(0, 300).map((w) => `<tr><td>${esc(w.code)}</td><td>${w.weight == null ? "missing" : esc(String(w.weight))}</td><td>${esc(w.weight_as_of)}</td><td>${esc(w.observed_as_of)}</td></tr>`).join("")}</tbody></table>` : '<p class="page-sub">无权重记录（missing）。</p>'}
+        ${weights.length ? `<div class="table-scroll"><table><thead><tr><th>代码</th><th>权重</th><th>weight_as_of</th><th>observed_as_of</th></tr></thead><tbody>${weights.slice(0, 300).map((w) => `<tr><td>${esc(w.code)}</td><td>${w.weight == null ? "missing" : esc(String(w.weight))}</td><td>${esc(w.weight_as_of)}</td><td>${esc(w.observed_as_of)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="page-sub">无权重记录（missing）。</p>'}
       </details>
     </div>
     <div class="rs-card" data-hs300-gaps>
@@ -3825,8 +3849,8 @@ function sse50FactHtml(f) {
   const ref = f.reference ? " · 参考 " + esc(f.reference) : "";
   const asOf = f.as_of ? " · as_of " + esc(f.as_of) : "";
   const source = f.source ? " · 来源 " + esc(f.source) : "";
-  const msg = f.message ? '<div class="ck-d">' + esc(f.message) + "</div>" : "";
-  return '<div class="check-item ' + cls + '" data-sse50-fact="' + esc(f.key) + '" data-status="' + esc(f.status) + '"><div><strong>' + esc(f.label) + "</strong>：" + esc(f.value) + reason + ref + asOf + source + "</div>" + msg + "</div>";
+  const msg = f.message ? '<div class="sse50-fact-note">' + esc(f.message) + "</div>" : "";
+  return '<div class="sse50-fact ' + cls + '" data-sse50-fact="' + esc(f.key) + '" data-status="' + esc(f.status) + '"><div class="sse50-fact-main"><strong>' + esc(f.label) + "</strong>：" + esc(f.value) + reason + ref + asOf + source + "</div>" + msg + "</div>";
 }
 
 function sse50GapsHtml(gaps) {
@@ -3846,6 +3870,38 @@ function sse50CardHtml(card) {
     (notes ? '<div class="rs-note">' + notes + "</div>" : "") + "</section>";
 }
 
+function sse50PickerHtml() {
+  const s = state.sse50;
+  const ev = s.data;
+  if (!ev) return "";
+  const list = Array.isArray(ev.constituents) ? ev.constituents : [];
+  const countBy = {};
+  list.forEach(function (c) { countBy[c.industry_template] = (countBy[c.industry_template] || 0) + 1; });
+  const templateSummary = (ev.templates || []).map(function (t) { return t.label + " " + (countBy[t.label] || 0); }).join(" · ");
+  const buttons = list.map(function (c) {
+    const active = c.code === ev.selected_code;
+    return '<button type="button" class="btn btn-sm ' + (active ? "btn-primary" : "btn-ghost") + '" data-sse50-code="' + esc(c.code) + '" aria-pressed="' + (active ? "true" : "false") + '">' + esc(c.code) + " " + esc(c.name) + " · " + esc(c.industry_template) + "</button>";
+  }).join("");
+  return '<div class="rs-card" data-sse50-list><div class="rs-card-head"><span class="rs-card-title">上证50 静态名单（' + list.length + " 只）</span><span class=\"rs-card-sub\">" + esc(templateSummary || "暂无模板计数") + (countBy["待归类"] ? " · 待归类 " + countBy["待归类"] : "") + '</span></div><div class="page-sub">点击证券查看四张只读研究卡；名单只随仓库人工更新，不自动改变。</div>' + (buttons ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">' + buttons + "</div>" : '<div class="ov-empty">演示/缺失状态：本地静态名单不可用。</div>') + "</div>";
+}
+
+function updateSse50PickerUi() {
+  const slot = $("#sse50-picker-slot");
+  if (!slot) return;
+  const ev = state.sse50.data;
+  const existingBtns = slot.querySelectorAll ? Array.from(slot.querySelectorAll("[data-sse50-code]")) : [];
+  if (ev && existingBtns.length && existingBtns.length === (ev.constituents || []).length) {
+    existingBtns.forEach((btn) => {
+      const active = btn.dataset?.sse50Code === ev.selected_code;
+      btn.classList?.toggle("btn-primary", active);
+      btn.classList?.toggle("btn-ghost", !active);
+      btn.setAttribute?.("aria-pressed", active ? "true" : "false");
+    });
+    return;
+  }
+  slot.innerHTML = sse50PickerHtml();
+}
+
 function sse50EvidenceHtml() {
   const s = state.sse50;
   if (!s.data) {
@@ -3856,14 +3912,6 @@ function sse50EvidenceHtml() {
   const stock = ev.stock || {};
   const cards = stock.cards || {};
   const pit = stock.financials || {};
-  const list = Array.isArray(ev.constituents) ? ev.constituents : [];
-  const countBy = {};
-  list.forEach(function (c) { countBy[c.industry_template] = (countBy[c.industry_template] || 0) + 1; });
-  const templateSummary = (ev.templates || []).map(function (t) { return t.label + " " + (countBy[t.label] || 0); }).join(" · ");
-  const buttons = list.map(function (c) {
-    const active = c.code === ev.selected_code;
-    return '<button type="button" class="btn btn-sm ' + (active ? "btn-primary" : "btn-ghost") + '" data-sse50-code="' + esc(c.code) + '" aria-pressed="' + (active ? "true" : "false") + '">' + esc(c.code) + " " + esc(c.name) + " · " + esc(c.industry_template) + "</button>";
-  }).join("");
   const refreshNote = s.error ? '<div class="notice" role="status">刷新失败，保留上次证据：' + esc(s.error) + "</div>" : "";
   const demoNotice = ev.demo ? '<div class="notice" role="status"><strong>演示/缺失状态：</strong>网页预览不读取本机 SQLite 与静态名单；以下为显式缺失，不是真实证据。</div>' : "";
   const pitText = "schema v3 财报：" + esc(pit.status || "missing") + " · 可见版本 " + Number(pit.reports_count || 0) + " 条 · 年报期数 " + Number(pit.annual_reports_used || 0) + " · 最近披露 " + esc(pit.latest_disclosed_at || "暂无") + " · v3 覆盖起点 " + esc(pit.coverage_start || "暂无") + " · coverage_partial=" + (pit.coverage_partial ? "true" : "false") + (pit.coverage_reason ? " · " + esc(pit.coverage_reason) : "");
@@ -3876,7 +3924,6 @@ function sse50EvidenceHtml() {
       "<p class=\"page-sub\">" + pitText + "</p>" +
       '<p class="page-sub">规则版本 ' + esc(ev.rule_version || "sse50-card/v1") + " · 名单来源：中证指数官网 000016cons.xls 2026-12-16 快照；五类模板为展示与证据筛选器，不产生统一结论分数。</p>" +
     "</div>" +
-    '<div class="rs-card" data-sse50-list><div class="rs-card-head"><span class="rs-card-title">上证50 静态名单（' + list.length + " 只）</span><span class=\"rs-card-sub\">" + esc(templateSummary || "暂无模板计数") + (countBy["待归类"] ? " · 待归类 " + countBy["待归类"] : "") + '</span></div><div class="page-sub">点击证券查看四张只读研究卡；名单只随仓库人工更新，不自动改变。</div>' + (buttons ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">' + buttons + "</div>" : '<div class="ov-empty">演示/缺失状态：本地静态名单不可用。</div>') + "</div>" +
     '<div class="rs-grid" data-sse50-cards>' + sse50CardHtml(cards.quality || {}) + sse50CardHtml(cards.valuation || {}) + sse50CardHtml(cards.risk || {}) + sse50CardHtml(cards.gap || {}) + "</div>" +
     '<div class="sample-note">只读研究卡仅陈列本地事实与显式缺口；不联网抓取实时估值、不自动更新名单、不构成投资建议。缺失值显示「暂无」并附原因码；模板规则版本 ' + esc(ev.rule_version || "sse50-card/v1") + "。</div>";
 }
@@ -3903,9 +3950,9 @@ function sse50ImportFormHtml() {
   return '<section class="rs-card" id="sse50-import-form" data-render-form aria-label="上证50手工财报CSV导入">' +
     '<div class="rs-card-head"><span class="rs-card-title">手工财报 CSV 导入</span><span class="rs-card-sub">仅桌面版 · 先 dry-run 后确认</span></div>' +
     '<p class="page-sub">固定 15 列：' + esc((RM.SSE50_FINANCIAL_COLUMNS || ["stock_code","period_end","disclosed_at","report_type","currency","unit","revenue","net_profit","operating_cash_flow","capex","equity","total_liabilities","total_shares","dividend_per_share","roe"]).join(", ")) + "。披露日必须合法且不早于报告期末；按 disclosed_at 保留版本/PIT。仅导入上证50静态名单内证券。</p>" +
-    '<div class="setting-actions" style="margin-top:8px"><input type="file" id="sse50-file" accept=".csv,text/csv" aria-label="选择上证50财报 CSV"><button type="button" class="btn btn-ghost btn-sm" id="sse50-preview-btn"' + actionAttrs("preview_sse50_financials_csv") + ">" + researchButtonLabel("preview_sse50_financials_csv", "预览校验") + '</button><button type="button" class="btn btn-primary btn-sm" id="sse50-import-btn"' + actionAttrs("import_sse50_financials_csv") + ">" + researchButtonLabel("import_sse50_financials_csv", "确认导入") + "</button></div>" +
+    '<div class="setting-actions" style="margin-top:8px"><input type="file" id="sse50-file" accept=".csv,text/csv" aria-label="选择上证50财报 CSV"' + (researchActionPolicy("import_sse50_financials_csv").blocked ? ' disabled aria-disabled="true"' : "") + '><button type="button" class="btn btn-ghost btn-sm" id="sse50-preview-btn"' + actionAttrs("preview_sse50_financials_csv") + ">" + researchButtonLabel("preview_sse50_financials_csv", "预览校验") + '</button><button type="button" class="btn btn-primary btn-sm" id="sse50-import-btn"' + actionAttrs("import_sse50_financials_csv") + ">" + researchButtonLabel("import_sse50_financials_csv", "确认导入") + "</button></div>" +
     '<div class="page-sub" id="sse50-import-status" role="status" aria-live="polite">' + esc(message) + "</div>" +
-    '<div id="sse50-preview-result" data-render-form aria-live="polite">' + sse50PreviewResultHtml() + "</div>" +
+    '<div id="sse50-preview-result">' + sse50PreviewResultHtml() + "</div>" +
     '<div class="rs-note">数据全程本机处理：dry-run 只读校验不写库；确认导入整批事务写入 schema v3（任何行错误整批拒绝）；不发起网络请求。</div></section>';
 }
 
@@ -3917,9 +3964,15 @@ function updateSse50ImportUi() {
   if (result) result.innerHTML = sse50PreviewResultHtml();
   const pbtn = $("#sse50-preview-btn");
   const ibtn = $("#sse50-import-btn");
+  const finput = $("#sse50-file");
   const busy = s.importBusy || s.importing;
   if (pbtn) setBusyButton(pbtn, busy);
   if (ibtn) setBusyButton(ibtn, busy);
+  if (finput) {
+    const blocked = researchActionPolicy("import_sse50_financials_csv").blocked;
+    finput.disabled = busy || blocked;
+    finput.setAttribute("aria-disabled", busy || blocked ? "true" : "false");
+  }
 }
 
 function wireSse50Research() {
@@ -3931,7 +3984,7 @@ function wireSse50Research() {
     updateSse50ImportUi();
     return true;
   };
-  $("#sse50-research-readonly")?.addEventListener("click", (event) => {
+  $("#sse50-picker-slot")?.addEventListener("click", (event) => {
     const button = event.target && event.target.closest ? event.target.closest("[data-sse50-code]") : null;
     if (!button || state.sse50.loading) return;
     const code = button.dataset.sse50Code;
@@ -3942,8 +3995,11 @@ function wireSse50Research() {
     const input = event.target;
     const file = input.files && input.files[0];
     input.value = "";
-    if (!file) return;
+    if (!file || state.sse50.importBusy || state.sse50.importing) return;
+    const fileSeq = (state.sse50.fileSeq = (state.sse50.fileSeq || 0) + 1);
+    state.sse50.previewSeq = (state.sse50.previewSeq || 0) + 1;
     state.sse50.preview = null;
+    state.sse50.previewText = "";
     state.sse50.previewError = "";
     if (file.size > 2 * 1024 * 1024) {
       state.sse50.importName = file.name;
@@ -3954,10 +4010,13 @@ function wireSse50Research() {
       return;
     }
     try {
-      state.sse50.importText = await file.text();
+      const text = await file.text();
+      if (fileSeq !== state.sse50.fileSeq || state.sse50.importBusy || state.sse50.importing) return;
+      state.sse50.importText = text;
       state.sse50.importName = file.name;
       state.sse50.importMessage = "已选择 " + file.name + "；请先点击「预览校验」执行 dry-run（不写库）。";
     } catch (e) {
+      if (fileSeq !== state.sse50.fileSeq) return;
       state.sse50.importText = "";
       state.sse50.importName = "";
       state.sse50.previewError = "读取本地 CSV 失败：" + String(e);
@@ -3967,32 +4026,41 @@ function wireSse50Research() {
   $("#sse50-preview-btn")?.addEventListener("click", async () => {
     if (state.sse50.importBusy || state.sse50.importing) return;
     if (blockedByDesktopOnly("preview_sse50_financials_csv")) return;
-    if (!state.sse50.importText) {
+    const submittedText = state.sse50.importText;
+    if (!submittedText) {
       state.sse50.importMessage = "请先选择本地 CSV 文件。";
       updateSse50ImportUi();
       return;
     }
+    const previewSeq = (state.sse50.previewSeq = (state.sse50.previewSeq || 0) + 1);
     state.sse50.importBusy = true;
+    state.sse50.preview = null;
+    state.sse50.previewText = "";
     state.sse50.importMessage = "正在本地 dry-run 校验 CSV（不写库）…";
     updateSse50ImportUi();
     try {
-      const pv = await inv("preview_sse50_financials_csv", { text: state.sse50.importText });
+      const pv = await inv("preview_sse50_financials_csv", { text: submittedText });
+      if (previewSeq !== state.sse50.previewSeq || state.sse50.importText !== submittedText) return;
       state.sse50.preview = pv;
+      state.sse50.previewText = pv && pv.can_import ? submittedText : "";
       state.sse50.previewError = "";
       state.sse50.importMessage = pv.can_import ? "dry-run 完成：全部行通过；尚未写入，请核对预览后点击「确认导入」。" : "dry-run 完成：存在逐行错误，整批不可导入；未写库。";
     } catch (e) {
+      if (previewSeq !== state.sse50.previewSeq) return;
       state.sse50.preview = null;
+      state.sse50.previewText = "";
       state.sse50.previewError = String(e);
       state.sse50.importMessage = "dry-run 失败：未写库。";
     } finally {
-      state.sse50.importBusy = false;
+      if (previewSeq === state.sse50.previewSeq) state.sse50.importBusy = false;
       updateSse50ImportUi();
     }
   });
   $("#sse50-import-btn")?.addEventListener("click", async () => {
     if (state.sse50.importBusy || state.sse50.importing) return;
     if (blockedByDesktopOnly("import_sse50_financials_csv")) return;
-    if (!state.sse50.preview || !state.sse50.preview.can_import) {
+    const verifiedText = state.sse50.previewText;
+    if (!state.sse50.preview || !state.sse50.preview.can_import || !verifiedText || verifiedText !== state.sse50.importText) {
       state.sse50.importMessage = "请先完成无错误的 dry-run 预览，再确认导入；本次未写入。";
       updateSse50ImportUi();
       return;
@@ -4001,9 +4069,10 @@ function wireSse50Research() {
     state.sse50.importMessage = "正在事务导入 schema v3（保留版本/PIT）…";
     updateSse50ImportUi();
     try {
-      const commit = await inv("import_sse50_financials_csv", { text: state.sse50.importText });
+      const commit = await inv("import_sse50_financials_csv", { text: verifiedText });
       state.sse50.importMessage = commit && commit.message ? commit.message : "已导入 schema v3；请刷新证据卡。";
       state.sse50.preview = null;
+      state.sse50.previewText = "";
       state.sse50.previewError = "";
       const selected = state.sse50.data && state.sse50.data.selected_code ? state.sse50.data.selected_code : undefined;
       await loadSse50Research(selected);
@@ -4041,6 +4110,7 @@ async function loadSse50Research(code) {
 
 function updateSse50ReadOnly() {
   if (currentPage !== "research" || state.researchMode !== "sse50") return;
+  updateSse50PickerUi();
   const el = $("#sse50-research-readonly");
   if (!el) return;
   writeReadOnlyHtml(el, sse50EvidenceHtml());
@@ -4131,7 +4201,7 @@ function renderResearch() {
     return;
   }
   if (mode === "sse50") {
-    pane.innerHTML = frame('<section id="sse50-research-readonly" data-render-readonly aria-label="上证50研究只读证据">' + sse50EvidenceHtml() + '</section>' + sse50ImportFormHtml());
+    pane.innerHTML = frame('<div id="sse50-picker-slot">' + sse50PickerHtml() + '</div><section id="sse50-research-readonly" data-render-readonly aria-label="上证50研究只读证据">' + sse50EvidenceHtml() + '</section>' + sse50ImportFormHtml());
     wireMode();
     wireSse50Research();
     updateSse50ReadOnly();
@@ -4338,7 +4408,7 @@ function rsSentiment(model) {
       </div>
       ${!hasIdxSeries
         ? `<div class="rs-empty">指数日线序列不可用；请刷新行情或在「数据与缓存」查看来源。</div>`
-        : `<div id="idx-chart" style="height:250px"></div>`}
+        : `<div id="idx-chart" class="idx-chart-box"></div>`}
     </section>
   </div>`;
 }
@@ -4348,12 +4418,14 @@ function rsStructure(model) {
   // 第四组：涨跌条从中线起算——涨向右、跌向左；±3%（pct=0.03）为半轨满幅
   // （即 50% 轨宽），超出如实封顶在半轨。
   const rows = (m.indices || []).map((i) => {
-    const w = Math.min(50, Math.abs(i.pct) / 0.03 * 50);
+    const price = finiteNumber(i.price);
+    const pct = finiteNumber(i.pct);
+    const w = pct === null ? 0 : Math.min(50, Math.abs(pct) / 0.03 * 50);
     return `<div class="struct-row">
       <span class="sr-name">${esc(i.name)}</span>
-      <span class="sr-price num">${i.price.toFixed(2)}</span>
-      <span class="sr-bar"><i class="${i.pct >= 0 ? "up" : "down"}" style="width:${w.toFixed(1)}%"></i></span>
-      <span class="sr-pct num ${i.pct >= 0 ? "pos" : "neg"}">${fmtPct(i.pct)}</span>
+      <span class="sr-price num">${price === null ? "—" : price.toFixed(2)}</span>
+      <span class="sr-bar"><i class="${pct === null ? "" : (pct >= 0 ? "up" : "down")}" style="width:${w.toFixed(1)}%"></i></span>
+      <span class="sr-pct num ${pct === null ? "" : (pct >= 0 ? "pos" : "neg")}">${fmtPct(pct)}</span>
     </div>`;
   }).join("");
   const spreadObs = (model.marketObs || []).find((o) => o.key === "structure:spread20");
@@ -4495,7 +4567,7 @@ async function loadDiscipline(opts = {}) {
     const v = d[k];
     const cls = v === true ? "ok" : v === false ? "no" : "na";
     const text = v === true ? "已确认" : v === false ? "明确否" : "未确认";
-    return `<div class="check-item ${cls}">
+    return `<div class="check-item with-action ${cls}">
       <span class="ck-ico">${v === true ? icon("check") : v === false ? icon("x") : "?"}</span>
       <span class="ck-t">${esc(label)}<span class="hold-meta"> · ${esc(desc)}</span></span>
       <span class="ck-d">${text}</span>
@@ -4809,37 +4881,48 @@ function renderTrayPanel(panel) {
   panel.querySelectorAll("[data-close-pref]").forEach((btn) => {
     btn.addEventListener("click", () => saveClosePref(btn.dataset.closePref));
   });
+  let startHiddenSeq = 0;
+  let lastStartHidden = null;
+  const paintStartHidden = (val) => {
+    panel.querySelectorAll("[data-start-hidden]").forEach((b) => {
+      const active = (b.dataset.startHidden === "on") === Boolean(val);
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  };
   panel.querySelectorAll("[data-start-hidden]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const value = btn.dataset.startHidden === "on";
       const status = $("#start-hidden-status");
-      panel.querySelectorAll("[data-start-hidden]").forEach((b) => {
-        const active = b.dataset.startHidden === btn.dataset.startHidden;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", active ? "true" : "false");
-      });
+      const prev = lastStartHidden;
+      const reqSeq = ++startHiddenSeq;
+      paintStartHidden(value);
       try {
         await inv("set_start_hidden", { value });
-        if (status) {
+        if (reqSeq !== startHiddenSeq) return;
+        lastStartHidden = value;
+        if (status && status.isConnected) {
           status.textContent = value ? "已开启：下次启动最小化到托盘。" : "已关闭：下次启动正常显示主窗口。";
           status.className = "settings-status ok";
         }
       } catch (e) {
-        if (status) {
+        if (reqSeq !== startHiddenSeq) return;
+        if (prev !== null) paintStartHidden(prev);
+        if (status && status.isConnected) {
           status.textContent = "保存失败：" + e;
           status.className = "settings-status err";
         }
       }
     });
   });
+  if (typeof syncClosePrefControls === "function") syncClosePrefControls();
+  const initSeq = ++startHiddenSeq;
   (async () => {
     try {
       const cur = await inv("get_start_hidden");
-      panel.querySelectorAll("[data-start-hidden]").forEach((b) => {
-        const active = (b.dataset.startHidden === "on") === Boolean(cur);
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", active ? "true" : "false");
-      });
+      if (initSeq !== startHiddenSeq || !panel.isConnected) return;
+      lastStartHidden = Boolean(cur);
+      paintStartHidden(lastStartHidden);
     } catch (e) {}
   })();
 }
@@ -4939,9 +5022,10 @@ function syncQuotaQueryButton() {
   const btn = $("#btn-quota-query");
   if (btn && btn.isConnected) {
     const disabled = !avail.ok || quotaLoading > 0;
-    btn.disabled = disabled;
     btn.title = avail.reason;
     btn.setAttribute("aria-disabled", disabled ? "true" : "false");
+    if (quotaLoading > 0) btn.setAttribute("aria-busy", "true");
+    else btn.removeAttribute("aria-busy");
   }
   const hint = $("#quota-query-hint");
   if (hint && hint.isConnected) hint.textContent = avail.reason;
@@ -4976,7 +5060,7 @@ function aiQuotaSectionHtml() {
         <span class="rs-card-title">模型套餐额度</span>
         <span class="rs-card-sub">OpenCode Go · Codex · Copilot · Claude</span>
       </button>
-      <button class="btn btn-quiet btn-sm" id="btn-quota-query"${avail.ok ? "" : " disabled"} title="${esc(avail.reason)}">${icon("refresh")}查询额度</button>
+      <button class="btn btn-quiet btn-sm" id="btn-quota-query" aria-disabled="${avail.ok ? "false" : "true"}" title="${esc(avail.reason)}">${icon("refresh")}查询额度</button>
     </div>
     <div id="ai-quota-body"${open ? "" : " hidden"}>
       <div class="desc" id="quota-query-hint" style="margin-top:10px">${esc(avail.reason)}</div>
@@ -5064,13 +5148,14 @@ function aiProviderEditorHtml() {
 }
 
 /** 只读档案清单/额度按钮状态：显式状态切换时重绘列表（把焦点还给同一档案卡）。 */
-function applyAiProvidersReadOnlyState() {
+function applyAiProvidersReadOnlyState(opts = {}) {
   const listEl = $("#ai-provider-list");
   if (listEl) {
     const active = document.activeElement;
     const card = active && listEl.contains?.(active) ? active.closest?.("[data-provider-id]") : null;
     const focusId = card?.dataset?.providerId || "";
-    listEl.innerHTML = aiProviderListHtml();
+    if (opts.allowFocusedRedraw) listEl.innerHTML = aiProviderListHtml();
+    else writeReadOnlyHtml(listEl, aiProviderListHtml());
     if (focusId) {
       Array.from(listEl.querySelectorAll("[data-provider-id]"))
         .find((el) => el.dataset.providerId === focusId)?.focus?.({ preventScroll: true });
@@ -5112,7 +5197,7 @@ function refreshAiSettingsReadOnly() {
  * 仅显式且状态已重置的动作传 { forceEditor: true }。
  */
 function applyAiProvidersState(opts = {}) {
-  applyAiProvidersReadOnlyState();
+  applyAiProvidersReadOnlyState({ allowFocusedRedraw: true });
   const editor = $("#ai-provider-editor");
   if (!editor) return;
   const active = document.activeElement;
@@ -5123,13 +5208,25 @@ function applyAiProvidersState(opts = {}) {
   }
 }
 
+let aiProvidersSeq = 0;
 async function reloadAiProviders(preferredId) {
+  const seq = ++aiProvidersSeq;
   try {
-    state.aiProviders = AP.normalizeView(await inv("list_ai_providers"));
+    const nextView = AP.normalizeView(await inv("list_ai_providers"));
+    if (seq !== aiProvidersSeq) return;
+    state.aiProviders = nextView;
     state.aiProvidersError = "";
   } catch (e) {
+    if (seq !== aiProvidersSeq) return;
     state.aiProviders = { active_id: "", providers: [] };
     state.aiProvidersError = String(e);
+  }
+  const editor = $("#ai-provider-editor");
+  const active = document.activeElement;
+  const activeInside = !!(editor && active && editor.contains?.(active));
+  if (state.aiDirty || activeInside) {
+    applyAiProvidersReadOnlyState();
+    return;
   }
   const view = aiProvidersView();
   state.aiSelectedId = AP.pickSelection(view.providers, preferredId ?? state.aiSelectedId, view.active_id);
@@ -5228,7 +5325,10 @@ function renderAiPackagePanel(panel) {
     }
     // 展开/收起不查询额度：只有「查询额度」按钮会请求（进入设置 0 次请求）。
   });
-  $("#btn-quota-query")?.addEventListener("click", () => loadQuotas(true));
+  $("#btn-quota-query")?.addEventListener("click", () => {
+    if ($("#btn-quota-query")?.getAttribute("aria-disabled") === "true") return;
+    loadQuotas(true);
+  });
   // 已有查询结果时直接展示缓存（这里不发起请求）；否则保持「尚未查询」占位。
   if (Array.isArray(state.quotas)) renderQuotaCards(state.quotas);
   syncQuotaQueryButton();
@@ -5412,7 +5512,7 @@ function bindModelPicker(opts) {
   return { refresh, open: () => openPop(true), close: closePop };
 }
 
-function bindAiEditor(panel) {
+function bindAiEditor(editor) {
   if (!state.aiDraft) {
     $("#ai-editor-add")?.addEventListener("click", openAiPresetSheet);
     return;
@@ -5515,9 +5615,11 @@ function bindAiEditor(panel) {
     isNew: state.aiDraft.isNew,
   });
 
+  const draftSnapshotKey = (d) => JSON.stringify([d.id, d.name, d.base_url, d.model, d.api_key]);
   const doFetch = async (autoOpen = true) => {
     if (state.aiBusy) return;
     const draft = readDraft();
+    const sentKey = draft.base_url;
     if (!draft.base_url) {
       setNote("请先填写 API Base URL，再获取模型列表。", "rs-note err");
       return;
@@ -5530,10 +5632,13 @@ function bindAiEditor(panel) {
         baseUrl: draft.base_url,
         apiKey: draft.api_key,
       });
-      state.aiModelsByBase[draft.base_url] = list;
+      state.aiModelsByBase[sentKey] = list;
+      if (!urlInput.isConnected || currentPage !== "settings" || state.settingsSection !== "ai") return;
       picker.refresh();
       setNote(`已获取 ${list.length} 个模型，点输入框右侧箭头直接选择，或继续手动输入。`);
-      if (autoOpen && list.length) picker.open();
+      const focusNow = document.activeElement;
+      const focusInsideEditor = !!(editor && focusNow && editor.contains?.(focusNow));
+      if (autoOpen && list.length && focusInsideEditor) picker.open();
     } catch (e) {
       setNote("获取失败：" + String(e) + "；可手动输入模型名。", "rs-note err");
     } finally {
@@ -5552,6 +5657,7 @@ function bindAiEditor(panel) {
       return;
     }
     const d = checked.draft;
+    const sentKey = draftSnapshotKey(d);
     setBusy(true);
     setStatus("正在保存档案…");
     try {
@@ -5561,6 +5667,12 @@ function bindAiEditor(panel) {
       state.aiProviders = view;
       state.aiProvidersError = "";
       const savedId = d.id || (view.providers[view.providers.length - 1]?.id ?? "");
+      state.quotasAt = 0;
+      resetQuotaGrid();
+      if (!editor.isConnected || currentPage !== "settings" || state.settingsSection !== "ai" || draftSnapshotKey(readDraft()) !== sentKey) {
+        applyAiProvidersReadOnlyState();
+        return;
+      }
       state.aiSelectedId = savedId;
       state.aiDraft = aiDraftFromProvider(aiProviderById(savedId));
       state.aiDirty = false;
@@ -5570,8 +5682,6 @@ function bindAiEditor(panel) {
         fresh.textContent = "已保存到本机。";
         fresh.className = "settings-status ok";
       }
-      state.quotasAt = 0;
-      resetQuotaGrid();
     } catch (e) {
       setStatus("保存失败：" + e, "settings-status err");
     } finally {
@@ -5611,11 +5721,18 @@ function bindAiEditor(panel) {
   activeBtn?.addEventListener("click", async () => {
     const d = readDraft();
     if (!d.id || d.id === aiProvidersView().active_id || state.aiBusy) return;
+    const sentKey = draftSnapshotKey(d);
     if (state.aiDirty && !(await confirm("当前修改尚未保存，切换当前档案会丢弃这些修改。继续？"))) return;
     setBusy(true);
     setStatus("正在切换当前档案…");
     try {
       state.aiProviders = AP.normalizeView(await inv("set_active_ai_provider", { id: d.id }));
+      state.quotasAt = 0;
+      resetQuotaGrid();
+      if (!editor.isConnected || currentPage !== "settings" || state.settingsSection !== "ai" || draftSnapshotKey(readDraft()) !== sentKey) {
+        applyAiProvidersReadOnlyState();
+        return;
+      }
       state.aiDraft = aiDraftFromProvider(aiProviderById(d.id));
       state.aiDirty = false;
       applyAiProvidersState({ forceEditor: true });
@@ -5624,8 +5741,6 @@ function bindAiEditor(panel) {
         fresh.textContent = "已设为当前档案。";
         fresh.className = "settings-status ok";
       }
-      state.quotasAt = 0;
-      resetQuotaGrid();
     } catch (e) {
       setStatus("切换失败：" + e, "settings-status err");
     } finally {
@@ -5656,6 +5771,7 @@ function bindAiEditor(panel) {
   delBtn?.addEventListener("click", async () => {
     const d = readDraft();
     if (!d.id || state.aiBusy) return;
+    const sentKey = draftSnapshotKey(d);
     const view = aiProvidersView();
     const isActive = d.id === view.active_id;
     const last = view.providers.length <= 1;
@@ -5670,6 +5786,15 @@ function bindAiEditor(panel) {
     try {
       state.aiProviders = AP.normalizeView(await inv("delete_ai_provider", { id: d.id }));
       state.aiProvidersError = "";
+      state.quotasAt = 0;
+      resetQuotaGrid();
+      if (!editor.isConnected || currentPage !== "settings" || state.settingsSection !== "ai" || draftSnapshotKey(readDraft()) !== sentKey) {
+        if (state.aiSelectedId === d.id) {
+          state.aiSelectedId = AP.pickSelection(state.aiProviders.providers, "", state.aiProviders.active_id);
+        }
+        applyAiProvidersReadOnlyState();
+        return;
+      }
       state.aiSelectedId = AP.pickSelection(state.aiProviders.providers, "", state.aiProviders.active_id);
       state.aiDraft = aiDraftFromProvider(aiProviderById(state.aiSelectedId));
       state.aiDirty = false;
@@ -5679,8 +5804,6 @@ function bindAiEditor(panel) {
         fresh.textContent = "已删除档案。";
         fresh.className = "settings-status ok";
       }
-      state.quotasAt = 0;
-      resetQuotaGrid();
       const nextCard = document.querySelector("#ai-provider-list [data-provider-id]");
       if (nextCard) nextCard.focus();
       else $("#ai-provider-add")?.focus();
@@ -5817,14 +5940,17 @@ function renderQuotaCards(cards) {
     const meta = QUOTA_META[c.id] || { mark: (c.name || "?").slice(0, 2), cls: "" };
     const status = c.status || "empty";
     const wins = (c.windows || []).map((w) => {
-      const rem = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
-      const tone = rem <= 10 ? "danger" : rem < 30 ? "warn" : "ok";
-      const remainText = w.detail ? esc(w.detail) : `剩余 ${rem.toFixed(0)}%`;
-      const metaText = [`已用 ${(100 - rem).toFixed(0)}%`, w.reset_text ? esc(w.reset_text) : ""]
+      const rawRem = w.remaining_pct == null ? null : Number(w.remaining_pct);
+      const hasRem = rawRem !== null && Number.isFinite(rawRem);
+      const rem = hasRem ? Math.max(0, Math.min(100, rawRem)) : null;
+      const isUnlimited = w.detail === "无限";
+      const tone = isUnlimited || !hasRem ? "ok" : rem <= 10 ? "danger" : rem < 30 ? "warn" : "ok";
+      const remainText = w.detail ? esc(w.detail) : (hasRem ? `剩余 ${rem.toFixed(0)}%` : "剩余 —");
+      const metaText = [hasRem && !isUnlimited ? `已用 ${(100 - rem).toFixed(0)}%` : "", w.reset_text ? esc(w.reset_text) : ""]
         .filter(Boolean).join(" · ");
       return `<div class="q-window ${tone}">
         <div class="q-row"><span class="q-label">${esc(w.label)}</span><span class="q-remain">${remainText}</span></div>
-        <div class="q-bar"><i style="width:${rem}%"></i></div>
+        <div class="q-bar"><i style="width:${hasRem ? rem : 0}%"></i></div>
         <div class="q-meta">${metaText}</div>
       </div>`;
     }).join("");
@@ -5880,8 +6006,8 @@ function reportStatusHtml(st) {
     ? `${st.latest_report_date.slice(0, 4)}-${st.latest_report_date.slice(4, 6)}-${st.latest_report_date.slice(6, 8)}`
     : "";
   const fileName = st.latest_report ? st.latest_report.split(/[\\/]/).pop() : "";
-  const taskDisabled = IS_SERVE
-    ? ' disabled title="计划任务请在桌面版设置" aria-label="计划任务请在桌面版设置"'
+  const taskDisabled = (IS_SERVE || IS_DEMO)
+    ? ' disabled aria-disabled="true" title="计划任务请在桌面版设置" aria-label="计划任务请在桌面版设置"'
     : "";
   return `<div class="report-state-grid">
     <article class="report-state-card">
@@ -6221,7 +6347,15 @@ function compassAssessmentHtml() {
     ? "收盘低于 MA200"
     : trend.ma200Position === "above"
       ? "收盘高于 MA200"
-      : "持平 MA200";
+      : trend.ma200Position === "flat" || trend.ma200Position === "equal"
+        ? "持平 MA200"
+        : (trend.ma200 && Number.isFinite(trend.ma200.close) && Number.isFinite(trend.ma200.ma200))
+          ? (trend.ma200.close > trend.ma200.ma200
+            ? "收盘高于 MA200"
+            : trend.ma200.close < trend.ma200.ma200
+              ? "收盘低于 MA200"
+              : "持平 MA200")
+          : "—";
   const trendRows = [
     compassKv("角色定位", esc(trend.roleNote || "仅作背景观察，不参与估值定档")),
     trend.stagnationWarning ? compassKv("高位放量观测", esc(trend.stagnationWarning)) : "",
@@ -7680,20 +7814,24 @@ async function openAiReview() {
       });
       $("#ai-set-default")?.addEventListener("click", async () => {
         const btn = $("#ai-set-default");
-        if (btn) btn.disabled = true;
+        if (!btn || btn.getAttribute("aria-disabled") === "true") return;
+        btn.setAttribute("aria-disabled", "true");
+        btn.setAttribute("aria-busy", "true");
         try {
           // 1.3.13：更新当前档案的默认模型；api_key 留空 = 保留已存 Key。
-          await inv("save_ai_provider", {
+          const updated = AP.normalizeView(await inv("save_ai_provider", {
             provider: { id: cfg.id, name: cfg.name, base_url: cfg.base_url, model: thisModel, api_key: "" },
-          });
+          }));
+          state.aiProviders = updated;
+          if (!aiAllowed() || !btn.isConnected) return;
           const meta = body.querySelector(".ai-meta");
           if (meta) meta.insertAdjacentHTML("beforeend", ` · 已设为默认`);
-          btn?.remove();
+          btn.remove();
         } catch (err) {
-          if (btn) {
-            btn.disabled = false;
-            btn.textContent = "设为默认失败，点重试";
-          }
+          if (!btn.isConnected) return;
+          btn.setAttribute("aria-disabled", "false");
+          btn.removeAttribute("aria-busy");
+          btn.textContent = "设为默认失败，点重试";
         }
       });
     } catch (e) {

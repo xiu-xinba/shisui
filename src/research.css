@@ -1,3 +1,24 @@
+/* 上证50 与 沪深300 研究证据布局（不复用 .check-item / .ck-d） */
+.sse50-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.sse50-fact-main { font-size: 13px; line-height: 1.5; color: var(--label); overflow-wrap: anywhere; }
+.sse50-fact-note { font-size: var(--font-aux, 12px); line-height: 1.45; color: var(--label-3); white-space: normal; overflow-wrap: anywhere; }
+.sse50-fact.ok { border-color: color-mix(in srgb, var(--green) 35%, var(--hairline)); }
+.sse50-fact.no { border-color: color-mix(in srgb, var(--red) 30%, var(--hairline)); }
+.sse50-fact.na { border-color: var(--hairline); }
+.hs300-row { min-width: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.hs300-meta { font-size: 11.5px; color: var(--label-3); font-variant-numeric: tabular-nums; white-space: normal; overflow-wrap: anywhere; }
+.hs300-meta-block { padding: 8px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.hs300-meta-block:last-child { border-bottom: none; }
+
 /* 研判页 · 历史顶底对照表 */
 .bt-row {
   display: grid;

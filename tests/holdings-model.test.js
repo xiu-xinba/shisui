@@ -763,8 +763,8 @@ test("demo save runs inside navigator.locks so cross-tab saves are serialized", 
       demo.invoke("save_holdings_checked", { holdings: rowsA, expected_revision: base }),
       demo.invoke("save_holdings_checked", { holdings: rowsB, expected_revision: base }),
     ]);
-    assert.equal(calls.length, 2, "两次保存都必须经过 navigator.locks");
-    assert.equal(new Set(calls).size, 1, "两次保存必须使用同一把锁名");
+    assert.equal(calls.length, 3, "读取与两次保存都必须经过 navigator.locks");
+    assert.equal(new Set(calls).size, 1, "读取与两次保存必须使用同一把锁名");
     assert.equal(maxConcurrent, 1, "临界区不得并发");
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "恰好一个成功");
     assert.equal(results.filter((r) => r.status === "rejected").length, 1, "恰好一个冲突");

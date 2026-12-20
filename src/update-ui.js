@@ -32,14 +32,14 @@
   const sourceLine = (info) => info && info.source ? '<details class="update-details"><summary>更新来源与校验</summary><div class="update-detail-body"><div>清单：' + escText(info.source) + "</div><div>安装包：" + escText(info.file || "—") + "</div><div>签名与 SHA-256 在安装前校验</div></div></details>" : "";
 
   // 展示中的 A 与 prepare 实际可装的 B 是否同一份更新：版本/文件/大小（有 SHA 时也比）。
-  // check_update 的展示信息没有 sha256，prepare 才有；因此 SHA 只在一侧存在时不参与比较。
+  // check_update 的展示信息没有 sha256，prepare 才有；reconfirm 后 shown 携带 sha256，必须严格比对。
   function updateIdentityOf(source) {
     const s = source || {};
     const version = String(s.version ?? s.latest ?? "").trim();
     const file = String(s.file ?? "").trim();
     const size = Number.isFinite(Number(s.size)) && Number(s.size) > 0 ? Number(s.size) : null;
     const sha = String(s.sha256 ?? s.sha ?? "").trim().toLowerCase();
-    return { version, file, size, sha };
+    return { version, file, size, sha, reconfirmed: Boolean(s.reconfirmed) };
   }
 
   function updateIdentityDiffers(shown, prepared) {
@@ -47,8 +47,9 @@
     const b = updateIdentityOf(prepared);
     if (!b.version) return true;
     if (a.version !== b.version) return true;
-    if (a.file && b.file && a.file !== b.file) return true;
-    if (a.size && b.size && a.size !== b.size) return true;
+    if ((a.file || b.file) && a.file !== b.file) return true;
+    if ((a.size != null || b.size != null) && a.size !== b.size) return true;
+    if (a.reconfirmed && (!a.sha || !b.sha || a.sha !== b.sha)) return true;
     if (a.sha && b.sha && a.sha !== b.sha) return true;
     return false;
   }
@@ -164,7 +165,7 @@
         '<div class="' + barClass + '" role="progressbar" aria-valuemin="0" aria-valuemax="100"' + barAttrs + '><i id="update-bar-fill"' + fillStyle + '></i></div>' +
         '<div class="update-steps">' + steps.map((s, i) => '<span class="' + (i < active ? "done" : i === active ? "active" : "") + '">' + (i < active ? "✓ " : "") + s[1] + '</span>').join("") + '</div>' +
         '<div class="update-progress-msg" id="update-progress-msg">' + escText(message) + '</div>' +
-        '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite">' + escText(message) + '</div>' +
+        '<div class="settings-status" id="update-sheet-status" role="status" aria-live="polite" aria-atomic="true"></div>' +
         (phase === "verifying" ? '<div class="sheet-actions"><span class="spacer"></span><button class="btn btn-ghost btn-sm" id="update-cancel">取消</button></div>' : '') +
         '</div>';
     }
@@ -196,6 +197,8 @@
       }
       const msg = doc.querySelector("#update-progress-msg");
       if (msg && message) msg.textContent = message;
+      const live = doc.querySelector("#update-sheet-status");
+      if (live && message) live.textContent = message;
     }
 
     function cancelInstall(token) {
@@ -297,6 +300,8 @@
         notes: prepared.notes || "",
         file: prepared.file,
         size: prepared.size,
+        sha256: prepared.sha256 || "",
+        reconfirmed: true,
       });
       renderSheet(st.updateInfo, token, "更新清单已变化：此前展示 v" + shown + "，当前可安装 v" + prepared.version + "。已载入新版本说明，请确认后再点「安装并重启」。");
       syncUpdateBadgeFn();

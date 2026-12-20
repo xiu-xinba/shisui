@@ -531,6 +531,9 @@ details.raw pre {
   padding: 9px 0;
   border-bottom: 1px solid var(--hairline);
 }
+.check-item.with-action {
+  grid-template-columns: 22px minmax(0, 1fr) auto auto;
+}
 .check-item:last-child { border-bottom: none; }
 .check-item .ck-ico { width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 50%; font-size: 11px; font-weight: 700; }
 .check-item .ck-ico .ic { width: 13px; height: 13px; }

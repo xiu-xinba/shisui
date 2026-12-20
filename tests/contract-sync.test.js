@@ -763,6 +763,14 @@ test("dispatch 没有重复的命令分支", () => {
   );
 });
 
+test("前端不存在无法静态解析的动态 invoke 调用", () => {
+  assert.deepEqual(
+    analysis.errors.unresolvedInvocations,
+    [],
+    `存在未解析的动态 invoke：${analysis.errors.unresolvedInvocations.join(", ")}`
+  );
+});
+
 test("index.html 的脚本加载顺序固定", () => {
   assert.deepEqual(extractScriptOrder(), SCRIPT_ORDER);
 });
