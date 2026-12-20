@@ -52,18 +52,68 @@ fn check_image_dims(w: u32, h: u32) -> Result<()> {
 /// 旧实现先按路径读尺寸、再按路径重新打开解码，两次之间文件可被替换，
 /// 预检通过的 40MP 图片可以换成一个超限文件（TOCTOU）。
 fn decode_bounded(bytes: &[u8], image_path: &str) -> Result<RgbImage> {
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .with_context(|| format!("无法识别图片格式：{image_path}"))?
+        .with_context(|| format!("无法识别图片格式：{image_path}"))?;
+    let format = dim_reader.format();
+    if !matches!(
+        format,
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::Bmp)
+    ) {
+        return Err(anyhow!("不支持的图片格式，仅支持 PNG/JPEG/BMP：{image_path}"));
+    }
+    let mut dim_limits = image::Limits::default();
+    dim_limits.max_image_width = None;
+    dim_limits.max_image_height = None;
+    dim_limits.max_alloc = Some(64 * 1024 * 1024);
+    dim_reader.limits(dim_limits);
+    let (w, h) = dim_reader
         .into_dimensions()
         .with_context(|| format!("无法读取图片尺寸：{image_path}"))?;
     check_image_dims(w, h)?;
-    Ok(image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .with_context(|| format!("无法识别图片格式：{image_path}"))?
+    let mut decode_limits = image::Limits::default();
+    decode_limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    decode_limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    decode_limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut decode_reader = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes),
+        format.expect("checked format"),
+    );
+    decode_reader.limits(decode_limits);
+    Ok(decode_reader
         .decode()
         .with_context(|| format!("无法读取图片：{image_path}"))?
         .to_rgb8())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("无法打开图片：{}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("无法读取图片信息：{}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!("图片路径不是普通文件：{}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(anyhow!(
+            "图片文件过大（{} 字节），上限 {} 字节；请压缩或裁剪截图后重试",
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取图片：{}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(anyhow!(
+            "图片文件过大（超过 {} 字节上限）；请压缩或裁剪截图后重试",
+            max_bytes
+        ));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,26 +196,8 @@ impl OcrEngine {
     }
 
     pub fn recognize(&mut self, image_path: &str) -> Result<Vec<OcrLine>> {
-        // 先看文件大小与图片尺寸，再真正解码：超限直接拒绝，不发生大额分配。
-        let meta = std::fs::metadata(image_path)
-            .with_context(|| format!("无法读取图片信息：{image_path}"))?;
-        if meta.len() > MAX_IMAGE_BYTES {
-            return Err(anyhow!(
-                "图片文件过大（{} 字节），上限 {} 字节；请压缩或裁剪截图后重试",
-                meta.len(),
-                MAX_IMAGE_BYTES
-            ));
-        }
-        // 一次读入内存：尺寸检查与解码用同一份字节，消除「检查后被换掉」的窗口。
-        let bytes = std::fs::read(image_path)
-            .with_context(|| format!("无法读取图片：{image_path}"))?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return Err(anyhow!(
-                "图片文件过大（{} 字节），上限 {} 字节；请压缩或裁剪截图后重试",
-                bytes.len(),
-                MAX_IMAGE_BYTES
-            ));
-        }
+        // 单句柄受限读取：消除 metadata 检查与全量读取之间的 TOCTOU。
+        let bytes = read_bounded_file(Path::new(image_path), MAX_IMAGE_BYTES)?;
         let img = decode_bounded(&bytes, image_path)?;
         self.recognize_image(&img)
     }
@@ -579,20 +611,30 @@ fn parse_row(texts: &[String]) -> Option<OcrPreviewRow> {
     })
 }
 
-/// 资源目录：优先 exe 同级 assets/ocr，其次源码目录。
-pub fn assets_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("assets").join("ocr");
-            if candidate.exists() {
-                return candidate;
-            }
+fn assets_dir_for_exe(exe_dir: Option<&Path>, allow_manifest_fallback: bool) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join("assets").join("ocr");
+        if candidate.exists() || !allow_manifest_fallback {
+            return candidate;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("assets")
-        .join("ocr")
+    if allow_manifest_fallback {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("assets")
+            .join("ocr")
+    } else {
+        PathBuf::from("assets").join("ocr")
+    }
+}
+
+/// 资源目录：优先 exe 同级 assets/ocr；仅 debug/test 允许回退源码目录，release 缺失时失败关闭。
+pub fn assets_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let allow_fallback = cfg!(any(debug_assertions, test));
+    assets_dir_for_exe(exe_dir.as_deref(), allow_fallback)
 }
 #[cfg(test)]
 mod tests {
@@ -976,6 +1018,41 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn assets_dir_for_exe_does_not_fall_back_to_manifest_when_disabled() {
+        let fake_exe_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join("ocr-no-assets-release");
+        let _ = std::fs::remove_dir_all(&fake_exe_dir);
+        let release_dir = assets_dir_for_exe(Some(&fake_exe_dir), false);
+        assert_eq!(release_dir, fake_exe_dir.join("assets").join("ocr"));
+        assert!(!release_dir.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn read_bounded_file_rejects_oversized_and_decode_bounded_rejects_gif() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("ocr-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.png");
+        std::fs::write(&big, vec![0u8; 64]).unwrap();
+        let err = read_bounded_file(&big, 32).expect_err("超过上限必须拒绝");
+        assert!(err.to_string().contains("过大"), "{err}");
+
+        // 最小合法 GIF89a 1x1 字节流：即使伪装为 .png 也必须被格式白名单拒绝。
+        let gif_bytes: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0xFF, 0xFF,
+            0xFF, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B,
+        ];
+        let fmt_err = decode_bounded(gif_bytes, "fake.png").expect_err("GIF 必须被拒绝");
+        assert!(fmt_err.to_string().contains("仅支持 PNG/JPEG/BMP"), "{fmt_err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

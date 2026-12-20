@@ -508,29 +508,15 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 /// `--serve` 数据目录的跨进程单实例锁。
 ///
-/// 用 Windows 命名互斥体：进程退出或崩溃时由 OS 自动释放，不会留下需要人工清理的陈旧锁。
+/// 用独占锁文件（Windows `share_mode(0)`）：句柄归属对象而非线程，天然 `Send` 安全、
+/// 不可重入，进程退出或崩溃时由 OS 自动释放。
 #[derive(Debug)]
 pub struct ServeDataDirLock {
     #[cfg(windows)]
-    handle: windows::Win32::Foundation::HANDLE,
+    _file: std::fs::File,
 }
 
-// SAFETY：句柄只在持有线程使用，跨线程转移所有权不共享可变状态。
-#[cfg(windows)]
-unsafe impl Send for ServeDataDirLock {}
-
-impl Drop for ServeDataDirLock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::System::Threading::ReleaseMutex(self.handle);
-            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
-        }
-    }
-}
-
-/// 锁名取数据目录 canonical 路径的 SHA-256 前 16 字节。
-/// `Global\` 命名空间使不同登录会话的 serve 也不能共用同一数据目录。
+/// 锁名取数据目录 canonical 路径的 SHA-256 前 16 字节（用于诊断与兼容标识）。
 pub fn serve_lock_name(canonical_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canonical_dir.to_string_lossy().as_bytes());
@@ -539,45 +525,36 @@ pub fn serve_lock_name(canonical_dir: &Path) -> String {
     format!("Global\\ShisuiServe-{hex}")
 }
 
-/// 占用数据目录锁；已被另一个 `--serve` 实例占用时返回 `SERVE_DATA_DIR_IN_USE`。
+/// 占用数据目录锁；已被另一个 `--serve` 实例（或同线程）占用时返回 `SERVE_DATA_DIR_IN_USE`。
 pub fn acquire_serve_data_dir_lock(dir: &Path) -> Result<ServeDataDirLock, String> {
     let canonical = std::fs::canonicalize(dir)
         .map_err(|e| format!("canonicalize 数据目录失败：{e}"))?;
-    acquire_named_mutex(&serve_lock_name(&canonical))
+    let name = serve_lock_name(&canonical);
+    acquire_lock_file(&canonical, &name)
 }
 
 #[cfg(windows)]
-fn acquire_named_mutex(name: &str) -> Result<ServeDataDirLock, String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{
-        CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    };
-    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-
-    let wide = HSTRING::from(name);
-    // SAFETY：name 以 NUL 结尾由 HSTRING 保证；句柄在本函数内要么转交给返回值，要么关闭。
-    let handle = unsafe { CreateMutexW(None, false, &wide) }
-        .map_err(|e| format!("创建数据目录锁失败：{e}"))?;
-    // SAFETY：handle 刚由 CreateMutexW 返回且有效。
-    let wait = unsafe { WaitForSingleObject(handle, 0) };
-    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        return Ok(ServeDataDirLock { handle });
-    }
-    // SAFETY：未取得所有权，句柄只在此处关闭一次。
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if wait == WAIT_TIMEOUT {
-        Err(format!(
+fn acquire_lock_file(canonical_dir: &Path, name: &str) -> Result<ServeDataDirLock, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock_path = canonical_dir.join(".serve.lock");
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&lock_path)
+    {
+        Ok(file) => Ok(ServeDataDirLock { _file: file }),
+        Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => Err(format!(
             "SERVE_DATA_DIR_IN_USE：数据目录已被另一个 --serve 实例占用（{name}）"
-        ))
-    } else {
-        Err(format!("获取数据目录锁失败：等待结果 {wait:?}"))
+        )),
+        Err(e) => Err(format!("获取数据目录锁失败：{e}")),
     }
 }
 
 #[cfg(not(windows))]
-fn acquire_named_mutex(_name: &str) -> Result<ServeDataDirLock, String> {
+fn acquire_lock_file(_canonical_dir: &Path, _name: &str) -> Result<ServeDataDirLock, String> {
     Ok(ServeDataDirLock {})
 }
 
@@ -1054,5 +1031,28 @@ mod serve_lock_tests {
         assert_ne!(name_a, name_b, "不同目录的锁名必须不同");
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serve_lock_is_non_reentrant_and_releases_when_dropped_on_another_thread() {
+        let dir = lock_dir("send-non-reentrant");
+        let first = acquire_serve_data_dir_lock(&dir).expect("首次加锁应成功");
+        let second = acquire_serve_data_dir_lock(&dir).expect_err("同线程重复加锁必须被拒绝");
+        assert!(second.starts_with("SERVE_DATA_DIR_IN_USE"), "{second}");
+
+        // 跨线程移动并 Drop 后，新线程必须能够重新加锁。
+        let dropper = std::thread::spawn(move || {
+            drop(first);
+        });
+        dropper.join().expect("释放线程不应 panic");
+
+        let dir_c = dir.clone();
+        let reacquired = std::thread::spawn(move || acquire_serve_data_dir_lock(&dir_c))
+            .join()
+            .expect("重新加锁线程不应 panic");
+        assert!(reacquired.is_ok(), "跨线程释放后应可重新加锁：{:?}", reacquired.err());
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

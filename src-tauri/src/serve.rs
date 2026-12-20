@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, EXPECT, HOST, ORIGIN};
+use hyper::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE, EXPECT, HOST, ORIGIN};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -221,7 +221,7 @@ fn origin_ok(cfg: &ServeConfig, origin: Option<&str>) -> bool {
 /// 100 Continue；客户端尚未发送请求体，直接关闭即可。
 fn early_reject(
     req: Request<Incoming>,
-    response: Response<Full<Bytes>>,
+    mut response: Response<Full<Bytes>>,
 ) -> Response<Full<Bytes>> {
     let expects_continue = req
         .headers()
@@ -247,6 +247,9 @@ fn early_reject(
             let _ = tokio::time::timeout(EARLY_REJECT_DRAIN_TIMEOUT, drain).await;
         });
     }
+    response
+        .headers_mut()
+        .insert(CONNECTION, hyper::header::HeaderValue::from_static("close"));
     response
 }
 
@@ -418,18 +421,17 @@ pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
                     .unwrap_or(false),
                 Err(_) => false,
             };
+            // S6-3 / P2-03：非当前用户/会话立即断开，不进入 HTTP/1.1 keep-alive 服务，
+            // 防止共享主机其他用户占满 max_connections 槽位。
+            if !same_user {
+                drop(stream);
+                return;
+            }
             let header_read_timeout = cfg.header_read_timeout;
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| {
                 let cfg = cfg.clone();
-                async move {
-                    // S6-3：token 仍校验，但连接必须来自当前 Windows 用户/会话；
-                    // 共享主机上的其他用户即使读到页面 token 也无法调用 /api/invoke。
-                    if !same_user {
-                        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
-                    }
-                    handle(req, cfg).await
-                }
+                async move { handle(req, cfg).await }
             });
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
@@ -1513,5 +1515,26 @@ Host: 127.0.0.1
         assert!(err2.contains("SERVE_DATA_DIR_IS_REAL_APPDATA"), "{err2}");
         assert!(!fake_real.exists(), "拒绝时不得提前创建真实目录");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn early_reject_sets_connection_close_header() {
+        let (_cfg, addr) = start_server();
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream
+            .write_all(
+                format!(
+                    "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                    addr.port()
+                )
+                .as_bytes(),
+            )
+            .expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        let lower = resp.to_ascii_lowercase();
+        assert!(lower.starts_with("http/1.1 401"), "unexpected status: {resp}");
+        assert!(lower.contains("\r\nconnection: close\r\n"), "missing Connection: close in {resp}");
     }
 }

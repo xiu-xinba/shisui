@@ -38,7 +38,8 @@ pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
             let v4_compatible = seg[..6].iter().all(|s| *s == 0);
             let nat64 =
                 seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0);
-            if v4_compatible || nat64 {
+            let siit = seg[..4].iter().all(|s| *s == 0) && seg[4] == 0xffff && seg[5] == 0;
+            if v4_compatible || nat64 || siit {
                 let embedded = std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     (seg[6] & 0xff) as u8,
@@ -50,12 +51,37 @@ pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 本地 NAT64
+                || seg[0] == 0x2002 // 2002::/16 6to4
+                || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
+                || (seg[0] == 0x0100 && seg[1..4].iter().all(|s| *s == 0)) // 100::/64 丢弃段
                 || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 唯一本地
                 || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+                || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 废弃站点本地
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 文档
                 || (seg[0] & 0xff00) == 0xff00
         }
     }
+}
+
+fn is_obfuscated_ip_host(host: &str) -> bool {
+    if host.contains('%') {
+        return true;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return false;
+    }
+    parts.iter().all(|p| {
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            p.bytes().all(|b| b.is_ascii_digit())
+        }
+    })
 }
 
 /// 校验并规范化 Base URL：去掉首尾空白与末尾 `/`。
@@ -83,16 +109,9 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Base URL 不得包含用户名或密码".to_string());
     }
-    let host_port = authority;
-    let host = if host_port.starts_with('[') {
-        match host_port.find(']') {
-            Some(end) => &host_port[1..end],
-            None => return Err("Base URL 的主机格式不正确".to_string()),
-        }
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let Some((_scheme, host, _port)) = url_parts(&base) else {
+        return Err("Base URL 的主机或端口格式不正确".to_string());
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return Err("Base URL 缺少主机名".to_string());
     }
@@ -103,8 +122,7 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
         if blocked_ip(ip) {
             return Err(blocked());
         }
-    } else if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        // 2130706433、0177.0.0.1 之类的纯数字主机变体：无法按 IP 解析的一律拒绝。
+    } else if is_obfuscated_ip_host(&host) {
         return Err(blocked());
     }
     Ok(base)
@@ -117,7 +135,7 @@ pub fn validate_outbound_url(raw: &str) -> Result<(), String> {
         return Err("请求地址不得包含控制字符".to_string());
     }
     let Some((_scheme, host, _port)) = url_parts(raw) else {
-        return Err("请求地址必须以 http:// 或 https:// 开头".to_string());
+        return Err("请求地址必须为合法的公网 http/https URL".to_string());
     };
     if host.is_empty() {
         return Err("请求地址缺少主机名".to_string());
@@ -129,8 +147,7 @@ pub fn validate_outbound_url(raw: &str) -> Result<(), String> {
         if blocked_ip(ip) {
             return Err(blocked());
         }
-    } else if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        // 2130706433、0177.0.0.1 之类的纯数字主机变体一律拒绝。
+    } else if is_obfuscated_ip_host(&host) {
         return Err(blocked());
     }
     Ok(())
@@ -232,22 +249,33 @@ pub(crate) fn url_parts(raw: &str) -> Option<(&'static str, String, u16)> {
         return None;
     };
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
+    if authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
         let end = after.find(']')?;
         let host = &after[..end];
-        let port = after[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok());
-        (host.to_string(), port)
-    } else if let Some((host, port)) = host_port.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            (host.to_string(), port.parse::<u16>().ok())
-        } else {
-            (host_port.to_string(), None)
+        if host.contains('%') {
+            return None;
         }
+        let trailing = &after[end + 1..];
+        let port = if trailing.is_empty() {
+            None
+        } else {
+            let p = trailing.strip_prefix(':')?;
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        (host.to_string(), port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (host.to_string(), Some(port.parse::<u16>().ok()?))
     } else {
-        (host_port.to_string(), None)
+        (authority.to_string(), None)
     };
     let default_port = if scheme == "https" { 443 } else { 80 };
     Some((
@@ -510,5 +538,32 @@ mod tests {
             "https://example.com",
             "https://example.com:8443"
         ));
+    }
+
+    #[test]
+    fn blocks_extended_ipv6_transition_ranges_obfuscated_hosts_and_bad_authority() {
+        use std::str::FromStr;
+        for ip in [
+            "64:ff9b:1::7f00:1",
+            "2002:7f00:1::",
+            "2001::1",
+            "fec0::1",
+            "100::1",
+            "::ffff:0:7f00:1",
+        ] {
+            let parsed = IpAddr::from_str(ip).expect(ip);
+            assert!(blocked_ip(parsed), "must block IPv6 {ip}");
+        }
+        for bad in [
+            "http://0x7f000001/v1",
+            "http://0x7f.0.0.1/v1",
+            "http://[::1%eth0]/v1",
+            "https://user@api.example.com/v1",
+            r"https://api.example.com\evil/v1",
+            "https://api.example.com:99999/v1",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "validate_base_url must reject {bad}");
+            assert!(validate_outbound_url(bad).is_err(), "validate_outbound_url must reject {bad}");
+        }
     }
 }

@@ -890,11 +890,36 @@ fn copy_preview_image(
     let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
     let dest = preview_dir.join(format!("{PREVIEW_PREFIX}{nanos}_{seq}.{ext}"));
 
-    let meta = std::fs::metadata(source).map_err(|e| format!("读取 OCR 预览图元信息失败：{e}"))?;
-    if !meta.is_file() || meta.len() > 20 * 1024 * 1024 {
+    // 单句柄有界复制：消除 metadata 检查与 std::fs::copy 之间的 TOCTOU。
+    let mut src_file = std::fs::File::open(source)
+        .map_err(|e| format!("打开 OCR 预览图失败：{e}"))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| format!("读取 OCR 预览图元信息失败：{e}"))?;
+    if !meta.is_file() || meta.len() > MAX_OCR_PREVIEW_BYTES {
         return Err("OCR 预览图超过 20MB 或不是普通文件".to_string());
     }
-    std::fs::copy(source, &dest).map_err(|e| format!("复制 OCR 预览图失败：{e}"))?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("创建 OCR 预览图失败：{e}"))?;
+    let copied = {
+        use std::io::Read;
+        std::io::copy(&mut src_file.by_ref().take(MAX_OCR_PREVIEW_BYTES.saturating_add(1)), &mut dst_file)
+    };
+    drop(dst_file);
+    match copied {
+        Ok(n) if n <= MAX_OCR_PREVIEW_BYTES => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err("OCR 预览图超过 20MB 或不是普通文件".to_string());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("复制 OCR 预览图失败：{e}"));
+        }
+    }
     let keep_ref = keep.and_then(|path| validated_preview_keep(preview_dir, path));
     let mut protected: Vec<&Path> = vec![dest.as_path(), source];
     if let Some(path) = keep_ref.as_deref() {
@@ -921,9 +946,9 @@ async fn pick_image(app: tauri::AppHandle, keep: Option<String>) -> Result<Optio
         let source = picked
             .into_path()
             .map_err(|e| format!("读取所选图片路径失败：{e}"))?;
-        let _ = canonical_local_file(&source, None)?;
+        let canonical = canonical_local_file(&source, None)?;
         let preview_dir = core::store::data_dir().join("ocr_preview");
-        let dest = copy_preview_image(&source, &preview_dir, keep.as_deref().map(Path::new))?;
+        let dest = copy_preview_image(&canonical, &preview_dir, keep.as_deref().map(Path::new))?;
         register_picked_path(&dest)?;
         dest.to_str()
             .map(|path| Some(path.to_string()))
@@ -1550,6 +1575,20 @@ fn set_daily_task_blocking(enabled: bool) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
+fn explorer_exe() -> Result<std::path::PathBuf, String> {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "未找到 SystemRoot/WINDIR，无法定位 explorer.exe".to_string())?;
+    let p = root.join("explorer.exe");
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(format!("系统 explorer.exe 不存在：{}", p.display()))
+    }
+}
+
 fn open_folder(kind: String) -> Result<(), String> {
     let data_dir = core::store::data_dir();
     let dir = match kind.as_str() {
@@ -1560,7 +1599,7 @@ fn open_folder(kind: String) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
+        std::process::Command::new(explorer_exe()?)
             .arg(&dir)
             .creation_flags(0x08000000)
             .spawn()
@@ -1573,8 +1612,11 @@ fn open_folder(kind: String) -> Result<(), String> {
     }
 }
 
-/// A2：只接受 canonicalize 后仍在 reports 目录内的现有文件。
+/// A2：只接受非 UNC/设备路径且 canonicalize 后仍在 reports 目录内的现有文件。
 fn report_target_within(reports: &std::path::Path, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if core::store::is_disallowed_local_path(path, path.to_str()) {
+        return None;
+    }
     let target = path.canonicalize().ok()?;
     let dir = reports.canonicalize().ok()?;
     if target.starts_with(&dir) && target.is_file() {
@@ -1607,7 +1649,7 @@ fn reveal_report(path: String) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         let selected = report_target_within(&reports, std::path::Path::new(&path));
-        let mut cmd = std::process::Command::new("explorer");
+        let mut cmd = std::process::Command::new(explorer_exe()?);
         if let Some(file) = selected {
             // raw_arg：原样传递 /select,"<path>"，不再让 std 给整串加引号。
             cmd.raw_arg(explorer_select_arg(&file));
@@ -2245,9 +2287,9 @@ mod daily_task_tests {
 mod picked_path_tests {
     use super::{
         read_bounded_preview_stream, read_ocr_preview_in, register_dev_ocr_test_path,
-        register_picked_path, require_picked_path, MAX_OCR_PREVIEW_BYTES,
+        register_picked_path, report_target_within, require_picked_path, MAX_OCR_PREVIEW_BYTES,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2340,6 +2382,41 @@ mod picked_path_tests {
             "UNC 预览路径必须拒绝"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_target_within_rejects_unc_and_device_paths() {
+        let dir = scratch("report-target-guard");
+        let reports = dir.join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        assert!(report_target_within(&reports, Path::new(r"\\remote.invalid\share\r.md")).is_none());
+        assert!(report_target_within(&reports, Path::new(r"\\.\PhysicalDrive0")).is_none());
+        assert!(report_target_within(&reports, Path::new("//remote.invalid/share/r.md")).is_none());
+        assert!(report_target_within(&reports, Path::new(r"\\?\UNC\remote.invalid\share\r.md")).is_none());
+        #[cfg(windows)]
+        {
+            let exe = super::explorer_exe().expect("explorer.exe should resolve under SystemRoot");
+            assert!(exe.is_absolute() && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_preview_image_rejects_oversized_file_without_leaving_dest() {
+        let dir = scratch("copy-preview-bound");
+        let preview_dir = dir.join("ocr_preview");
+        let big = dir.join("big.png");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_OCR_PREVIEW_BYTES + 1).unwrap();
+        let err = super::copy_preview_image(&big, &preview_dir, None)
+            .expect_err("超过 20MB 的源文件必须拒绝拷贝");
+        assert!(err.contains("20MB"), "{err}");
+        let leftovers: Vec<_> = std::fs::read_dir(&preview_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftovers.is_empty(), "失败拷贝不得残留目标文件：{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
