@@ -1534,6 +1534,22 @@ fn fund_rows(_spec: &IndexSpec) -> Vec<MetricRow> {
     .available(Pipeline::SourceReady)
     .runtime_as_of()
     .build();
+    let ah_premium_pct = RowDraft::new(
+        "ah_premium_pct",
+        "funds",
+        "eastmoney",
+        "AhPremium",
+        "HSAHP 5Y 分位",
+        "daily",
+    )
+    .license(LICENSE_EASTMONEY)
+    .fallback("none（恒生 AH 溢价指数 5 年分位）")
+    .sample("近 5 年")
+    .tradable(TradableBasis::MarketContext)
+    .detail("恒生沪深港通 AH 股溢价指数 5 年历史分位；与现值独立记录，避免证据与缺口 ID 碰撞。")
+    .available(Pipeline::SourceReady)
+    .runtime_as_of()
+    .build();
     let valuation_scissors = RowDraft::new(
         "valuation_scissors",
         "funds",
@@ -1566,7 +1582,7 @@ fn fund_rows(_spec: &IndexSpec) -> Vec<MetricRow> {
     .available(Pipeline::Wired)
     .runtime_as_of()
     .build();
-    vec![margin, margin_pct, ah_premium, valuation_scissors, etf_margin, breadth]
+    vec![margin, margin_pct, ah_premium, ah_premium_pct, valuation_scissors, etf_margin, breadth]
 }
 
 fn unavailable_rows() -> Vec<MetricRow> {
@@ -2498,6 +2514,7 @@ mod tests {
             "margin_market_balance",
             "margin_pct_float",
             "ah_premium",
+            "ah_premium_pct",
             "valuation_scissors",
             "margin_etf_balance",
             "index_weighted_roe",

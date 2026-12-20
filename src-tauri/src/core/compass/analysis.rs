@@ -249,7 +249,7 @@ impl CompassInput {
             margin: Feature::missing("margin_market_balance", R_NOT_PROVIDED, "—"),
             margin_pct_float: Feature::missing("margin_pct_float", R_NOT_PROVIDED, "—"),
             ah_premium: Feature::missing("ah_premium", R_NOT_PROVIDED, "—"),
-            ah_premium_pct: Feature::missing("ah_premium", R_NOT_PROVIDED, "—"),
+            ah_premium_pct: Feature::missing("ah_premium_pct", R_NOT_PROVIDED, "—"),
             valuation_scissors: Feature::missing("valuation_scissors", R_NOT_PROVIDED, "—"),
             breadth: Feature::missing("market_advance_decline", R_NOT_PROVIDED, "—"),
             quality: QualityFeatures::empty(),
@@ -841,6 +841,18 @@ pub fn ma200_feature(points: &[IndexPoint], as_of: &str) -> Result<Feature<Ma200
             source: "IndexDaily",
         });
     }
+    let last_day = by_date.keys().next_back().copied().expect("样本非空");
+    let last_str = last_day.format("%Y-%m-%d").to_string();
+    if (eval - last_day).num_days() > crate::core::valuation::STALE_AFTER_DAYS {
+        return Ok(Feature {
+            metric: "ma200",
+            value: None,
+            status: Status::Stale,
+            as_of: Some(last_str),
+            missing_reason: Some("DATA_STALE"),
+            source: "IndexDaily",
+        });
+    }
     let closes: Vec<f64> = by_date.values().map(|(_, c)| *c).collect();
     let close = *closes.last().expect("样本非空");
     let window = &closes[closes.len() - MIN_MA200_SAMPLES..];
@@ -852,7 +864,7 @@ pub fn ma200_feature(points: &[IndexPoint], as_of: &str) -> Result<Feature<Ma200
             ma200,
             samples,
         },
-        last_date.expect("样本非空必有日期"),
+        last_str,
         "IndexDaily",
     ))
 }

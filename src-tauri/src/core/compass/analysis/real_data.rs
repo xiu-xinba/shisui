@@ -253,14 +253,18 @@ fn years_before(date: NaiveDate, years: i32) -> NaiveDate {
 }
 
 fn latest_non_negative(series: &[(String, f64)], date: &str) -> Option<(String, f64)> {
+    let eval = parse_date(date).ok()?;
     series
         .iter()
-        .rev()
-        .find(|(d, v)| {
+        .filter(|(d, v)| {
             d.as_str() <= date
                 && v.is_finite()
                 && *v >= 0.0
                 && *v <= crate::core::valuation::YIELD_MAX
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .filter(|(d, _)| {
+            parse_date(d).is_ok_and(|dd| (eval - dd).num_days() <= crate::core::valuation::STALE_AFTER_DAYS)
         })
         .map(|(d, v)| (d.clone(), *v))
 }
@@ -874,6 +878,7 @@ fn static_etf_reason(reason: &str) -> &'static str {
         "TRACKING_DIVIDEND_EVENT" => "TRACKING_DIVIDEND_EVENT",
         "TRACKING_SAMPLE_INSUFFICIENT" => "TRACKING_SAMPLE_INSUFFICIENT",
         "TRACKING_NON_FINITE" => "TRACKING_NON_FINITE",
+        "TRACKING_STALE" => "TRACKING_STALE",
         _ => R_NOT_PROVIDED,
     }
 }
@@ -914,11 +919,24 @@ fn etf_liquidity_feature(parts: &IndexParts, date: &str) -> Feature<f64> {
         };
     }
     let window = &amounts[amounts.len() - 20..];
+    let last_day = window.last().unwrap().0.clone();
+    if let (Ok(eval), Ok(ld)) = (parse_date(date), parse_date(&last_day)) {
+        if (eval - ld).num_days() > crate::core::valuation::STALE_AFTER_DAYS {
+            return Feature {
+                metric: "etf_liquidity_20d",
+                value: None,
+                status: Status::Stale,
+                as_of: Some(last_day),
+                missing_reason: Some("DATA_STALE"),
+                source: "eastmoney ETF kline",
+            };
+        }
+    }
     let avg = window.iter().map(|r| r.1).sum::<f64>() / 20.0;
     Feature::available(
         "etf_liquidity_20d",
         avg,
-        window.last().unwrap().0.clone(),
+        last_day,
         "eastmoney ETF kline",
     )
 }
@@ -1313,6 +1331,19 @@ fn ma200_from_slices(dates: &[String], closes: &[f64], date: &str) -> Feature<Ma
             source: "IndexDaily",
         };
     }
+    let last_str = last_date.expect("样本非空必有日期");
+    if let (Ok(eval), Ok(ld)) = (parse_date(date), parse_date(&last_str)) {
+        if (eval - ld).num_days() > crate::core::valuation::STALE_AFTER_DAYS {
+            return Feature {
+                metric: "ma200",
+                value: None,
+                status: Status::Stale,
+                as_of: Some(last_str),
+                missing_reason: Some("DATA_STALE"),
+                source: "IndexDaily",
+            };
+        }
+    }
     let close = closes[end - 1];
     let window = &closes[end - MIN_MA200_SAMPLES..end];
     let ma200 = window.iter().sum::<f64>() / window.len() as f64;
@@ -1323,7 +1354,7 @@ fn ma200_from_slices(dates: &[String], closes: &[f64], date: &str) -> Feature<Ma
             ma200,
             samples: end,
         },
-        last_date.expect("样本非空必有日期"),
+        last_str,
         "IndexDaily",
     )
 }
@@ -1417,7 +1448,7 @@ fn assemble_compass_input(
     );
     input.ah_premium = snapshot_feature("ah_premium", &parts.ah_premium, date, "eastmoney/HSAHP");
     input.ah_premium_pct =
-        snapshot_feature("ah_premium", &parts.ah_premium_pct, date, "eastmoney/HSAHP");
+        snapshot_feature("ah_premium_pct", &parts.ah_premium_pct, date, "eastmoney/HSAHP");
     input.valuation_scissors = snapshot_feature(
         "valuation_scissors",
         &parts.valuation_scissors,
@@ -2226,8 +2257,10 @@ pub fn assess_from_parts(
     let mut gaps = index_gaps(parts, Some(&input));
     let data_as_of = parts
         .points
-        .last()
-        .map(|p| normalize_date(&p.date).unwrap_or_else(|| p.date.clone()))
+        .iter()
+        .filter_map(|p| normalize_date(&p.date))
+        .filter(|d| d.as_str() <= eval_date)
+        .max()
         .unwrap_or_default();
     let mut blockers = BacktestAssumptions::default().blockers();
     blockers.push(R_HISTORICAL_AVAILABILITY_UNVERIFIED);
@@ -2992,5 +3025,38 @@ mod tests {
         assert!(precompute_pe_days(&mixed).1.is_empty());
         assert!(value_map(&mixed, "2026-12-16").is_empty());
         assert!(precompute_value_series(&mixed).is_empty());
+    }
+
+    #[test]
+    fn assess_from_parts_ignores_future_points_and_keeps_ah_premium_pct_distinct() {
+        let mut parts = synthetic_parts("000300", 700);
+        let base_as_of = parts.points.last().unwrap().date.clone();
+        // 插入乱序未来点，不得污染 data_as_of。
+        parts.points.push(IndexPoint {
+            date: "2099-12-31".into(),
+            close: 9999.0,
+            volume: 100.0,
+            ..Default::default()
+        });
+        parts.ah_premium = Some((base_as_of.clone(), 130.0));
+        parts.ah_premium_pct = None;
+        let resp = assess_from_parts(&parts, &base_as_of).unwrap();
+        assert_eq!(resp.as_of, base_as_of);
+        assert!(resp.assessment.evidence_ids.iter().any(|id| id == "000300:ah_premium"), "evidence_ids={:?}", resp.assessment.evidence_ids);
+        assert!(!resp.assessment.missing.iter().any(|m| m.metric == "ah_premium"), "missing={:?}", resp.assessment.missing);
+        assert!(resp.assessment.missing.iter().any(|m| m.metric == "ah_premium_pct"), "missing={:?}", resp.assessment.missing);
+
+        // 两年前的 ETF 净值与指数序列：tracking_assess_with_dividends 必须标记 Stale。
+        let old_eval = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let old_start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let nav: Vec<(NaiveDate, f64, bool)> = (0..60)
+            .map(|i| (old_start + chrono::Duration::days(i), 1.0 + i as f64 * 0.001, false))
+            .collect();
+        let idx: Vec<(NaiveDate, f64)> = (0..60)
+            .map(|i| (old_start + chrono::Duration::days(i), 100.0 + i as f64 * 0.1))
+            .collect();
+        let tr = crate::core::etf_metrics::tracking_assess_with_dividends(&nav, &idx, old_eval, &[]);
+        assert_eq!(tr.status, Status::Stale);
+        assert_eq!(tr.reason, "TRACKING_STALE");
     }
 }

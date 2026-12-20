@@ -123,6 +123,7 @@ pub fn parse_stock_quote_meta(text: &str) -> StockMeta {
 struct MergedPeriod {
     company: Option<String>,
     industry: Option<String>,
+    org_type: Option<String>,
     disclosed_dates: Vec<String>,
     report_type_label: Option<String>,
     revenue: Option<f64>,
@@ -258,6 +259,7 @@ pub fn parse_eastmoney_financial_bundle(
         merge_disclosed(e, &period, json_str_field(row, &["NOTICE_DATE"]));
         e.report_type_label =
             json_str_field(row, &["REPORT_TYPE"]).or_else(|| e.report_type_label.clone());
+        e.org_type = json_str_field(row, &["ORG_TYPE"]).or_else(|| e.org_type.clone());
         e.revenue = json_f64_field(row, &["TOTALOPERATEREVE"]).or(e.revenue);
         e.net_profit = json_f64_field(row, &["PARENTNETPROFIT"]).or(e.net_profit);
         e.roe_pct = json_f64_field(row, &["ROEJQ", "ROEKCJQ"]).or(e.roe_pct);
@@ -334,7 +336,8 @@ pub fn parse_eastmoney_financial_bundle(
             .cloned()
             .unwrap_or_default();
         let row_industry = p.industry.clone().or_else(|| industry_name.clone());
-        let row_is_fin = is_financial_industry(row_industry.as_deref(), Some(is_fin));
+        let row_is_fin = is_financial_industry(row_industry.as_deref(), None)
+            || is_financial_industry(p.org_type.as_deref(), None);
         let total_shares = p.total_shares;
         // 东财 ROEJQ/ROEKCJQ 已为百分点数（如 36.50 表示 36.50%），与 research.rs / sse50.rs / db.rs 规范一致。
         let roe_pct = p.roe_pct.filter(|v| v.is_finite());
@@ -1014,5 +1017,26 @@ mod tests {
         assert_eq!(kept_dps, Some(old_dps), "分红表失败时必须保留 SQLite 原有每股分红");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn org_type_bank_sets_financial_exemption_even_when_quote_industry_is_generic() {
+        let income = r#"{"success":true,"result":{"data":[
+            {"SECURITY_CODE":"600036","SECURITY_NAME_ABBR":"招商银行","REPORT_DATE":"2025-12-31 00:00:00","NOTICE_DATE":"2026-03-28 00:00:00","TOTAL_OPERATE_INCOME":337000000000.0,"PARENT_NETPROFIT":148000000000.0}
+        ]}}"#;
+        let cash = r#"{"success":true,"result":{"data":[]}}"#;
+        let bal = r#"{"success":true,"result":{"data":[
+            {"REPORT_DATE":"2025-12-31 00:00:00","NOTICE_DATE":"2026-03-28 00:00:00","TOTAL_EQUITY":1300000000000.0,"TOTAL_LIABILITIES":11500000000000.0}
+        ]}}"#;
+        let main = r#"{"success":true,"result":{"data":[
+            {"REPORT_DATE":"2025-12-31 00:00:00","NOTICE_DATE":"2026-03-28 00:00:00","ORG_TYPE":"银行","ROEJQ":13.2}
+        ]}}"#;
+        let meta = StockMeta {
+            company: Some("招商银行".into()),
+            industry: Some("金融服务".into()),
+        };
+        let series = parse_eastmoney_financial_bundle("600036", "SH", 5, income, cash, bal, main, None, Some(meta))
+            .expect("解析应成功");
+        assert_eq!(series.reports[0].is_financial_sector, Some(true));
     }
 }

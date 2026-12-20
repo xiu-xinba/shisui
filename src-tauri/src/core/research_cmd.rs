@@ -115,16 +115,21 @@ pub fn build_research_snapshot(
 ) -> Result<R::EvidenceSnapshot, String> {
     if scope == "stock" {
         if let Some(ref f) = financial {
-            if let Ok(mut series) = load_financial_series(&f.code) {
-                if !series.reports.iter().any(|r| r.period == f.period) {
-                    series.reports.push(f.clone());
+            let mut normalized_f = f.clone();
+            R::normalize_financial(&mut normalized_f)?;
+            if let Ok(mut series) = load_financial_series(&normalized_f.code) {
+                if !series.reports.iter().any(|r| r.period == normalized_f.period) {
+                    series.reports.push(normalized_f.clone());
                 }
                 if series.reports.len() >= 2 {
+                    let default_eval = crate::core::data::now_cst().format("%Y-%m-%d").to_string();
                     let eval_date = market
                         .as_ref()
                         .and_then(|m| m.pointer("/review/eval_date").or_else(|| m.get("date")))
                         .and_then(|x| x.as_str())
-                        .unwrap_or(&f.disclosed_at);
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (!normalized_f.disclosed_at.trim().is_empty()).then_some(normalized_f.disclosed_at.as_str()))
+                        .unwrap_or(&default_eval);
                     let quote = market.as_ref().and_then(|m| m.get("quote"));
                     return R::build_stock_series_snapshot(&series, eval_date, false, quote);
                 }
@@ -439,20 +444,34 @@ pub fn load_financial_series_in(
     })
 }
 
+fn merge_financial_reports_prefer_newer(
+    db_reports: Vec<R::FinancialReport>,
+    file_reports: Vec<R::FinancialReport>,
+) -> Vec<R::FinancialReport> {
+    let mut by_period: std::collections::BTreeMap<String, R::FinancialReport> =
+        std::collections::BTreeMap::new();
+    for r in db_reports {
+        by_period.insert(r.period.clone(), r);
+    }
+    for r in file_reports {
+        match by_period.get(&r.period) {
+            Some(existing) if !existing.disclosed_at.is_empty()
+                && (r.disclosed_at.is_empty() || r.disclosed_at < existing.disclosed_at) => {}
+            _ => {
+                by_period.insert(r.period.clone(), r);
+            }
+        }
+    }
+    by_period.into_values().collect()
+}
+
 pub fn load_financial_series(code: &str) -> Result<R::FinancialSeries, String> {
     let mut file_series = load_financial_series_in(&financials_dir(), code)?;
     if let Ok(db) = crate::core::db::ShisuiDb::open() {
         if let Ok(db_series) = db.query_stock_financials(code, None) {
             if !db_series.reports.is_empty() {
-                let mut by_period: std::collections::BTreeMap<String, R::FinancialReport> =
-                    std::collections::BTreeMap::new();
-                for r in db_series.reports {
-                    by_period.insert(r.period.clone(), r);
-                }
-                for r in file_series.reports {
-                    by_period.insert(r.period.clone(), r);
-                }
-                file_series.reports = by_period.into_values().collect();
+                file_series.reports =
+                    merge_financial_reports_prefer_newer(db_series.reports, file_series.reports);
                 if let Some(last) = file_series.reports.last() {
                     if file_series.name.is_empty() {
                         file_series.name = last.company.clone();
@@ -942,5 +961,22 @@ mod tests {
         assert_eq!(series.reports[0].period, "2024-12-31");
         assert_eq!(series.reports[1].period, "2025-12-31");
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn merge_financial_reports_does_not_let_older_file_overwrite_newer_db_version() {
+        let mut db_r = R::parse_financial_json(
+            r#"{"code":"600000","market":"SH","company":"示例","period":"2025-12-31","disclosed_at":"2026-04-20","currency":"CNY","unit":"元","scope":"consolidated","fields":{"revenue":{"value":200}}}"#,
+        )
+        .unwrap();
+        R::normalize_financial(&mut db_r).unwrap();
+        let mut old_file_r = R::parse_financial_json(
+            r#"{"code":"600000","market":"SH","company":"示例","period":"2025-12-31","disclosed_at":"2026-03-30","currency":"CNY","unit":"元","scope":"consolidated","fields":{"revenue":{"value":100}}}"#,
+        )
+        .unwrap();
+        R::normalize_financial(&mut old_file_r).unwrap();
+        let merged = merge_financial_reports_prefer_newer(vec![db_r], vec![old_file_r]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].disclosed_at, "2026-04-20");
     }
 }

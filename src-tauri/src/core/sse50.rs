@@ -333,6 +333,12 @@ fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<ParsedImport, String>
         if total_shares.is_some_and(|v| v <= 0.0) {
             push_import_error(&mut errors, &mut bad_rows, row_no, &code, "total_shares", "SSE50_IMPORT_TOTAL_SHARES_NON_POSITIVE", "总股本必须大于 0（留空表示缺失）");
         }
+        if total_liabilities.is_some_and(|v| v < 0.0) {
+            push_import_error(&mut errors, &mut bad_rows, row_no, &code, "total_liabilities", "SSE50_IMPORT_LIABILITIES_NEGATIVE", "总负债不得为负数（留空表示缺失）");
+        }
+        if dividend_per_share.is_some_and(|v| v < 0.0) {
+            push_import_error(&mut errors, &mut bad_rows, row_no, &code, "dividend_per_share", "SSE50_IMPORT_DIVIDEND_NEGATIVE", "每股股利不得为负数（留空表示缺失）");
+        }
         if errors.len() != before || bad_rows.contains(&row_no) { continue; }
         let existing = db.stock_financial_version_disclosures(&code, &period_end)?;
         let action = if existing.iter().any(|d| d == &disclosed_at) { "update_same_version" } else if !existing.is_empty() { "new_version" } else { "insert" };
@@ -1011,15 +1017,17 @@ mod tests {
         let bad_unit = sse50_row("600036", "2024-12-31", "2025-03-22", "annual", "元", "1", "", "", "", "", "", "", "", "").replace(",CNY,元,", ",CNY,千元,");
         let bad_number = sse50_row("600036", "2024-12-31", "2025-03-23", "annual", "元", "NaN", "", "", "", "", "", "", "", "");
         let bad_shares = sse50_row("600036", "2024-12-31", "2025-03-24", "annual", "元", "1", "", "", "", "", "", "0", "", "");
+        let bad_liab = sse50_row("600036", "2024-12-31", "2025-03-25", "annual", "元", "1", "", "", "", "", "-10", "", "", "");
+        let bad_div = sse50_row("600036", "2024-12-31", "2025-03-26", "annual", "元", "1", "", "", "", "", "", "", "-0.1", "");
         let dup1 = sse50_bank_row("2025-03-20", "20");
-        let text = sse50_csv(&[valid, bad_date, unknown, bad_type, bad_currency, bad_unit, bad_number, bad_shares, dup1]);
+        let text = sse50_csv(&[valid, bad_date, unknown, bad_type, bad_currency, bad_unit, bad_number, bad_shares, bad_liab, bad_div, dup1]);
         let pv = preview_sse50_financials_csv(&db, &text).unwrap();
         assert!(!pv.can_import);
-        assert_eq!(pv.total_rows, 9);
+        assert_eq!(pv.total_rows, 11);
         assert_eq!(pv.valid_rows, 1, "仅第一条有效，重复版本的第二行和错误行无效");
-        assert!(pv.error_rows >= 7);
+        assert!(pv.error_rows >= 9);
         let joined = pv.errors.iter().map(|e| format!("{}:{}:{}", e.row, e.field, e.reason)).collect::<Vec<_>>().join("|");
-        for code in ["SSE50_IMPORT_DISCLOSED_BEFORE_PERIOD_END", "SSE50_IMPORT_STOCK_NOT_IN_UNIVERSE", "SSE50_IMPORT_REPORT_TYPE_PERIOD_MISMATCH", "SSE50_IMPORT_CURRENCY_UNSUPPORTED", "SSE50_IMPORT_UNIT_INVALID", "SSE50_IMPORT_INVALID_NUMBER", "SSE50_IMPORT_TOTAL_SHARES_NON_POSITIVE", "SSE50_IMPORT_DUPLICATE_VERSION_ROW"] {
+        for code in ["SSE50_IMPORT_DISCLOSED_BEFORE_PERIOD_END", "SSE50_IMPORT_STOCK_NOT_IN_UNIVERSE", "SSE50_IMPORT_REPORT_TYPE_PERIOD_MISMATCH", "SSE50_IMPORT_CURRENCY_UNSUPPORTED", "SSE50_IMPORT_UNIT_INVALID", "SSE50_IMPORT_INVALID_NUMBER", "SSE50_IMPORT_TOTAL_SHARES_NON_POSITIVE", "SSE50_IMPORT_LIABILITIES_NEGATIVE", "SSE50_IMPORT_DIVIDEND_NEGATIVE", "SSE50_IMPORT_DUPLICATE_VERSION_ROW"] {
             assert!(joined.contains(code), "缺少原因码 {code}: {joined}");
         }
         let err = import_sse50_financials_csv(&mut db, &text).unwrap_err();

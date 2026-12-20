@@ -497,6 +497,12 @@ pub fn estimate_share_flow(
     let Some(prev) = prev else {
         return ShareFlowEstimate { share_delta_10k: None, estimated_net_flow_cny: None, reason: Some("NO_PREV_SHARE_RECORD".into()) };
     };
+    if prev.provisional {
+        return ShareFlowEstimate { share_delta_10k: None, estimated_net_flow_cny: None, reason: Some("PROVISIONAL_SHARES_NOT_FINAL".into()) };
+    }
+    if prev.unit != "10k" {
+        return ShareFlowEstimate { share_delta_10k: None, estimated_net_flow_cny: None, reason: Some("UNSUPPORTED_SHARE_UNIT".into()) };
+    }
     if !adjacent_trading_days {
         return ShareFlowEstimate { share_delta_10k: None, estimated_net_flow_cny: None, reason: Some("NON_ADJACENT_TRADING_DAYS".into()) };
     }
@@ -523,16 +529,20 @@ pub fn estimate_share_flow(
     ShareFlowEstimate { share_delta_10k: Some(delta_text), estimated_net_flow_cny: Some(flow), reason: None }
 }
 
-/// 判定两日是否为相邻交易日；优先磁盘日历（覆盖年份），回退内置 2026 官方日历；未知返回 false（不猜）。
-fn are_adjacent_trading_days(prev: &str, latest: &str) -> bool {
+/// 判定两日是否为相邻交易日；跨年加载 `[year - 1, year]` 磁盘日历，回退内置日历；未知返回 false（不猜）。
+fn are_adjacent_trading_days_in(cal_dir: &std::path::Path, prev: &str, latest: &str) -> bool {
     let (Ok(pd), Ok(ld)) = (chrono::NaiveDate::parse_from_str(prev, "%Y-%m-%d"), chrono::NaiveDate::parse_from_str(latest, "%Y-%m-%d")) else { return false; };
     if pd >= ld { return false; }
     use chrono::Datelike;
-    let disk = crate::core::trading_calendar::TradingCalendar::load(&crate::core::trading_calendar::calendar_dir(), ld.year());
+    let disk = crate::core::trading_calendar::TradingCalendar::load_years(cal_dir, [ld.year() - 1, ld.year()]);
     let disk_known = !matches!(disk.is_trading_day(ld), crate::core::trading_calendar::DayStatus::Unknown);
     let cal = if disk_known { disk } else { crate::core::trading_calendar::TradingCalendar::builtin() };
     if !matches!(cal.is_trading_day(ld), crate::core::trading_calendar::DayStatus::Trading) { return false; }
     cal.previous_trading_day(ld) == Some(pd)
+}
+
+fn are_adjacent_trading_days(prev: &str, latest: &str) -> bool {
+    are_adjacent_trading_days_in(&crate::core::trading_calendar::calendar_dir(), prev, latest)
 }
 
 pub fn eastmoney_secid_for_stock(stock_code: &str) -> Result<String, String> {
@@ -988,7 +998,7 @@ pub fn build_hs300_evidence(db: &ShisuiDb, as_of: &str, knowledge_cutoff: Option
     };
     push_gap(&mut gaps, "constituents", &constituents.status, &constituents.reason);
 
-    let weights = match db.query_index_weights_latest(HS300_CODE, as_of)? {
+    let weights = match db.query_index_weights_latest(HS300_CODE, cutoff)? {
         rows if !rows.is_empty() => {
             let weighted_count = rows.iter().filter(|r| r.weight.is_some()).count();
             let count = rows.len();
@@ -1023,7 +1033,7 @@ pub fn build_hs300_evidence(db: &ShisuiDb, as_of: &str, knowledge_cutoff: Option
     for c in db.list_etf_share_fund_codes()? { fund_codes.insert(c); }
     let mut fund_items = Vec::new();
     for fund_code in fund_codes {
-        let history = db.query_etf_share_history(&fund_code, as_of, 5)?;
+        let history = db.query_etf_share_history(&fund_code, cutoff, 5)?;
         let Some(latest) = history.last() else {
             fund_items.push(FundShareItemView { fund_code, status: "missing".into(), reason: Some("NO_SSE_SHARE_RECORD".into()), ..Default::default() });
             continue;
@@ -1074,14 +1084,8 @@ pub fn build_hs300_evidence(db: &ShisuiDb, as_of: &str, knowledge_cutoff: Option
     let announcements = match constituent_rows.first() {
         None => AnnouncementsView { status: "missing".into(), reason: Some("NO_CONSTITUENT_FOR_ANNOUNCEMENT_QUERY".into()), security_code: None, knowledge_cutoff: cutoff.into(), count: 0, items: Vec::new() },
         Some(sample) => {
-            let mut all_rows: Vec<AnnouncementRow> = Vec::new();
-            for c in &constituent_rows {
-                if all_rows.len() >= 20 { break; }
-                let mut rows = db.query_announcements_at(&c.con_code, cutoff, 5)?;
-                all_rows.append(&mut rows);
-            }
-            all_rows.sort_by(|a, b| b.announcement_at.cmp(&a.announcement_at).then_with(|| a.announcement_id.cmp(&b.announcement_id)));
-            all_rows.truncate(20);
+            let codes: Vec<String> = constituent_rows.iter().map(|c| c.con_code.clone()).collect();
+            let all_rows = db.query_announcements_for_codes_at(&codes, cutoff, 20)?;
             if all_rows.is_empty() {
                 AnnouncementsView { status: "missing".into(), reason: Some("ANNOUNCEMENT_METADATA_DISABLED_OR_EMPTY".into()), security_code: Some(sample.con_code.clone()), knowledge_cutoff: cutoff.into(), count: 0, items: Vec::new() }
             } else {
@@ -1452,8 +1456,104 @@ mod tests {
         assert!(early.financials_pit.coverage_partial);
         assert_eq!(early.financials_pit.coverage_reason.as_deref(), Some("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3"));
         assert_eq!(early.financials_pit.status, "missing");
+        assert_eq!(early.weights.status, "missing", "cutoff 早于权重观察日时不得泄漏未来权重");
+        assert_eq!(early.etf_shares.status, "missing", "cutoff 早于份额可得日时不得泄漏未来份额");
         assert_eq!(early.constituents.count, 1, "公告在 cutoff 前已知且生效日未到也应可用");
         assert!(early.notes.iter().any(|n| n.contains("PIT_PARTIAL_RESTATEMENTS_BEFORE_V3")));
+    }
+
+    #[test]
+    fn prev_provisional_or_bad_unit_is_rejected_and_cross_year_adjacent_days_work() {
+        let mk = |date: &str, prov: bool, unit: &str, shares: &str| EtfShareDailyRow {
+            fund_code: "510300".into(),
+            trade_date: date.into(),
+            total_shares_10k: shares.into(),
+            unit: unit.into(),
+            source: "sse_official".into(),
+            provisional: prov,
+            fetched_at: "2026-12-16T18:00:00+08:00".into(),
+            available_at: Some(date.into()),
+        };
+        let latest = mk("2026-12-16", false, "10k", "100.00");
+        assert_eq!(
+            estimate_share_flow(&latest, Some(&mk("2026-12-15", true, "10k", "99.00")), Some(4.0), Some("2026-12-16"), true, false).reason.as_deref(),
+            Some("PROVISIONAL_SHARES_NOT_FINAL")
+        );
+        assert_eq!(
+            estimate_share_flow(&latest, Some(&mk("2026-12-15", false, "share", "99.00")), Some(4.0), Some("2026-12-16"), true, false).reason.as_deref(),
+            Some("UNSUPPORTED_SHARE_UNIT")
+        );
+
+        let cal_dir = TempDir::new("cross-year-adj");
+        let write_cal = |year: i32, days: &[&str]| {
+            let f = serde_json::json!({
+                "year": year,
+                "market": "cn",
+                "source": "exchange_notice",
+                "source_urls": ["https://www.sse.com.cn/"],
+                "published_at": "2025-12-01",
+                "generated_at": "2025-12-01T00:00:00+08:00",
+                "inferred": false,
+                "open_days": days,
+            });
+            std::fs::write(cal_dir.0.join(format!("{year}.json")), f.to_string()).unwrap();
+        };
+        write_cal(2025, &["2025-12-30", "2025-12-31"]);
+        write_cal(2026, &["2026-01-05", "2026-01-06"]);
+        assert!(are_adjacent_trading_days_in(&cal_dir.0, "2025-12-31", "2026-01-05"));
+        assert!(!are_adjacent_trading_days_in(&cal_dir.0, "2025-12-30", "2026-01-05"));
+    }
+
+    #[test]
+    fn announcements_across_constituents_return_newest_without_alphabetical_starvation() {
+        let dir = TempDir::new("ann-multi-code");
+        let mut db = ShisuiDb::open_at(&dir.0).unwrap();
+        let mut cons = Vec::new();
+        for code in ["000001", "600519"] {
+            cons.push(crate::core::db::ResearchIndexConstituent {
+                index_code: HS300_CODE.into(),
+                con_code: code.into(),
+                effective_from: "2025-01-01".into(),
+                effective_to: None,
+                announced_at: Some("2025-01-01".into()),
+                observed_as_of: "2026-12-16".into(),
+                source: "csindex_official".into(),
+                fetched_at: "2026-12-16T18:00:00+08:00".into(),
+            });
+        }
+        db.upsert_index_constituents(&cons).unwrap();
+        let mut anns = Vec::new();
+        for i in 0..25 {
+            anns.push(AnnouncementRow {
+                announcement_id: format!("old-{i:02}"),
+                security_code: "000001".into(),
+                org_id: Some("org1".into()),
+                title: "旧公告".into(),
+                announcement_at: format!("2026-01-{:02}", (i % 25) + 1),
+                category: None,
+                adjunct_url: Some("https://static.cninfo.com.cn/a.pdf".into()),
+                adjunct_size: None,
+                source: "cninfo".into(),
+                fetched_at: "2026-12-16T18:00:00+08:00".into(),
+                hash: Some("h".into()),
+            });
+        }
+        anns.push(AnnouncementRow {
+            announcement_id: "newest-600519".into(),
+            security_code: "600519".into(),
+            org_id: Some("org2".into()),
+            title: "最新公告".into(),
+            announcement_at: "2026-12-15".into(),
+            category: None,
+            adjunct_url: Some("https://static.cninfo.com.cn/b.pdf".into()),
+            adjunct_size: None,
+            source: "cninfo".into(),
+            fetched_at: "2026-12-16T18:00:00+08:00".into(),
+            hash: Some("h2".into()),
+        });
+        db.upsert_announcements(&anns).unwrap();
+        let ev = build_hs300_evidence(&db, "2026-12-16", None).unwrap();
+        assert_eq!(ev.announcements.items.first().map(|i| i.announcement_id.as_str()), Some("newest-600519"));
     }
 
     #[test]

@@ -2533,14 +2533,57 @@ impl ShisuiDb {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn query_announcements_at(&self, security_code: &str, knowledge_cutoff: &str, limit: usize) -> Result<Vec<AnnouncementRow>, String> {
         if !valid_iso_date(knowledge_cutoff) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {knowledge_cutoff}")); }
-        let mut stmt = self.conn.prepare("SELECT announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash FROM announcements WHERE security_code = ?1 AND announcement_at <= ?2 ORDER BY announcement_at DESC, announcement_id DESC LIMIT ?3;")
+        let mut stmt = self.conn.prepare("SELECT announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash FROM announcements WHERE security_code = ?1 AND substr(announcement_at, 1, 10) <= ?2 ORDER BY announcement_at DESC, announcement_id DESC LIMIT ?3;")
             .map_err(|e| format!("准备公告查询失败：{e}"))?;
         let safe_lim = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
         let rows: Vec<AnnouncementRow> = stmt.query_map(params![security_code, knowledge_cutoff, safe_lim], |r| Ok(AnnouncementRow { announcement_id: r.get(0)?, security_code: r.get(1)?, org_id: r.get(2)?, title: r.get(3)?, announcement_at: r.get(4)?, category: r.get(5)?, adjunct_url: r.get(6)?, adjunct_size: r.get(7)?, source: r.get(8)?, fetched_at: r.get(9)?, hash: r.get(10)? }))
             .map_err(|e| format!("查询公告失败：{e}"))?
             .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取公告行失败：{e}"))?;
+        Ok(rows)
+    }
+
+    pub fn query_announcements_for_codes_at(&self, security_codes: &[String], knowledge_cutoff: &str, limit: usize) -> Result<Vec<AnnouncementRow>, String> {
+        if !valid_iso_date(knowledge_cutoff) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {knowledge_cutoff}")); }
+        if security_codes.is_empty() || limit == 0 { return Ok(Vec::new()); }
+        let placeholders = std::iter::repeat_n("?", security_codes.len()).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT announcement_id, security_code, org_id, title, announcement_at, category, adjunct_url, adjunct_size, source, fetched_at, hash \
+             FROM announcements \
+             WHERE security_code IN ({placeholders}) AND substr(announcement_at, 1, 10) <= ?{} \
+             ORDER BY announcement_at DESC, announcement_id ASC LIMIT ?{};",
+            security_codes.len() + 1,
+            security_codes.len() + 2
+        );
+        let safe_lim = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
+        let mut params_vec: Vec<rusqlite::types::Value> = security_codes
+            .iter()
+            .map(|c| rusqlite::types::Value::Text(c.clone()))
+            .collect();
+        params_vec.push(rusqlite::types::Value::Text(knowledge_cutoff.to_string()));
+        params_vec.push(rusqlite::types::Value::Integer(safe_lim));
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("准备多标的公告查询失败：{e}"))?;
+        let rows: Vec<AnnouncementRow> = stmt
+            .query_map(rusqlite::params_from_iter(params_vec), |r| {
+                Ok(AnnouncementRow {
+                    announcement_id: r.get(0)?,
+                    security_code: r.get(1)?,
+                    org_id: r.get(2)?,
+                    title: r.get(3)?,
+                    announcement_at: r.get(4)?,
+                    category: r.get(5)?,
+                    adjunct_url: r.get(6)?,
+                    adjunct_size: r.get(7)?,
+                    source: r.get(8)?,
+                    fetched_at: r.get(9)?,
+                    hash: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("查询多标的公告失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取多标的公告行失败：{e}"))?;
         Ok(rows)
     }
 }

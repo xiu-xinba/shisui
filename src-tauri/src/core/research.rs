@@ -797,7 +797,12 @@ pub fn build_stock_series_snapshot(
     if let Some(ref latest) = latest_report {
         let base_snap = build_snapshot("stock", market_payload, vec![], Some(latest.clone()))?;
         items.extend(base_snap.items);
-        gaps.extend(base_snap.gaps);
+        gaps.extend(
+            base_snap
+                .gaps
+                .into_iter()
+                .filter(|g| !(quote.is_some() && g == "市场观察缺失：快照没有 review.market")),
+        );
     } else {
         gaps.push("NO_REPORTS_AS_OF".into());
     }
@@ -1010,8 +1015,9 @@ fn is_clause_separator(ch: char) -> bool {
 fn contains_unnegated_banned(text: &str, term: &str) -> bool {
     const NEG_PREFIXES: &[&str] = &[
         "不构成", "并非", "绝非", "不提供", "未提供", "不给出", "未给出", "不做", "不作", "未做",
-        "未作", "不含", "不包含", "不输出", "不产生", "暂无", "没有", "不承诺", "无",
+        "未作", "不含", "不包含", "不输出", "不产生", "暂无", "没有", "不承诺",
     ];
+    const WU_ALLOWED_PRECEDING: &[&str] = &["且", "并", "亦", "而", "及", "与", "或", "且并"];
     const OPTIONAL_MODIFIERS: &[&str] = &["任何", "具体", "明确", "个股", "直接"];
     const ADVICE_SUFFIXES: &[&str] = &["建议", "指令", "信号", "结论", "推荐", "提示"];
 
@@ -1034,7 +1040,11 @@ fn contains_unnegated_banned(text: &str, term: &str) -> bool {
             }
         }
         let after = text[idx + term.len()..].trim_start();
-        let exempted_general = NEG_PREFIXES.iter().any(|p| before.ends_with(p));
+        let exempted_wu = before.strip_suffix("无").is_some_and(|head| {
+            let h = head.trim_end();
+            h.is_empty() || WU_ALLOWED_PRECEDING.iter().any(|p| h.ends_with(p))
+        });
+        let exempted_general = NEG_PREFIXES.iter().any(|p| before.ends_with(p)) || exempted_wu;
         let exempted_guarantee =
             term == "保证收益" && ["不", "无法", "不能"].iter().any(|p| before.ends_with(p));
         let exempted_non_advice =
@@ -1054,6 +1064,15 @@ fn contains_unnegated_banned(text: &str, term: &str) -> bool {
 pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
     let allowed: std::collections::BTreeSet<&str> = s.items.iter().map(|i| i.id.as_str()).collect();
     let mut errs = Vec::new();
+    if s.id.trim().is_empty() {
+        errs.push("快照标识为空".into());
+    }
+    if r.report_version != REPORT_VERSION {
+        errs.push("研报版本不匹配".into());
+    }
+    if s.structure_version != SNAPSHOT_VERSION {
+        errs.push("快照结构版本不匹配".into());
+    }
     if r.snapshot_id != s.id {
         errs.push("快照标识不匹配".into());
     }
@@ -1773,5 +1792,25 @@ mod tests {
         let q = compute_multi_period_quality(&series, "2026-12-16", false);
         assert!(q.high_leverage_roe_warning, "缺少 total_assets 时应使用代理负债率触发高杠杆 ROE 预警");
         assert!(q.warnings.iter().any(|w| w.contains("代理资产负债率")), "warnings={:?}", q.warnings);
+    }
+
+    #[test]
+    fn bare_wu_does_not_bypass_banned_terms_and_versions_are_validated() {
+        assert!(contains_unnegated_banned("有无买入机会", "买入"));
+        assert!(contains_unnegated_banned("毫无买入顾虑", "买入"));
+        assert!(contains_unnegated_banned("若无目标价则观望", "目标价"));
+        assert!(!contains_unnegated_banned("无买入信号", "买入"));
+        assert!(!contains_unnegated_banned("并无目标价建议", "目标价"));
+
+        let mut snap = build_snapshot("market", None, vec![], None).unwrap();
+        let mut r = deterministic_report(&snap);
+        snap.id.clear();
+        snap.structure_version = "wrong".into();
+        r.report_version = "wrong".into();
+        validate_report(&mut r, &snap);
+        let joined = r.validation_errors.join("|");
+        assert!(joined.contains("快照标识为空"), "{joined}");
+        assert!(joined.contains("研报版本不匹配"), "{joined}");
+        assert!(joined.contains("快照结构版本不匹配"), "{joined}");
     }
 }

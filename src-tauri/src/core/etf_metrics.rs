@@ -600,7 +600,11 @@ pub fn tracking_assess_with_dividends(
     let start = window.first().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
     let end = window.last().map(|(d, _, _, _)| d.format("%Y-%m-%d").to_string());
 
-    // 守卫顺序：非有限值 → 断档 → 非日频/跳日 → 有效日差样本（含分红剔除后不足）。
+    let is_stale = window
+        .last()
+        .is_some_and(|(d, _, _, _)| (eval - *d).num_days() > STALE_AFTER_DAYS);
+
+    // 守卫顺序：非有限值 → 过期 → 断档 → 非日频/跳日 → 有效日差样本（含分红剔除后不足）。
     let guard_note;
     let (status, reason, error_out) = if !difference.is_finite()
         || !nav_cum.is_finite()
@@ -609,6 +613,12 @@ pub fn tracking_assess_with_dividends(
     {
         guard_note = "收益/偏离/误差出现非有限值，指标不可用。".to_string();
         (Status::Missing, "TRACKING_NON_FINITE", None)
+    } else if is_stale {
+        guard_note = format!(
+            "最新共同交易日距评估日超过 {} 天，跟踪误差数据已过期。",
+            STALE_AFTER_DAYS
+        );
+        (Status::Stale, "TRACKING_STALE", None)
     } else if max_gap_days > TRACKING_MAX_GAP_DAYS {
         guard_note = format!(
             "窗口内共同日期最大间隔 {} 个自然日（>{}，序列断档），跟踪误差不可计算。",
@@ -670,7 +680,7 @@ pub fn tracking_assess_with_dividends(
     TrackingAssess {
         status,
         window: window.len(),
-        difference: Some(difference),
+        difference: difference.is_finite().then_some(difference),
         error_annualized: error_out,
         start,
         end,
