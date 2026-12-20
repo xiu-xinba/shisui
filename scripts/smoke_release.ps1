@@ -351,9 +351,16 @@ try {
         $ps.ReadTimeout = 3000
         $buf = New-Object byte[] 256
         $read = 0
-        $probeErr = ""
-        try { $read = $ps.Read($buf, 0, 256) } catch { $probeErr = $_.Exception.Message; $read = 0 }
-        if ($probeErr -match "timed out|timeout") { Fail "第 65+ 连接未被立即关闭：$probeErr" }
+        $probeEx = $null
+        try { $read = $ps.Read($buf, 0, 256) } catch { $probeEx = $_.Exception; $read = 0 }
+        if ($probeEx) {
+            $sockEx = $probeEx.InnerException
+            $isExpectedClose = ($sockEx -is [System.Net.Sockets.SocketException]) -and ($sockEx.SocketErrorCode -in @([System.Net.Sockets.SocketError]::ConnectionReset, [System.Net.Sockets.SocketError]::ConnectionAborted, [System.Net.Sockets.SocketError]::Shutdown))
+            if (-not $isExpectedClose) {
+                $errDetail = if ($sockEx) { "$($sockEx.GetType().Name): $($sockEx.Message)" } else { $probeEx.Message }
+                Fail "第 65+ 连接未按预期立即关闭：$errDetail"
+            }
+        }
         if ($read -gt 0) { Fail "第 65+ 连接应被立即关闭，却读取到 $read 字节" }
         Write-Output "SERVE_REAL_CONNECTION_CAP_OK"
     } finally {
@@ -372,10 +379,17 @@ try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $buf2 = New-Object byte[] 256
         $read2 = 0
-        $slowErr = ""
-        try { $read2 = $ss.Read($buf2, 0, 256) } catch { $slowErr = $_.Exception.Message; $read2 = 0 }
+        $slowEx = $null
+        try { $read2 = $ss.Read($buf2, 0, 256) } catch { $slowEx = $_.Exception; $read2 = 0 }
         $elapsed = $sw.Elapsed.TotalSeconds
-        if ($slowErr -match "timed out|timeout") { Fail "慢头连接未被服务端在约 10 秒关闭：$slowErr" }
+        if ($slowEx) {
+            $sockEx2 = $slowEx.InnerException
+            $isExpectedClose2 = ($sockEx2 -is [System.Net.Sockets.SocketException]) -and ($sockEx2.SocketErrorCode -in @([System.Net.Sockets.SocketError]::ConnectionReset, [System.Net.Sockets.SocketError]::ConnectionAborted, [System.Net.Sockets.SocketError]::Shutdown))
+            if (-not $isExpectedClose2) {
+                $errDetail2 = if ($sockEx2) { "$($sockEx2.GetType().Name): $($sockEx2.Message)" } else { $slowEx.Message }
+                Fail "慢头连接未按预期在约 10 秒关闭：$errDetail2"
+            }
+        }
         if ($read2 -gt 0) { Fail "慢头连接超时前收到响应字节" }
         if ($elapsed -lt 8.0) { Fail ("慢头连接过早关闭，耗时 {0:N2}s（预期约 10s header timeout）" -f $elapsed) }
         Write-Output ("SERVE_REAL_HEADER_TIMEOUT_OK elapsed={0:N1}s" -f $elapsed)

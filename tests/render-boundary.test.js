@@ -56,7 +56,7 @@ test("CONTRACT-03 source: signal refresh is readonly-only and never redraws rese
 });
 
 test("render boundary source: guarded writer exists and holdings refresh keeps form slots separate", () => {
-  assert.match(appSource, /function writeReadOnlyHtml\(el, html\)/);
+  assert.match(appSource, /function writeReadOnlyHtml\(el, html(?:, onBeforeWrite)?\)/);
   assert.match(appSource, /VM\.canRedrawReadOnly\(/);
   const fn = topLevelFunction("refreshHoldingsReadOnly");
   assert.ok((fn.match(/renderHoldings\(\)/g) || []).length <= 2, "整页渲染只允许作为缺骨架/加载错误回退");
@@ -69,15 +69,17 @@ test("render boundary markup: discipline form and research evidence are separate
   assert.match(appSource, /id="discipline-evidence" data-render-readonly/);
   assert.match(appSource, /id="discipline-card" data-render-form/);
   assert.match(appSource, /id="research-workbench"[^>]*data-render-form/);
+  assert.match(appSource, /id="research-status-slot"[^>]*data-render-readonly/);
   assert.match(appSource, /id="research-summary-slot"[^>]*data-render-readonly/);
   assert.match(appSource, /id="research-section-readonly" data-render-readonly/);
   const fn = topLevelFunction("refreshResearchReadOnly");
   assert.match(fn, /state\.researchMode === "reports"/);
+  assert.match(fn, /writeReadOnlyHtml\(\$\("#research-status-slot"\), pageStatusHtml\(marketStatusModel\(\)\)\)/);
   assert.match(fn, /writeReadOnlyHtml\(\$\("#discipline-evidence"\), rsChecklistEvidenceHtml\(model\)\)/);
   assert.ok(!fn.includes("loadDiscipline"), "后台只读刷新不得重读或重置纪律表单");
   assert.ok(!fn.includes("discipline-body"), "后台只读刷新不得触碰 #discipline-body");
   assert.match(fn, /writeReadOnlyHtml\(\$\("#research-summary-slot"\)/);
-  assert.match(fn, /writeReadOnlyHtml\(sectionEl, researchSectionHtml\(model, tab\)\)/);
+  assert.match(fn, /writeReadOnlyHtml\(sectionEl, researchSectionHtml\(model, tab\), \(\) => \{[\s\S]*?state\.idxChart\.dispose\(\)/);
 });
 
 test("render boundary source: discipline busy state keeps focus and restores same key after save", () => {
@@ -185,4 +187,11 @@ test("1.6.x SSE50 UI: research subtab uses readonly slot plus separate desktop-o
   assert.match(adapter, /get_sse50_research: \(args\) => demoSse50Evidence\(args\)/);
   assert.match(adapter, /preview_sse50_financials_csv: "网页预览不能校验本机 CSV 财报/);
   assert.match(adapter, /import_sse50_financials_csv: "网页预览不能导入本机 CSV 财报/);
+});
+
+test("P2-16 markup: update and AI sheet bodies keep sticky .sheet-actions contract", () => {
+  assert.match(appSource, /<div id="update-sheet-body" class="sheet-body"><\/div>/);
+  assert.match(appSource, /<div id="ai-body" class="sheet-body"><\/div>/);
+  const layoutCss = fs.readFileSync(path.join(__dirname, "..", "src", "layout.css"), "utf8");
+  assert.match(layoutCss, /\.sheet\s*>\s*\.sheet-actions,\s*\.sheet-body\s*>\s*\.sheet-actions\s*\{[\s\S]*?position:\s*sticky;/);
 });

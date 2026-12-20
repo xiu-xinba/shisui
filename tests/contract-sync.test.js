@@ -390,6 +390,7 @@ function extractInlineScripts(htmlText) {
 
 /** 只放已知"把 (cmd,args) 原样转发"的包装点；不放宽命令名或允许业务调用变成动态。 */
 const DYNAMIC_FORWARD_ALLOWLIST = [
+  { file: "app.js", pattern: /const\s+inv\s*=\s*\(cmd,\s*args\)\s*=>\s*window\.ShisuiBridge\.invoke\(cmd,\s*args\)/g },
   { file: "app.js", pattern: /invoke:\s*\(cmd,\s*args\)\s*=>\s*inv\(cmd,\s*args\)/g },
   { file: "update-ui.js", pattern: /\(cmd,\s*args\)\s*=>\s*inv\(cmd,\s*args\)/g },
 ];
@@ -428,8 +429,10 @@ function scanFrontend(jsTexts) {
       let prev = i - 1;
       while (prev >= 0 && /\s/.test(masked[prev])) prev -= 1;
       if (prev >= 0 && masked[prev] === ".") {
-        i = j;
-        continue;
+        if (word !== "invoke" || name === "bridge.js" || name === "web-adapter.js") {
+          i = j;
+          continue;
+        }
       }
       let wordStart = prev;
       while (wordStart >= 0 && /[A-Za-z0-9_$]/.test(masked[wordStart])) wordStart -= 1;

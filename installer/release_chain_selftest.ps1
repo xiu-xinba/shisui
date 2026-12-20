@@ -5,6 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root "target\test-tmp\release-chain"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 $failed = 0
 function Fail([string]$m) { Write-Output "RELEASE_CHAIN_FAIL: $m"; $script:failed++ }
 function Hash([string]$p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -84,3 +85,6 @@ if ((Get-Content -LiteralPath (Join-Path $finalPayload "Shisui.exe") -Raw) -ne "
 
 if ($failed -gt 0) { Write-Output "RELEASE_CHAIN_SELFTEST_FAILED"; exit 1 }
 Write-Output "RELEASE_CHAIN_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

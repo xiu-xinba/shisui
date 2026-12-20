@@ -8,6 +8,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root "target\test-tmp\c2-conflict"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 $failed = 0
 function Fail([string]$m) { Write-Output "C2_CONFLICT_FAIL: $m"; $script:failed++ }
 $helper = if ($env:SHISUI_HELPER_EXE) { $env:SHISUI_HELPER_EXE } else { Join-Path $root "src-tauri\target\debug\shisui-setup-helper.exe" }
@@ -298,6 +299,8 @@ if (Test-Path -LiteralPath (Join-Path $hop "licenses\crates\foo-1.0.0\LICENSE"))
 $r = Run $hop 1
 if ($r.Code -ne 0) { Fail "多跳升级及旧版保留文档在现代升级中应允许，实际 $($r.Code)：$($r.Out)" }
 
-Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "C2_CONFLICT_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_CONFLICT_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

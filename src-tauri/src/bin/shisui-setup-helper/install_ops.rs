@@ -473,4 +473,64 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&meta);
     }
+
+    #[test]
+    fn uninstall_manifest_removes_owned_and_keeps_foreign_files() {
+        let root = test_dir("uninst-owned");
+        fs::create_dir_all(root.join(r"assets\ocr")).unwrap();
+        fs::write(root.join("Shisui.exe"), b"exe").unwrap();
+        fs::write(root.join(r"assets\ocr\onnxruntime.dll"), b"dll").unwrap();
+        fs::write(root.join("user-notes.txt"), b"keep").unwrap();
+        fs::write(root.join(r"assets\ocr\my-model.onnx"), b"keep").unwrap();
+        let files = root.join(".shisui-files");
+        let dirs = root.join(".shisui-dirs");
+        fs::write(&files, "Shisui.exe\r\nassets\\ocr\\onnxruntime.dll").unwrap();
+        fs::write(&dirs, "assets\\ocr\r\nassets").unwrap();
+
+        let args = [
+            "-Root".to_string(), root.to_string_lossy().to_string(),
+            "-FilesManifest".to_string(), files.to_string_lossy().to_string(),
+            "-DirsManifest".to_string(), dirs.to_string_lossy().to_string(),
+            "-Apply".to_string(),
+        ];
+        let opts = crate::parse_opts(&args).unwrap();
+        assert_eq!(uninstall_manifest(&opts), 0);
+        assert!(!root.join("Shisui.exe").exists());
+        assert!(!root.join(r"assets\ocr\onnxruntime.dll").exists());
+        assert!(root.join("user-notes.txt").exists());
+        assert!(root.join(r"assets\ocr\my-model.onnx").exists());
+        assert!(root.join(r"assets\ocr").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_manifest_rejects_traversal_and_type_mismatch_without_deleting() {
+        let root = test_dir("uninst-trav");
+        let parent = root.parent().unwrap();
+        let outside = parent.join(format!("uninst-outside-{}.txt", std::process::id()));
+        fs::write(&outside, b"keep").unwrap();
+        fs::write(root.join("Shisui.exe"), b"keep").unwrap();
+        let files = root.join(".shisui-files");
+        let dirs = root.join(".shisui-dirs");
+        fs::write(&files, format!("Shisui.exe\r\n..\\{}", outside.file_name().unwrap().to_string_lossy())).unwrap();
+        fs::write(&dirs, "").unwrap();
+        let args = [
+            "-Root".to_string(), root.to_string_lossy().to_string(),
+            "-FilesManifest".to_string(), files.to_string_lossy().to_string(),
+            "-DirsManifest".to_string(), dirs.to_string_lossy().to_string(),
+            "-Apply".to_string(),
+        ];
+        let opts = crate::parse_opts(&args).unwrap();
+        assert_ne!(uninstall_manifest(&opts), 0);
+        assert!(root.join("Shisui.exe").exists(), "预校验拒绝时不得删除首项");
+        assert!(outside.exists(), "不得删除安装根外文件");
+        let _ = fs::remove_file(&outside);
+
+        fs::create_dir_all(root.join(r"assets\ocr")).unwrap();
+        fs::write(&files, "Shisui.exe\r\nassets\\ocr").unwrap();
+        let opts2 = crate::parse_opts(&args).unwrap();
+        assert_ne!(uninstall_manifest(&opts2), 0);
+        assert!(root.join("Shisui.exe").exists(), "类型不匹配拒绝时不得删除首项");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -5,6 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root "target\test-tmp\c2-uninstall"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 $failed = 0
 function Fail([string]$m) { Write-Output "C2_MANIFEST_FAIL: $m"; $script:failed++ }
 
@@ -51,18 +52,34 @@ foreach ($rel in $owned) { if (Test-Path -LiteralPath (Join-Path $inst $rel)) { 
 foreach ($rel in $foreign) { if (-not (Test-Path -LiteralPath (Join-Path $inst $rel))) { Fail "外来/用户文件被删除：$rel" } }
 if (-not (Test-Path -LiteralPath $inst -PathType Container)) { Fail "安装目录含外来文件时不应被删除" }
 
-# 3) 归属判定：注册表指向新目录时，旧目录卸载不得动共享入口。
-function Test-Owned([string]$registryDir, [string]$target, [bool]$marker) {
-    if ($registryDir -eq $target) { return $true }
-    if ([string]::IsNullOrEmpty($registryDir) -and $marker) { return $true }
-    return $false
+# 3) 归属判定：静态断言 setup.nsi Section "Uninstall" 的真实归属控制块。
+$nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
+$uninstStart = $nsi.IndexOf('Section "Uninstall"')
+if ($uninstStart -lt 0) {
+    Fail 'setup.nsi 缺少 Section "Uninstall"'
+} else {
+    $uninstBlock = $nsi.Substring($uninstStart)
+    foreach ($needOwned in @(
+        'StrCpy $OwnedInstall 0',
+        'ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"',
+        '${If} $0 == "$INSTDIR"',
+        '${ElseIf} $0 == ""',
+        '${If} ${FileExists} "$INSTDIR\.shisui-owned"',
+        'StrCpy $OwnedInstall 1',
+        '${If} $OwnedInstall == 1'
+    )) {
+        if (-not $uninstBlock.Contains($needOwned)) { Fail "setup.nsi 卸载归属块缺少：$needOwned" }
+    }
+    $ownedGuardAt = $uninstBlock.IndexOf('${If} $OwnedInstall == 1')
+    $delShortcutAt = $uninstBlock.IndexOf('Delete "$DESKTOP\${PRODUCT_NAME}.lnk"')
+    $delTaskAt = $uninstBlock.IndexOf('/Delete /F /TN "Shisui Daily Report"')
+    $delRegAt = $uninstBlock.IndexOf('DeleteRegKey HKCU "${UNINST_KEY}"')
+    if ($ownedGuardAt -lt 0 -or $delShortcutAt -lt $ownedGuardAt -or $delTaskAt -lt $ownedGuardAt -or $delRegAt -lt $ownedGuardAt) {
+        Fail "setup.nsi 快捷方式/计划任务/注册表清理未置于 `$OwnedInstall == 1 守卫内"
+    }
 }
-if (Test-Owned "D:\New Dir" "D:\Old Dir" $true) { Fail "旧目录被误判为当前安装" }
-if (-not (Test-Owned "D:\Old Dir" "D:\Old Dir" $false)) { Fail "当前安装未被识别" }
-if (-not (Test-Owned "" "D:\Old Dir" $true)) { Fail "无注册表但带归属标记的当前安装未被识别" }
 
 # 4) setup.nsi 静态断言：不得整目录递归删除；必须使用清单与归属检查。
-$nsi = Get-Content -LiteralPath (Join-Path $PSScriptRoot "setup.nsi") -Raw -Encoding UTF8
 foreach ($bad in @('RMDir /r "$INSTDIR"', 'RMDir /r "$INSTDIR\assets"', 'RMDir /r "$INSTDIR\licenses"')) {
     if ($nsi.Contains($bad)) { Fail "仍存在整目录递归删除：$bad" }
 }
@@ -125,3 +142,6 @@ if ($nsi.Contains('Delete "$INSTDIR\task_setup.log"')) { Fail "升级仍会删�
 
 if ($failed -gt 0) { Write-Output "C2_MANIFEST_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_MANIFEST_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

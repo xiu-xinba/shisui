@@ -57,38 +57,7 @@ jobs:
 
       - name: License completeness check
         shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Test-Path -LiteralPath "THIRD_PARTY_NOTICES.md" -PathType Leaf)) {
-            throw "Missing THIRD_PARTY_NOTICES.md"
-          }
-          $notices = Get-Content -LiteralPath "THIRD_PARTY_NOTICES.md" -Raw -Encoding UTF8
-          $required = @(
-            "ONNX-Runtime-ThirdPartyNotices.txt",
-            "MPL-2.0.txt",
-            "Zlib.txt",
-            "MIT.txt",
-            "BSD-3-Clause.txt",
-            "APACHE-2.0.txt",
-            "ECharts-LICENSE-5.5.1.txt",
-            "ECharts-NOTICE.txt",
-            "ECharts-LICENSE-d3.txt",
-            "zrender-LICENSE-5.6.0.txt",
-            "ONNX-Runtime-LICENSE.txt"
-          )
-          foreach ($name in $required) {
-            $path = Join-Path "licenses" $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "Missing license file: $path"
-            }
-            if ((Get-Item -LiteralPath $path).Length -le 0) {
-              throw "Empty license file: $path"
-            }
-            if (-not $notices.Contains($name)) {
-              throw "THIRD_PARTY_NOTICES.md does not reference: $name"
-            }
-          }
-          Write-Output "LICENSE_COMPLETENESS_OK"
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/check_licenses.ps1
 
       - name: Installer self-tests
         shell: powershell
@@ -121,7 +90,11 @@ jobs:
 
       - name: Runtime smoke (version, serve isolation, compass states)
         shell: powershell
-        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1 -ExePath src-tauri/target/debug/shisui.exe -SkipRealAppData
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "shisui-ci-appdata"
+          New-Item -ItemType Directory -Force -Path $env:APPDATA | Out-Null
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1 -ExePath src-tauri/target/debug/shisui.exe
 
       - name: Frontend syntax (app.js)
         shell: pwsh

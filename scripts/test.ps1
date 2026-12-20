@@ -142,6 +142,10 @@ try {
     & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\check_no_hidden_powershell.ps1")
     Assert-LastExit "check_no_hidden_powershell.ps1"
 
+    Write-Step "随包许可证完整性检查（scripts/check_licenses.ps1）"
+    & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\check_licenses.ps1")
+    Assert-LastExit "check_licenses.ps1"
+
     Write-Step "构建原生安装/更新助手（cargo build --offline --locked --bin shisui-setup-helper）"
     Push-Location $cargoDir
     try {

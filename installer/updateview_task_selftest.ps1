@@ -9,6 +9,7 @@ $updateRust = Join-Path $repoRoot "src-tauri\src\core\update.rs"
 $dir = Join-Path $repoRoot "target\test-tmp\updateview-fixtures"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 
 $failed = 0
 function Fail([string]$message) {
@@ -125,3 +126,6 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output "UPDATEVIEW_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

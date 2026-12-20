@@ -1094,7 +1094,10 @@ mod tests {
 
     /// 合成一份带 review 的快照（确定性）。
     pub(super) fn snapshot_with_review() -> MarketSnapshot {
-        let eval = chrono::Local::now().date_naive();
+        snapshot_with_review_at(chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap())
+    }
+
+    pub(super) fn snapshot_with_review_at(eval: chrono::NaiveDate) -> MarketSnapshot {
         let mk = |n: usize, base: f64| -> Vec<(String, f64)> {
             (0..n)
                 .map(|i| {
@@ -1139,7 +1142,7 @@ mod tests {
 
     #[test]
     fn missing_soft_data_renders_dashes_and_reason_codes() {
-        let eval = chrono::Local::now().date_naive();
+        let eval = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
         let review = valuation::build_review(&ReviewInput {
             eval,
             pe_series: vec![("000300", "沪深300", None)],
@@ -1237,7 +1240,7 @@ mod tests {
 
     #[test]
     fn stale_key_inputs_render_dashes_not_frozen_facts() {
-        let eval = chrono::Local::now().date_naive();
+        let eval = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
         let review = valuation::build_review(&ReviewInput {
             eval,
             pe_series: vec![("000300", "沪深300", None)],
@@ -1550,7 +1553,7 @@ mod hs300_report_tests {
             .join(format!("quote-cache-dual-entry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("cache")).unwrap();
-        let target = data::current_kline_target();
+        let target = data::kline_target_in(&dir.join("calendar"), data::now_cst());
         let target_text = target.format("%Y-%m-%d").to_string();
         let today = data::today_yyyymmdd();
         // 短缓存（供 holding_quotes / 桌面现价与日报共享报价）末价 5；

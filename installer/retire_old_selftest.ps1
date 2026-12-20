@@ -4,6 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root "target\test-tmp\c2-retire"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 $failed = 0
 function Fail([string]$m) { Write-Output "C2_RETIRE_FAIL: $m"; $script:failed++ }
 $helper = if ($env:SHISUI_HELPER_EXE) { $env:SHISUI_HELPER_EXE } else { Join-Path $root "src-tauri\target\debug\shisui-setup-helper.exe" }
@@ -93,3 +94,6 @@ if ($helperText.Contains("1.2.23")) { Fail "原生 retire 助手仍包含陈旧�
 if (([regex]::Matches($helperText, 'opts\.flag\("undo"\)')).Count -ne 1) { Fail "原生 retire 助手的 undo 分支存在重复或缺失" }
 if ($failed -gt 0) { Write-Output "C2_RETIRE_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_RETIRE_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

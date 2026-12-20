@@ -9,8 +9,10 @@ $cargoToml = Join-Path $root "src-tauri\Cargo.toml"
 $tauriConf = Join-Path $root "src-tauri\tauri.conf.json"
 $setupNsi = Join-Path $installerDir "setup.nsi"
 $indexHtml = Join-Path $root "src\index.html"
+$webAdapter = Join-Path $root "src\web-adapter.js"
+$webFixtures = Join-Path $root "src\web-fixtures.js"
 
-foreach ($path in @($cargoToml, $tauriConf, $setupNsi, $indexHtml)) {
+foreach ($path in @($cargoToml, $tauriConf, $setupNsi, $indexHtml, $webAdapter, $webFixtures)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "找不到版本检查所需文件：$path"
     }
@@ -126,6 +128,23 @@ if ($indexText -notmatch 'id="side-version"') {
 if ($indexText -match 'id="side-version"[^>]*>v\d+\.\d+\.\d+') {
     $errors += "src/index.html 的侧栏仍硬编码了版本号，应改为动态填充"
 }
+$expectedWebVersion = "$cargoVersion-web"
+$webAdapterText = Get-Content -LiteralPath $webAdapter -Raw -Encoding UTF8
+$webFixturesText = Get-Content -LiteralPath $webFixtures -Raw -Encoding UTF8
+$webAdapterVerMatch = [regex]::Match($webAdapterText, '(?m)^\s*current\s*:\s*"([^"]+)"\s*,?\s*$')
+if (-not $webAdapterVerMatch.Success) {
+    $errors += "src/web-adapter.js 缺少 current 版本字段"
+} elseif ($webAdapterVerMatch.Groups[1].Value -ne $expectedWebVersion) {
+    $errors += "src/web-adapter.js 的 current '$($webAdapterVerMatch.Groups[1].Value)' 与期望 '$expectedWebVersion' 不一致"
+}
+$webFixturesVerMatch = [regex]::Match($webFixturesText, '(?m)^\s*version\s*:\s*"([^"]+)"\s*,?\s*$')
+if (-not $webFixturesVerMatch.Success) {
+    $errors += "src/web-fixtures.js 缺少 version 版本字段"
+} elseif ($webFixturesVerMatch.Groups[1].Value -ne $expectedWebVersion) {
+    $errors += "src/web-fixtures.js 的 version '$($webFixturesVerMatch.Groups[1].Value)' 与期望 '$expectedWebVersion' 不一致"
+}
+Write-Output "web-adapter.js current:  $(if ($webAdapterVerMatch.Success) { $webAdapterVerMatch.Groups[1].Value } else { '<缺失>' })"
+Write-Output "web-fixtures.js version: $(if ($webFixturesVerMatch.Success) { $webFixturesVerMatch.Groups[1].Value } else { '<缺失>' })"
 
 if ($errors.Count -gt 0) {
     foreach ($e in $errors) {
@@ -134,4 +153,4 @@ if ($errors.Count -gt 0) {
     throw "版本检查失败：发现 $($errors.Count) 处不一致"
 }
 
-Write-Output "OK: Cargo / tauri.conf / setup.nsi fallback 一致；侧栏版本为动态。"
+Write-Output "OK: Cargo / tauri.conf / setup.nsi fallback / web-adapter / web-fixtures 一致；侧栏版本为动态。"

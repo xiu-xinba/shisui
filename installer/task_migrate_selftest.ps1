@@ -8,6 +8,7 @@ if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "未找到原�
 $dir = Join-Path $root "target\test-tmp\c2-fixtures"
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
+try {
 $failed = 0
 $utf16 = New-Object Text.UnicodeEncoding($false, $true)
 
@@ -100,3 +101,6 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output "C2_SELFTEST_OK"
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}

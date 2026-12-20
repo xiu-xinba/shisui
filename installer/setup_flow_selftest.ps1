@@ -24,8 +24,12 @@ if (-not $nsi.Contains('WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${PRO
 if (-not $nsi.Contains('${If} $0 != "${PRODUCT_VERSION4}"')) { Fail "提交核验未按四段版本比对 DisplayVersion" }
 if (-not $nsi.Contains("-Stage payload_done") -or -not $nsi.Contains("-Stage retired") -or -not $nsi.Contains("-Stage task_done")) { Fail "pending 阶段更新不完整" }
 $ownedStart = $nsi.IndexOf('StrCpy $1 0')
-$ownedBlock = $nsi.Substring($ownedStart, 500)
-if ($ownedBlock -match "PreviousShisuiDir") { Fail "PreviousShisuiDir 仍在授予旧品牌清理权限" }
+if ($ownedStart -lt 0 -or $ownedStart + 500 -gt $nsi.Length) {
+    Fail "缺少 StrCpy `$1 0 归属判定块"
+} else {
+    $ownedBlock = $nsi.Substring($ownedStart, 500)
+    if ($ownedBlock -match "PreviousShisuiDir") { Fail "PreviousShisuiDir 仍在授予旧品牌清理权限" }
+}
 $cleanupGuard = $nsi.IndexOf('$' + '{If} $LegacyDir == "$INSTDIR"')
 $legacyDelete = $nsi.IndexOf('Delete "$INSTDIR\$' + '{LEGACY_EXE}"')
 if ($cleanupGuard -lt 0 -or $legacyDelete -lt 0 -or $cleanupGuard -gt $legacyDelete) { Fail "旧品牌清理未按 LegacyDir 守卫" }

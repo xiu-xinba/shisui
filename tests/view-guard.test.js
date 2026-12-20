@@ -1879,3 +1879,118 @@ test("P1-08: SSE50 facts, HS300 summary metrics, and discipline rows avoid broke
   const appSource = fs.readFileSync(path.join(__dirname, "../src/app.js"), "utf8");
   assert.match(appSource, /class="check-item with-action \$\{cls\}"/, "资金纪律行应使用 .check-item.with-action 四列布局");
 });
+
+test("P2-16: refreshResearchReadOnly updates #research-status-slot and preserves idxChart when focus is inside", async () => {
+  const { ctx, doc, getEl, getState } = await loadTask6AppHarness();
+  const st = getState();
+  st.market = {
+    trade_date: "2026-12-20",
+    data_mode: "live",
+    sources: [],
+    risks: [],
+    idx_points: [{ date: "2026-12-20", close: 3900 }],
+  };
+  st.marketError = "网络异常";
+  st.researchMode = "market";
+  st.researchTab = "sentiment";
+  vm.runInContext('currentPage = "research";', ctx);
+
+  const statusSlot = getEl("#research-status-slot");
+  statusSlot.hasAttribute = (attr) => attr === "data-render-readonly";
+  statusSlot.querySelector = () => null;
+  statusSlot.contains = () => false;
+  const summarySlot = getEl("#research-summary-slot");
+  summarySlot.hasAttribute = (attr) => attr === "data-render-readonly";
+  summarySlot.querySelector = () => null;
+  summarySlot.contains = () => false;
+  const sectionEl = getEl("#research-section-readonly");
+  sectionEl.hasAttribute = (attr) => attr === "data-render-readonly";
+  sectionEl.querySelector = () => null;
+  const focusedChild = { id: "range-btn" };
+  sectionEl.contains = (el) => el === focusedChild;
+
+  let disposed = 0;
+  st.idxChart = { dispose() { disposed += 1; } };
+  doc.activeElement = focusedChild;
+
+  ctx.refreshResearchReadOnly();
+  assert.equal(disposed, 0, "焦点在只读区导致跳过重绘时不得提前销毁 idxChart");
+  assert.ok(st.idxChart, "skipped write must preserve idxChart reference");
+  assert.match(statusSlot.innerHTML, /网络异常|失败|刷新/, "#research-status-slot 必须刷新最新行情状态");
+
+  doc.activeElement = doc.body;
+  ctx.refreshResearchReadOnly();
+  assert.equal(disposed, 1, "实际重绘 sentiment 槽位前应正常销毁旧 idxChart");
+  assert.equal(st.idxChart, null);
+});
+
+test("P2-16: setImportControlsDisabled keeps desktop-only #btn-pick disabled in non-Tauri runtime", async () => {
+  const { ctx, getEl } = await loadTask6AppHarness();
+  const pick = getEl("#btn-pick");
+  const pickFile = getEl("#btn-pick-file");
+  const clearBtn = getEl("#btn-clear-ocr");
+  pick.disabled = true;
+  ctx.setImportControlsDisabled(true);
+  assert.equal(pick.disabled, true);
+  assert.equal(pickFile.disabled, true);
+  assert.equal(clearBtn.disabled, true);
+  ctx.setImportControlsDisabled(false);
+  assert.equal(pick.disabled, true, "非桌面端（!IS_TAURI）解除禁用后 #btn-pick 仍须保持禁用");
+  assert.equal(pickFile.disabled, false);
+  assert.equal(clearBtn.disabled, false);
+});
+
+test("P2-16 & P2-17: HS300/SSE50 VM runtime resets loading on tab switch, persists syncMsg, and renders SSE50 cards", async () => {
+  const { ctx, getEl, getState, setInvoke } = await loadTask6AppHarness();
+  const st = getState();
+
+  assert.equal(ctx.sse50ConclusionClass("值得研究"), "ok");
+  assert.equal(ctx.sse50ConclusionClass("不在能力圈"), "na");
+  assert.equal(ctx.sse50ConclusionClass("资料不足"), "no");
+  const gapsHtml = ctx.sse50GapsHtml([{ field: "fcf", reason: "MISSING_OCF", message: "缺经营现金流" }]);
+  assert.match(gapsHtml, /MISSING_OCF/);
+  assert.match(gapsHtml, /缺经营现金流/);
+
+  let resolveHs;
+  let resolveSse;
+  let resolveSync;
+  let hsCalls = 0;
+  setInvoke((cmd) => {
+    if (cmd === "get_hs300_research") {
+      hsCalls += 1;
+      if (hsCalls === 1) return new Promise((r) => { resolveHs = r; });
+      return Promise.resolve({ status: "missing" });
+    }
+    if (cmd === "get_sse50_research") return new Promise((r) => { resolveSse = r; });
+    if (cmd === "sync_research_data") return new Promise((r) => { resolveSync = r; });
+    return Promise.resolve(null);
+  });
+
+  vm.runInContext('currentPage = "research";', ctx);
+  st.researchMode = "hs300";
+  const hsPromise = ctx.loadHs300Research();
+  assert.equal(st.hs300.loading, true);
+  st.researchMode = "market";
+  resolveHs({ status: "missing" });
+  await hsPromise;
+  assert.equal(st.hs300.loading, false, "切离 HS300 页签后 loading 必须复位");
+
+  st.researchMode = "sse50";
+  const ssePromise = ctx.loadSse50Research("600519");
+  assert.equal(st.sse50.loading, true);
+  st.researchMode = "market";
+  resolveSse({ cards: [] });
+  await ssePromise;
+  assert.equal(st.sse50.loading, false, "切离 SSE50 页签后 loading 必须复位");
+
+  st.researchMode = "hs300";
+  const syncPromise = ctx.syncHs300Research();
+  assert.equal(st.hs300.syncing, true);
+  assert.match(st.hs300.syncMsg, /正在手动同步/);
+  ctx.renderResearch();
+  assert.match(getEl("#tab-research").innerHTML, /id="hs300-sync"[^>]*aria-busy="true"/, "重渲染期间必须保留同步忙态");
+  resolveSync({ ok: true, as_of: "2026-12-20", results: [] });
+  await syncPromise;
+  assert.equal(st.hs300.syncing, false);
+  assert.match(st.hs300.syncMsg, /2026-12-20/);
+});

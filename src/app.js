@@ -260,7 +260,7 @@ function setBusyButton(btn, busy) {
 const busyAttrs = (busy) => (busy ? ' aria-disabled="true" aria-busy="true"' : "");
 
 /** T3 渲染边界：只读槽位的唯一后台写入口；表单/焦点内/含可编辑控件时拒绝写入。 */
-function writeReadOnlyHtml(el, html) {
+function writeReadOnlyHtml(el, html, onBeforeWrite) {
   if (!el) return false;
   // Node 测试的极简假 DOM 只有 innerHTML；真实浏览器必须过属性/控件/焦点守卫。
   if (typeof el.hasAttribute === "function") {
@@ -274,6 +274,7 @@ function writeReadOnlyHtml(el, html) {
     };
     if (!VM.canRedrawReadOnly(state)) return false;
   }
+  if (typeof onBeforeWrite === "function") onBeforeWrite();
   const scrollTop = el.scrollTop;
   const scrollLeft = el.scrollLeft;
   el.innerHTML = html;
@@ -3169,10 +3170,12 @@ function setImportControlsDisabled(disabled) {
     if (disabled) merge.setAttribute("aria-disabled", "true");
     else merge.removeAttribute("aria-disabled");
   }
-  ["#btn-clear-ocr", "#btn-pick-file", "#btn-pick"].forEach((sel) => {
+  ["#btn-clear-ocr", "#btn-pick-file"].forEach((sel) => {
     const el = $(sel);
     if (el && el.isConnected) el.disabled = disabled;
   });
+  const pickBtn = $("#btn-pick");
+  if (pickBtn && pickBtn.isConnected) pickBtn.disabled = disabled || !IS_TAURI;
   document
     .querySelectorAll("#ocr-rows input[data-i], #ocr-rows input[data-review]")
     .forEach((inp) => {
@@ -3806,30 +3809,38 @@ async function loadHs300Research() {
     state.hs300.data = data;
     state.hs300.error = null;
     state.hs300.loaded = true;
-    state.hs300.loading = false;
     updateHs300ReadOnly();
   } catch (e) {
     if (seq !== state.hs300.seq) return;
-    state.hs300.loading = false;
     state.hs300.error = String(e);
     updateHs300ReadOnly();
+  } finally {
+    if (seq === state.hs300.seq) {
+      state.hs300.loading = false;
+      updateHs300ReadOnly();
+    }
   }
 }
 
 async function syncHs300Research() {
   if (state.hs300.syncing) return;
   state.hs300.syncing = true;
+  state.hs300.syncMsg = "正在手动同步 CSIndex / SSE / 广度（仅本地写入；失败不会代填）…";
+  const setStatus = (msg) => {
+    state.hs300.syncMsg = msg;
+    const node = $("#hs300-sync-status");
+    if (node) node.textContent = msg;
+  };
   const btn = $("#hs300-sync");
-  const st = $("#hs300-sync-status");
   if (btn) { btn.setAttribute("aria-busy", "true"); btn.setAttribute("aria-disabled", "true"); }
-  if (st) st.textContent = "正在手动同步 CSIndex / SSE / 广度（仅本地写入；失败不会代填）…";
+  setStatus(state.hs300.syncMsg);
   try {
     const rep = await inv("sync_research_data", { scope: "hs300" });
     const failed = (rep && Array.isArray(rep.results) ? rep.results : []).filter((r) => !r.ok);
-    if (st) st.textContent = rep && rep.ok ? `同步完成（as_of ${rep.as_of || "—"}）；正在刷新只读证据。` : `同步存在失败/缺失（${failed.length} 项）；正在刷新只读证据。`;
+    setStatus(rep && rep.ok ? `同步完成（as_of ${rep.as_of || "—"}）；正在刷新只读证据。` : `同步存在失败/缺失（${failed.length} 项）；正在刷新只读证据。`);
     await loadHs300Research();
   } catch (e) {
-    if (st) st.textContent = `同步失败：${String(e)}（保留既有本地证据，不代填）`;
+    setStatus(`同步失败：${String(e)}（保留既有本地证据，不代填）`);
   } finally {
     state.hs300.syncing = false;
     const b = $("#hs300-sync");
@@ -4098,13 +4109,16 @@ async function loadSse50Research(code) {
     state.sse50.data = data;
     state.sse50.error = null;
     state.sse50.loaded = true;
-    state.sse50.loading = false;
     updateSse50ReadOnly();
   } catch (e) {
     if (seq !== state.sse50.seq) return;
-    state.sse50.loading = false;
     state.sse50.error = String(e);
     updateSse50ReadOnly();
+  } finally {
+    if (seq === state.sse50.seq) {
+      state.sse50.loading = false;
+      updateSse50ReadOnly();
+    }
   }
 }
 
@@ -4135,6 +4149,7 @@ function refreshResearchReadOnly() {
     return true;
   }
   const model = RM.researchModel(state.market);
+  writeReadOnlyHtml($("#research-status-slot"), pageStatusHtml(marketStatusModel()));
   if (tab === "checklist") {
     // 只写只读摘要与证据；纪律表单容器的身份、按钮忙态、焦点保持不动。
     if (writeReadOnlyHtml($("#research-summary-slot"), researchSummaryInnerHtml(model, state.market.risks || []))) {
@@ -4149,11 +4164,12 @@ function refreshResearchReadOnly() {
   }
   const sectionEl = $("#research-section-readonly");
   if (sectionEl) {
-    if (tab === "sentiment" && state.idxChart) {
-      try { state.idxChart.dispose(); } catch (e) {}
-      state.idxChart = null;
-    }
-    if (writeReadOnlyHtml(sectionEl, researchSectionHtml(model, tab))) {
+    if (writeReadOnlyHtml(sectionEl, researchSectionHtml(model, tab), () => {
+      if (tab === "sentiment" && state.idxChart) {
+        try { state.idxChart.dispose(); } catch (e) {}
+        state.idxChart = null;
+      }
+    })) {
       wireResearchSectionBody(pane, tab);
     }
   }
@@ -4188,7 +4204,7 @@ function renderResearch() {
       <div class="rs-card" id="hs300-controls" data-render-form>
         <div class="page-sub">沪深300研究只读证据（本地 SQLite；不联网；缺失/未覆盖显式显示，不构成评分、买卖指令或收益承诺）。</div>
         <div class="setting-actions" style="margin-top:8px">
-          <button type="button" class="btn btn-ghost btn-sm" id="hs300-sync">手动同步研究数据（CSIndex / SSE / 广度）</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="hs300-sync"${busyAttrs(state.hs300.syncing)}>手动同步研究数据（CSIndex / SSE / 广度）</button>
           <span class="settings-status" id="hs300-sync-status" role="status" aria-live="polite" aria-atomic="true">${esc(state.hs300.syncMsg || "")}</span>
         </div>
         <div class="page-sub" style="margin-top:6px">公告仅支持显式 CLI opt-in 元数据查询，不抓 PDF；08:45 晨间计划任务默认不创建；保留既有单一 16:10 Shisui Daily Report 任务。</div>
@@ -4223,7 +4239,7 @@ function renderResearch() {
 
   try {
    pane.innerHTML = frame(`
-    ${pageStatusHtml(marketStatusModel())}
+    <div id="research-status-slot" data-render-readonly>${pageStatusHtml(marketStatusModel())}</div>
 
     <section class="research-summary rs-card" id="research-summary-slot" data-render-readonly aria-label="研判摘要">
       ${researchSummaryInnerHtml(model, risks)}
@@ -7427,7 +7443,7 @@ function openUpdateSheet() {
   state.updatePercent = 0;
   state.updateMessage = "";
   state.updatePrepared = null;
-  openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body"></div>`, { kind: "update" });
+  openSheet(`${sheetHead("软件更新")}<div id="update-sheet-body" class="sheet-body"></div>`, { kind: "update" });
   sheetCloseGuard = async () => !state.updateInstalling;
   (window.ShisuiUpdateUI?.check || window.runUpdateSheetCheck)?.(token);
 }
@@ -7683,7 +7699,7 @@ async function openAiReview() {
   openSheet(`${sheetHead("AI 解读")}
     <div class="rs-note ai-outbound-note" id="ai-sheet-outbound">${esc(RM.aiOutboundNote())}</div>
     <div class="ai-loading" id="ai-loading"><span class="spinner on"></span><span>正在生成解读…</span></div>
-    <div id="ai-body"></div>`, { wide: true, kind: "ai" });
+    <div id="ai-body" class="sheet-body"></div>`, { wide: true, kind: "ai" });
   sheetToken = sheetSeq;
   const body = $("#ai-body");
   const loading = $("#ai-loading");
