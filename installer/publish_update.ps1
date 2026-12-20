@@ -144,9 +144,10 @@ try {
     if ($embeddedHash -ne $payloadExeHash -or $embeddedHash -ne ([string]$buildManifest.payload_exe_sha256).ToLowerInvariant()) {
         throw "安装包内嵌 Shisui.exe 与 payload/清单哈希不一致：内嵌=$embeddedHash，payload=$payloadExeHash"
     }
+    & icacls.exe $extractDir /setintegritylevel Medium /T /C | Out-Null
     $verInfoTmp = Join-Path $tempRoot "version-info.txt"
     try {
-        $verProc = Start-Process -FilePath $embeddedExe -ArgumentList @("--version-info", $verInfoTmp) -Wait -PassThru -WindowStyle Hidden
+        $verProc = Start-Process -FilePath $embeddedExe -ArgumentList @("--version-info", "`"$verInfoTmp`"") -Wait -PassThru -WindowStyle Hidden
         if ($verProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $verInfoTmp -PathType Leaf)) {
             throw "安装包内嵌 Shisui.exe --version-info 失败（exit $($verProc.ExitCode)）"
         }

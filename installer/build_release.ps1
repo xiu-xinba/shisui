@@ -338,9 +338,10 @@ try {
     $embeddedHash = Get-Sha256 $archiveExe.FullName
     $embeddedVersion = (Get-Item -LiteralPath $archiveExe.FullName).VersionInfo.FileVersion
     if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
+    & icacls.exe $archiveCheckDir /setintegritylevel Medium /T /C | Out-Null
     $verInfoTmp = Join-Path $archiveCheckDir "version-info.txt"
     try {
-        $verProc = Start-Process -FilePath $archiveExe.FullName -ArgumentList @("--version-info", $verInfoTmp) -Wait -PassThru -WindowStyle Hidden
+        $verProc = Start-Process -FilePath $archiveExe.FullName -ArgumentList @("--version-info", "`"$verInfoTmp`"") -Wait -PassThru -WindowStyle Hidden
         if ($verProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $verInfoTmp -PathType Leaf)) {
             throw "安装包内嵌 Shisui.exe --version-info 失败（exit $($verProc.ExitCode)）"
         }
