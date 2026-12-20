@@ -27,7 +27,7 @@ use crate::core::data::IndexPoint;
 use crate::core::valuation::{Status, PE_MIN_SAMPLES};
 
 use super::{
-    default_bar_calendar, period_end_date, period_start_date, readiness, BarPeriod,
+    default_bar_calendar, readiness, BarPeriod,
     CompassReadiness, IndexReadiness, Pipeline, MIN_MACD_BARS,
 };
 
@@ -749,8 +749,8 @@ fn check_feature_as_of<T>(feature: &Feature<T>, eval: NaiveDate) -> Result<(), S
     Ok(())
 }
 
-/// 周/月 MACD 只能来自已完成周期：当 `date == eval` 时，只有经交易日历确认
-/// 当日确为该周期最后一个交易日（如周五收盘、节前或月末最后交易日）才放行，否则判未完成。
+/// 周/月 MACD 只能来自已完成周期：只要 `date` 所属周期经交易日历判定尚未在 `eval` 完成
+/// （即使 `date < eval`，如周三在周四评估、月中在次日评估），一律拒绝。
 fn check_completed_macd(
     feature: &Feature<MacdPoint>,
     period: BarPeriod,
@@ -765,17 +765,13 @@ fn check_completed_macd(
                 R_FEATURE_AS_OF_FUTURE, feature.metric, raw, eval
             ));
         }
-        if date == eval {
-            let cal = default_bar_calendar();
-            let p_start = period_start_date(date, period);
-            let p_end = period_end_date(date, period);
-            let is_period_last_td = cal.last_trading_day_in_range(p_start, p_end) == Some(date);
-            if !is_period_last_td {
-                return Err(format!(
-                    "{}：{} 的 as_of {} 不早于评估日 {}（未完成周期不得使用）",
-                    R_FEATURE_BAR_INCOMPLETE, feature.metric, raw, eval
-                ));
-            }
+        let complete_from =
+            super::bar_complete_from_date(date, period, Some(default_bar_calendar()));
+        if complete_from > eval {
+            return Err(format!(
+                "{}：{} 的 as_of {} 所属周期在评估日 {} 尚未完成（最早可用 {}）",
+                R_FEATURE_BAR_INCOMPLETE, feature.metric, raw, eval, complete_from
+            ));
         }
     }
     Ok(())
@@ -1393,6 +1389,7 @@ fn build_context(input: &CompassInput, index_code: &str) -> ContextAnswer {
         &input.margin,
         &input.margin_pct_float,
         &input.ah_premium,
+        &input.ah_premium_pct,
         &input.valuation_scissors,
         &input.breadth,
     ] {
@@ -1642,6 +1639,7 @@ pub fn assess_with_previous(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Datelike;
 
     const AS_OF: &str = "2026-12-04";
 
@@ -1688,16 +1686,26 @@ mod tests {
         .to_string()
     }
 
+    fn completed_period_day(date: &str, period: BarPeriod) -> String {
+        let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        let prev = match period {
+            BarPeriod::Weekly => d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64 + 1),
+            BarPeriod::Monthly => NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap() - chrono::Duration::days(1),
+        };
+        prev.format("%Y-%m-%d").to_string()
+    }
+
     fn set_trend(input: &mut CompassInput, above: bool, weekly: f64, monthly: f64) {
         let as_of = input.as_of.clone();
-        let macd_as_of = previous_day(&as_of);
+        let wk_as_of = completed_period_day(&as_of, BarPeriod::Weekly);
+        let mo_as_of = completed_period_day(&as_of, BarPeriod::Monthly);
         input.ma200 = available(
             "ma200",
             ma(4000.0, if above { 3800.0 } else { 4200.0 }),
             &as_of,
         );
-        input.macd_weekly = available("macd_weekly", macd(weekly), &macd_as_of);
-        input.macd_monthly = available("macd_monthly", macd(monthly), &macd_as_of);
+        input.macd_weekly = available("macd_weekly", macd(weekly), &wk_as_of);
+        input.macd_monthly = available("macd_monthly", macd(monthly), &mo_as_of);
     }
 
     fn full_input(index: &str, as_of: &str, pe_pct: f64, trend_up: bool) -> CompassInput {
@@ -2106,5 +2114,18 @@ mod tests {
         div_input.dy_spread = available("index_dy_spread", -1.2, AS_OF);
         let a_div = assess(&div_input).unwrap();
         assert_eq!(a_div.valuation.state, ValuationState::Overvalued);
+    }
+
+    #[test]
+    fn check_completed_macd_rejects_mid_week_and_mid_month_even_when_earlier_than_eval() {
+        let mut wk_input = full_input("000300", "2026-12-03", 0.5, true);
+        wk_input.macd_weekly = available("macd_weekly", macd(1.0), "2026-12-02");
+        let err_wk = assess(&wk_input).expect_err("周三未完成周线在周四评估必须拒绝");
+        assert!(err_wk.contains(R_FEATURE_BAR_INCOMPLETE), "{err_wk}");
+
+        let mut mo_input = full_input("000300", "2026-12-15", 0.5, true);
+        mo_input.macd_monthly = available("macd_monthly", macd(1.0), "2026-12-14");
+        let err_mo = assess(&mo_input).expect_err("月中未完成月线在次日评估必须拒绝");
+        assert!(err_mo.contains(R_FEATURE_BAR_INCOMPLETE), "{err_mo}");
     }
 }

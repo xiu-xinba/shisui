@@ -684,11 +684,28 @@ pub fn compute_multi_period_quality(
         }
 
         let latest_m = compute_financials(latest);
-        if let (Some(roe), Some(debt)) = (report_roe_pct(latest), latest_m.debt_ratio) {
+        let (debt_opt, debt_is_proxy) = match latest_m.debt_ratio {
+            Some(d) => (Some(d), false),
+            None => {
+                let liab = latest.fields.get("total_liabilities").and_then(|v| v.value).filter(|v| v.is_finite() && *v >= 0.0);
+                let eq = latest.fields.get("equity").and_then(|v| v.value).filter(|v| v.is_finite() && *v > 0.0);
+                match (liab, eq) {
+                    (Some(l), Some(e)) => (Some(l / (l + e) * 100.0), true),
+                    _ => (None, false),
+                }
+            }
+        };
+        if let (Some(roe), Some(debt)) = (report_roe_pct(latest), debt_opt) {
             if roe >= 15.0 && debt >= 70.0 {
                 out.high_leverage_roe_warning = true;
-                out.warnings
-                    .push("非金融企业高 ROE 伴随高资产负债率(>=70%)风险观测".into());
+                if debt_is_proxy {
+                    out.warnings.push(
+                        "非金融企业高 ROE 伴随高代理资产负债率[负债/(负债+净资产)>=70%]风险观测（缺少 total_assets，仅供参考）".into(),
+                    );
+                } else {
+                    out.warnings
+                        .push("非金融企业高 ROE 伴随高资产负债率(>=70%)风险观测".into());
+                }
             }
         }
     }
@@ -726,7 +743,8 @@ pub fn compute_multi_period_quality(
             .dividend_cash
             .filter(|v| v.is_finite())
             .or_else(|| report_field(r, "dividend_cash"))
-            .or_else(|| report_field(r, "dividend_yield"));
+            .or_else(|| report_field(r, "dividend_yield"))
+            .or_else(|| report_field(r, "dividend_per_share"));
         if let Some(val) = d {
             has_div_field = true;
             if val > 0.0 {
@@ -1069,10 +1087,9 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
             errs.push("发现条目过长".into());
         }
     }
-    // 所有会进入 Markdown 的文本都做禁用表述检查；不只看 overview/findings。
-    let banned = ["买入", "卖出", "加仓", "减仓", "目标价", "收益预测", "保证收益"];
-    let mut markdown_text = String::new();
-    for text in [
+    // 所有会进入 Markdown 的文本逐字段独立做禁用表述检查，防止跨字段拼接误放行或误伤。
+    let banned = ["买入", "卖出", "加仓", "减仓", "目标价", "收益预测", "保证收益", "仓位", "评分"];
+    let mut fields_to_scan: Vec<&str> = vec![
         &r.title,
         &r.scope,
         &r.overview,
@@ -1084,20 +1101,14 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
         &s.rule_version,
         &s.eval_date,
         &s.scope,
-    ] {
-        markdown_text.push_str(text);
-        markdown_text.push(' ');
-    }
+    ];
     if let Some(reason) = &r.degradation_reason {
-        markdown_text.push_str(reason);
-        markdown_text.push(' ');
+        fields_to_scan.push(reason);
     }
     for f in &r.findings {
-        markdown_text.push_str(&f.text);
-        markdown_text.push(' ');
+        fields_to_scan.push(&f.text);
         for id in &f.evidence_ids {
-            markdown_text.push_str(id);
-            markdown_text.push(' ');
+            fields_to_scan.push(id);
         }
     }
     for text in r
@@ -1106,11 +1117,10 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
         .chain(r.gaps.iter())
         .chain(r.checklist.iter())
     {
-        markdown_text.push_str(text);
-        markdown_text.push(' ');
+        fields_to_scan.push(text);
     }
     for b in banned {
-        if contains_unnegated_banned(&markdown_text, b) {
+        if fields_to_scan.iter().any(|field| contains_unnegated_banned(field, b)) {
             errs.push(format!("包含禁止表述：{b}"));
         }
     }
@@ -1134,23 +1144,71 @@ pub fn parse_financial_json(text: &str) -> Result<FinancialReport, String> {
     Ok(f)
 }
 
+fn parse_research_csv_line(line: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            if !cur.trim().is_empty() {
+                return Err("CSV 引号格式非法".into());
+            }
+            in_quotes = true;
+        } else if ch == ',' {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if in_quotes {
+        return Err("CSV 引号未闭合".into());
+    }
+    out.push(cur.trim().to_string());
+    Ok(out)
+}
+
 pub fn parse_financial_csv(text: &str) -> Result<FinancialReport, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = lines.next().ok_or("CSV 为空")?;
-    let heads: Vec<&str> = header.split(',').map(|s| s.trim()).collect();
+    let heads = parse_research_csv_line(header)?;
     let row = lines.next().ok_or("CSV 缺少数据行")?;
-    let vals: Vec<&str> = row.split(',').map(|s| s.trim()).collect();
+    if lines.next().is_some() {
+        return Err("单期财报 CSV 仅支持 1 条数据行，请改用上证50 多行导入".into());
+    }
+    let vals = parse_research_csv_line(row)?;
     let mut f = FinancialReport { version: FINANCIAL_VERSION.into(), ..Default::default() };
     let mut fields = std::collections::BTreeMap::new();
     for (i, h) in heads.iter().enumerate() {
-        let v = vals.get(i).copied().unwrap_or("");
-        match *h {
+        let v = vals.get(i).map(String::as_str).unwrap_or("");
+        match h.as_str() {
             "code" => f.code = v.into(), "market" => f.market = v.into(), "company" => f.company = v.into(),
             "period" => f.period = v.into(), "disclosed_at" => f.disclosed_at = v.into(),
             "currency" => f.currency = v.into(), "unit" => f.unit = v.into(), "scope" => f.scope = v.into(),
             "announcement_url" => f.announcement_url = v.into(),
             other => {
-                let num = if v.is_empty() { None } else { Some(v.parse::<f64>().map_err(|_| format!("字段 {other} 不是数字：{v}"))?) };
+                let num = if v.is_empty() {
+                    None
+                } else {
+                    let parsed = v.parse::<f64>().map_err(|_| format!("字段 {other} 不是数字：{v}"))?;
+                    if !parsed.is_finite() {
+                        return Err(format!("字段 {other} 不是有限数字：{v}"));
+                    }
+                    Some(parsed)
+                };
                 fields.insert(other.to_string(), FinancialValue { value: num, raw: v.into(), page: None });
             }
         }
@@ -1171,8 +1229,14 @@ pub fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if !["CNY"].contains(&f.currency.as_str()) { return Err("首版只支持 CNY".into()); }
     let mult = match f.unit.as_str() { "元" => 1.0, "万元" => 10_000.0, "亿元" => 100_000_000.0, _ => return Err("单位必须是 元/万元/亿元".into()) };
     if !f.normalized {
-        for v in f.fields.values_mut() {
-            if let Some(x) = v.value { v.value = Some(x * mult); }
+        for (k, v) in f.fields.iter_mut() {
+            if let Some(x) = v.value {
+                let scaled = x * mult;
+                if !scaled.is_finite() {
+                    return Err(format!("字段 {k} 单位换算后溢出或非有限值"));
+                }
+                v.value = Some(scaled);
+            }
             v.raw = if v.raw.is_empty() { v.value.map(|x| x.to_string()).unwrap_or_default() } else { v.raw.clone() };
         }
         f.normalized = true;
@@ -1383,9 +1447,34 @@ mod tests {
             .any(|e| e.contains("范围与快照范围不一致")));
 
         let mut r = deterministic_report(&s);
-        r.scope = "其他".into();
+        r.overview = "无".into();
+        r.checklist = vec!["买入".into()];
         validate_report(&mut r, &s);
-        assert!(r.validation_errors.iter().any(|e| e.contains("研报范围无效")));
+        assert!(r.validation_errors.iter().any(|e| e.contains("包含禁止表述")), "跨字段不得拼接放行");
+        let mut r2 = deterministic_report(&s);
+        r2.overview = "综合评分 85，建议调整仓位".into();
+        validate_report(&mut r2, &s);
+        assert!(r2.validation_errors.iter().any(|e| e.contains("评分")), "{:?}", r2.validation_errors);
+        assert!(r2.validation_errors.iter().any(|e| e.contains("仓位")), "{:?}", r2.validation_errors);
+    }
+
+    #[test]
+    fn parse_financial_csv_handles_bom_quotes_and_rejects_multi_row_or_overflow() {
+        let bom_csv = "\u{feff}code,market,company,period,disclosed_at,currency,unit,scope,revenue\n600519,SH,\"贵州,茅台\",2025-12-31,2026-04-01,CNY,万元,consolidated,100\n";
+        let f = parse_financial_csv(bom_csv).unwrap();
+        assert_eq!(f.company, "贵州,茅台");
+        assert_eq!(f.fields["revenue"].value, Some(1_000_000.0));
+        let multi = "code,market,company,period,currency,unit,revenue\n600519,SH,A,2025-12-31,CNY,元,1\n600519,SH,A,2024-12-31,CNY,元,2\n";
+        assert!(parse_financial_csv(multi).is_err());
+        let inf_csv = "code,market,company,period,currency,unit,revenue\n600519,SH,A,2025-12-31,CNY,亿元,1e305\n";
+        assert!(parse_financial_csv(inf_csv).is_err());
+        let mut dps_only = make_annual_report("2024-12-31", "2025-04-01", 100.0, 500.0, 120.0, 20.0);
+        dps_only.dividend_cash = None;
+        dps_only.total_shares = None;
+        dps_only.fields.insert("dividend_per_share".into(), FinancialValue { value: Some(0.5), raw: "0.5".into(), page: None });
+        let q = compute_multi_period_quality(&FinancialSeries { code: "600519".into(), name: "A".into(), industry: None, is_financial_sector: None, reports: vec![dps_only] }, "2025-05-01", true);
+        assert_eq!(q.dividend_years, 1);
+        assert_eq!(q.dividend_continuity, Some(1.0));
     }
 
     #[test]
@@ -1664,5 +1753,25 @@ mod tests {
         assert_eq!(live_list.len(), 2);
         assert!(live_warns.iter().any(|w| w.contains("MISSING_DISCLOSED_AT_LIVE_WARNING")));
         assert!(live_warns.iter().any(|w| w.contains("LOOKAHEAD_DISCLOSED_AT_EXCLUDED")));
+    }
+
+    #[test]
+    fn high_leverage_roe_warning_activates_via_proxy_when_total_assets_missing() {
+        let mut r = make_annual_report("2025-12-31", "2026-04-01", 100.0, 100.0, 100.0, 25.0);
+        r.fields.remove("total_assets");
+        r.fields.insert(
+            "total_liabilities".into(),
+            FinancialValue { value: Some(900.0), raw: "900".into(), page: None },
+        );
+        let series = FinancialSeries {
+            code: "600001".into(),
+            name: "高杠杆示例".into(),
+            industry: Some("制造业".into()),
+            is_financial_sector: Some(false),
+            reports: vec![r],
+        };
+        let q = compute_multi_period_quality(&series, "2026-12-16", false);
+        assert!(q.high_leverage_roe_warning, "缺少 total_assets 时应使用代理负债率触发高杠杆 ROE 预警");
+        assert!(q.warnings.iter().any(|w| w.contains("代理资产负债率")), "warnings={:?}", q.warnings);
     }
 }

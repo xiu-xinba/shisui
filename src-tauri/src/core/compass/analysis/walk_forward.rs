@@ -257,37 +257,49 @@ fn select_oos_indices(
         SamplingMode::MonthlyEnd => {
             let mut last_bucket: Option<(i32, u32)> = None;
             let mut last_idx = None;
+            let min_gap = config.horizon.max(1);
+            let mut push_non_overlapping = |idx: usize| {
+                if out.last().is_none_or(|prev| idx.saturating_sub(*prev) >= min_gap) {
+                    out.push(idx);
+                }
+            };
             for (idx, item) in inputs.iter().enumerate().skip(config.split_index) {
                 let d = parse_date(&item.as_of)?;
                 let bucket = (d.year(), d.month());
                 if last_bucket != Some(bucket) {
                     if let Some(prev_idx) = last_idx {
-                        out.push(prev_idx);
+                        push_non_overlapping(prev_idx);
                     }
                     last_bucket = Some(bucket);
                 }
                 last_idx = Some(idx);
             }
             if let Some(prev_idx) = last_idx {
-                out.push(prev_idx);
+                push_non_overlapping(prev_idx);
             }
         }
         SamplingMode::QuarterlyEnd => {
             let mut last_bucket: Option<(i32, u32)> = None;
             let mut last_idx = None;
+            let min_gap = config.horizon.max(1);
+            let mut push_non_overlapping = |idx: usize| {
+                if out.last().is_none_or(|prev| idx.saturating_sub(*prev) >= min_gap) {
+                    out.push(idx);
+                }
+            };
             for (idx, item) in inputs.iter().enumerate().skip(config.split_index) {
                 let d = parse_date(&item.as_of)?;
                 let bucket = (d.year(), (d.month() - 1) / 3);
                 if last_bucket != Some(bucket) {
                     if let Some(prev_idx) = last_idx {
-                        out.push(prev_idx);
+                        push_non_overlapping(prev_idx);
                     }
                     last_bucket = Some(bucket);
                 }
                 last_idx = Some(idx);
             }
             if let Some(prev_idx) = last_idx {
-                out.push(prev_idx);
+                push_non_overlapping(prev_idx);
             }
         }
     }
@@ -454,8 +466,10 @@ pub fn walk_forward(
             let mut positive_folds = 0usize;
             for fold in &folds {
                 if let Some(st) = fold.by_state.iter().find(|s| s.state == state) {
-                    folds_present += 1;
                     total_samples += st.samples;
+                    if st.status == Status::Available {
+                        folds_present += 1;
+                    }
                     if let Some(med) = st.median_price_return {
                         medians.push(med);
                         if med > 0.0 {
@@ -532,7 +546,11 @@ mod tests {
 
     fn wf_input(index: &str, as_of: &str, pe_pct: f64) -> CompassInput {
         let mut input = CompassInput::empty(index, as_of);
-        let macd_as_of = (NaiveDate::parse_from_str(as_of, "%Y-%m-%d").unwrap()
+        let d = NaiveDate::parse_from_str(as_of, "%Y-%m-%d").unwrap();
+        let wk_as_of = (d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64 + 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mo_as_of = (NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap()
             - chrono::Duration::days(1))
         .format("%Y-%m-%d")
         .to_string();
@@ -563,7 +581,7 @@ mod tests {
                 hist: 1.0,
                 bars_used: 60,
             },
-            &macd_as_of,
+            &wk_as_of,
             "fixture",
         );
         input.macd_monthly = Feature::available(
@@ -574,7 +592,7 @@ mod tests {
                 hist: 1.0,
                 bars_used: 60,
             },
-            &macd_as_of,
+            &mo_as_of,
             "fixture",
         );
         input
@@ -722,5 +740,24 @@ mod tests {
         inputs.swap(3, 4);
         let err = walk_forward(&inputs, &prices, &WalkForwardConfig::new(2, 2)).unwrap_err();
         assert!(err.contains(R_INPUT_NOT_SORTED), "{err}");
+    }
+
+    #[test]
+    fn monthly_and_quarterly_end_enforce_non_overlapping_horizon_gap() {
+        let (inputs, _) = series(600);
+        for mode in [SamplingMode::MonthlyEnd, SamplingMode::QuarterlyEnd] {
+            let mut cfg = WalkForwardConfig::new(0, 120);
+            cfg.sampling_mode = mode;
+            let idx = select_oos_indices(&inputs, &cfg).unwrap();
+            assert!(idx.len() >= 2, "{mode:?} should produce at least 2 samples");
+            for pair in idx.windows(2) {
+                assert!(
+                    pair[1] - pair[0] >= 120,
+                    "{mode:?} overlapped: {:?} gap={}",
+                    pair,
+                    pair[1] - pair[0]
+                );
+            }
+        }
     }
 }

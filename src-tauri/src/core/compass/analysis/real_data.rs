@@ -288,18 +288,26 @@ struct PeSeriesOutcome {
     reason: Option<&'static str>,
 }
 
-fn distinct_positive(values: &[f64]) -> Vec<f64> {
+fn distinct_positive_bounded(values: &[f64], max_val: f64) -> Vec<f64> {
     let mut out: Vec<f64> = Vec::new();
     for value in values {
-        if value.is_finite() && *value > 0.0 && !out.iter().any(|v| (*v - *value).abs() < 1e-9) {
+        if value.is_finite()
+            && *value > 0.0
+            && *value <= max_val
+            && !out.iter().any(|v| (*v - *value).abs() < 1e-9)
+        {
             out.push(*value);
         }
     }
     out
 }
 
+fn distinct_positive(values: &[f64]) -> Vec<f64> {
+    distinct_positive_bounded(values, f64::INFINITY)
+}
+
 /// PE 序列：同日不同值 → 冲突；最新行无效/为空不得回退旧值；
-/// 最新有效日必须等于评估日；分位窗口只用无冲突的有效 PE。
+/// 最新有效日必须等于评估日；分位窗口只用无冲突且全值域有效的 PE（与 walk-forward 同口径）。
 fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
     let Ok(eval) = parse_date(date) else {
         return PeSeriesOutcome {
@@ -310,108 +318,8 @@ fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
             reason: Some(R_PE_HISTORY_MISSING),
         };
     };
-    let start = years_before(
-        eval,
-        crate::core::compass::PE_PERCENTILE_WINDOW_YEARS as i32,
-    )
-    .format("%Y-%m-%d")
-    .to_string();
-    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (raw_date, value) in series {
-        let Some(day) = normalize_date(raw_date) else {
-            continue;
-        };
-        if day.as_str() > date {
-            continue;
-        }
-        by_date.entry(day).or_default().push(*value);
-    }
-    let Some((latest_date, latest_values)) = by_date
-        .iter()
-        .next_back()
-        .map(|(date, values)| (date.clone(), values.clone()))
-    else {
-        return PeSeriesOutcome {
-            latest: None,
-            as_of: None,
-            percentile: None,
-            status: Status::Missing,
-            reason: Some(R_PE_HISTORY_MISSING),
-        };
-    };
-    let conflicts: Vec<String> = by_date
-        .iter()
-        .filter(|(_, values)| distinct_positive(values).len() > 1)
-        .map(|(date, _)| date.clone())
-        .collect();
-    let latest_unique = distinct_positive(&latest_values);
-    if conflicts.iter().any(|date| date == &latest_date) {
-        return PeSeriesOutcome {
-            latest: None,
-            as_of: Some(latest_date),
-            percentile: None,
-            status: Status::Missing,
-            reason: Some(R_PE_DATE_CONFLICT),
-        };
-    }
-    if latest_values.iter().any(|value| {
-        !value.is_finite() || *value <= 0.0 || *value > crate::core::valuation::PE_MAX
-    }) {
-        return PeSeriesOutcome {
-            latest: None,
-            as_of: Some(latest_date),
-            percentile: None,
-            status: Status::Missing,
-            reason: Some(R_PE_LATEST_INVALID),
-        };
-    }
-    let Some(latest) = latest_unique.first().copied() else {
-        return PeSeriesOutcome {
-            latest: None,
-            as_of: Some(latest_date),
-            percentile: None,
-            status: Status::Missing,
-            reason: Some(R_PE_LATEST_INVALID),
-        };
-    };
-    if latest_date != date {
-        return PeSeriesOutcome {
-            latest: None,
-            as_of: Some(latest_date),
-            percentile: None,
-            status: Status::Stale,
-            reason: Some(R_PE_STALE),
-        };
-    }
-    let mut values = Vec::new();
-    for (day, rows) in &by_date {
-        if day.as_str() < start.as_str() || conflicts.iter().any(|conflict| conflict == day) {
-            continue;
-        }
-        let unique = distinct_positive(rows);
-        if unique.len() == 1 {
-            values.push(unique[0]);
-        }
-    }
-    if values.len() < PE_MIN_SAMPLES {
-        return PeSeriesOutcome {
-            latest: Some(latest),
-            as_of: Some(latest_date),
-            percentile: None,
-            status: Status::InsufficientSample,
-            reason: Some(R_SAMPLE_INSUFFICIENT),
-        };
-    }
-    PeSeriesOutcome {
-        latest: Some(latest),
-        as_of: Some(latest_date),
-        percentile: Some(Percentile {
-            pct: percentile_of(&values, latest),
-            sample: values.len(),
-        }),
-        status: Status::Available,
-        reason: None,
-    }
+    let (pe_days, _) = precompute_pe_days(series);
+    pe_outcome_from_slices(&pe_days, date, eval)
 }
 
 fn pe_feature_from_outcome(outcome: &PeSeriesOutcome) -> Feature<f64> {
@@ -468,6 +376,14 @@ fn price_percentile_from_slices(dates: &[String], closes: &[f64], date: &str) ->
         };
     }
     let current = *slice_closes.last().expect("非空切片");
+    if last_date != date {
+        return PctOutcome {
+            value: None,
+            as_of: Some(last_date),
+            status: Status::Stale,
+            reason: Some(R_PRICE_HISTORY_INSUFFICIENT),
+        };
+    }
     PctOutcome {
         value: Some(Percentile {
             pct: percentile_of(slice_closes, current),
@@ -600,6 +516,9 @@ fn value_map(series: &[(String, f64)], eval: &str) -> BTreeMap<String, f64> {
     by_date
         .into_iter()
         .filter_map(|(date, values)| {
+            if values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return None;
+            }
             let unique = distinct_positive(&values);
             if unique.len() == 1 {
                 Some((date, unique[0]))
@@ -686,7 +605,7 @@ fn precompute_valuation_days(
     let mut days = Vec::with_capacity(by_date.len());
     let mut valid = Vec::with_capacity(by_date.len());
     for (date, rows) in by_date {
-        let unique = distinct_positive(&rows);
+        let unique = distinct_positive_bounded(&rows, max_val);
         let conflict = unique.len() > 1;
         let latest_invalid = rows
             .iter()
@@ -696,8 +615,10 @@ fn precompute_valuation_days(
         } else {
             None
         };
-        if let Some(val) = unique_positive {
-            valid.push((date.clone(), val));
+        if !conflict && !latest_invalid {
+            if let Some(val) = unique_positive {
+                valid.push((date.clone(), val));
+            }
         }
         days.push(PrecomputedPeDay {
             date,
@@ -765,7 +686,7 @@ fn pb_outcome_from_slices(days: &[PrecomputedPeDay], date: &str, eval: NaiveDate
     let lo = days[..end].partition_point(|e| e.date.as_str() < start.as_str());
     let values: Vec<f64> = days[lo..end]
         .iter()
-        .filter(|e| !e.conflict)
+        .filter(|e| !e.conflict && !e.latest_invalid)
         .filter_map(|e| e.unique_positive)
         .collect();
     if values.len() < PE_MIN_SAMPLES {
@@ -964,25 +885,24 @@ fn etf_liquidity_feature(parts: &IndexParts, date: &str) -> Feature<f64> {
     if date < e.verified_at.as_str() {
         return Feature::missing("etf_liquidity_20d", R_HISTORICAL_PRODUCT, "—");
     }
-    let mut amounts: Vec<(String, f64)> = Vec::new();
+    let mut by_date: BTreeMap<String, f64> = BTreeMap::new();
     for p in &parts.etf_daily {
         let Some(d) = normalize_date(&p.date) else { continue };
         if d.as_str() > date {
             continue;
         }
-        if let Some(amt) = p.amount_yi.filter(|a| a.is_finite() && *a > 0.0) {
-            amounts.push((d, amt));
+        if let Some(amt) = p.amount_yi.filter(|a| a.is_finite() && *a >= 0.0) {
+            by_date.insert(d, amt);
         }
     }
-    if amounts.is_empty() {
+    if by_date.is_empty() {
         return Feature::missing(
             "etf_liquidity_20d",
             crate::core::compass::R_NO_ETF_AMOUNT_HISTORY,
             "—",
         );
     }
-    amounts.sort_by(|a, b| a.0.cmp(&b.0));
-    amounts.dedup_by(|a, b| a.0 == b.0);
+    let amounts: Vec<(String, f64)> = by_date.into_iter().collect();
     if amounts.len() < 20 {
         return Feature {
             metric: "etf_liquidity_20d",
@@ -1192,7 +1112,7 @@ fn precompute_pe_days(series: &[(String, f64)]) -> (Vec<PrecomputedPeDay>, Vec<(
     let mut days = Vec::with_capacity(by_date.len());
     let mut valid = Vec::with_capacity(by_date.len());
     for (date, rows) in by_date {
-        let unique = distinct_positive(&rows);
+        let unique = distinct_positive_bounded(&rows, crate::core::valuation::PE_MAX);
         let conflict = unique.len() > 1;
         let latest_invalid = rows.iter().any(|value| {
             !value.is_finite() || *value <= 0.0 || *value > crate::core::valuation::PE_MAX
@@ -1202,8 +1122,10 @@ fn precompute_pe_days(series: &[(String, f64)]) -> (Vec<PrecomputedPeDay>, Vec<(
         } else {
             None
         };
-        if let Some(val) = unique_positive {
-            valid.push((date.clone(), val));
+        if !conflict && !latest_invalid {
+            if let Some(val) = unique_positive {
+                valid.push((date.clone(), val));
+            }
         }
         days.push(PrecomputedPeDay {
             date,
@@ -1226,6 +1148,9 @@ fn precompute_value_series(series: &[(String, f64)]) -> Vec<(String, f64)> {
     by_date
         .into_iter()
         .filter_map(|(date, values)| {
+            if values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return None;
+            }
             let unique = distinct_positive(&values);
             if unique.len() == 1 {
                 Some((date, unique[0]))
@@ -1292,7 +1217,7 @@ fn pe_outcome_from_slices(pe_days: &[PrecomputedPeDay], date: &str, eval: NaiveD
     let lo = pe_days[..end].partition_point(|e| e.date.as_str() < start.as_str());
     let values: Vec<f64> = pe_days[lo..end]
         .iter()
-        .filter(|e| !e.conflict)
+        .filter(|e| !e.conflict && !e.latest_invalid)
         .filter_map(|e| e.unique_positive)
         .collect();
     if values.len() < PE_MIN_SAMPLES {
@@ -1544,13 +1469,11 @@ pub fn build_inputs(parts: &IndexParts) -> Result<Vec<CompassInput>, String> {
     let (pb_days, _) = precompute_valuation_days(&parts.pb, 200.0);
     let bond_valid = precompute_value_series(&parts.bond);
     let div_valid = precompute_value_series(&parts.dividend);
-    let mut div_sorted: Vec<(String, f64)> = parts
-        .dividend
+    let div_sorted: Vec<(String, f64)> = div_valid
         .iter()
         .filter(|(_, v)| v.is_finite() && *v >= 0.0 && *v <= crate::core::valuation::YIELD_MAX)
         .cloned()
         .collect();
-    div_sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut inputs = Vec::with_capacity(sorted_points.len() - MIN_MA200_SAMPLES);
     for idx in MIN_MA200_SAMPLES..sorted_points.len() {
@@ -1663,6 +1586,7 @@ fn coverage(input: &CompassInput) -> Vec<FeatureCoverage> {
         coverage_of(&input.margin),
         coverage_of(&input.margin_pct_float),
         coverage_of(&input.ah_premium),
+        coverage_of(&input.ah_premium_pct),
         coverage_of(&input.valuation_scissors),
         coverage_of(&input.breadth),
         coverage_of(&input.quality.roe),
@@ -2206,7 +2130,7 @@ pub fn walkforward_report_summary_from_dir(dir: &Path) -> CompassWalkforwardRepo
                 .unwrap_or_default()
             {
                 if let Some(reason) = gap.get("reason").and_then(|v| v.as_str()) {
-                    gaps.push(reason.to_string());
+                    gaps.push(sanitize_gap(reason));
                 }
             }
         }
@@ -3038,5 +2962,35 @@ mod tests {
         for (a, b) in fast.iter().zip(expected.iter()) {
             assert_eq!(format!("{a:?}"), format!("{b:?}"), "as_of={}", a.as_of);
         }
+    }
+
+    #[test]
+    fn pe_series_outcome_excludes_historical_out_of_domain_and_mixed_invalid_days() {
+        let eval_date = "2026-12-16";
+        let eval = parse_date(eval_date).unwrap();
+        let mut series = Vec::new();
+        for i in 0..500 {
+            let d = (eval - chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+            series.push((d, 15.0));
+        }
+        // 在历史窗口内混入 100 天 PE > PE_MAX 的异常值
+        for i in 500..600 {
+            let d = (eval - chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+            series.push((d, 20_000.0));
+        }
+        let live = pe_series_outcome(&series, eval_date);
+        let (days, pe_valid) = precompute_pe_days(&series);
+        let wf = pe_outcome_from_slices(&days, eval_date, eval);
+        assert_eq!(live.percentile.as_ref().map(|p| p.sample), Some(500));
+        assert_eq!(wf.percentile.as_ref().map(|p| p.sample), Some(500));
+        assert_eq!(pe_valid.len(), 500);
+
+        let mixed = vec![
+            ("2026-12-15".to_string(), 12.0),
+            ("2026-12-15".to_string(), -5.0),
+        ];
+        assert!(precompute_pe_days(&mixed).1.is_empty());
+        assert!(value_map(&mixed, "2026-12-16").is_empty());
+        assert!(precompute_value_series(&mixed).is_empty());
     }
 }

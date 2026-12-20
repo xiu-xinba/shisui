@@ -90,17 +90,20 @@ fn data_rows(text: &str) -> Result<Vec<Value>> {
         let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("unknown");
         return Err(anyhow!("东财财报接口返回失败：{msg}"));
     }
-    Ok(v.pointer("/result/data")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default())
+    match v.get("result") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(res) => match res.get("data") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(arr)) => Ok(arr.clone()),
+            Some(_) => Err(anyhow!("东财财报接口 result.data 非数组")),
+        },
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StockMeta {
     pub company: Option<String>,
     pub industry: Option<String>,
-    pub total_shares: Option<f64>,
 }
 
 pub fn parse_stock_quote_meta(text: &str) -> StockMeta {
@@ -113,7 +116,6 @@ pub fn parse_stock_quote_meta(text: &str) -> StockMeta {
     StockMeta {
         company: json_str_field(data, &["f58"]),
         industry: json_str_field(data, &["f127"]),
-        total_shares: json_f64_field(data, &["f84"]).filter(|s| *s > 0.0),
     }
 }
 
@@ -128,6 +130,7 @@ struct MergedPeriod {
     operating_cash_flow: Option<f64>,
     capex: Option<f64>,
     equity: Option<f64>,
+    total_assets: Option<f64>,
     total_liabilities: Option<f64>,
     total_shares: Option<f64>,
     roe_pct: Option<f64>,
@@ -169,10 +172,10 @@ pub fn parse_eastmoney_financial_bundle(
     bonus_json: Option<&str>,
     meta: Option<StockMeta>,
 ) -> Result<FinancialSeries> {
-    let income_rows = data_rows(income_json)?;
-    let cashflow_rows = data_rows(cashflow_json).unwrap_or_default();
-    let balance_rows = data_rows(balance_json).unwrap_or_default();
-    let main_rows = data_rows(main_json).unwrap_or_default();
+    let income_rows = data_rows(income_json).map_err(|e| anyhow!("利润表解析失败：{e}"))?;
+    let cashflow_rows = data_rows(cashflow_json).map_err(|e| anyhow!("现金流表解析失败：{e}"))?;
+    let balance_rows = data_rows(balance_json).map_err(|e| anyhow!("资产负债表解析失败：{e}"))?;
+    let main_rows = data_rows(main_json).map_err(|e| anyhow!("主要指标解析失败：{e}"))?;
     let bonus_rows = bonus_json
         .and_then(|t| data_rows(t).ok())
         .unwrap_or_default();
@@ -180,7 +183,6 @@ pub fn parse_eastmoney_financial_bundle(
     let mut periods: BTreeMap<String, MergedPeriod> = BTreeMap::new();
     let mut global_company = meta.as_ref().and_then(|m| m.company.clone());
     let mut global_industry = meta.as_ref().and_then(|m| m.industry.clone());
-    let fallback_shares = meta.as_ref().and_then(|m| m.total_shares);
 
     for row in &income_rows {
         let Some(period) = json_str_field(row, &["REPORT_DATE"]).map(|s| normalize_date(&s)) else {
@@ -231,6 +233,7 @@ pub fn parse_eastmoney_financial_bundle(
         merge_disclosed(e, &period, json_str_field(row, &["NOTICE_DATE"]));
         e.equity =
             json_f64_field(row, &["TOTAL_PARENT_EQUITY", "TOTAL_EQUITY"]).or(e.equity);
+        e.total_assets = json_f64_field(row, &["TOTAL_ASSETS"]).or(e.total_assets);
         e.total_liabilities =
             json_f64_field(row, &["TOTAL_LIABILITIES"]).or(e.total_liabilities);
         e.total_shares = json_f64_field(row, &["SHARE_CAPITAL"])
@@ -332,8 +335,9 @@ pub fn parse_eastmoney_financial_bundle(
             .unwrap_or_default();
         let row_industry = p.industry.clone().or_else(|| industry_name.clone());
         let row_is_fin = is_financial_industry(row_industry.as_deref(), Some(is_fin));
-        let total_shares = p.total_shares.or(fallback_shares);
-        let roe_decimal = p.roe_pct.map(|r| r / 100.0);
+        let total_shares = p.total_shares;
+        // 东财 ROEJQ/ROEKCJQ 已为百分点数（如 36.50 表示 36.50%），与 research.rs / sse50.rs / db.rs 规范一致。
+        let roe_pct = p.roe_pct.filter(|v| v.is_finite());
         let dividend_cash = match (p.dividend_per_share, total_shares) {
             (Some(dps), Some(sh)) if dps.is_finite() && sh.is_finite() => Some(dps * sh),
             _ => None,
@@ -345,10 +349,11 @@ pub fn parse_eastmoney_financial_bundle(
         put_field(&mut fields, "operating_cash_flow", p.operating_cash_flow);
         put_field(&mut fields, "capex", p.capex);
         put_field(&mut fields, "equity", p.equity);
+        put_field(&mut fields, "total_assets", p.total_assets);
         put_field(&mut fields, "total_liabilities", p.total_liabilities);
         put_field(&mut fields, "total_shares", total_shares);
         put_field(&mut fields, "dividend_per_share", p.dividend_per_share);
-        put_field(&mut fields, "roe", roe_decimal);
+        put_field(&mut fields, "roe", roe_pct);
 
         // 与数据库共用按报告期推导的规范枚举，供应商中文标签只作解析线索。
         let report_version = crate::core::db::infer_report_type(&period).to_string();
@@ -368,7 +373,7 @@ pub fn parse_eastmoney_financial_bundle(
             normalized: true,
             industry: row_industry,
             is_financial_sector: Some(row_is_fin),
-            roe: roe_decimal,
+            roe: roe_pct,
             dividend_cash,
             total_shares,
             fields,
@@ -402,7 +407,7 @@ fn require_complete_statements(
     ))
 }
 
-fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, years: u8) -> Result<FinancialSeries> {
+fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, years: u8) -> Result<(FinancialSeries, bool)> {
     let page_size = ((years as usize).clamp(1, 10) * 4 + 8).min(48);
     let income_url = em_report_url("RPT_DMSK_FN_INCOME", code, "REPORT_DATE", page_size);
     let cash_url = em_report_url("RPT_DMSK_FN_CASHFLOW", code, "REPORT_DATE", page_size);
@@ -410,7 +415,7 @@ fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, 
     let main_url = em_report_url("RPT_F10_FINANCE_MAINFINADATA", code, "REPORT_DATE", page_size);
     let bonus_url = em_report_url("RPT_SHAREBONUS_DET", code, "REPORT_DATE", page_size);
     let meta_url = format!(
-        "https://push2.eastmoney.com/api/qt/stock/get?secid={em_prefix}.{code}&fields=f57,f58,f84,f127"
+        "https://push2.eastmoney.com/api/qt/stock/get?secid={em_prefix}.{code}&fields=f57,f58,f127"
     );
 
     let (income_res, cash_res, bal_res, main_res, bonus_res, meta_res) = std::thread::scope(|s| {
@@ -445,6 +450,7 @@ fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, 
     let (income_json, cash_json, bal_json, main_json) =
         require_complete_statements(income_res, cash_res, bal_res, main_res)
             .map_err(|e| anyhow!(e))?;
+    let bonus_available = bonus_res.is_ok();
     let bonus_json = bonus_res.ok();
     let meta = meta_res.ok().map(|t| parse_stock_quote_meta(&t));
 
@@ -459,6 +465,7 @@ fn fetch_eastmoney_financials_online(code: &str, market: &str, em_prefix: &str, 
         bonus_json.as_deref(),
         meta,
     )
+    .map(|series| (series, bonus_available))
 }
 
 fn fetch_cninfo_financials_online(code: &str) -> Result<FinancialSeries> {
@@ -490,46 +497,97 @@ pub fn fetch_stock_financials_at(
     let (norm_code, market, em_prefix) =
         normalize_stock_code(code).map_err(|e| format!("{e}"))?;
     let years_n = years.unwrap_or(5).clamp(1, 10);
-    fetch_stock_financials_with_fetcher(data_dir, &norm_code, SourceRouter::global(), |src| {
-        match src {
+    fetch_stock_financials_with_bundle_fetcher(
+        data_dir,
+        &norm_code,
+        SourceRouter::global(),
+        |src| match src {
             "eastmoney_f10" => {
                 fetch_eastmoney_financials_online(&norm_code, market, em_prefix, years_n)
                     .map_err(|e| format!("{e:#}"))
             }
-            "cninfo" => fetch_cninfo_financials_online(&norm_code).map_err(|e| format!("{e:#}")),
+            "cninfo" => fetch_cninfo_financials_online(&norm_code)
+                .map(|s| (s, false))
+                .map_err(|e| format!("{e:#}")),
             other => Err(format!("未知财报源：{other}")),
-        }
-    })
+        },
+    )
 }
 
+#[cfg(test)]
 fn fetch_stock_financials_with_fetcher<F>(
     data_dir: &std::path::Path,
     norm_code: &str,
     router: &SourceRouter,
-    try_source: F,
+    mut try_source: F,
 ) -> Result<StockFinancialsFetchResult, String>
 where
     F: FnMut(&str) -> Result<FinancialSeries, String>,
 {
     let eval_date = crate::core::data::now_cst().format("%Y-%m-%d").to_string();
-    fetch_stock_financials_with_fetcher_eval(data_dir, norm_code, router, &eval_date, try_source)
+    fetch_stock_financials_with_bundle_fetcher_eval(
+        data_dir,
+        norm_code,
+        router,
+        &eval_date,
+        |src| try_source(src).map(|s| (s, true)),
+    )
 }
 
+#[cfg(test)]
 fn fetch_stock_financials_with_fetcher_eval<F>(
     data_dir: &std::path::Path,
     norm_code: &str,
     router: &SourceRouter,
     eval_date: &str,
-    try_source: F,
+    mut try_source: F,
 ) -> Result<StockFinancialsFetchResult, String>
 where
     F: FnMut(&str) -> Result<FinancialSeries, String>,
 {
+    fetch_stock_financials_with_bundle_fetcher_eval(
+        data_dir,
+        norm_code,
+        router,
+        eval_date,
+        |src| try_source(src).map(|s| (s, true)),
+    )
+}
+
+fn fetch_stock_financials_with_bundle_fetcher<F>(
+    data_dir: &std::path::Path,
+    norm_code: &str,
+    router: &SourceRouter,
+    try_source: F,
+) -> Result<StockFinancialsFetchResult, String>
+where
+    F: FnMut(&str) -> Result<(FinancialSeries, bool), String>,
+{
+    let eval_date = crate::core::data::now_cst().format("%Y-%m-%d").to_string();
+    fetch_stock_financials_with_bundle_fetcher_eval(data_dir, norm_code, router, &eval_date, try_source)
+}
+
+fn fetch_stock_financials_with_bundle_fetcher_eval<F>(
+    data_dir: &std::path::Path,
+    norm_code: &str,
+    router: &SourceRouter,
+    eval_date: &str,
+    mut try_source: F,
+) -> Result<StockFinancialsFetchResult, String>
+where
+    F: FnMut(&str) -> Result<(FinancialSeries, bool), String>,
+{
+    let mut bonus_available_by_source: BTreeMap<String, bool> = BTreeMap::new();
     let outcome = router.route(
         DatasetId::StockFinancials,
         norm_code,
         None,
-        try_source,
+        |src| {
+            try_source(src).map(|(series, bonus_ok)| {
+                bonus_available_by_source.insert(src.to_string(), bonus_ok);
+                series
+            })
+        },
         || {
             let db = ShisuiDb::open_at(data_dir)?;
             let mut series = db.query_stock_financials(norm_code, None)?;
@@ -557,7 +615,15 @@ where
 
     if !outcome.stale {
         if let Ok(mut db) = ShisuiDb::open_at(data_dir) {
-            let _ = db.upsert_stock_financials(&series.reports, &outcome.active_source);
+            let bonus_available = bonus_available_by_source
+                .get(&outcome.active_source)
+                .copied()
+                .unwrap_or(false);
+            let _ = db.upsert_stock_financials_with_options(
+                &series.reports,
+                &outcome.active_source,
+                !bonus_available,
+            );
             let max_period = series.reports.last().map(|r| r.period.as_str());
             let _ = db.record_sync_success(
                 DatasetId::StockFinancials.as_str(),
@@ -667,7 +733,25 @@ mod tests {
         assert!(!multi.is_financial_sector);
         assert!(multi.oe_proxy_latest.is_some());
         assert!(multi.cum_oe_ratio.is_some());
-        assert!(multi.roe_median.unwrap() > 0.25);
+        assert!((multi.roe_median.unwrap() - 34.19).abs() < 1e-6, "ROEJQ 应以百分点数保存与计算: {:?}", multi.roe_median);
+        assert_eq!(multi.consecutive_roe_ge_15, 5);
+    }
+
+    #[test]
+    fn parse_eastmoney_bundle_rejects_corrupt_or_failed_core_tables() {
+        let ok = r#"{"success":true,"result":{"data":[{"REPORT_DATE":"2025-12-31 00:00:00","NOTICE_DATE":"2026-04-01 00:00:00","TOTAL_OPERATE_INCOME":100.0,"PARENT_NETPROFIT":20.0}]}}"#;
+        let fail_biz = r#"{"success":false,"message":"rate limited"}"#;
+        let bad_json = "<html>502 Bad Gateway</html>";
+        let bad_shape = r#"{"success":true,"result":{"data":"not-an-array"}}"#;
+        for (label, cash, bal, main) in [
+            ("cashflow success:false", fail_biz, ok, ok),
+            ("balance corrupt json", ok, bad_json, ok),
+            ("main non-array data", ok, ok, bad_shape),
+        ] {
+            let err = parse_eastmoney_financial_bundle("600519", "SH", 5, ok, cash, bal, main, None, None)
+                .expect_err(label);
+            assert!(!err.to_string().is_empty(), "{label}");
+        }
     }
 
     #[test]
@@ -830,5 +914,105 @@ mod tests {
             assert!(msg.contains("不完整") && msg.contains("不落库"), "{label}: {msg}");
         }
         assert!(require_complete_statements(ok(), ok(), ok(), ok()).is_ok());
+    }
+
+    #[test]
+    fn historical_reports_do_not_backfill_live_total_shares_and_parse_total_assets() {
+        let income = r#"{"success":true,"result":{"data":[
+            {"SECURITY_CODE":"600519","SECURITY_NAME_ABBR":"贵州茅台","INDUSTRY_NAME":"白酒Ⅱ","REPORT_DATE":"2024-12-31 00:00:00","NOTICE_DATE":"2025-04-03 00:00:00","TOTAL_OPERATE_INCOME":174144000000.0,"PARENT_NETPROFIT":86228000000.0},
+            {"SECURITY_CODE":"600519","SECURITY_NAME_ABBR":"贵州茅台","INDUSTRY_NAME":"白酒Ⅱ","REPORT_DATE":"2023-12-31 00:00:00","NOTICE_DATE":"2024-04-03 00:00:00","TOTAL_OPERATE_INCOME":150560000000.0,"PARENT_NETPROFIT":74734000000.0}
+        ]}}"#;
+        let cash = r#"{"success":true,"result":{"data":[]}}"#;
+        let bal = r#"{"success":true,"result":{"data":[
+            {"REPORT_DATE":"2024-12-31 00:00:00","NOTICE_DATE":"2025-04-03 00:00:00","TOTAL_ASSETS":281100000000.0,"TOTAL_EQUITY":233100000000.0,"TOTAL_LIABILITIES":48000000000.0},
+            {"REPORT_DATE":"2023-12-31 00:00:00","NOTICE_DATE":"2024-04-03 00:00:00","TOTAL_ASSETS":257600000000.0,"TOTAL_EQUITY":215600000000.0,"TOTAL_LIABILITIES":42000000000.0,"SHARE_CAPITAL":1256197800.0}
+        ]}}"#;
+        let main = r#"{"success":true,"result":{"data":[]}}"#;
+        let live_meta = parse_stock_quote_meta(
+            r#"{"data":{"f58":"贵州茅台","f127":"白酒Ⅱ","f84":9999999999}}"#,
+        );
+        let series = parse_eastmoney_financial_bundle(
+            "600519",
+            "SH",
+            5,
+            income,
+            cash,
+            bal,
+            main,
+            None,
+            Some(live_meta),
+        )
+        .expect("解析应成功");
+        let r2024 = series.reports.iter().find(|r| r.period == "2024-12-31").unwrap();
+        let r2023 = series.reports.iter().find(|r| r.period == "2023-12-31").unwrap();
+        assert_eq!(r2024.total_shares, None, "历史报告缺失 SHARE_CAPITAL 时不得用实时股本回填");
+        assert!(!r2024.fields.contains_key("total_shares"));
+        assert_eq!(r2024.dividend_cash, None);
+        assert_eq!(
+            r2024.fields.get("total_assets").and_then(|v| v.value),
+            Some(281_100_000_000.0)
+        );
+        assert_eq!(r2023.total_shares, Some(1_256_197_800.0));
+        assert_eq!(
+            r2023.fields.get("total_assets").and_then(|v| v.value),
+            Some(257_600_000_000.0)
+        );
+    }
+
+    #[test]
+    fn bonus_failure_preserves_existing_dividend_per_share_in_sqlite() {
+        use std::path::PathBuf;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("fin-bonus-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seeded = fixture_600519_series();
+        let old_dps = seeded
+            .reports
+            .iter()
+            .find(|r| r.period == "2025-12-31")
+            .and_then(|r| r.fields.get("dividend_per_share"))
+            .and_then(|v| v.value)
+            .expect("fixture 2025 dividend_per_share");
+        {
+            let mut db = ShisuiDb::open_at(&dir).expect("open temp db");
+            db.upsert_stock_financials(&seeded.reports, "eastmoney_f10")
+                .expect("seed stock financials");
+        }
+
+        // 模拟分红表抓取失败：新报告不含 dividend_per_share，且 bonus_available = false。
+        let mut updated = seeded.clone();
+        for r in &mut updated.reports {
+            r.fields.remove("dividend_per_share");
+            r.dividend_cash = None;
+        }
+        let router = SourceRouter::new();
+        let _res = fetch_stock_financials_with_bundle_fetcher_eval(
+            &dir,
+            "600519",
+            &router,
+            "2026-12-16",
+            |src| {
+                if src == "eastmoney_f10" {
+                    Ok((updated.clone(), false))
+                } else {
+                    Err("unused".to_string())
+                }
+            },
+        )
+        .expect("refresh without bonus table should succeed");
+
+        let db = ShisuiDb::open_at(&dir).expect("reopen temp db");
+        let persisted = db.query_stock_financials("600519", None).expect("query persisted");
+        let r2025 = persisted.reports.iter().find(|r| r.period == "2025-12-31").unwrap();
+        let kept_dps = r2025
+            .fields
+            .get("dividend_per_share")
+            .and_then(|v| v.value);
+        assert_eq!(kept_dps, Some(old_dps), "分红表失败时必须保留 SQLite 原有每股分红");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

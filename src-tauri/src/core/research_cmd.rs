@@ -3,6 +3,25 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_PATH_ID_LEN: usize = 128;
+const MAX_LOCAL_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_json_file(path: &std::path::Path, limit: u64, label: &str) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("读取{label}元信息失败：{e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return Err(format!("{label}路径为重解析点/符号链接，拒绝读取"));
+        }
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{label}路径不是普通文件，拒绝读取"));
+    }
+    if meta.len() > limit {
+        return Err(format!("{label}文件超过 {} 字节上限，拒绝读取", limit));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("读取{label}失败：{e}"))
+}
 
 fn reports_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("reports").join("research") }
 fn financials_dir() -> std::path::PathBuf { crate::core::store::data_dir().join("financials") }
@@ -238,7 +257,7 @@ pub fn list_research_reports() -> Result<Vec<Value>, String> {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
-            if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(text) = read_bounded_json_file(&p, MAX_LOCAL_JSON_BYTES, "研报") {
                 if let Ok(b) = serde_json::from_str::<R::ResearchBundle>(&text) {
                     out.push(serde_json::json!({
                         "id": p.file_stem().and_then(|x| x.to_str()).unwrap_or(""),
@@ -266,7 +285,8 @@ fn load_research_bundle_in(dir: &std::path::Path, id: &str) -> Result<R::Researc
     validate_path_id(id)?;
     let path = dir.join(format!("{id}.json"));
     assert_candidate_path_inside(dir, &path, "研报")?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取研报失败：{e}"))?;
+    assert_written_path_inside(dir, &path, "研报")?;
+    let text = read_bounded_json_file(&path, MAX_LOCAL_JSON_BYTES, "研报")?;
     serde_json::from_str(&text).map_err(|e| format!("研报解析失败：{e}"))
 }
 
@@ -336,9 +356,10 @@ pub fn parse_financial_text(text: String, format: String) -> Result<Value, Strin
 pub fn save_financial_report(mut report: R::FinancialReport) -> Result<String, String> {
     let dir = financials_dir();
     let path = save_financial_report_in(&dir, &mut report)?;
-    if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
-        let _ = db.upsert_stock_financials(&[report], "manual_import");
-    }
+    let mut db = crate::core::db::ShisuiDb::open()
+        .map_err(|e| format!("财报文件已保存（{}），但打开数据库失败：{e}", path.display()))?;
+    db.upsert_stock_financials(&[report], "manual_import")
+        .map_err(|e| format!("财报文件已保存（{}），但写入数据库失败：{e}", path.display()))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -376,7 +397,7 @@ pub fn list_financial_reports() -> Result<Vec<R::FinancialReport>, String> {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
-            if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(text) = read_bounded_json_file(&p, 2 * 1024 * 1024, "财报") {
                 if let Ok(f) = serde_json::from_str::<R::FinancialReport>(&text) { out.push(f); }
             }
         }
@@ -398,7 +419,7 @@ pub fn load_financial_series_in(
             if p.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(text) = read_bounded_json_file(&p, 2 * 1024 * 1024, "财报") {
                 if let Ok(f) = serde_json::from_str::<R::FinancialReport>(&text) {
                     if f.code == code {
                         reports.push(f);

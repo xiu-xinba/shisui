@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub const SSE50_INDEX_CODE: &str = "000016";
 pub const SSE50_SNAPSHOT_AS_OF: &str = "2026-12-16";
 pub const CARD_RULE_VERSION: &str = "sse50-card/v1";
+pub const MAX_SSE50_CSV_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE50_CSV_ROWS: usize = 5_000;
 pub const SSE50_CONSTITUENTS_CSV: &str = include_str!("../../../docs/reference/sse50-constituents-2026-12-16.csv");
 pub const UNCLASSIFIED_TEMPLATE: &str = "待归类";
 
@@ -78,6 +80,8 @@ fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
 
 /// 解析并整份校验静态名单。任何缺失/重复/非法字段都拒绝整份，不做容错跳过。
 pub fn parse_constituents_csv(text: &str) -> Result<Vec<Sse50Constituent>, String> {
+    if text.len() > MAX_SSE50_CSV_BYTES { return Err("SSE50_CONSTITUENT_CSV_TOO_LARGE: limit=2MiB".into()); }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let header = lines.next().ok_or("SSE50_CONSTITUENT_HEADER_INVALID:empty")?;
     let heads = parse_csv_line(header)?;
@@ -97,7 +101,7 @@ pub fn parse_constituents_csv(text: &str) -> Result<Vec<Sse50Constituent>, Strin
         let (code, name, as_of, tpl, note) = (&cols[0], &cols[1], &cols[2], &cols[3], &cols[4]);
         if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) { return Err(format!("SSE50_CONSTITUENT_INVALID_CODE:{line_no}:{code}")); }
         if name.is_empty() { return Err(format!("SSE50_CONSTITUENT_EMPTY_NAME:{line_no}")); }
-        if chrono::NaiveDate::parse_from_str(as_of, "%Y-%m-%d").is_err() { return Err(format!("SSE50_CONSTITUENT_INVALID_AS_OF:{line_no}:{as_of}")); }
+        if !crate::core::db::valid_iso_date(as_of) { return Err(format!("SSE50_CONSTITUENT_INVALID_AS_OF:{line_no}:{as_of}")); }
         if !is_known_template_assignment(tpl) { return Err(format!("SSE50_CONSTITUENT_UNKNOWN_TEMPLATE:{tpl}")); }
         if note.is_empty() { return Err(format!("SSE50_CONSTITUENT_EMPTY_SOURCE_NOTE:{line_no}")); }
         if !codes.insert(code.clone()) { return Err(format!("SSE50_CONSTITUENT_DUPLICATE_CODE:{code}")); }
@@ -252,6 +256,10 @@ fn convert_to_financial_report(row: &Sse50PreviewRow, template: &str) -> Result<
 }
 
 fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<ParsedImport, String> {
+    if text.len() > MAX_SSE50_CSV_BYTES {
+        return Err("SSE50_IMPORT_TOO_LARGE: limit=2MiB".to_string());
+    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let header = lines.next().ok_or("SSE50_IMPORT_HEADER_INVALID:empty")?;
     let heads = parse_csv_line(header).map_err(|_| "SSE50_IMPORT_HEADER_INVALID:quote")?;
@@ -260,6 +268,9 @@ fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<ParsedImport, String>
     }
     let raw: Vec<&str> = lines.collect();
     if raw.is_empty() { return Err("SSE50_IMPORT_NO_ROWS".to_string()); }
+    if raw.len() > MAX_SSE50_CSV_ROWS {
+        return Err(format!("SSE50_IMPORT_TOO_MANY_ROWS:{} limit={MAX_SSE50_CSV_ROWS}", raw.len()));
+    }
     let universe = load_static_constituents()?;
     let names: std::collections::BTreeMap<&str, (&str, &str)> = universe.iter().map(|c| (c.code.as_str(), (c.name.as_str(), c.industry_template.as_str()))).collect();
     let mut rows = Vec::new();
@@ -288,10 +299,14 @@ fn parse_sse50_import(db: &ShisuiDb, text: &str) -> Result<ParsedImport, String>
         let report_type = cols[3].trim().to_ascii_lowercase();
         let currency = cols[4].trim().to_ascii_uppercase();
         let unit = cols[5].trim().to_string();
-        let period_date = chrono::NaiveDate::parse_from_str(&period_end, "%Y-%m-%d").ok();
-        if period_date.is_none() { push_import_error(&mut errors, &mut bad_rows, row_no, &code, "period_end", "SSE50_IMPORT_INVALID_DATE", format!("报告期末非法：{period_end}")); }
-        let disclosed_date = chrono::NaiveDate::parse_from_str(&disclosed_at, "%Y-%m-%d").ok();
-        if disclosed_date.is_none() { push_import_error(&mut errors, &mut bad_rows, row_no, &code, "disclosed_at", "SSE50_IMPORT_INVALID_DATE", format!("披露日非法：{disclosed_at}")); }
+        let period_date = crate::core::db::valid_iso_date(&period_end)
+            .then(|| chrono::NaiveDate::parse_from_str(&period_end, "%Y-%m-%d").ok())
+            .flatten();
+        if period_date.is_none() { push_import_error(&mut errors, &mut bad_rows, row_no, &code, "period_end", "SSE50_IMPORT_INVALID_DATE", format!("报告期末非法（需 YYYY-MM-DD）：{period_end}")); }
+        let disclosed_date = crate::core::db::valid_iso_date(&disclosed_at)
+            .then(|| chrono::NaiveDate::parse_from_str(&disclosed_at, "%Y-%m-%d").ok())
+            .flatten();
+        if disclosed_date.is_none() { push_import_error(&mut errors, &mut bad_rows, row_no, &code, "disclosed_at", "SSE50_IMPORT_INVALID_DATE", format!("披露日非法（需 YYYY-MM-DD）：{disclosed_at}")); }
         if let (Some(p), Some(d)) = (period_date, disclosed_date) {
             if d < p { push_import_error(&mut errors, &mut bad_rows, row_no, &code, "disclosed_at", "SSE50_IMPORT_DISCLOSED_BEFORE_PERIOD_END", format!("披露日 {disclosed_at} 早于报告期末 {period_end}")); }
         }
@@ -559,7 +574,7 @@ fn build_quality_card(
         kind: "quality".into(), title: title.into(), conclusion: conclusion.into(), facts, gaps,
         notes: vec![
             format!("模板筛选：{template}。仅用知识截止日前可见的年报（最近 3–5 年），缺失显示「暂无」。"),
-            "偏见筛选线（sse50-card/v1）：ROE 中位数 ≥10%；至少 3 个年度有分红记录；非金融模板累计经营盈余/净利润 ≥0.8 且资产负债率 ≤70%；金融模板豁免前两类现金流/资本开支指标并陈列事实。仅作研究证据筛选，不保证结论。".into(),
+            "研究筛选线（sse50-card/v1）：ROE 中位数 ≥10%；至少 3 个年度有分红记录；非金融模板累计经营盈余/净利润 ≥0.8 且资产负债率 ≤70%；金融模板豁免前两类现金流/资本开支指标并陈列事实。仅作研究证据筛选，不保证结论。".into(),
         ],
     }
 }
@@ -586,20 +601,45 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
     let mut facts = Vec::new();
     let mut gaps = Vec::new();
     let code_facts: Vec<&Sse50ValuationFact> = all_facts.iter().filter(|f| f.stock_code.trim() == code).collect();
-    let mut visible: Option<&Sse50ValuationFact> = None;
+    let cutoff_d = chrono::NaiveDate::parse_from_str(cutoff.trim(), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
+    let mut visible: Option<(chrono::NaiveDate, &Sse50ValuationFact)> = None;
+    let mut same_day_conflict = false;
+    let mut invalid_as_of = false;
     let mut future_seen = false;
     for f in &code_facts {
-        match chrono::NaiveDate::parse_from_str(f.as_of.trim(), "%Y-%m-%d") {
-            Ok(d) => {
-                let cutoff_d = chrono::NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
-                if d <= cutoff_d {
-                    if visible.is_none_or(|prev| f.as_of.as_str() > prev.as_of.as_str()) { visible = Some(f); }
-                } else { future_seen = true; }
+        let trimmed = f.as_of.trim();
+        if !crate::core::db::valid_iso_date(trimmed) {
+            invalid_as_of = true;
+            gaps.push(gap("as_of", "VALUATION_AS_OF_INVALID", "本地估值事实的 as_of 不是合法 YYYY-MM-DD，已忽略"));
+            continue;
+        }
+        let d = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").expect("已校验 ISO 日期");
+        if d <= cutoff_d {
+            match visible {
+                None => {
+                    visible = Some((d, f));
+                    same_day_conflict = false;
+                }
+                Some((prev_d, _)) if d > prev_d => {
+                    visible = Some((d, f));
+                    same_day_conflict = false;
+                }
+                Some((prev_d, prev_f)) if d == prev_d => {
+                    let same = prev_f.pe == f.pe
+                        && prev_f.pb == f.pb
+                        && prev_f.dividend_yield == f.dividend_yield
+                        && prev_f.source.trim() == f.source.trim();
+                    if !same {
+                        same_day_conflict = true;
+                    }
+                }
+                _ => {}
             }
-            Err(_) => { gaps.push(gap("as_of", "VALUATION_AS_OF_INVALID", "本地估值事实的 as_of 不是合法 YYYY-MM-DD，已忽略")); }
+        } else {
+            future_seen = true;
         }
     }
-    let Some(fact) = visible else {
+    let Some((fact_date, fact)) = visible else {
         let reason = if future_seen { "VALUATION_FACT_AFTER_CUTOFF" } else { "VALUATION_FACTS_MISSING" };
         let message = if future_seen { "本地估值事实的日期晚于知识截止日，不可见，不用未来数据或旧值代替" } else { "本机没有该证券已导入/可见的 PE、PB、股息率估值事实；不联网抓取" };
         for (key, label) in [("pe", "PE"), ("pb", "PB"), ("dividend_yield", "股息率")] {
@@ -608,14 +648,24 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
         gaps.push(gap("valuation", reason, message));
         return Sse50CardView { kind: "valuation".into(), title: title.into(), conclusion: "需要更多证据".into(), facts, gaps, notes: vec![format!("估值事实仅取本地导入/已有记录（PE/PB/股息率 + as_of + source），不发起网络请求；as_of={as_of}。")] };
     };
+    let fact_as_of = fact.as_of.trim();
+    if same_day_conflict {
+        let message = format!("同一日期 {fact_as_of} 存在冲突的估值事实，已拒绝对冲突记录择一");
+        for (key, label) in [("pe", "PE"), ("pb", "PB"), ("dividend_yield", "股息率")] {
+            let mut f = fact_missing(key, label, "VALUATION_SAME_DATE_CONFLICT", message.clone());
+            f.as_of = Some(fact_as_of.to_string());
+            facts.push(f);
+        }
+        gaps.push(gap("valuation", "VALUATION_SAME_DATE_CONFLICT", message));
+        return Sse50CardView { kind: "valuation".into(), title: title.into(), conclusion: "需要更多证据".into(), facts, gaps, notes: vec![format!("估值冲突防护（{CARD_RULE_VERSION}）：同日多条不同估值记录必须人工核对后导入。")] };
+    }
     let as_of_date = chrono::NaiveDate::parse_from_str(as_of.trim(), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
-    let fact_date = chrono::NaiveDate::parse_from_str(fact.as_of.trim(), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
     let stale = (as_of_date - fact_date).num_days() > VALUATION_MAX_AGE_DAYS;
     if stale {
-        let message = format!("估值事实日期 {} 距评估日 {} 超过 {} 天，已过期；视同暂无，不冒充最新", fact.as_of, as_of, VALUATION_MAX_AGE_DAYS);
+        let message = format!("估值事实日期 {fact_as_of} 距评估日 {as_of} 超过 {VALUATION_MAX_AGE_DAYS} 天，已过期；视同暂无，不冒充最新");
         for (key, label) in [("pe", "PE"), ("pb", "PB"), ("dividend_yield", "股息率")] {
             let mut f = fact_missing(key, label, "VALUATION_FACT_STALE", message.clone());
-            f.as_of = Some(fact.as_of.clone()); f.source = (!fact.source.trim().is_empty()).then(|| fact.source.clone());
+            f.as_of = Some(fact_as_of.to_string()); f.source = (!fact.source.trim().is_empty()).then(|| fact.source.clone());
             facts.push(f);
         }
         gaps.push(gap("valuation", "VALUATION_FACT_STALE", message));
@@ -623,11 +673,11 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
     }
     let reference = reference.unwrap_or(ValuationReference { pe_min: f64::NAN, pe_max: f64::NAN, pb_min: f64::NAN, pb_max: f64::NAN, dy_min: f64::NAN });
     let mut out_of_range = false;
-    let mut add_metric = |key: &str, label: &str, value: Option<f64>, valid: bool, reason_code: &str, reference_label: String, within: bool| {
+    let mut add_metric = |key: &str, label: &str, value: Option<f64>, valid: bool, missing_reason: &str, invalid_reason: &str, reference_label: String, within: bool| {
         if let Some(v) = value.filter(|_| valid).filter(|v| v.is_finite()) {
             let mut f = fact_available(key, label, if key == "dividend_yield" { format!("{v:.2}%") } else { format!("{v:.2}") });
             f.reference = Some(reference_label.clone());
-            f.as_of = Some(fact.as_of.clone());
+            f.as_of = Some(fact_as_of.to_string());
             f.source = Some(fact.source.clone());
             if !within {
                 out_of_range = true;
@@ -635,22 +685,27 @@ fn build_valuation_card(code: &str, template: &str, as_of: &str, cutoff: &str, a
             }
             facts.push(f);
         } else {
-            let f = fact_missing(key, label, reason_code, "本地估值事实缺少该字段，显示暂无而非猜测");
+            let (reason_code, msg) = if value.is_some() {
+                (invalid_reason, "本地估值事实该字段数值非正或非有限，不作有效估值")
+            } else {
+                (missing_reason, "本地估值事实缺少该字段，显示暂无而非猜测")
+            };
+            let f = fact_missing(key, label, reason_code, msg);
             gaps.push(gap(key, reason_code, f.message.clone().unwrap_or_default()));
             facts.push(f);
         }
     };
-    add_metric("pe", "PE", fact.pe, fact.pe.is_some_and(|v| v > 0.0), "VALUATION_PE_MISSING", format!("{}–{} 倍", reference.pe_min, reference.pe_max), fact.pe.is_some_and(|v| (reference.pe_min..=reference.pe_max).contains(&v)));
-    add_metric("pb", "PB", fact.pb, fact.pb.is_some_and(|v| v > 0.0), "VALUATION_PB_MISSING", format!("{}–{} 倍", reference.pb_min, reference.pb_max), fact.pb.is_some_and(|v| (reference.pb_min..=reference.pb_max).contains(&v)));
-    add_metric("dividend_yield", "股息率", fact.dividend_yield, fact.dividend_yield.is_some_and(|v| v >= 0.0), "VALUATION_DIVIDEND_YIELD_MISSING", format!("≥{}%", reference.dy_min), fact.dividend_yield.is_some_and(|v| v >= reference.dy_min));
+    add_metric("pe", "PE", fact.pe, fact.pe.is_some_and(|v| v.is_finite() && v > 0.0), "VALUATION_PE_MISSING", "VALUATION_PE_NON_POSITIVE", format!("{}–{} 倍", reference.pe_min, reference.pe_max), fact.pe.is_some_and(|v| (reference.pe_min..=reference.pe_max).contains(&v)));
+    add_metric("pb", "PB", fact.pb, fact.pb.is_some_and(|v| v.is_finite() && v > 0.0), "VALUATION_PB_MISSING", "VALUATION_PB_NON_POSITIVE", format!("{}–{} 倍", reference.pb_min, reference.pb_max), fact.pb.is_some_and(|v| (reference.pb_min..=reference.pb_max).contains(&v)));
+    add_metric("dividend_yield", "股息率", fact.dividend_yield, fact.dividend_yield.is_some_and(|v| v.is_finite() && v >= 0.0), "VALUATION_DIVIDEND_YIELD_MISSING", "VALUATION_DIVIDEND_YIELD_NEGATIVE", format!("≥{}%", reference.dy_min), fact.dividend_yield.is_some_and(|v| v >= reference.dy_min));
     let source_ok = !fact.source.trim().is_empty();
     if !source_ok { gaps.push(gap("source", "VALUATION_SOURCE_MISSING", "估值事实缺少来源，不可作为可追溯证据")); }
     let all_available = facts.iter().all(|f| f.status == "available");
-    let conclusion = if all_available && source_ok && !out_of_range { "值得研究" } else { "需要更多证据" };
+    let conclusion = if all_available && source_ok && !out_of_range && !invalid_as_of { "值得研究" } else { "需要更多证据" };
     Sse50CardView {
         kind: "valuation".into(), title: title.into(), conclusion: conclusion.into(), facts, gaps,
         notes: vec![
-            format!("本地估值事实截至 {}，来源：{}；仅用 as_of ≤ 知识截止日 {cutoff} 的可见记录，不联网请求。", fact.as_of, if source_ok { fact.source.as_str() } else { "暂无" }),
+            format!("本地估值事实截至 {fact_as_of}，来源：{}；仅用 as_of ≤ 知识截止日 {cutoff} 的可见记录，不联网请求。", if source_ok { fact.source.as_str() } else { "暂无" }),
             format!("模板参考区间（{CARD_RULE_VERSION}，仅供证据筛选，不保证回报）：PE {}–{} 倍 / PB {}–{} 倍 / 股息率 ≥{}%。缺失或过期显示「暂无」并给原因码。", reference.pe_min, reference.pe_max, reference.pb_min, reference.pb_max, reference.dy_min),
         ],
     }
@@ -694,7 +749,7 @@ fn build_risk_card(
         facts.push(fact_available("profit_record", label, format!("{} 年有净利润记录：最低 {:.2} 亿元，最高 {:.2} 亿元", profits.len(), min / 1e8, max / 1e8)));
     }
     let debt = annual_debt_ratio(reports);
-    let (leverage_label, leverage_note) = if fin { ("杠杆（资产负债率，仅陈列）", "金融模板仅陈列，不设统一阈值") } else { ("杠杆（资产负债率）", "高于 70% 时作为事实观察，不生成评分") };
+    let (leverage_label, leverage_note) = if fin { ("杠杆（资产负债率，仅陈列）", "金融模板仅陈列，不设统一阈值") } else { ("杠杆（资产负债率）", "高于 70% 时作为事实观察，仅供风险核查") };
     match debt {
         Ok(v) => {
             let mut f = fact_available("leverage", leverage_label, format!("{v:.1}%"));
@@ -705,10 +760,10 @@ fn build_risk_card(
     }
     if matches!(template, "周期" | "消费") {
         if let Some(v) = metrics.cum_oe_ratio {
-            facts.push(fact_available("cash_conversion", "经营现金流/净利润（3–5 年累计）", format!("{v:.2}")));
+            facts.push(fact_available("cash_conversion", "累计所有者盈余/净利润（3–5 年）", format!("{v:.2}")));
         } else {
             let reason = quality_ocf_reason(metrics);
-            push_missing(&mut facts, &mut gaps, "cash_conversion", "经营现金流/净利润（3–5 年累计）", &reason, "需要 3–5 年年报的经营现金流与净利润；缺失不按 0 处理");
+            push_missing(&mut facts, &mut gaps, "cash_conversion", "累计所有者盈余/净利润（3–5 年）", &reason, "需要 3–5 年年报的经营现金流、资本开支与净利润；缺失不按 0 处理");
         }
     }
     let conclusion = if facts.iter().all(|f| f.status == "available") { "值得研究" } else { "需要更多证据" };
@@ -730,9 +785,9 @@ pub fn build_sse50_evidence(
     valuation_facts: &[Sse50ValuationFact],
 ) -> Result<Sse50Evidence, String> {
     let as_of = as_of.trim();
-    if chrono::NaiveDate::parse_from_str(as_of, "%Y-%m-%d").is_err() { return Err(format!("INVALID_AS_OF: {as_of}")); }
+    if !crate::core::db::valid_iso_date(as_of) { return Err(format!("INVALID_AS_OF: {as_of}")); }
     let cutoff = knowledge_cutoff.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(as_of);
-    if chrono::NaiveDate::parse_from_str(cutoff, "%Y-%m-%d").is_err() { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {cutoff}")); }
+    if !crate::core::db::valid_iso_date(cutoff) { return Err(format!("INVALID_KNOWLEDGE_CUTOFF: {cutoff}")); }
     if cutoff > as_of { return Err("KNOWLEDGE_CUTOFF_AFTER_AS_OF".to_string()); }
     let constituents = load_static_constituents()?;
     let selected = code.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(constituents[0].code.as_str());
@@ -776,7 +831,7 @@ pub fn build_sse50_evidence(
     };
     Ok(Sse50Evidence {
         index_code: SSE50_INDEX_CODE.to_string(), index_name: "上证50".to_string(), as_of: as_of.to_string(), knowledge_cutoff: cutoff.to_string(),
-        generated_at: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(), rule_version: CARD_RULE_VERSION.to_string(),
+        generated_at: crate::core::data::now_cst().format("%Y-%m-%dT%H:%M:%S%:z").to_string(), rule_version: CARD_RULE_VERSION.to_string(),
         universe_as_of: SSE50_SNAPSHOT_AS_OF.to_string(), selected_code: selected.to_string(), constituents, templates, stock, demo: false,
     })
 }
@@ -1016,7 +1071,8 @@ mod tests {
         let mut db = ShisuiDb::open_at(&dir).unwrap();
         let rows = sse50_three_year_bank_rows();
         import_sse50_financials_csv(&mut db, &sse50_csv(&rows)).unwrap();
-        let ev = build_sse50_evidence(&db, Some("600036"), "2026-12-17", Some("2026-12-17"), &[]).unwrap();
+        // 使用远未来日期避开 schema_migrations.applied_at（墙钟日期）导致的测试漂移，同 db.rs:3089。
+        let ev = build_sse50_evidence(&db, Some("600036"), "2099-01-01", Some("2099-01-01"), &[]).unwrap();
         assert_eq!(ev.stock.code, "600036");
         assert_eq!(ev.stock.industry_template, "银行");
         assert_eq!(ev.stock.financials.status, "available");
@@ -1141,6 +1197,37 @@ mod tests {
         assert!(bad_date.contains("INVALID_AS_OF"));
         let bad_cutoff = build_sse50_evidence(&db, Some("600036"), "2026-12-17", Some("2026-12-18"), &[]).unwrap_err();
         assert!(bad_cutoff.contains("KNOWLEDGE_CUTOFF_AFTER_AS_OF"));
+        let unpadded = build_sse50_evidence(&db, Some("600036"), "2026-1-5", None, &[]).unwrap_err();
+        assert!(unpadded.contains("INVALID_AS_OF"));
+        let bom_pv = preview_sse50_financials_csv(&db, &format!("\u{feff}{}", sse50_csv(&[sse50_bank_row("2025-03-20", "20")]))).unwrap();
+        assert!(bom_pv.can_import);
+        let too_big = "x".repeat(MAX_SSE50_CSV_BYTES + 1);
+        assert!(preview_sse50_financials_csv(&db, &too_big).unwrap_err().contains("SSE50_IMPORT_TOO_LARGE"));
+        let unpadded_csv = sse50_csv(&[sse50_row("600036", "2024-12-31", "2025-3-1", "annual", "万元", "100", "20", "", "", "50", "200", "10000", "0.5", "10")]);
+        assert!(!preview_sse50_financials_csv(&db, &unpadded_csv).unwrap().can_import);
+        let conflict_facts = vec![
+            Sse50ValuationFact { stock_code: "600036".into(), as_of: "2026-12-16".into(), pe: Some(6.5), pb: Some(0.8), dividend_yield: Some(4.2), source: "s1".into() },
+            Sse50ValuationFact { stock_code: "600036".into(), as_of: " 2026-12-16 ".into(), pe: Some(7.0), pb: Some(0.8), dividend_yield: Some(4.2), source: "s1".into() },
+        ];
+        let conf_ev = build_sse50_evidence(&db, Some("600036"), "2026-12-17", Some("2026-12-17"), &conflict_facts).unwrap();
+        assert!(sse50_has_gap(&conf_ev.stock.cards.valuation, "VALUATION_SAME_DATE_CONFLICT"));
+        let non_pos = vec![
+            Sse50ValuationFact { stock_code: "600036".into(), as_of: "2026-12-16".into(), pe: Some(0.0), pb: Some(-1.0), dividend_yield: Some(-0.5), source: "s1".into() },
+            Sse50ValuationFact { stock_code: "600036".into(), as_of: "bad".into(), pe: None, pb: None, dividend_yield: None, source: "s1".into() },
+        ];
+        let np_ev = build_sse50_evidence(&db, Some("600036"), "2026-12-17", Some("2026-12-17"), &non_pos).unwrap();
+        assert_eq!(sse50_fact(&np_ev.stock.cards.valuation, "pe").reason.as_deref(), Some("VALUATION_PE_NON_POSITIVE"));
+        assert_eq!(sse50_fact(&np_ev.stock.cards.valuation, "pb").reason.as_deref(), Some("VALUATION_PB_NON_POSITIVE"));
+        assert_eq!(sse50_fact(&np_ev.stock.cards.valuation, "dividend_yield").reason.as_deref(), Some("VALUATION_DIVIDEND_YIELD_NEGATIVE"));
+        let cyc_rows = vec![
+            sse50_row("600028", "2024-12-31", "2025-03-20", "annual", "万元", "100", "20", "25", "5", "50", "100", "10000", "0.5", "10"),
+        ];
+        import_sse50_financials_csv(&mut db, &sse50_csv(&cyc_rows)).unwrap();
+        let cyc_ev = build_sse50_evidence(&db, Some("600028"), "2026-12-17", Some("2026-12-17"), &[]).unwrap();
+        let cyc_all = serde_json::to_string(&cyc_ev).unwrap();
+        for banned in ["买入", "卖出", "加仓", "减仓", "目标价", "仓位", "评分"] {
+            assert!(!cyc_all.contains(banned), "周期股输出不得包含 {banned}: {cyc_all}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
