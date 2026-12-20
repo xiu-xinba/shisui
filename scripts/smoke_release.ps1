@@ -331,6 +331,19 @@ try {
 
     # 4e) Real-process TCP probes: 65th+ connection is closed without an HTTP response;
     #     incomplete headers are closed after the configured 10s header timeout.
+    function Find-SocketException([Exception]$Ex) {
+        $cur = $Ex
+        while ($cur) {
+            if ($cur -is [System.Net.Sockets.SocketException]) { return $cur }
+            $cur = $cur.InnerException
+        }
+        return $null
+    }
+    $expectedCloseCodes = @(
+        [System.Net.Sockets.SocketError]::ConnectionReset,
+        [System.Net.Sockets.SocketError]::ConnectionAborted,
+        [System.Net.Sockets.SocketError]::Shutdown
+    )
     $port = ([Uri]$baseUrl).Port
     $idle = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpClient]
     $probe = $null
@@ -354,10 +367,10 @@ try {
         $probeEx = $null
         try { $read = $ps.Read($buf, 0, 256) } catch { $probeEx = $_.Exception; $read = 0 }
         if ($probeEx) {
-            $sockEx = $probeEx.InnerException
-            $isExpectedClose = ($sockEx -is [System.Net.Sockets.SocketException]) -and ($sockEx.SocketErrorCode -in @([System.Net.Sockets.SocketError]::ConnectionReset, [System.Net.Sockets.SocketError]::ConnectionAborted, [System.Net.Sockets.SocketError]::Shutdown))
+            $sockEx = Find-SocketException $probeEx
+            $isExpectedClose = ($null -ne $sockEx) -and ($sockEx.SocketErrorCode -in $expectedCloseCodes)
             if (-not $isExpectedClose) {
-                $errDetail = if ($sockEx) { "$($sockEx.GetType().Name): $($sockEx.Message)" } else { $probeEx.Message }
+                $errDetail = if ($sockEx) { "$($sockEx.SocketErrorCode): $($sockEx.Message)" } else { "$($probeEx.GetType().Name): $($probeEx.Message)" }
                 Fail "第 65+ 连接未按预期立即关闭：$errDetail"
             }
         }
@@ -383,10 +396,10 @@ try {
         try { $read2 = $ss.Read($buf2, 0, 256) } catch { $slowEx = $_.Exception; $read2 = 0 }
         $elapsed = $sw.Elapsed.TotalSeconds
         if ($slowEx) {
-            $sockEx2 = $slowEx.InnerException
-            $isExpectedClose2 = ($sockEx2 -is [System.Net.Sockets.SocketException]) -and ($sockEx2.SocketErrorCode -in @([System.Net.Sockets.SocketError]::ConnectionReset, [System.Net.Sockets.SocketError]::ConnectionAborted, [System.Net.Sockets.SocketError]::Shutdown))
+            $sockEx2 = Find-SocketException $slowEx
+            $isExpectedClose2 = ($null -ne $sockEx2) -and ($sockEx2.SocketErrorCode -in $expectedCloseCodes)
             if (-not $isExpectedClose2) {
-                $errDetail2 = if ($sockEx2) { "$($sockEx2.GetType().Name): $($sockEx2.Message)" } else { $slowEx.Message }
+                $errDetail2 = if ($sockEx2) { "$($sockEx2.SocketErrorCode): $($sockEx2.Message)" } else { "$($slowEx.GetType().Name): $($slowEx.Message)" }
                 Fail "慢头连接未按预期在约 10 秒关闭：$errDetail2"
             }
         }
