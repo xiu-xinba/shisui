@@ -128,9 +128,11 @@ pub fn version_matches_three(actual: &str, expected: &str) -> bool {
 }
 
 pub fn process_exists(name: &str) -> bool {
-    let target = name.trim().trim_end_matches(".exe");
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
     list_processes()
-        .map(|list| list.iter().any(|p| p.1.eq_ignore_ascii_case(&format!("{target}.exe"))))
+        .map(|list| list.iter().any(|p| p.1.eq_ignore_ascii_case(&format!("{base}.exe"))))
         .unwrap_or(false)
 }
 
@@ -190,8 +192,15 @@ pub fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), String
 }
 
 pub fn set_hidden(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
     let w = wide_null(&display_path(path));
-    unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_HIDDEN) }.is_ok()
+    let cur = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+    let attrs = if cur == INVALID_FILE_ATTRIBUTES {
+        FILE_ATTRIBUTE_HIDDEN
+    } else {
+        windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(cur | FILE_ATTRIBUTE_HIDDEN.0)
+    };
+    unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), attrs) }.is_ok()
 }
 
 #[cfg(windows)]

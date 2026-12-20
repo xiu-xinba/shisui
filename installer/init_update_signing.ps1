@@ -20,46 +20,57 @@ if (-not $openssl) {
 }
 
 New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls.exe $keyDir /inheritance:r /grant:r "$($me):(OI)(CI)(F)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "收紧私钥目录 ACL 失败：$keyDir"
+}
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $pubHexPath) | Out-Null
 
-& $openssl.Source genpkey -algorithm ED25519 -out $keyPath
-if ($LASTEXITCODE -ne 0) {
-    throw "生成 Ed25519 私钥失败（openssl exit $LASTEXITCODE）"
-}
-
-& $openssl.Source pkey -in $keyPath -pubout -outform DER -out $pubDer
-if ($LASTEXITCODE -ne 0) {
-    throw "导出 Ed25519 公钥失败（openssl exit $LASTEXITCODE）"
-}
-
-$der = [IO.File]::ReadAllBytes($pubDer)
-if ($der.Length -eq 32) {
-    $raw = $der
-} elseif ($der.Length -eq 44) {
-    $raw = $der[($der.Length - 32)..($der.Length - 1)]
-} else {
-    throw "Ed25519 SPKI DER 长度异常：$($der.Length) 字节（预期 44 或 32）"
-}
-
-$hex = -join ($raw | ForEach-Object { $_.ToString("x2") })
-if ($hex -notmatch '^[0-9a-f]{64}$') {
-    throw "生成的公钥不是 64 位小写十六进制"
-}
-
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-[IO.File]::WriteAllText($pubHexPath, $hex + [Environment]::NewLine, $utf8)
-
-$sha = [System.Security.Cryptography.SHA256]::Create()
+$generated = $false
 try {
-    $fingerprint = -join ($sha.ComputeHash($raw) | ForEach-Object { $_.ToString("x2") })
-} finally {
-    $sha.Dispose()
-}
+    & $openssl.Source genpkey -algorithm ED25519 -out $keyPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "生成 Ed25519 私钥失败（openssl exit $LASTEXITCODE）"
+    }
+    $generated = $true
+    & icacls.exe $keyPath /inheritance:r /grant:r "$($me):(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "收紧私钥 ACL 失败：$keyPath"
+    }
 
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-& icacls.exe $keyPath /inheritance:r /grant:r "$($me):(F)" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "收紧私钥 ACL 失败：$keyPath"
+    & $openssl.Source pkey -in $keyPath -pubout -outform DER -out $pubDer
+    if ($LASTEXITCODE -ne 0) {
+        throw "导出 Ed25519 公钥失败（openssl exit $LASTEXITCODE）"
+    }
+
+    $der = [IO.File]::ReadAllBytes($pubDer)
+    if ($der.Length -eq 32) {
+        $raw = $der
+    } elseif ($der.Length -eq 44) {
+        $raw = $der[($der.Length - 32)..($der.Length - 1)]
+    } else {
+        throw "Ed25519 SPKI DER 长度异常：$($der.Length) 字节（预期 44 或 32）"
+    }
+
+    $hex = -join ($raw | ForEach-Object { $_.ToString("x2") })
+    if ($hex -notmatch '^[0-9a-f]{64}$') {
+        throw "生成的公钥不是 64 位小写十六进制"
+    }
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($pubHexPath, $hex + [Environment]::NewLine, $utf8)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fingerprint = -join ($sha.ComputeHash($raw) | ForEach-Object { $_.ToString("x2") })
+    } finally {
+        $sha.Dispose()
+    }
+} catch {
+    if ($generated -and (Test-Path -LiteralPath $keyPath)) { Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $pubDer) { Remove-Item -LiteralPath $pubDer -Force -ErrorAction SilentlyContinue }
+    throw
 }
 
 Write-Output "PRIVATE_KEY=$keyPath"

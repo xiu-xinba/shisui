@@ -97,6 +97,9 @@ if (-not $ExePath) {
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     Fail "找不到可执行文件：$ExePath"
 }
+$ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+$exeHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Output "SMOKE_EXE $ExePath sha256=$exeHash"
 $webDir = Join-Path $RepoRoot "src"
 if (-not (Test-Path -LiteralPath $webDir -PathType Container)) {
     Fail "找不到 web 目录：$webDir"
@@ -293,14 +296,16 @@ try {
     # Real --serve get_quote_snapshot (desktop snapshot command) must use the shared short cache (5).
     $cacheDir = Join-Path $dataDir "cache"
     New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
-    $cacheToday = Get-Date -Format "yyyyMMdd"
+    $cstNow = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8))
+    $cacheToday = $cstNow.ToString("yyyyMMdd")
+    $cacheDateIso = $cstNow.ToString("yyyy-MM-dd")
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_1_$cacheToday.json"), '[{"date":"2026-12-16","close":5.0,"volume":100.0}]', $utf8NoBom)
-    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_250_$cacheToday.json"), '[{"date":"2026-12-16","close":4.0,"volume":200.0}]', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_1_$cacheToday.json"), ('[{"date":"' + $cacheDateIso + '","close":5.0,"volume":100.0}]'), $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $cacheDir "kline_sh510300_250_$cacheToday.json"), ('[{"date":"' + $cacheDateIso + '","close":4.0,"volume":200.0}]'), $utf8NoBom)
     $quoteSnap = Invoke-ServeApi "get_quote_snapshot" -CommandArgs @{ holdings = $sampleHoldings }
     $quoteRow = @($quoteSnap.quotes)[0]
-    if (-not $quoteRow -or [double]$quoteRow.price -ne 5.0 -or [string]$quoteRow.date -ne "2026-12-16") {
-        Fail "serve get_quote_snapshot must return short-cache price 5/date 2026-12-16, got $($quoteRow | ConvertTo-Json -Compress)"
+    if (-not $quoteRow -or [double]$quoteRow.price -ne 5.0 -or [string]$quoteRow.date -ne $cacheDateIso) {
+        Fail "serve get_quote_snapshot must return short-cache price 5/date $cacheDateIso, got $($quoteRow | ConvertTo-Json -Compress)"
     }
     Write-Output "SERVE_QUOTE_SHORT_CACHE_5_OK"
 

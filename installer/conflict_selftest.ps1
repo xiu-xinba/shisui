@@ -272,5 +272,32 @@ $fn = $fn.Substring(0, $fn.IndexOf("FunctionEnd"))
 if ($fn.Contains("Goto conflict_done")) { Fail "CheckInstallDirConflict 仍凭归属直接跳过整目录" }
 if (-not $fn.Contains("STRIP_TRAILING_SLASH")) { Fail "CheckInstallDirConflict 未剥离 INSTDIR 尾斜杠" }
 if (-not $fn.Contains('-PendingVersion "${PRODUCT_VERSION_FULL}"')) { Fail "CheckInstallDirConflict 未使用 PRODUCT_VERSION_FULL" }
+
+# 18) 多跳升级（vA -> vB -> vC）：旧 crate 许可文件被 prune-obsolete 清理后后续升级不冲突；
+#     legacy -> modern vA -> modern vB 保留的 使用说明.txt / task_setup.log 亦不冲突。
+$hop = Join-Path $dir "multi-hop"
+New-Item -ItemType Directory -Force -Path (Join-Path $hop "licenses\crates\foo-1.0.0") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $hop "licenses\crates\foo-1.0.1") | Out-Null
+[IO.File]::WriteAllText((Join-Path $hop "Shisui.exe"), "VB", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $hop ".shisui-owned"), "owned", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $hop "licenses\crates\foo-1.0.0\LICENSE"), "OLD-LIC", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $hop "licenses\crates\foo-1.0.1\LICENSE"), "NEW-LIC", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $hop "使用说明.txt"), "LEGACY-DOC", (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText((Join-Path $hop "task_setup.log"), "LEGACY-LOG", (New-Object Text.UTF8Encoding($false)))
+$oldF = Join-Path $dir "hop-old-files.txt"
+$oldD = Join-Path $dir "hop-old-dirs.txt"
+$newF = Join-Path $hop ".shisui-files"
+$newD = Join-Path $hop ".shisui-dirs"
+WriteLines $oldF @("Shisui.exe", "licenses\crates\foo-1.0.0\LICENSE")
+WriteLines $oldD @("licenses\crates\foo-1.0.0", "licenses\crates", "licenses")
+WriteLines $newF @("Shisui.exe", "licenses\crates\foo-1.0.1\LICENSE")
+WriteLines $newD @("licenses\crates\foo-1.0.1", "licenses\crates", "licenses")
+& $helper prune-obsolete -Root $hop -OldFiles $oldF -NewFiles $newF -OldDirs $oldD -NewDirs $newD | Out-Null
+if ($LASTEXITCODE -ne 0) { Fail "prune-obsolete 失败（exit $LASTEXITCODE）" }
+if (Test-Path -LiteralPath (Join-Path $hop "licenses\crates\foo-1.0.0\LICENSE")) { Fail "prune-obsolete 未删除旧版文件" }
+$r = Run $hop 1
+if ($r.Code -ne 0) { Fail "多跳升级及旧版保留文档在现代升级中应允许，实际 $($r.Code)：$($r.Out)" }
+
+Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "C2_CONFLICT_SELFTEST_FAILED"; exit 1 }
 Write-Output "C2_CONFLICT_SELFTEST_OK"

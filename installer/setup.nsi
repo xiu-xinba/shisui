@@ -181,22 +181,26 @@ Function .onInit
     StrCpy $UpdateView 1
   ${EndIf}
 
-  ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录
+  ; 自动读取旧版安装位置：拾穗 → 持仓参谋 → 旧默认目录（跳过已删除的失效注册表路径）
   StrCpy $0 ""
   ReadRegStr $1 HKCU "Software\${PRODUCT_DIR}" "InstallDir"
   ${If} $1 != ""
+  ${AndIf} ${FileExists} "$1\*.*"
     StrCpy $0 $1
   ${Else}
     ReadRegStr $1 HKCU "${UNINST_KEY}" "InstallLocation"
     ${If} $1 != ""
+    ${AndIf} ${FileExists} "$1\*.*"
       StrCpy $0 $1
     ${Else}
       ReadRegStr $1 HKCU "Software\${LEGACY_DIR}" "InstallDir"
       ${If} $1 != ""
+      ${AndIf} ${FileExists} "$1\*.*"
         StrCpy $0 $1
       ${Else}
         ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
         ${If} $1 != ""
+        ${AndIf} ${FileExists} "$1\*.*"
           StrCpy $0 $1
         ${EndIf}
       ${EndIf}
@@ -243,6 +247,8 @@ Function .onInit
   ${AndIfNot} ${FileExists} "$LOCALAPPDATA\Programs\${LEGACY_DIR}\${PRODUCT_EXE}"
     ReadRegStr $2 HKCU "Software\${LEGACY_DIR}" "InstallDir"
     ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}" "InstallLocation"
+    !insertmacro STRIP_TRAILING_SLASH $2
+    !insertmacro STRIP_TRAILING_SLASH $3
     ${If} $2 == "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
     ${OrIf} $3 == "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
       StrCpy $LegacyDir "$LOCALAPPDATA\Programs\${LEGACY_DIR}"
@@ -275,6 +281,7 @@ Function .onInit
   ; 计划任务查询：0=不存在，3=存在（含禁用），4=查询失败（未知）。
   ; 查询失败时 $TaskExists=2：保留现有任务，绝不进入 /Create /F 覆盖分支。
   InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
   File "/oname=$PLUGINSDIR\shisui-setup-helper.exe" "${PRODUCT_PAYLOAD_DIR}\shisui-setup-helper.exe"
   nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" task-migrate -QueryOnly'
   Pop $0
@@ -479,6 +486,15 @@ Section "主程序（必需）" SecMain
   File /r "${PRODUCT_PAYLOAD_DIR}\assets"
   ; C1：随包第三方许可证资料（正文 + 每 crate 副本 + 清单），缺文件时构建脚本已校验。
   File /r "${PRODUCT_PAYLOAD_DIR}\licenses"
+  ; 备份上一代现代安装清单，新清单落盘后安全清理旧版已移除文件（防 N->N+1->N+2 升级自锁）。
+  Delete "$PLUGINSDIR\prev-files.txt"
+  Delete "$PLUGINSDIR\prev-dirs.txt"
+  ${If} ${FileExists} "$INSTDIR\.shisui-files"
+    CopyFiles /SILENT "$INSTDIR\.shisui-files" "$PLUGINSDIR\prev-files.txt"
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\.shisui-dirs"
+    CopyFiles /SILENT "$INSTDIR\.shisui-dirs" "$PLUGINSDIR\prev-dirs.txt"
+  ${EndIf}
   ; C2：卸载清单（安装时生成，卸载器按清单逐文件删除，不再递归删除整个目录）。
   File /oname=.shisui-files "${PRODUCT_PAYLOAD_DIR}\install-files.txt"
   File /oname=.shisui-dirs "${PRODUCT_PAYLOAD_DIR}\install-dirs.txt"
@@ -493,6 +509,16 @@ Section "主程序（必需）" SecMain
   ${EndIf}
   ${IfNot} ${FileExists} "$INSTDIR\.shisui-dirs"
     Goto install_payload_failed
+  ${EndIf}
+  ${If} ${FileExists} "$PLUGINSDIR\prev-files.txt"
+    ClearErrors
+    nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" prune-obsolete -Root "$INSTDIR" -OldFiles "$PLUGINSDIR\prev-files.txt" -NewFiles "$INSTDIR\.shisui-files" -OldDirs "$PLUGINSDIR\prev-dirs.txt" -NewDirs "$INSTDIR\.shisui-dirs"'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      DetailPrint "清理旧版残留文件失败：$1"
+      Goto install_payload_failed
+    ${EndIf}
   ${EndIf}
 
   ClearErrors
@@ -627,7 +653,7 @@ Section "主程序（必需）" SecMain
   Delete "$SMPROGRAMS\${LEGACY_NAME}\立即生成研判报告.lnk"
   Delete "$SMPROGRAMS\${LEGACY_NAME}\研判报告文件夹.lnk"
   RMDir "$SMPROGRAMS\${LEGACY_NAME}"
-  nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /F /TN "CangMou Daily Report"'
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
   ${EndIf}
   ClearErrors
@@ -643,7 +669,7 @@ Section "主程序（必需）" SecMain
     Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
     Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
     RMDir "$SMPROGRAMS\${LEGACY_NAME}"
-    nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /F /TN "CangMou Daily Report"'
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"
     DeleteRegKey HKCU "Software\${LEGACY_DIR}"
     RMDir "$LegacyDir"
@@ -661,6 +687,13 @@ Section "主程序（必需）" SecMain
     install_payload_abort_done:
     Quit
   install_commit_failed:
+    ${If} $PreviousShisuiDir != ""
+    ${AndIf} $PreviousShisuiDir != "$INSTDIR"
+      nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" retire-old-uninstaller -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Undo'
+      Pop $2
+      Pop $3
+      DetailPrint "提交失败后的旧卸载入口回滚（exit $2）：$3"
+    ${EndIf}
     SetErrorLevel 8
     DetailPrint "安装提交核验失败：快捷方式、注册项或归属标记未落地，旧品牌清理未执行。"
     IfSilent install_commit_abort_done
@@ -668,6 +701,13 @@ Section "主程序（必需）" SecMain
     install_commit_abort_done:
     Quit
   install_stage_failed:
+    ${If} $PreviousShisuiDir != ""
+    ${AndIf} $PreviousShisuiDir != "$INSTDIR"
+      nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" retire-old-uninstaller -NewDir "$INSTDIR" -PreviousDir "$PreviousShisuiDir" -Version "${PRODUCT_VERSION_FULL}" -Undo'
+      Pop $2
+      Pop $3
+      DetailPrint "阶段写入失败后的旧卸载入口回滚（exit $2）：$3"
+    ${EndIf}
     SetErrorLevel 7
     DetailPrint "写入安装阶段记录失败：保留 .shisui-pending 与已发生的副作用，请检查磁盘/权限后按提示恢复。"
     IfSilent install_stage_abort_done
@@ -730,7 +770,7 @@ FunctionEnd
 ; S6-1：必须消费 schtasks 返回码；失败不得以成功结束（静默安装同样返回非 0）。
 Function CreateDailyTask
   ClearErrors
-  nsExec::ExecToLog 'schtasks /Create /F /TN "Shisui Daily Report" /TR "\$\"$INSTDIR\${PRODUCT_EXE}\$\" --report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 16:10'
+  nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Create /F /TN "Shisui Daily Report" /TR "\$\"$INSTDIR\${PRODUCT_EXE}\$\" --report" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 16:10'
   Pop $0
   ${If} $0 == 0
     DetailPrint "计划任务创建成功（schtasks exit 0）。"
@@ -892,8 +932,8 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\${LEGACY_NAME}\使用说明.lnk"
     Delete "$SMPROGRAMS\${LEGACY_NAME}\卸载 ${LEGACY_NAME}.lnk"
     RMDir "$SMPROGRAMS\${LEGACY_NAME}"
-    nsExec::Exec 'schtasks /Delete /F /TN "Shisui Daily Report"'
-    nsExec::Exec 'schtasks /Delete /F /TN "CangMou Daily Report"'
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /F /TN "Shisui Daily Report"'
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /F /TN "CangMou Daily Report"'
     DeleteRegKey HKCU "${UNINST_KEY}"
     DeleteRegKey HKCU "Software\${PRODUCT_DIR}"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${LEGACY_DIR}"

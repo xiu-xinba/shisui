@@ -31,7 +31,11 @@ if (-not $partsMatch.Success) {
 $fourth = "0"
 $fourthFile = Join-Path $installerDir "version.4th"
 if (Test-Path -LiteralPath $fourthFile -PathType Leaf) {
-    $fourthRaw = (Get-Content -LiteralPath $fourthFile -Raw).Trim()
+    $fourthBytes = [IO.File]::ReadAllBytes($fourthFile)
+    if ($fourthBytes.Length -ge 3 -and $fourthBytes[0] -eq 0xEF -and $fourthBytes[1] -eq 0xBB -and $fourthBytes[2] -eq 0xBF) {
+        throw "installer/version.4th 不得包含 UTF-8 BOM（请保存为 UTF-8 无 BOM / ASCII）"
+    }
+    $fourthRaw = [Text.Encoding]::UTF8.GetString($fourthBytes).Trim()
     if ($fourthRaw -notmatch '^(0|[1-9][0-9]*)$' -or [int]$fourthRaw -gt 65535) {
         throw "installer/version.4th 必须是 0 或无前导零的正整数（当前 '$fourthRaw'）"
     }

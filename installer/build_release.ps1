@@ -338,15 +338,28 @@ try {
     $embeddedHash = Get-Sha256 $archiveExe.FullName
     $embeddedVersion = (Get-Item -LiteralPath $archiveExe.FullName).VersionInfo.FileVersion
     if ($embeddedHash -ne $payloadHash -or $embeddedVersion -ne $version) { throw "安装包内嵌主程序与 payload 不一致：hash=$embeddedHash version=$embeddedVersion" }
+    $verInfoTmp = Join-Path $archiveCheckDir "version-info.txt"
+    try {
+        $verProc = Start-Process -FilePath $archiveExe.FullName -ArgumentList @("--version-info", $verInfoTmp) -Wait -PassThru -WindowStyle Hidden
+        if ($verProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $verInfoTmp -PathType Leaf)) {
+            throw "安装包内嵌 Shisui.exe --version-info 失败（exit $($verProc.ExitCode)）"
+        }
+        $runtimeVerRaw = [IO.File]::ReadAllText($verInfoTmp, [Text.Encoding]::UTF8).Trim()
+        $runtimeVer = if ($runtimeVerRaw.StartsWith("{")) { [string](($runtimeVerRaw | ConvertFrom-Json).version) } else { $runtimeVerRaw }
+        if ($runtimeVer -ne $versionFull) {
+            throw "安装包内嵌 Shisui.exe 运行版本与目标不一致：runtime=$runtimeVer expected=$versionFull"
+        }
+    } finally {
+        Remove-Item -LiteralPath $verInfoTmp -Force -ErrorAction SilentlyContinue
+    }
     $archiveHelper = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File -Filter "shisui-setup-helper.exe" | Select-Object -First 1
     if (-not $archiveHelper) { throw "安装包归档内未找到 shisui-setup-helper.exe" }
     if ((Get-Sha256 $archiveHelper.FullName) -ne $helperHash) { throw "安装包内嵌原生 helper 与 payload 不一致" }
-    $archiveLicenseFiles = @("THIRD_PARTY_NOTICES.md", "licenses\ECharts-LICENSE-$echartsVersion.txt", "licenses\ECharts-NOTICE.txt", "licenses\ECharts-LICENSE-d3.txt", "licenses\zrender-LICENSE-$zrenderVersion.txt", "licenses\crates\CARGO-DEPENDENCIES.txt")
-    foreach ($rel in $archiveLicenseFiles) {
+    foreach ($rel in $installedFiles) {
         $src = Join-Path $stageDir $rel
-        $found = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File | Where-Object { $_.FullName.Substring($archiveCheckDir.Length + 1).Replace('/', '\') -ieq $rel } | Select-Object -First 1
-        if (-not $found) { throw "安装包归档缺少实际文件：$rel" }
-        if ((Get-Sha256 $src) -ne (Get-Sha256 $found.FullName)) { throw "安装包归档内文件与 payload 正文不一致：$rel" }
+        $found = Join-Path $archiveCheckDir $rel
+        if (-not (Test-Path -LiteralPath $found -PathType Leaf)) { throw "安装包归档缺少实际文件：$rel" }
+        if ((Get-Sha256 $src) -ne (Get-Sha256 $found)) { throw "安装包归档内文件与 payload 正文不一致：$rel" }
     }
     $archiveLicenseCount = @(Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File | Where-Object { $_.FullName -match '\\licenses\\' }).Count
     # C2.4：直接从归档读取两份清单，确认 EOF 无换行时最后一项仍完整。
@@ -390,8 +403,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "设置安装包完整性标签失败：$tempSetupPath" }
 
     Push-Location $root
-    try { $endCommit = (& git rev-parse HEAD 2>$null | Out-String).Trim() } finally { Pop-Location }
+    try {
+        $endCommit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+        $endDirty = (& git status --porcelain 2>$null | Out-String).Trim()
+    } finally { Pop-Location }
     if ($endCommit -ne $sourceCommit) { throw "构建期间源码提交发生漂移：start=$sourceCommit end=$endCommit" }
+    if ($sourceClean -and -not [string]::IsNullOrWhiteSpace($endDirty)) { throw "构建期间工作树出现未提交修改：$endDirty" }
 
     $buildManifest = [ordered]@{
         version = $versionFull

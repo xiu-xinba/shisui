@@ -67,6 +67,7 @@ fn main() {
             "write-pending" => install_ops::write_pending(&opts),
             "retire-old-uninstaller" => install_ops::retire_old_uninstaller(&opts),
             "uninstall-manifest" => install_ops::uninstall_manifest(&opts),
+            "prune-obsolete" => install_ops::prune_obsolete(&opts),
             "process-exists" => {
                 let name = opts.value("name").unwrap_or_default();
                 if winutil::process_exists(&name) { 0 } else { 1 }

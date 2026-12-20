@@ -138,7 +138,10 @@ fn write_pending_inner(opts: &Opts) -> Result<String, String> {
 
 pub fn retire_old_uninstaller(opts: &Opts) -> i32 {
     let version = opts.value("version").unwrap_or_default();
-    if version.trim().is_empty() {
+    if version.trim().is_empty()
+        || version.contains(['\\', '/', ':', '*'])
+        || version.contains("..")
+    {
         println!("RETIRE_FAIL=NO_VERSION");
         return 12;
     }
@@ -190,7 +193,11 @@ pub fn retire_old_uninstaller(opts: &Opts) -> i32 {
 fn has_reparse_component(root: &str, full: &str) -> Result<bool, String> {
     let root_meta = fs::symlink_metadata(root).map_err(|e| format!("读取安装根失败：{e}"))?;
     if is_reparse(&root_meta) { return Ok(true); }
-    let rel = full.strip_prefix(root).unwrap_or("").trim_start_matches(['\\', '/']);
+    let rel = if full.len() >= root.len() && full[..root.len()].eq_ignore_ascii_case(root) {
+        full[root.len()..].trim_start_matches(['\\', '/'])
+    } else {
+        ""
+    };
     let mut cur = PathBuf::from(root);
     for part in rel.split(['\\', '/']) {
         if part.is_empty() { continue; }
@@ -289,4 +296,181 @@ fn uninstall_manifest_inner(opts: &Opts) -> Result<i32, String> {
     }
     println!("UNINSTALL_MANIFEST_OK files={file_count} dirs={dir_count} apply=True");
     Ok(0)
+}
+
+// ---------------------------------------------------------------- prune-obsolete
+
+fn resolve_manifest_rel(root: &str, rel: &str) -> Result<String, String> {
+    if rel.trim().is_empty() { return Err("清单包含空路径".to_string()); }
+    if rel.contains('*') || rel.contains('?') { return Err(format!("清单路径含通配符，拒绝：{rel}")); }
+    if rel.contains(':') { return Err(format!("清单路径含冒号/绝对盘符，拒绝：{rel}")); }
+    if rel.starts_with('\\') || rel.starts_with('/') { return Err(format!("清单路径是绝对路径，拒绝：{rel}")); }
+    for part in rel.split(['\\', '/']) {
+        if part.is_empty() || part == "." || part == ".." { return Err(format!("清单路径含空/./.. 组件，拒绝：{rel}")); }
+    }
+    let candidate = format!("{root}\\{rel}");
+    let full = full_path(&candidate)?;
+    let prefix = format!("{root}\\");
+    if !full.to_lowercase().starts_with(&prefix.to_lowercase()) { return Err(format!("清单路径越界，拒绝：{rel}")); }
+    if has_reparse_component(root, &full).map_err(|e| format!("检查重解析点失败：{e}"))? {
+        return Err(format!("清单路径包含重解析点，拒绝：{full}"));
+    }
+    Ok(full)
+}
+
+pub fn prune_obsolete(opts: &Opts) -> i32 {
+    match prune_obsolete_inner(opts) {
+        Ok(code) => code,
+        Err(e) => { println!("PRUNE_OBSOLETE_ERROR={e}"); 1 }
+    }
+}
+
+fn prune_obsolete_inner(opts: &Opts) -> Result<i32, String> {
+    let root = full_path(&opt_required(opts, "root")?)?;
+    let old_files_path = opt_required(opts, "oldfiles")?;
+    let new_files_path = opt_required(opts, "newfiles")?;
+    let old_dirs_path = opts.value("olddirs").unwrap_or_default();
+    let new_dirs_path = opts.value("newdirs").unwrap_or_default();
+    if !is_dir(Path::new(&root)) { return Err(format!("安装根不存在：{root}")); }
+    let root_meta = fs::symlink_metadata(&root).map_err(|e| format!("读取安装根失败：{e}"))?;
+    if is_reparse(&root_meta) { return Err("安装根是重解析点，拒绝清理".to_string()); }
+
+    let old_files = manifest_lines(&read_utf8(Path::new(&old_files_path))?);
+    let new_files = manifest_lines(&read_utf8(Path::new(&new_files_path))?);
+    let new_file_keys: HashSet<String> = new_files
+        .iter()
+        .map(|rel| resolve_manifest_rel(&root, rel).map(|f| f.to_lowercase()))
+        .collect::<Result<_, _>>()?;
+    let mut obsolete_files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    for rel in old_files {
+        let full = resolve_manifest_rel(&root, &rel)?;
+        let key = full.to_lowercase();
+        if new_file_keys.contains(&key) || !seen_files.insert(key) { continue; }
+        if is_dir(Path::new(&full)) { return Err(format!("旧文件清单项实际是目录，拒绝清理：{rel}")); }
+        obsolete_files.push(full);
+    }
+
+    let mut obsolete_dirs: Vec<String> = Vec::new();
+    if !old_dirs_path.trim().is_empty() && is_file(Path::new(&old_dirs_path)) {
+        let old_dirs = manifest_lines(&read_utf8(Path::new(&old_dirs_path))?);
+        let new_dir_keys: HashSet<String> = if !new_dirs_path.trim().is_empty() && is_file(Path::new(&new_dirs_path)) {
+            manifest_lines(&read_utf8(Path::new(&new_dirs_path))?)
+                .iter()
+                .map(|rel| resolve_manifest_rel(&root, rel).map(|f| f.to_lowercase()))
+                .collect::<Result<_, _>>()?
+        } else {
+            HashSet::new()
+        };
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        for rel in old_dirs {
+            let full = resolve_manifest_rel(&root, &rel)?;
+            let key = full.to_lowercase();
+            if new_dir_keys.contains(&key) || !seen_dirs.insert(key) { continue; }
+            if is_file(Path::new(&full)) { return Err(format!("旧目录清单项实际是文件，拒绝清理：{rel}")); }
+            obsolete_dirs.push(full);
+        }
+    }
+
+    let mut removed_files = 0usize;
+    let mut removed_dirs = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for full in &obsolete_files {
+        if is_file(Path::new(full)) {
+            match fs::remove_file(full) {
+                Ok(_) => removed_files += 1,
+                Err(e) => errors.push(format!("删除旧文件失败 {full}：{e}")),
+            }
+        }
+    }
+    obsolete_dirs.sort_by_key(|full| std::cmp::Reverse(full.len()));
+    for full in &obsolete_dirs {
+        if is_dir(Path::new(full)) {
+            match fs::remove_dir(full) {
+                Ok(_) => removed_dirs += 1,
+                Err(e) => {
+                    let code = e.raw_os_error().unwrap_or(0);
+                    if code != 145 && code != 3 && code != 2 {
+                        errors.push(format!("清理旧目录失败 {full}：{e}"));
+                    }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        for e in &errors { println!("PRUNE_OBSOLETE_ERROR={e}"); }
+        return Ok(2);
+    }
+    println!("PRUNE_OBSOLETE_OK files={removed_files} dirs={removed_dirs}");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("helper-ops-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn prune_obsolete_removes_old_files_and_empty_dirs_but_keeps_user_and_new_files() {
+        let root = test_dir("prune");
+        let meta = test_dir("prune-meta");
+        fs::create_dir_all(root.join(r"licenses\crates\foo-1.0.0")).unwrap();
+        fs::create_dir_all(root.join(r"licenses\crates\foo-1.0.1")).unwrap();
+        fs::write(root.join(r"licenses\crates\foo-1.0.0\LICENSE"), b"old").unwrap();
+        fs::write(root.join(r"licenses\crates\foo-1.0.1\LICENSE"), b"new").unwrap();
+        fs::write(root.join("user-note.txt"), b"keep").unwrap();
+
+        let old_f = meta.join("old-files.txt");
+        let new_f = meta.join("new-files.txt");
+        let old_d = meta.join("old-dirs.txt");
+        let new_d = meta.join("new-dirs.txt");
+        fs::write(&old_f, "licenses\\crates\\foo-1.0.0\\LICENSE\n").unwrap();
+        fs::write(&new_f, "licenses\\crates\\foo-1.0.1\\LICENSE\n").unwrap();
+        fs::write(&old_d, "licenses\\crates\\foo-1.0.0\nlicenses\\crates\n").unwrap();
+        fs::write(&new_d, "licenses\\crates\\foo-1.0.1\nlicenses\\crates\n").unwrap();
+
+        let args = [
+            "-Root".to_string(), root.to_string_lossy().to_string(),
+            "-OldFiles".to_string(), old_f.to_string_lossy().to_string(),
+            "-NewFiles".to_string(), new_f.to_string_lossy().to_string(),
+            "-OldDirs".to_string(), old_d.to_string_lossy().to_string(),
+            "-NewDirs".to_string(), new_d.to_string_lossy().to_string(),
+        ];
+        let opts = crate::parse_opts(&args).unwrap();
+        assert_eq!(prune_obsolete(&opts), 0);
+        assert!(!root.join(r"licenses\crates\foo-1.0.0\LICENSE").exists());
+        assert!(!root.join(r"licenses\crates\foo-1.0.0").exists());
+        assert!(root.join(r"licenses\crates\foo-1.0.1\LICENSE").exists());
+        assert!(root.join("user-note.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&meta);
+    }
+
+    #[test]
+    fn prune_obsolete_rejects_traversal_entries() {
+        let root = test_dir("prune-trav");
+        let meta = test_dir("prune-trav-meta");
+        let old_f = meta.join("old.txt");
+        let new_f = meta.join("new.txt");
+        fs::write(&old_f, "..\\evil.txt\n").unwrap();
+        fs::write(&new_f, "Shisui.exe\n").unwrap();
+        let args = [
+            "-Root".to_string(), root.to_string_lossy().to_string(),
+            "-OldFiles".to_string(), old_f.to_string_lossy().to_string(),
+            "-NewFiles".to_string(), new_f.to_string_lossy().to_string(),
+        ];
+        let opts = crate::parse_opts(&args).unwrap();
+        assert_eq!(prune_obsolete(&opts), 1);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&meta);
+    }
 }

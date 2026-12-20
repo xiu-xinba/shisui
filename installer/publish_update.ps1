@@ -134,7 +134,7 @@ try {
     $pubDerPath = Join-Path $tempRoot "update-signing-key.pub.der"
     $pubPemPath = Join-Path $tempRoot "update-signing-key.pub.pem"
     $extractDir = Join-Path $tempRoot "nsis-extract"
-    & $sevenZip e -y "-o$extractDir" $setup.FullName "Shisui.exe" | Out-Null
+    & $sevenZip e -y "-o$extractDir" $setup.FullName "Shisui.exe" "shisui-setup-helper.exe" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "安装包解包失败（7z exit $LASTEXITCODE）" }
     $embeddedExe = Join-Path $extractDir "Shisui.exe"
     if (-not (Test-Path -LiteralPath $embeddedExe -PathType Leaf)) { throw "安装包内未找到 Shisui.exe" }
@@ -143,6 +143,29 @@ try {
     $embeddedHash = Get-Sha256 $embeddedExe
     if ($embeddedHash -ne $payloadExeHash -or $embeddedHash -ne ([string]$buildManifest.payload_exe_sha256).ToLowerInvariant()) {
         throw "安装包内嵌 Shisui.exe 与 payload/清单哈希不一致：内嵌=$embeddedHash，payload=$payloadExeHash"
+    }
+    $verInfoTmp = Join-Path $tempRoot "version-info.txt"
+    try {
+        $verProc = Start-Process -FilePath $embeddedExe -ArgumentList @("--version-info", $verInfoTmp) -Wait -PassThru -WindowStyle Hidden
+        if ($verProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $verInfoTmp -PathType Leaf)) {
+            throw "安装包内嵌 Shisui.exe --version-info 失败（exit $($verProc.ExitCode)）"
+        }
+        $runtimeVerRaw = [IO.File]::ReadAllText($verInfoTmp, [Text.Encoding]::UTF8).Trim()
+        $runtimeVer = if ($runtimeVerRaw.StartsWith("{")) { [string](($runtimeVerRaw | ConvertFrom-Json).version) } else { $runtimeVerRaw }
+        if ($runtimeVer -ne $version) {
+            throw "安装包内嵌 Shisui.exe 运行版本与安装包名不一致：runtime=$runtimeVer expected=$version"
+        }
+    } finally {
+        Remove-Item -LiteralPath $verInfoTmp -Force -ErrorAction SilentlyContinue
+    }
+    if ($buildManifest.PSObject.Properties["helper_exe_sha256"] -and -not [string]::IsNullOrWhiteSpace([string]$buildManifest.helper_exe_sha256)) {
+        $embeddedHelper = Join-Path $extractDir "shisui-setup-helper.exe"
+        if (-not (Test-Path -LiteralPath $embeddedHelper -PathType Leaf)) { throw "安装包内未找到 shisui-setup-helper.exe" }
+        $embeddedHelperHash = Get-Sha256 $embeddedHelper
+        $expectedHelperHash = ([string]$buildManifest.helper_exe_sha256).ToLowerInvariant()
+        if ($embeddedHelperHash -ne $expectedHelperHash) {
+            throw "安装包内嵌 shisui-setup-helper.exe 哈希与构建清单不一致：内嵌=$embeddedHelperHash，清单=$expectedHelperHash"
+        }
     }
     Write-Output "embedded exe check: sha256=$embeddedHash version=$embeddedVersionNorm"
 

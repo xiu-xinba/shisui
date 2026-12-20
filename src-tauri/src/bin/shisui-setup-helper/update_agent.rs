@@ -31,8 +31,24 @@ fn write_result(path: &Path, status: &str, version: &str, message: &str) -> Resu
         "version": version,
         "message": message,
     })).map_err(|e| format!("序列化更新状态失败：{e}"))?;
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| format!("创建更新状态目录失败：{e}"))?; }
-    fs::write(path, body).map_err(|e| format!("写入更新状态失败：{e}"))
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("创建更新状态目录失败：{e}"))?;
+    let tmp = parent.join(format!(".update_result.tmp.{}", random_hex(12)));
+    {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|e| format!("创建临时更新状态失败：{e}"))?;
+        let res = f.write_all(&body).and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入临时更新状态失败：{e}"));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换更新状态失败：{e}"));
+    }
+    Ok(())
 }
 
 fn wait_for_app_exit(pid: u32, log: &Path) {
@@ -60,8 +76,22 @@ struct Staged {
     _guard: File,
 }
 
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+
 fn stage_installer(source: &Path, expected_sha: &str, log: &Path, staging_dir: &Path) -> Result<Staged, String> {
+    use std::io::{Seek, SeekFrom};
     fs::create_dir_all(staging_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+    let staging_meta = fs::symlink_metadata(staging_dir).map_err(|e| format!("读取暂存目录元信息失败：{e}"))?;
+    if crate::winutil::is_reparse(&staging_meta) || !staging_meta.is_dir() {
+        return Err("暂存目录为重解析点或不是目录，已拒绝执行".to_string());
+    }
+    let src_meta = fs::symlink_metadata(source).map_err(|e| format!("读取安装包元信息失败：{e}"))?;
+    if crate::winutil::is_reparse(&src_meta) || !src_meta.is_file() {
+        return Err("安装包源路径为重解析点或不是普通文件，已拒绝执行".to_string());
+    }
+    if src_meta.len() > MAX_INSTALLER_BYTES {
+        return Err(format!("安装包超过 {} 字节上限，已拒绝执行", MAX_INSTALLER_BYTES));
+    }
     let bytes = fs::read(source).map_err(|e| format!("读取已校验安装包失败：{e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
@@ -86,35 +116,48 @@ fn stage_installer(source: &Path, expected_sha: &str, log: &Path, staging_dir: &
         }
     }
     let path = staged.ok_or(last_err)?;
+    // 先以 FILE_SHARE_READ 独占锁住目标文件，再从同一句柄重算 SHA-256（消除重哈希与加锁间的 TOCTOU）。
+    let mut guard = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path)
+        .map_err(|e| { let _ = fs::remove_file(&path); format!("以只读共享方式锁定暂存副本失败：{e}") })?;
     let actual_hash = {
-        let mut file = File::open(&path).map_err(|e| format!("重读暂存副本失败：{e}"))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
         loop {
-            let n = file.read(&mut buf).map_err(|e| format!("重哈希暂存副本失败：{e}"))?;
+            let n = guard.read(&mut buf).map_err(|e| format!("重哈希暂存副本失败：{e}"))?;
             if n == 0 { break; }
             hasher.update(&buf[..n]);
         }
+        let _ = guard.seek(SeekFrom::Start(0));
         hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
     if actual_hash != hash || actual_hash != expected_sha.trim().to_ascii_lowercase() {
+        drop(guard);
         let _ = fs::remove_file(&path);
         return Err("暂存副本 SHA-256 与更新清单不一致，已拒绝执行".to_string());
     }
-    let guard = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path)
-        .map_err(|e| { let _ = fs::remove_file(&path); format!("以只读共享方式锁定暂存副本失败：{e}") })?;
     log_line(log, &format!("staged installer {} sha256={actual_hash}", path.display()));
     Ok(Staged { path, _guard: guard })
 }
 
+fn installer_d_raw_arg(install_dir: &str) -> Option<String> {
+    let trimmed = install_dir.trim();
+    (!trimmed.is_empty()).then(|| format!("/D={trimmed}"))
+}
+
 fn launch_installer(staged: &Path, exe: &Path, log: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     let exe_text = display_path(exe);
     let parent = Path::new(&exe_text).parent().map(display_path).unwrap_or_default();
     let install_dir = trim_dir(&parent);
-    let mut args: Vec<String> = vec!["/UPDATEVIEW".to_string()];
-    if !install_dir.is_empty() { args.push(format!("/D={install_dir}")); }
-    log_line(log, &format!("starting installer {} {args:?}", staged.display()));
-    let mut child = Command::new(staged).args(&args).spawn().map_err(|e| format!("启动安装器失败：{e}"))?;
+    let mut cmd = Command::new(staged);
+    cmd.arg("/UPDATEVIEW");
+    let d_arg = installer_d_raw_arg(&install_dir);
+    if let Some(ref raw) = d_arg {
+        // NSIS 规范要求 /D= 作为最后一个参数且绝不加引号（即使路径含空格）。
+        cmd.raw_arg(raw);
+    }
+    log_line(log, &format!("starting installer {} /UPDATEVIEW {:?}", staged.display(), d_arg));
+    let mut child = cmd.spawn().map_err(|e| format!("启动安装器失败：{e}"))?;
     log_line(log, &format!("installer pid={}", child.id()));
     let status = child.wait().map_err(|e| format!("等待安装器结束失败：{e}"))?;
     log_line(log, &format!("installer exited code={:?}", status.code()));
@@ -215,7 +258,6 @@ pub fn run(opts: &Opts) -> i32 {
             if let Err(e) = restart_app(&exe, &log) {
                 log_line(&log, &format!("restart after success failed: {e}"));
                 let _ = write_result(&result, "failed", &version, &format!("重启应用失败：{e}"));
-                let _ = restart_app(&exe, &log);
                 return 1;
             }
             0
@@ -310,5 +352,14 @@ mod tests {
         assert_eq!(value["version"], "1.5.0.3");
         assert_eq!(value["message"], "失败原因");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nsis_d_arg_stays_unquoted_for_paths_with_spaces() {
+        assert_eq!(
+            installer_d_raw_arg(r"C:\Program Files\Shisui").as_deref(),
+            Some(r"/D=C:\Program Files\Shisui")
+        );
+        assert_eq!(installer_d_raw_arg("  "), None);
     }
 }

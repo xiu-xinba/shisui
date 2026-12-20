@@ -93,6 +93,7 @@ function Publish-BuildPair {
     $oldManifestHash = if ($hadManifest) { (Get-FileHash -LiteralPath $FinalManifest -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
     $oldPayloadHash = if ($hadPayload) { (Get-FileHash -LiteralPath (Join-Path $FinalPayload "Shisui.exe") -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
     $cleanupBackup = $false
+    $commitStarted = $false
     New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
     try {
         if ($FailStage -eq "backup-setup") { throw "（测试钩子）FailStage=backup-setup：第一次备份失败，正式位置不得改变。" }

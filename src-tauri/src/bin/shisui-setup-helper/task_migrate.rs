@@ -98,6 +98,25 @@ fn event_text(ev: &Event<'static>) -> Option<String> {
             let raw = e.xml10_content().into_owned();
             Some(unescape(&raw).map(|c| c.into_owned()).unwrap_or(raw))
         }
+        Event::GeneralRef(e) => {
+            let name = e.as_ref();
+            match name {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                _ => {
+                    if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(|c| c.to_string())
+                    } else if let Some(dec) = name.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+                    } else {
+                        Some(format!("&{name};"))
+                    }
+                }
+            }
+        }
         Event::CData(e) => Some(e.as_ref().to_string()),
         _ => None,
     }
@@ -168,7 +187,6 @@ fn find_child_blocks(events: &[Event<'static>], exec_start: usize, exec_end: usi
 
 #[derive(Debug)]
 enum Change {
-    Replace { index: usize, event: Event<'static> },
     Splice { range: std::ops::Range<usize>, replacement: Vec<Event<'static>> },
 }
 
@@ -228,12 +246,14 @@ pub fn apply_migration(xml: &str, new_target: &str) -> Result<(String, Migration
         if !path_changed && !args_missing { continue; }
         changed = true;
         if path_changed {
-            let mut first = true;
-            for idx in &cmd.text_indices {
-                let val = if first { new_target.to_string() } else { String::new() };
-                first = false;
-                changes.push((*idx, Change::Replace { index: *idx, event: Event::Text(BytesText::new(&val).into_owned()) }));
-            }
+            let repl = vec![Event::Text(BytesText::new(new_target).into_owned())];
+            changes.push((
+                cmd.start + 1,
+                Change::Splice {
+                    range: (cmd.start + 1)..(cmd.end - 1),
+                    replacement: repl,
+                },
+            ));
         }
         match &arguments {
             Some(args) => {
@@ -249,12 +269,14 @@ pub fn apply_migration(xml: &str, new_target: &str) -> Result<(String, Migration
                         let repl = vec![Event::Text(BytesText::new("--report"))];
                         changes.push((args.start + 1, Change::Splice { range: args.start + 1..args.start + 1, replacement: repl }));
                     } else {
-                        let mut first = true;
-                        for idx in &args.text_indices {
-                            let val = if first { "--report".to_string() } else { String::new() };
-                            first = false;
-                            changes.push((*idx, Change::Replace { index: *idx, event: Event::Text(BytesText::new(&val).into_owned()) }));
-                        }
+                        let repl = vec![Event::Text(BytesText::new("--report"))];
+                        changes.push((
+                            args.start + 1,
+                            Change::Splice {
+                                range: (args.start + 1)..(args.end - 1),
+                                replacement: repl,
+                            },
+                        ));
                     }
                 }
             }
@@ -284,7 +306,6 @@ pub fn apply_migration(xml: &str, new_target: &str) -> Result<(String, Migration
     changes.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, ch) in changes {
         match ch {
-            Change::Replace { index, event } => { events[index] = event; }
             Change::Splice { range, replacement } => { events.splice(range, replacement); }
         }
     }
@@ -303,8 +324,27 @@ fn classify_query(code: i32, text: &str) -> &'static str {
     if NOT_FOUND.iter().any(|p| lower.contains(p)) { "not_found" } else { "failed" }
 }
 
+fn system32_exe(name: &str) -> Result<String, String> {
+    let base = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .map_err(|_| format!("未找到 SystemRoot/WINDIR，无法定位 {name}"))?;
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return Err(format!("SystemRoot/WINDIR 为空，无法定位 {name}"));
+    }
+    let candidate = std::path::Path::new(trimmed).join("System32").join(name);
+    if !candidate.is_file() {
+        return Err(format!("系统程序不存在：{}", candidate.display()));
+    }
+    Ok(candidate.to_string_lossy().to_string())
+}
+
 fn run_schtasks(cmd_path: &str, args: &[&str]) -> (i32, String) {
     let mut cmd_owned = if cmd_path.to_ascii_lowercase().ends_with(".cmd") || cmd_path.to_ascii_lowercase().ends_with(".bat") {
+        let cmd_exe = match system32_exe("cmd.exe") {
+            Ok(p) => p,
+            Err(e) => return (4, format!("EXCEPTION: {e}")),
+        };
         let mut line = String::from("/d /s /c \"\"");
         line.push_str(cmd_path);
         line.push('"');
@@ -315,7 +355,7 @@ fn run_schtasks(cmd_path: &str, args: &[&str]) -> (i32, String) {
             line.push('"');
         }
         line.push('"');
-        let mut c = Command::new("cmd.exe");
+        let mut c = Command::new(cmd_exe);
         c.raw_arg(line).creation_flags(CREATE_NO_WINDOW);
         c
     } else {
@@ -349,7 +389,13 @@ fn query_task(cmd_path: &str) -> Result<Option<String>, String> {
 }
 
 pub fn task_migrate(opts: &Opts) -> i32 {
-    let schtasks = opts.value("schtaskspath").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "schtasks.exe".to_string());
+    let schtasks = match opts.value("schtaskspath").filter(|s| !s.trim().is_empty()) {
+        Some(explicit) => explicit,
+        None => match system32_exe("schtasks.exe") {
+            Ok(p) => p,
+            Err(e) => { println!("QUERY_FAILED: {e}"); return 4; }
+        },
+    };
     if opts.flag("selftestquery") {
         let cases = [
             (1, "ERROR: The system cannot find the file specified.", "not_found"),
@@ -407,7 +453,7 @@ pub fn task_migrate(opts: &Opts) -> i32 {
     let tmp = std::env::temp_dir().join(format!("shisui-task-{}.xml", random_hex(16)));
     if let Err(e) = write_xml_utf16(&tmp, &out) { println!("CREATE_FAILED: {e}"); return 5; }
     let tmp_str = tmp.to_string_lossy().to_string();
-    let (code, text) = run_schtasks("schtasks.exe", &["/Create", "/F", "/TN", TASK_NAME, "/XML", &tmp_str]);
+    let (code, text) = run_schtasks(&schtasks, &["/Create", "/F", "/TN", TASK_NAME, "/XML", &tmp_str]);
     let _ = fs::remove_file(&tmp);
     if code != 0 {
         println!("CREATE_FAILED: schtasks /Create /XML exit {code} {text}");
@@ -415,5 +461,18 @@ pub fn task_migrate(opts: &Opts) -> i32 {
     } else {
         println!("MIGRATED: {target}");
         3
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system32_exe_resolves_absolute_schtasks_path() {
+        let p = system32_exe("schtasks.exe").expect("schtasks.exe must exist under System32");
+        let path = std::path::Path::new(&p);
+        assert!(path.is_absolute(), "must be absolute, got {p}");
+        assert!(p.to_ascii_lowercase().ends_with(r"\system32\schtasks.exe"), "got {p}");
     }
 }

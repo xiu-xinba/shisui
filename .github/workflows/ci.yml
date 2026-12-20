@@ -121,7 +121,7 @@ jobs:
 
       - name: Runtime smoke (version, serve isolation, compass states)
         shell: powershell
-        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1 -ExePath src-tauri/target/debug/shisui.exe -SkipRealAppData
 
       - name: Frontend syntax (app.js)
         shell: pwsh

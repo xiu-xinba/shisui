@@ -68,7 +68,7 @@ if ($createAt -lt 0) {
         Fail "CreateDailyTask 未闭合"
     } else {
         $createBlock = $nsi.Substring($createAt, $createEnd - $createAt)
-        if ($createBlock -notmatch 'nsExec::ExecToLog\s+''schtasks /Create') { Fail "CreateDailyTask 未调用 schtasks /Create" }
+        if ($createBlock -notmatch 'nsExec::ExecToLog\s+''"\$SYSDIR\\schtasks\.exe" /Create') { Fail "CreateDailyTask 未通过绝对路径 `"$SYSDIR\schtasks.exe`" 调用 /Create" }
         if ($createBlock -notmatch 'Pop\s+\$0') { Fail "CreateDailyTask 未消费 schtasks 返回码" }
         if ($createBlock -notmatch '\$\{If\}\s+\$0\s*==\s*0') { Fail "CreateDailyTask 未区分成功/失败返回码" }
         if ($createBlock -notmatch 'SetErrorLevel\s+9') { Fail "计划任务创建失败未设置非 0 安装退出码" }

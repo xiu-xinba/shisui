@@ -136,6 +136,8 @@ pub fn check_install_conflict(opts: &Opts) -> i32 {
         for text in [LEGACY_1215, LEGACY_1216] {
             if let Err(e) = add_file_list(text, &mut allowed, &mut file_targets) { println!("CONFLICT={e}"); return 2; }
         }
+        allowed.insert(rel_key("使用说明.txt"));
+        allowed.insert(rel_key("task_setup.log"));
     }
     if has_dirs {
         match read_utf8(&dirs_manifest).and_then(|t| add_dir_list(&t, &mut dir_targets)) {
@@ -169,11 +171,27 @@ pub fn check_install_conflict(opts: &Opts) -> i32 {
         for name in ["CangMou.exe", "使用说明.txt", "task_setup.log"] { allowed.insert(rel_key(name)); }
     }
     if has_files || trusted_legacy || pending_ok || legacy_brand { allowed.insert("uninstall.exe".to_string()); }
+    let root_meta = match fs::symlink_metadata(root_path) {
+        Ok(m) => m,
+        Err(e) => { println!("CONFLICT=读取安装目录失败：{e}"); return 2; }
+    };
+    if crate::winutil::is_reparse(&root_meta) {
+        println!("CONFLICT=安装根目录是符号链接/重解析点");
+        return 2;
+    }
     for rel in &file_targets {
-        if is_dir(&root_path.join(rel)) { println!("CONFLICT=文件目标实际是目录：{rel}"); return 2; }
+        let p = root_path.join(rel);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if crate::winutil::is_reparse(&m) { println!("CONFLICT=文件目标是符号链接/重解析点：{rel}"); return 2; }
+            if m.is_dir() { println!("CONFLICT=文件目标实际是目录：{rel}"); return 2; }
+        }
     }
     for rel in &dir_targets {
-        if is_file(&root_path.join(rel)) { println!("CONFLICT=目录目标实际是文件：{rel}"); return 2; }
+        let p = root_path.join(rel);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if crate::winutil::is_reparse(&m) { println!("CONFLICT=目录目标是符号链接/重解析点：{rel}"); return 2; }
+            if m.is_file() { println!("CONFLICT=目录目标实际是文件：{rel}"); return 2; }
+        }
     }
     match first_unexpected_file(root_path, root_path, &allowed) {
         Ok(Some(rel)) => { println!("CONFLICT={rel}"); 2 }
@@ -188,9 +206,12 @@ fn first_unexpected_file(root: &Path, dir: &Path, allowed: &HashSet<String>) -> 
     for entry in entries {
         let entry = entry.map_err(|e| format!("遍历安装目录失败：{e}"))?;
         let path = entry.path();
-        let meta = fs::metadata(&path).map_err(|e| format!("读取目录项失败 {}：{e}", path.display()))?;
-        if meta.is_dir() { dirs.push(path); continue; }
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取目录项失败 {}：{e}", path.display()))?;
         let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().to_string();
+        if crate::winutil::is_reparse(&meta) {
+            return Ok(Some(format!("reparse point: {rel}")));
+        }
+        if meta.is_dir() { dirs.push(path); continue; }
         if !allowed.contains(&rel_key(&rel)) { return Ok(Some(rel)); }
     }
     for sub in dirs {
