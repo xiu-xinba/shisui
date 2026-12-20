@@ -269,7 +269,7 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 
 `scripts/test.ps1` 检查内容包括：
 
-- 版本一致性检查（当前发布版本 1.5.2；Cargo/tauri `1.5.2`、`installer/version.4th=0`、安装器四段 `1.5.2.0`、`src/web-adapter.js` 与 `src/web-fixtures.js` 为 `1.5.2-web`）（`installer/check_versions.ps1`）。
+- 版本一致性检查（当前发布版本 1.5.3；Cargo/tauri `1.5.3`、`installer/version.4th=0`、安装器四段 `1.5.3.0`、`src/web-adapter.js` 与 `src/web-fixtures.js` 为 `1.5.3-web`）（`installer/check_versions.ps1`）。
 - Cargo profile 守卫：`scripts/check_cargo_profile_guards.ps1`（断言 `src-tauri/Cargo.toml` 四个逐包 profile 段保留 `debug = false`，输出 `CARGO_PROFILE_GUARDS_OK`）。
 - 运行时隐藏 PowerShell 静态守卫：`scripts/check_no_hidden_powershell.ps1`（递归扫描 `src-tauri/src/**/*.rs`、`src-tauri/build.rs`、`installer/setup.nsi` 与 payload 的非注释/非测试代码，payload 同时按 ASCII 与 UTF-16LE 扫描：禁止运行时 PowerShell/脚本宿主引用、5 个旧 `.ps1` 与 payload 内脚本；要求安装器调用原生 helper），成功输出 `NO_HIDDEN_POWERSHELL_OK`。
 - 随包许可证完整性检查：`scripts/check_licenses.ps1`（校验 `THIRD_PARTY_NOTICES.md`、`licenses/` 下 11 份必需正文引用及 ECharts/zrender 关键条款，输出 `LICENSE_COMPLETENESS_OK`；CI 与本地共用）。
@@ -297,6 +297,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执
 
 每个版本的变化见 [CHANGELOG.md](CHANGELOG.md)。近期版本：
 
+- **v1.5.3**：1.5.x 小版本（不占用/不宣称 1.6.0）：新增上证50 最小研究卡（只读）与 15 列手工财报 CSV 导入（复用 schema v3 事务），并完成全面审查 40 项修复（P0 1 / P1 22 / P2 17，覆盖安全隔离、安装/更新链、数据口径、研判与前端边界）及共享许可证校验/CI 隔离门禁；剩余 7 项 P3 暂缓，§8 保持未勾选。
 - **v1.5.2**：1.5.x 小版本（不占用/不宣称 1.6.0）：研判页只读「沪深300研究」页签、schema v3 严格 PIT 财报版本与首次启动自动迁移备份（`shisui.db.pre-v3.bak`）、CSIndex 当前快照+手动 CSV、SSE ETF 份额（深市 missing）与份额变动估算（非官方净流入）、仅 HS300 成分等权 MA200 广度（全市场 missing）、opt-in 公告元数据（不抓 PDF）、CLI `--sync-research`/`--import-constituents` 与 `--report` 只读研究段、渲染边界修复（后台刷新不覆盖活动表单）；完整原 1.6.0 路线图与§8 欠账仍未完成。
 - **v1.5.0**：投资内核 v2 全面升级（`shisui-compass-analysis/2` 10 年相对+绝对联合定档、剥离右侧趋势门控、交易日历对齐 completed bar、非重叠多折扩展 walk-forward；`shisui-research-snapshot/2` 3–5 年多期财报质量、`OE_proxy`、严格 `disclosed_at` 防未来函数与金融行业豁免；Tier 1 宏观风向标接线与 8 项本地算法修复）。
 - **v1.4.0.x**：ETF 决策罗盘（四问/情景/决策日志/回测门槛）、数据层 Pack/交易日历/原始归档、serve 按客户端连接绑定当前 Windows 用户与登录会话、更新目标二次确认、研报校验单一门槛。
