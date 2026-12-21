@@ -2500,8 +2500,38 @@ mod ai_response_tests {
             for &(status, body) in cases {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = [0u8; 4096];
-                let _ = stream.read(&mut req_buf);
+                // 读满请求头与 Content-Length 请求体，避免 Windows 下未读完即 close 触发 TCP RST (10053)。
+                let mut req = Vec::with_capacity(512);
+                let mut chunk = [0u8; 1024];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let head = String::from_utf8_lossy(&req[..end]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if req.len() >= end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if status == "TIMEOUT" {
                     std::thread::sleep(Duration::from_millis(600));
                     continue;
@@ -2513,6 +2543,9 @@ mod ai_response_tests {
                 let _ = stream.write_all(wire.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(std::net::Shutdown::Write);
+                // 等待客户端读完并关闭连接，彻底消除 Windows loopback 10053 竞态。
+                let mut drain = [0u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
 
