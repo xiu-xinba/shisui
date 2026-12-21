@@ -4309,7 +4309,7 @@ function renderResearch() {
     </div>
     <div id="rs-body" role="tabpanel" aria-labelledby="rtab-${tab}" tabindex="0">${tab === "checklist" ? researchSectionHtml(model, tab) : `<div id="research-section-readonly" data-render-readonly>${researchSectionHtml(model, tab)}</div>`}</div>
     ${aiReviewCardHtml()}
-    <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
+    <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 10 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。 <button type="button" class="link-btn" id="btn-research-glossary">查看术语表</button></div>`);
   } catch (err) {
     // A6：正文只给可行动的短句；堆栈默认折叠，先做诊断脱敏再展示与复制。
     const detail = redactDiagnosticText(String(err && err.stack || err));
@@ -4333,6 +4333,7 @@ function renderResearch() {
   }
 
   wireMode();
+  $("#btn-research-glossary")?.addEventListener("click", () => openGlossary());
   if (tab === "checklist") loadDiscipline();
   wireTabStrip(pane, "[data-rtab]", (button) => {
     if (state.researchTab === button.dataset.rtab) return;
@@ -5006,22 +5007,90 @@ function renderTrayPanel(panel) {
   })();
 }
 
-/* ---------- B2 快捷键与帮助 ---------- */
-function renderKeysPanel(panel) {
-  panel.innerHTML = `
-    ${settingsPageHead("快捷键与帮助", "与实际行为一致的速查；不新增快捷键。", "操作速查")}
-    <section class="settings-card">
-      <div class="settings-shortcut-grid">
-        <div class="rs-kv"><span class="k">F11</span><span class="v">切换全屏（弹层打开时不响应）</span></div>
-        <div class="rs-kv"><span class="k">Esc</span><span class="v">退出最上层：弹层优先，其次详情面板，最后退出全屏</span></div>
-        <div class="rs-kv"><span class="k">刷新按钮 / 顶部⟳</span><span class="v">重新抓取当日行情（历史缓存保留作回退）</span></div>
-        <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
-        <div class="rs-kv"><span class="k">托盘右键</span><span class="v">菜单：打开拾穗 / 退出程序</span></div>
-        <div class="rs-kv"><span class="k">导入入口</span><span class="v">持仓页「导入」：券商持仓文件 / 截图 OCR</span></div>
-        <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓右上角「AI 解读」，或研判页底部的「AI 解读」卡</span></div>
+/* ---------- B2 快捷键与帮助（含术语表与新手解释） ---------- */
+function openGlossary() {
+  switchPage("settings", { section: "keys" });
+  requestAnimationFrame(() => {
+    const card = $("#settings-glossary-card");
+    if (card) {
+      card.scrollIntoView?.({ block: "start" });
+      $("#glossary-search")?.focus?.();
+    }
+  });
+}
+
+function glossaryListHtml(items) {
+  if (!items.length) {
+    return `<div class="glossary-empty">
+      <span>没有匹配的术语。</span>
+      <button type="button" class="btn btn-quiet btn-sm" id="btn-glossary-clear">清除筛选</button>
+    </div>`;
+  }
+  return items
+    .map((item) => `<article class="glossary-item" data-glossary-id="${esc(item.id)}">
+      <div class="glossary-item-head">
+        <span class="glossary-tag">${esc(item.short)}</span>
+        <h4>${esc(item.title)}</h4>
       </div>
-    </section>
-    <aside class="settings-note">${icon("info")}<span>持仓、AI Key、研判报告与界面偏好都只保存在本机。</span></aside>`;
+      <p class="glossary-summary">${esc(item.summary)}</p>
+      <dl class="glossary-dl">
+        <div><dt>口径与读法</dt><dd>${esc(item.howToRead)}</dd></div>
+        <div><dt>边界与局限</dt><dd>${esc(item.limits)}</dd></div>
+        <div><dt>常见位置</dt><dd>${esc(item.where)}</dd></div>
+      </dl>
+    </article>`)
+    .join("");
+}
+
+function renderKeysPanel(panel) {
+  const allItems = LM.filterGlossary("");
+  panel.innerHTML = `
+    ${settingsPageHead("快捷键与帮助", "快捷键速查与核心指标口径解释；所有术语仅作事实口径说明，不构成投资建议。", "操作与术语")}
+    <div class="settings-stack">
+      <section class="settings-card">
+        <div class="settings-card-head"><div><h3>快捷键与常用入口</h3><p class="desc">与实际行为一致的速查；不新增快捷键。</p></div></div>
+        <div class="settings-shortcut-grid">
+          <div class="rs-kv"><span class="k">F11</span><span class="v">切换全屏（弹层打开时不响应）</span></div>
+          <div class="rs-kv"><span class="k">Esc</span><span class="v">退出最上层：弹层优先，其次详情面板，最后退出全屏</span></div>
+          <div class="rs-kv"><span class="k">刷新按钮 / 顶部⟳</span><span class="v">重新抓取当日行情（历史缓存保留作回退）</span></div>
+          <div class="rs-kv"><span class="k">托盘左键</span><span class="v">打开或唤起主窗口</span></div>
+          <div class="rs-kv"><span class="k">托盘右键</span><span class="v">菜单：打开拾穗 / 退出程序</span></div>
+          <div class="rs-kv"><span class="k">导入入口</span><span class="v">持仓页「导入」：券商持仓文件 / 截图 OCR</span></div>
+          <div class="rs-kv"><span class="k">AI 解读入口</span><span class="v">总览/持仓右上角「AI 解读」，或研判页底部的「AI 解读」卡</span></div>
+        </div>
+      </section>
+      <section class="settings-card" id="settings-glossary-card" aria-label="术语表与新手解释">
+        <div class="settings-card-head">
+          <div>
+            <h3>术语表与新手解释</h3>
+            <p class="desc">覆盖 PE 分位、ERP、MA200、折溢价、跟踪误差与风险预算；只说明计算口径与边界，不含买卖指令或收益承诺。</p>
+          </div>
+          <span class="section-meta" id="glossary-count">${allItems.length} 项</span>
+        </div>
+        <div class="glossary-toolbar">
+          <input id="glossary-search" type="search" placeholder="筛选术语（如 PE、ERP、MA200、折溢价、跟踪误差、风险预算）" aria-label="筛选术语" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="glossary-grid" id="glossary-list">${glossaryListHtml(allItems)}</div>
+      </section>
+      <aside class="settings-note">${icon("info")}<span>持仓、AI Key、研判报告与界面偏好都只保存在本机。</span></aside>
+    </div>`;
+  const search = panel.querySelector("#glossary-search");
+  const list = panel.querySelector("#glossary-list");
+  const count = panel.querySelector("#glossary-count");
+  const renderList = () => {
+    const q = search?.value || "";
+    const filtered = LM.filterGlossary(q);
+    if (list) list.innerHTML = glossaryListHtml(filtered);
+    if (count) count.textContent = q.trim() ? `${filtered.length} / ${allItems.length} 项` : `${allItems.length} 项`;
+    list?.querySelector("#btn-glossary-clear")?.addEventListener("click", () => {
+      if (search) {
+        search.value = "";
+        renderList();
+        search.focus();
+      }
+    });
+  };
+  search?.addEventListener("input", renderList);
 }
 
 /* ---------- 模型设置（多档案，CC Switch 式主从；1.3.13） ---------- */

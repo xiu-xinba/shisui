@@ -89,3 +89,26 @@ test("metricKind and metricNote: non-finite edge cases and default notes", () =>
   assert.equal(LM.metricNote("zero"), "真实零值");
   assert.equal(LM.metricNote("value"), "");
 });
+
+test("glossary covers all six PLAN §8 terms with neutral, non-directive definitions", () => {
+  const expectedIds = [
+    "pe-percentile",
+    "erp",
+    "ma200",
+    "premium-discount",
+    "tracking-error",
+    "risk-budget",
+  ];
+  assert.deepEqual(LM.GLOSSARY_ITEMS.map((item) => item.id), expectedIds);
+  const forbidden = /买入|卖出|加仓|减仓|清仓|满仓|目标价|稳赚|必涨|保本|推荐购买/;
+  for (const item of LM.GLOSSARY_ITEMS) {
+    assert.ok(item.short && item.title && item.summary && item.howToRead && item.limits && item.where, item.id);
+    const fullText = `${item.title} ${item.summary} ${item.howToRead} ${item.limits} ${item.where}`;
+    assert.doesNotMatch(fullText, forbidden, `${item.id} 不得含交易指令或收益承诺`);
+  }
+  assert.equal(LM.filterGlossary("").length, 6);
+  assert.equal(LM.filterGlossary("ERP").length, 1);
+  assert.equal(LM.filterGlossary("erp")[0].id, "erp");
+  assert.equal(LM.filterGlossary("跟踪误差")[0].id, "tracking-error");
+  assert.equal(LM.filterGlossary("不存在的术语").length, 0);
+});

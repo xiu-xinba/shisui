@@ -2056,3 +2056,13 @@ test("B-17 import preview highlights duplicate codes and mergePreview blocks com
   assert.equal(saveCalls, 0, "重复代码批次必须阻断落盘");
   assert.match(getEl("#import-notice").innerHTML, /重复证券代码（510300）/);
 });
+
+test("Glossary panel renders all six terms inside settings keys section", () => {
+  const { ctx, getEl } = loadAppHarness();
+  const panel = getEl("#settings-panel");
+  ctx.renderKeysPanel(panel);
+  assert.match(panel.innerHTML, /id="settings-glossary-card"/);
+  for (const term of ["PE 分位", "ERP", "MA200", "折溢价", "跟踪误差", "风险预算"]) {
+    assert.ok(panel.innerHTML.includes(term), `术语表缺少 ${term}`);
+  }
+});
