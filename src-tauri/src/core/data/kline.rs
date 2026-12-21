@@ -703,19 +703,66 @@ pub fn parse_csindex_kline_payload(
     }
     Ok(out)
 }
+/// 将 CSIndex `index-perf` 中已解析的 PE 序列过滤为单日无冲突、在有效域 `(0, PE_MAX]` 内的 SQLite 行。
+pub(crate) fn valid_pe_db_rows(
+    pe_rows: &[(String, f64)],
+) -> Vec<crate::core::db::IndexValuationPoint> {
+    let mut by_date: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for (raw_d, pe) in pe_rows {
+        let d = normalize_date(raw_d);
+        if d.len() == 10 {
+            by_date.entry(d).or_default().push(*pe);
+        }
+    }
+    by_date
+        .into_iter()
+        .filter_map(|(d, vals)| {
+            if vals.is_empty()
+                || !vals
+                    .iter()
+                    .all(|v| v.is_finite() && *v > 0.0 && *v <= crate::core::valuation::PE_MAX)
+            {
+                return None;
+            }
+            if vals.iter().all(|v| (*v - vals[0]).abs() < 1e-9) {
+                Some((d, Some(vals[0]), None, None))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 /// 中证指数日线（index-perf）；归档 dataset=IndexDaily，provider=csindex。
+/// 同一次响应已含完整 `peg`（PE）列，成功解析后顺带预热 SQLite `index_valuation`，
+/// 避免紧随其后的 `index_pe_series_for` 重复拉取约 1.8MB 全量历史触发上游限流超时。
 pub fn csindex_kline_uncached(code: &str, datalen: u32) -> Result<Vec<IndexPoint>> {
     let end = today_yyyymmdd();
     let url = format!(
         "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate=20050101&endDate={end}"
     );
-    let text = http_text(
+    let text = http_text_with_timeout(
         &url,
         Some("https://www.csindex.com.cn/"),
         "csindex",
         crate::core::source_registry::DatasetId::IndexDaily,
+        25,
     )?;
-    parse_csindex_kline_payload(&text, datalen)
+    let points = parse_csindex_kline_payload(&text, datalen)?;
+    if let Ok(pe_rows) = parse_csindex_pe_payload(&text) {
+        let db_rows = valid_pe_db_rows(&pe_rows);
+        if !db_rows.is_empty() {
+            if let Ok(mut db) = crate::core::db::ShisuiDb::open() {
+                let _ = db.upsert_index_valuation(code, &db_rows, "csindex");
+                let _ = db.record_sync_success(
+                    crate::core::source_registry::DatasetId::IndexPe.as_str(),
+                    code,
+                    db_rows.last().map(|r| r.0.as_str()),
+                    "csindex",
+                );
+            }
+        }
+    }
+    Ok(points)
 }
 /// 纯解析 Eastmoney push2his 日K最后一条有效 `(YYYY-MM-DD, close)`（HSAHP 等指数使用）。
 #[cfg(test)]
@@ -965,5 +1012,25 @@ mod intraday_headroom_tests {
         truncate_to_target(&mut fetched, target);
         assert!(fetched.len() >= 60, "截断当日行后仍应保留 >= 60 根完整 bar，实际 {}", fetched.len());
         assert_eq!(fetched.last().unwrap().date, "2026-12-16");
+    }
+
+    #[test]
+    fn valid_pe_db_rows_keeps_clean_days_and_rejects_conflicts_or_sentinels() {
+        let rows = vec![
+            ("20261215".to_string(), 11.5),
+            ("20261215".to_string(), 11.5),
+            ("20261216".to_string(), 11.8),
+            ("20261216".to_string(), -1.0),
+            ("20261217".to_string(), 12.0),
+            ("20261217".to_string(), 12.5),
+            ("20261218".to_string(), -1.0),
+            ("20261219".to_string(), 11.85),
+        ];
+        let clean = valid_pe_db_rows(&rows);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0].0, "2026-12-15");
+        assert_eq!(clean[0].1, Some(11.5));
+        assert_eq!(clean[1].0, "2026-12-19");
+        assert_eq!(clean[1].1, Some(11.85));
     }
 }

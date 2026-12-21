@@ -68,17 +68,18 @@ fn ensure_ok_status(url: &str, status: u16) -> Result<()> {
     Ok(())
 }
 
-pub fn http_text(
+pub fn http_text_with_timeout(
     url: &str,
     referer: Option<&str>,
     source: &str,
     dataset: crate::core::source_registry::DatasetId,
+    timeout_secs: u64,
 ) -> Result<String> {
     crate::core::ai_endpoint::validate_outbound_url(url).map_err(|e| anyhow!("{e}"))?;
     let mut req = guarded_agent()
         .get(url)
         .set("User-Agent", UA)
-        .timeout(Duration::from_secs(15));
+        .timeout(Duration::from_secs(timeout_secs));
     if let Some(r) = referer {
         req = req.set("Referer", r);
     }
@@ -89,6 +90,14 @@ pub fn http_text(
         .map_err(|e| anyhow!("{url}: {e}"))?;
     archive_http(source, dataset, url, &content_type, &raw);
     Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+pub fn http_text(
+    url: &str,
+    referer: Option<&str>,
+    source: &str,
+    dataset: crate::core::source_registry::DatasetId,
+) -> Result<String> {
+    http_text_with_timeout(url, referer, source, dataset, 15)
 }
 pub fn http_text_gbk(
     url: &str,

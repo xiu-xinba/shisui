@@ -153,8 +153,12 @@ pub struct IndexParts {
     pub index_name: &'static str,
     pub points: Vec<IndexPoint>,
     pub pe: Vec<(String, f64)>,
+    /// 实际 PE 序列提供方（csindex / danjuan / sqlite_local）；None 表示按指数默认路由归属。
+    pub pe_source: Option<&'static str>,
     pub pb: Vec<(String, f64)>,
     pub dividend: Vec<(String, f64)>,
+    /// 实际股息率序列提供方（csindex / danjuan / sqlite_local）；None 表示按指数默认路由归属。
+    pub dividend_source: Option<&'static str>,
     pub bond: Vec<(String, f64)>,
     pub etf: Option<EtfEvidence>,
     pub etf_daily: Vec<IndexPoint>,
@@ -211,7 +215,7 @@ pub struct RealRunReport {
 const NOTE_REAL: &[&str] = &[
     "真实输入只使用评估日前可得的指数/PE/股息数据；当前快照字段仅在 as_of 当天进入。",
     "价格收益未复权、不含分红；费用/税费/滑点/折溢价/跟踪未建模，conclusion_allowed=false。",
-    "399006 无 CSIndex PE/股息，保持 missing；不借用其他指数。",
+    "399006 无 CSIndex 日频 PE/股息，改走 danjuan 周频历史与日快照（不借用其他指数）；周频满 500 样本门槛后可评估窗口较短，样本外不足时仍标 insufficient_sample。",
     "H30269 仅 CSIndex 提供，走字母数字代码专用路径；新浪/腾讯无对应行情。",
     "所有来源 license_url 仍未核对；真实装配不改变许可状态。",
 ];
@@ -326,13 +330,13 @@ fn pe_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
     pe_outcome_from_slices(&pe_days, date, eval)
 }
 
-fn pe_feature_from_outcome(outcome: &PeSeriesOutcome) -> Feature<f64> {
+fn pe_feature_from_outcome(outcome: &PeSeriesOutcome, source: &'static str) -> Feature<f64> {
     match outcome.latest {
         Some(value) => Feature::available(
             "index_pe",
             value,
             outcome.as_of.clone().unwrap_or_default(),
-            "csindex",
+            source,
         ),
         None => Feature {
             metric: "index_pe",
@@ -340,7 +344,7 @@ fn pe_feature_from_outcome(outcome: &PeSeriesOutcome) -> Feature<f64> {
             status: outcome.status,
             as_of: outcome.as_of.clone(),
             missing_reason: outcome.reason,
-            source: "csindex",
+            source,
         },
     }
 }
@@ -354,8 +358,9 @@ fn pct_from_pe_outcome(outcome: &PeSeriesOutcome) -> PctOutcome {
     }
 }
 
+#[allow(dead_code)]
 fn pe_feature(series: &[(String, f64)], date: &str) -> Feature<f64> {
-    pe_feature_from_outcome(&pe_series_outcome(series, date))
+    pe_feature_from_outcome(&pe_series_outcome(series, date), "csindex")
 }
 
 fn price_percentile_from_slices(dates: &[String], closes: &[f64], date: &str) -> PctOutcome {
@@ -536,6 +541,7 @@ fn value_map(series: &[(String, f64)], eval: &str) -> BTreeMap<String, f64> {
 fn erp_from_common(
     common: Option<(String, f64, f64)>,
     date: &str,
+    source: &'static str,
 ) -> Feature<f64> {
     let Some((common_date, pe_value, bond_value)) = common else {
         return Feature::missing("index_erp", R_NO_COMMON_DATE, "—");
@@ -548,18 +554,18 @@ fn erp_from_common(
         _ => false,
     };
     if !aligned {
-        return Feature::missing("index_erp", R_HISTORICAL_SNAPSHOT, "csindex + 国债");
+        return Feature::missing("index_erp", R_HISTORICAL_SNAPSHOT, source);
     }
     if !(pe_value > 0.0 && pe_value <= crate::core::valuation::PE_MAX)
         || !(bond_value > 0.0 && bond_value <= crate::core::valuation::YIELD_MAX)
     {
-        return Feature::missing("index_erp", R_INVALID_VALUE, "csindex + 国债");
+        return Feature::missing("index_erp", R_INVALID_VALUE, source);
     }
     let value = 100.0 / pe_value - bond_value;
     if !value.is_finite() {
         return Feature::missing("index_erp", R_INVALID_VALUE, "—");
     }
-    Feature::available("index_erp", value, common_date, "csindex + 国债")
+    Feature::available("index_erp", value, common_date, source)
 }
 
 fn pb_series_outcome(series: &[(String, f64)], date: &str) -> PeSeriesOutcome {
@@ -749,12 +755,13 @@ fn erp_feature(
         .rev()
         .find(|day| bond_map.contains_key(*day))
         .map(|day| (day.clone(), pe_map[day], bond_map[day]));
-    erp_from_common(common, date)
+    erp_from_common(common, date, parts.effective_erp_source())
 }
 
 fn dy_spread_from_common(
     common: Option<(String, f64, f64)>,
     date: &str,
+    source: &'static str,
 ) -> Feature<f64> {
     let Some((common_date, dy_value, bond_value)) = common else {
         return Feature::missing("index_dy_spread", R_NO_COMMON_DATE, "—");
@@ -766,18 +773,18 @@ fn dy_spread_from_common(
         _ => false,
     };
     if !aligned {
-        return Feature::missing("index_dy_spread", R_HISTORICAL_SNAPSHOT, "csindex + 国债");
+        return Feature::missing("index_dy_spread", R_HISTORICAL_SNAPSHOT, source);
     }
     if !(dy_value.is_finite() && dy_value > 0.0 && dy_value <= crate::core::valuation::YIELD_MAX)
         || !(bond_value > 0.0 && bond_value <= crate::core::valuation::YIELD_MAX)
     {
-        return Feature::missing("index_dy_spread", R_INVALID_VALUE, "csindex + 国债");
+        return Feature::missing("index_dy_spread", R_INVALID_VALUE, source);
     }
     let value = dy_value - bond_value;
     if !value.is_finite() {
         return Feature::missing("index_dy_spread", R_INVALID_VALUE, "—");
     }
-    Feature::available("index_dy_spread", value, common_date, "csindex + 国债")
+    Feature::available("index_dy_spread", value, common_date, source)
 }
 
 fn dy_spread_preflight(parts: &IndexParts) -> Option<Feature<f64>> {
@@ -805,7 +812,7 @@ fn dy_spread_feature(parts: &IndexParts, date: &str) -> Feature<f64> {
         .rev()
         .find(|day| bond_map.contains_key(*day))
         .map(|day| (day.clone(), div_map[day], bond_map[day]));
-    dy_spread_from_common(common, date)
+    dy_spread_from_common(common, date, parts.effective_dy_spread_source())
 }
 
 fn snapshot_feature(
@@ -1286,7 +1293,7 @@ fn erp_from_slices(
             std::cmp::Ordering::Less => j -= 1,
         }
     }
-    erp_from_common(common, date)
+    erp_from_common(common, date, parts.effective_erp_source())
 }
 
 fn dy_spread_from_slices(
@@ -1315,7 +1322,7 @@ fn dy_spread_from_slices(
             std::cmp::Ordering::Less => j -= 1,
         }
     }
-    dy_spread_from_common(common, date)
+    dy_spread_from_common(common, date, parts.effective_dy_spread_source())
 }
 
 fn ma200_from_slices(dates: &[String], closes: &[f64], date: &str) -> Feature<Ma200Point> {
@@ -1393,9 +1400,11 @@ fn assemble_compass_input(
             status: Status::Missing,
             reason: Some(R_PB_HISTORY_MISSING),
         });
+    let pe_src = parts.effective_pe_source();
+    let div_src = parts.effective_dividend_source();
     input.pe = match pe_outcome.as_ref() {
         None => Feature::missing("index_pe", R_PE_HISTORY_MISSING, "—"),
-        Some(outcome) => pe_feature_from_outcome(outcome),
+        Some(outcome) => pe_feature_from_outcome(outcome, pe_src),
     };
     input.pb = match pb_outcome.as_ref() {
         None => Feature::missing("index_pb", R_PB_HISTORY_MISSING, "—"),
@@ -1407,25 +1416,13 @@ fn assemble_compass_input(
             "index_dividend_yield",
             value,
             as_of,
-            if parts.index_code == "399006" {
-                "danjuan"
-            } else {
-                "csindex"
-            },
+            div_src,
         ),
         None => Feature::missing("index_dividend_yield", R_DIVIDEND_HISTORY_MISSING, "—"),
     };
     input.erp = erp;
     input.dy_spread = dy_spread;
-    input.pe_percentile = pct_feature(
-        "index_pe_percentile",
-        pe_pct,
-        if parts.index_code == "399006" {
-            "danjuan"
-        } else {
-            "csindex"
-        },
-    );
+    input.pe_percentile = pct_feature("index_pe_percentile", pe_pct, pe_src);
     input.price_percentile = pct_feature("price_percentile", price_pct, parts.history_source());
     input.ma200 = ma200;
     input.macd_weekly = macd_weekly;
@@ -1573,9 +1570,51 @@ fn build_input(parts: &IndexParts, date: &str) -> Result<CompassInput, String> {
     ))
 }
 
+fn static_valuation_source(raw: Option<&str>) -> Option<&'static str> {
+    match raw {
+        Some("csindex") => Some("csindex"),
+        Some("danjuan") => Some("danjuan"),
+        Some("sqlite_local") => Some("sqlite_local"),
+        _ => None,
+    }
+}
+
+fn bond_pair_source(base: &'static str) -> &'static str {
+    match base {
+        "danjuan" => "danjuan + 国债",
+        "sqlite_local" => "sqlite_local + 国债",
+        _ => "csindex + 国债",
+    }
+}
+
 impl IndexParts {
     fn history_source(&self) -> &'static str {
         history_source_label(self.index_code)
+    }
+
+    fn effective_pe_source(&self) -> &'static str {
+        self.pe_source.unwrap_or(if self.index_code == "399006" {
+            "danjuan"
+        } else {
+            "csindex"
+        })
+    }
+
+    fn effective_dividend_source(&self) -> &'static str {
+        self.dividend_source
+            .unwrap_or(if self.index_code == "399006" {
+                "danjuan"
+            } else {
+                "csindex"
+            })
+    }
+
+    fn effective_erp_source(&self) -> &'static str {
+        bond_pair_source(self.effective_pe_source())
+    }
+
+    fn effective_dy_spread_source(&self) -> &'static str {
+        bond_pair_source(self.effective_dividend_source())
     }
 }
 
@@ -1689,16 +1728,20 @@ fn fetch_parts(
     if points.is_empty() {
         return Err(format!("INDEX_EMPTY：{} 无日线", spec.code));
     }
-    let pe = match data::index_pe_series_for(spec.code) {
+    let (pe, pe_source) = match data::index_pe_series_for(spec.code) {
         Ok(cached) => {
             if cached.stale {
                 gaps.push("PE_CACHE_STALE".into());
             }
-            normalize_series(cached.value)
+            let src = static_valuation_source(cached.active_source.as_deref());
+            if spec.code != "399006" && matches!(src, Some("danjuan" | "sqlite_local")) {
+                gaps.push(format!("PE_SOURCE_FALLBACK:{}", src.unwrap_or("unknown")));
+            }
+            (normalize_series(cached.value), src)
         }
         Err(e) => {
             gaps.push(format!("PE_FETCH_FAILED:{e:#}"));
-            Vec::new()
+            (Vec::new(), None)
         }
     };
     let pb = match data::index_pb_series_for(spec.code) {
@@ -1713,16 +1756,23 @@ fn fetch_parts(
             Vec::new()
         }
     };
-    let dividend = match data::index_dividend_series_for(spec.code) {
+    let (dividend, dividend_source) = match data::index_dividend_series_for(spec.code) {
         Ok(cached) => {
             if cached.stale {
                 gaps.push("DIVIDEND_CACHE_STALE".into());
             }
-            normalize_series(cached.value)
+            let src = static_valuation_source(cached.active_source.as_deref());
+            if spec.code != "399006" && matches!(src, Some("danjuan" | "sqlite_local")) {
+                gaps.push(format!(
+                    "DIVIDEND_SOURCE_FALLBACK:{}",
+                    src.unwrap_or("unknown")
+                ));
+            }
+            (normalize_series(cached.value), src)
         }
         Err(e) => {
             gaps.push(format!("DIVIDEND_FETCH_FAILED:{e:#}"));
-            Vec::new()
+            (Vec::new(), None)
         }
     };
     let etf = representative_for(spec.code);
@@ -1761,8 +1811,10 @@ fn fetch_parts(
         index_name: spec.name,
         points,
         pe,
+        pe_source,
         pb,
         dividend,
+        dividend_source,
         bond: ctx.bond.clone(),
         etf,
         etf_daily,
@@ -2355,8 +2407,10 @@ mod tests {
             index_name: "fixture",
             points,
             pe,
+            pe_source: None,
             pb,
             dividend,
+            dividend_source: None,
             bond,
             etf: Some(EtfEvidence {
                 fund_code: "510300".into(),
@@ -3058,5 +3112,28 @@ mod tests {
         let tr = crate::core::etf_metrics::tracking_assess_with_dividends(&nav, &idx, old_eval, &[]);
         assert_eq!(tr.status, Status::Stale);
         assert_eq!(tr.reason, "TRACKING_STALE");
+    }
+
+    #[test]
+    fn pe_and_erp_sources_reflect_actual_provider_including_danjuan_and_fallback() {
+        let chinext = synthetic_parts("399006", 700);
+        let chinext_date = chinext.points.last().unwrap().date.clone();
+        let chinext_input = build_input(&chinext, &chinext_date).unwrap();
+        assert_eq!(chinext_input.pe.source, "danjuan");
+        assert_eq!(chinext_input.pe_percentile.source, "danjuan");
+        assert_eq!(chinext_input.erp.source, "danjuan + 国债");
+        assert_eq!(chinext_input.dividend_yield.source, "danjuan");
+        assert_eq!(chinext_input.dy_spread.source, "danjuan + 国债");
+
+        let mut sse50 = synthetic_parts("000016", 700);
+        sse50.pe_source = Some("danjuan");
+        sse50.dividend_source = Some("sqlite_local");
+        let sse50_inputs = build_inputs(&sse50).unwrap();
+        let last = sse50_inputs.last().unwrap();
+        assert_eq!(last.pe.source, "danjuan");
+        assert_eq!(last.pe_percentile.source, "danjuan");
+        assert_eq!(last.erp.source, "danjuan + 国债");
+        assert_eq!(last.dividend_yield.source, "sqlite_local");
+        assert_eq!(last.dy_spread.source, "sqlite_local + 国债");
     }
 }

@@ -391,17 +391,18 @@ pub fn parse_csindex_pe_payload(text: &str) -> Result<Vec<(String, f64)>> {
     }
     Ok(out)
 }
-/// 中证指数日线 PE 序列（2011 年起；增量同步时从水位回退 14 天起拉取）：date(YYYYMMDD), PE
+/// 中证指数日线 PE 序列（2005/2011 年起全量 JSON 约 1.7-2.0MB；增量同步时从水位回退 14 天起拉取）：date(YYYYMMDD), PE
 pub fn csindex_pe_series_with_start(code: &str, start_yyyymmdd: &str) -> Result<Vec<(String, f64)>> {
     let end = today_yyyymmdd();
     let url = format!(
         "https://www.csindex.com.cn/csindex-home/perf/index-perf?indexCode={code}&startDate={start_yyyymmdd}&endDate={end}"
     );
-    let text = http_text(
+    let text = http_text_with_timeout(
         &url,
         Some("https://www.csindex.com.cn/"),
         "csindex",
         crate::core::source_registry::DatasetId::IndexPe,
+        25,
     )?;
     parse_csindex_pe_payload(&text)
 }
