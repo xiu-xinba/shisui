@@ -1231,12 +1231,35 @@
       avgAmount20dYi: num(e?.avg_amount_20d_yi),
       source: String(e?.source ?? ""),
     }));
+    const cal = raw.us_calendar || {};
+    const sess = String(cal.session_status ?? "");
+    const sessionLabel = sess === "after_close"
+      ? "美股已收盘"
+      : sess === "intraday_or_settling"
+        ? "美股盘中/结算中"
+        : sess === "pre_market"
+          ? "美股盘前"
+          : sess === "closed"
+            ? (cal.holiday_name ? `休市（${cal.holiday_name}）` : "周末休市")
+            : "—";
     return {
       schema: String(raw.schema ?? "shisui-overseas/1"),
       generatedAt: String(raw.generated_at ?? ""),
       demo: raw.demo === true,
       usTimezone: String(raw.us_timezone ?? "America/New_York"),
       cnTimezone: String(raw.cn_timezone ?? "Asia/Shanghai"),
+      usCalendar: {
+        etDate: String(cal.et_date ?? ""),
+        etTime: String(cal.et_time ?? ""),
+        etOffset: String(cal.et_offset ?? ""),
+        isTradingDay: cal.is_trading_day === true,
+        holidayName: String(cal.holiday_name ?? ""),
+        earlyCloseName: String(cal.early_close_name ?? ""),
+        sessionStatus: sess,
+        sessionLabel,
+        targetTradeDate: String(cal.target_trade_date ?? ""),
+        calendarSource: String(cal.calendar_source ?? ""),
+      },
       treasury: {
         status: String(t.status ?? "missing"),
         statusLabel: statusLabel(t.status ?? "missing"),

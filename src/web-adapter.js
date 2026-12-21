@@ -677,6 +677,17 @@
       generated_at: "网页预览（演示快照）",
       us_timezone: "America/New_York",
       cn_timezone: "Asia/Shanghai",
+      us_calendar: {
+        et_date: "2026-12-21",
+        et_time: "16:35",
+        et_offset: "EST",
+        is_trading_day: true,
+        holiday_name: null,
+        early_close_name: null,
+        session_status: "after_close",
+        target_trade_date: "2026-12-21",
+        calendar_source: "nyse_rule_7_2_builtin",
+      },
       treasury: {
         status: "available",
         as_of: "2026-12-18",

@@ -4208,6 +4208,10 @@ function overseasEvidenceHtml() {
     : (o.error ? `<div class="notice" role="status">刷新失败，保留上次证据：${esc(o.error)}</div>` : "");
   const t = v.treasury;
   const fx = v.fx;
+  const cal = v.usCalendar || {};
+  const calLine = cal.etDate
+    ? `美东时钟（NYSE Rule 7.2）：<strong>${esc(cal.etDate)} ${esc(cal.etTime)} ${esc(cal.etOffset)}</strong> · ${esc(cal.sessionLabel)} · 目标美东交易日 <strong>${esc(cal.targetTradeDate || "—")}</strong>${cal.earlyCloseName ? ` · 提前收盘：${esc(cal.earlyCloseName)}` : ""}`
+    : `美东时区 ${esc(v.usTimezone)} / 北京时区 ${esc(v.cnTimezone)}`;
   const idxRows = v.indices.map((idx) => {
     const posLabel = idx.ma200Position === "above" ? "站上 MA200" : idx.ma200Position === "below" ? "低于 MA200" : "样本不足";
     return `<tr>
@@ -4235,7 +4239,8 @@ function overseasEvidenceHtml() {
     ${notice}
     <div class="rs-card" data-overseas-overlap role="note">
       <strong>重叠与独立域提示：</strong>${esc(v.overlapWarning || "标普500 与纳斯达克100 成分高度重叠，不合并评分。")}
-      <div class="page-sub" style="margin-top:4px">Schema ${esc(v.schema)} · 生成 ${esc(v.generatedAt || "—")} · 美东时区 ${esc(v.usTimezone)} / 北京时区 ${esc(v.cnTimezone)}</div>
+      <div class="page-sub" style="margin-top:4px">${calLine}</div>
+      <div class="page-sub" style="margin-top:2px">Schema ${esc(v.schema)} · 生成 ${esc(v.generatedAt || "—")} · 美东时区 ${esc(v.usTimezone)} / 北京时区 ${esc(v.cnTimezone)}</div>
     </div>
     <div class="rs-card" data-overseas-macro>
       <h3>宏观锚：美债官方曲线与 USD/CNY 汇率</h3>

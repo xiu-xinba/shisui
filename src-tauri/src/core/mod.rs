@@ -32,5 +32,6 @@ pub mod sse50_cmd;
 pub mod store;
 pub mod trading_calendar;
 pub mod update;
+pub mod us_calendar;
 pub mod valuation;
 pub mod window_state;

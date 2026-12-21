@@ -1174,6 +1174,9 @@ test("1.7.0 overseasResearchView preserves dual timezones, unlicensed valuation 
   assert.equal(view.demo, true);
   assert.equal(view.usTimezone, "America/New_York");
   assert.equal(view.cnTimezone, "Asia/Shanghai");
+  assert.equal(view.usCalendar.targetTradeDate, "2026-12-21");
+  assert.equal(view.usCalendar.etOffset, "EST");
+  assert.equal(view.usCalendar.sessionLabel, "美股已收盘");
   assert.equal(view.treasury.status, "available");
   assert.equal(view.treasury.y10Pct, 4.98);
   assert.equal(view.treasury.tips10Pct, 2.84);

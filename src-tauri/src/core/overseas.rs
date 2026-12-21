@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::data::{self, IndexPoint};
 use crate::core::etf_metrics;
 use crate::core::source_registry::DatasetId;
+use crate::core::us_calendar::{self, UsMarketClock};
 use crate::core::valuation::Status;
 
 pub const OVERSEAS_SCHEMA: &str = "shisui-overseas/1";
@@ -27,8 +28,10 @@ pub const CN_TIMEZONE: &str = "Asia/Shanghai";
 
 pub const R_OVERSEAS_VALUATION_UNLICENSED: &str = "OVERSEAS_INDEX_VALUATION_UNLICENSED";
 pub const R_TREASURY_UNAVAILABLE: &str = "US_TREASURY_UNAVAILABLE";
+pub const R_TREASURY_STALE: &str = "US_TREASURY_STALE";
 pub const R_FX_UNAVAILABLE: &str = "FX_USD_CNY_UNAVAILABLE";
 pub const R_INDEX_UNAVAILABLE: &str = "OVERSEAS_INDEX_UNAVAILABLE";
+pub const R_INDEX_STALE: &str = "OVERSEAS_INDEX_STALE";
 pub const R_MA200_INSUFFICIENT: &str = "MA200_SAMPLE_INSUFFICIENT";
 
 pub const OVERLAP_WARNING: &str = "标普500 与纳斯达克100 头部大盘科技成分高度重叠；两者不合并评分，请勿把两只 QDII 持仓直接相加视作充分分散。";
@@ -153,6 +156,7 @@ pub struct OverseasResearchSnapshot {
     pub generated_at: String,
     pub us_timezone: String,
     pub cn_timezone: String,
+    pub us_calendar: UsMarketClock,
     pub treasury: UsTreasuryView,
     pub fx: FxUsdCnyView,
     pub indices: Vec<OverseasIndexView>,
@@ -369,8 +373,9 @@ pub fn build_treasury_view(
             reason: Some(R_TREASURY_UNAVAILABLE.to_string()),
         };
     };
+    let round4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
     let spread_2s10s_pp = match (latest_par.y10_pct, latest_par.y2_pct) {
-        (Some(y10), Some(y2)) => Some(y10 - y2),
+        (Some(y10), Some(y2)) => Some(round4(y10 - y2)),
         _ => None,
     };
     let latest_real = real_rows.last();
@@ -378,7 +383,7 @@ pub fn build_treasury_view(
     let tips_as_of = latest_real.map(|r| r.date.clone());
     // 10Y breakeven 仅在名义 10Y 与 10Y TIPS 同日有效时派生，严禁跨日相减。
     let breakeven10_pct = match (latest_par.y10_pct, latest_real) {
-        (Some(y10), Some(r)) if r.date == latest_par.date => r.tips10_pct.map(|t| y10 - t),
+        (Some(y10), Some(r)) if r.date == latest_par.date => r.tips10_pct.map(|t| round4(y10 - t)),
         _ => None,
     };
     UsTreasuryView {
@@ -540,6 +545,52 @@ pub fn assemble_overseas_snapshot(
     indices: Vec<OverseasIndexView>,
     qdii_etfs: Vec<QdiiEtfView>,
 ) -> OverseasResearchSnapshot {
+    let clock = us_calendar::us_market_clock(chrono::Utc::now());
+    assemble_overseas_snapshot_at(clock, treasury, fx, indices, qdii_etfs)
+}
+
+pub fn assemble_overseas_snapshot_at(
+    us_calendar: UsMarketClock,
+    mut treasury: UsTreasuryView,
+    fx: FxUsdCnyView,
+    mut indices: Vec<OverseasIndexView>,
+    qdii_etfs: Vec<QdiiEtfView>,
+) -> OverseasResearchSnapshot {
+    if let Ok(target) = NaiveDate::parse_from_str(&us_calendar.target_trade_date, "%Y-%m-%d") {
+        // 美债收益率常在美东 18:00 后更新且受 SIFMA 债市假日影响（如哥伦布日/退伍军人节），
+        // 允许 2 个 NYSE 交易日宽限；滞后 ≥3 个 NYSE 交易日时诚实降级为 stale。
+        if treasury.status == Status::Available {
+            if let Some(d) = treasury
+                .as_of
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            {
+                let lag = us_calendar::nyse_trading_days_between(d, target);
+                if lag >= 3 {
+                    treasury.status = Status::Stale;
+                    treasury.reason = Some(format!("{R_TREASURY_STALE}:lag={lag}d"));
+                }
+            }
+        }
+        // 美股核心指数相对目标美东交易日滞后 ≥2 个 NYSE 交易日时诚实标 stale，
+        // 避免把旧缓存或断更行情冒充当日有效收盘；周末与 NYSE 法定节假日不误报滞后。
+        for idx in &mut indices {
+            if idx.status == Status::Available {
+                if let Some(d) = idx
+                    .trade_date
+                    .as_deref()
+                    .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                {
+                    let lag = us_calendar::nyse_trading_days_between(d, target);
+                    if lag >= 2 {
+                        idx.status = Status::Stale;
+                        idx.reason = Some(format!("{R_INDEX_STALE}:lag={lag}d"));
+                    }
+                }
+            }
+        }
+    }
+
     let mut gaps = Vec::new();
     if treasury.status != Status::Available {
         gaps.push(format!(
@@ -577,6 +628,7 @@ pub fn assemble_overseas_snapshot(
         "独立海外域：不复用 A 股 PE / 股息 / 股债差，不进入 A 股 ETF 罗盘。".to_string(),
         "美债收益率来自 U.S. Department of the Treasury 官方 par yield 与 TIPS real yield，不使用商业聚合器替代。".to_string(),
         "标普500 / 纳斯达克100 官方指数估值未获许可，估值字段恒为 missing（OVERSEAS_INDEX_VALUATION_UNLICENSED），不找第三方冒充。".to_string(),
+        "美股日历依据 NYSE Rule 7.2 常规节假日与美东夏令时（EST/EDT）计算目标交易日与滞后；未来突发性临时休市无法预知。".to_string(),
         "双时区提醒：美债与美股指数为 America/New_York 交易日；A 股 QDII 收盘价与人民币净值为 Asia/Shanghai 口径，QDII 折溢价严格按同日同币种（CNY）计算，净值 T+1/T+2 滞后时标 stale。".to_string(),
         "只提供海外事实观测与风险边界，不构成任何投资建议或收益保证。".to_string(),
     ];
@@ -586,6 +638,7 @@ pub fn assemble_overseas_snapshot(
         generated_at: data::now_cst().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
         us_timezone: US_TIMEZONE.to_string(),
         cn_timezone: CN_TIMEZONE.to_string(),
+        us_calendar,
         treasury,
         fx,
         indices,
@@ -855,5 +908,74 @@ mod tests {
         for banned in ["建议买入", "建议卖出", "加仓", "减仓", "目标价", "承诺收益"] {
             assert!(!json.contains(banned), "海外域输出不得含禁用词：{banned}");
         }
+    }
+
+    #[test]
+    fn nyse_calendar_freshness_respects_holidays_and_flags_true_stale_lag() {
+        let july6_after_close = NaiveDate::from_ymd_opt(2026, 7, 6)
+            .unwrap()
+            .and_hms_opt(21, 0, 0)
+            .unwrap()
+            .and_utc();
+        let clk = us_calendar::us_market_clock(july6_after_close);
+        assert_eq!(clk.target_trade_date, "2026-07-06");
+
+        let fx_ok = FxUsdCnyView {
+            status: Status::Available,
+            pair: "USD/CNY".into(),
+            rate: Some(6.71),
+            as_of: Some("2026-07-06".into()),
+            published_at: Some("2026-07-06 09:15".into()),
+            timezone: CN_TIMEZONE.into(),
+            source: "cfets_official".into(),
+            kind: "central_parity".into(),
+            reason: None,
+        };
+
+        // 2026-07-02（周四）相对 2026-07-06（周一），中间 07-03 为独立日调休、07-04/05 周末，仅隔 1 个交易日，不得误标 stale。
+        let par_recent = vec![TreasuryParRow {
+            date: "2026-07-02".into(),
+            y2_pct: Some(4.5),
+            y10_pct: Some(4.8),
+        }];
+        let idx_recent = vec![IndexPoint {
+            date: "2026-07-02".into(),
+            close: 7000.0,
+            ..Default::default()
+        }];
+        let ok_snap = assemble_overseas_snapshot_at(
+            clk.clone(),
+            build_treasury_view(&par_recent, &[]),
+            fx_ok.clone(),
+            vec![build_overseas_index_view("SPX", "标普500", "100.SPX", &idx_recent, None)],
+            vec![],
+        );
+        assert_eq!(ok_snap.treasury.status, Status::Available);
+        assert_eq!(ok_snap.indices[0].status, Status::Available);
+
+        // 滞后 ≥2 个交易日（指数）与 ≥3 个交易日（美债）必须诚实降级为 stale 并记入 gaps。
+        let par_old = vec![TreasuryParRow {
+            date: "2026-06-30".into(),
+            y2_pct: Some(4.5),
+            y10_pct: Some(4.8),
+        }];
+        let idx_old = vec![IndexPoint {
+            date: "2026-07-01".into(),
+            close: 6950.0,
+            ..Default::default()
+        }];
+        let stale_snap = assemble_overseas_snapshot_at(
+            clk,
+            build_treasury_view(&par_old, &[]),
+            fx_ok,
+            vec![build_overseas_index_view("SPX", "标普500", "100.SPX", &idx_old, None)],
+            vec![],
+        );
+        assert_eq!(stale_snap.treasury.status, Status::Stale);
+        assert!(stale_snap.treasury.reason.as_deref().unwrap().starts_with(R_TREASURY_STALE));
+        assert_eq!(stale_snap.indices[0].status, Status::Stale);
+        assert!(stale_snap.indices[0].reason.as_deref().unwrap().starts_with(R_INDEX_STALE));
+        assert!(stale_snap.gaps.iter().any(|g| g.contains(R_TREASURY_STALE)));
+        assert!(stale_snap.gaps.iter().any(|g| g.contains(R_INDEX_STALE)));
     }
 }
