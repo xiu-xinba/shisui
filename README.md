@@ -285,8 +285,8 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke
 - 构建原生 helper：`cargo build --offline --locked --bin shisui-setup-helper`；随后 7 个安装器自检通过 `SHISUI_HELPER_EXE` 调用该原生二进制：`task_migrate_selftest.ps1`、`updateview_task_selftest.ps1`、`uninstall_manifest_selftest.ps1`、`retire_old_selftest.ps1`、`conflict_selftest.ps1`、`setup_flow_selftest.ps1`、`release_chain_selftest.ps1`（均含 `try/finally` 清理临时目录）。
 - 发布路径边界自检：`Test-ReleasePathGuard`（`installer/release_common.ps1`）。
 - Rust lint：`cargo clippy --offline --locked --all-targets -- -D warnings`。
-- Rust 单元测试：`cargo test --offline --locked`（当前主程序 593 项 + 原生 helper 16 项 = 609 passed、1 ignored）。
-- 前端 JS 语法检查（`node --check`）与 Node 测试套件（`node --test`）：文件清单与数量以 `scripts/test.ps1` 的 `$nodeCheckFiles` / `$nodeTestFiles` 为准（当前 11 个语法检查、10 个套件 / 214 项；包含 `tests/contract-sync.test.js`、`tests/render-boundary.test.js` 与 `tests/view-guard.test.js` 的 HS300/SSE50 运行时、B-17 重复代码阻断、术语表与 T3 边界测试）。
+- Rust 单元测试：`cargo test --offline --locked`（当前主程序 598 项 + 原生 helper 16 项 = 614 passed、1 ignored）。
+- 前端 JS 语法检查（`node --check`）与 Node 测试套件（`node --test`）：文件清单与数量以 `scripts/test.ps1` 的 `$nodeCheckFiles` / `$nodeTestFiles` 为准（当前 11 个语法检查、10 个套件 / 216 项；包含 `tests/contract-sync.test.js`、`tests/render-boundary.test.js` 与 `tests/view-guard.test.js` 的 HS300/SSE50 运行时、B-17 重复代码阻断、术语表、复盘提醒与 T3 边界测试）。
 - 传入 `-Smoke` 时额外执行：`cargo build --offline --locked` 与 `scripts/smoke_release.ps1`（校验版本信息、`--serve` 隔离/拒绝/令牌 API、罗盘三态、第 65+ 连接与慢头超时探针）。
 
 GitHub Actions（`.github/workflows/ci.yml`）在 push / PR / 手动触发时执行版本检查、Cargo profile 守卫（`scripts/check_cargo_profile_guards.ps1`）、运行时隐藏 PowerShell 静态守卫（`scripts/check_no_hidden_powershell.ps1`）、原生 helper 构建（`cargo build --locked --bin shisui-setup-helper`）、许可证完整性检查（`scripts/check_licenses.ps1`）、上述 7 个安装器自检、`cargo clippy --locked`、`cargo test --locked`、`cargo build --locked`、隔离 `$env:APPDATA` 下的 `scripts/smoke_release.ps1`（不再跳过真实 APPDATA 拒绝验证），以及前端语法检查与 Node 测试套件（清单同 `scripts/test.ps1`，当前 11 个语法检查、10 个 Node 套件）；当前只做验证，不打包、不安装、不上传产物。

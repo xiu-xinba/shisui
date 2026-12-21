@@ -7,6 +7,8 @@
 ### Added
 
 - **术语表与新手解释（`PLAN.md` §8 候选 1）**：在 `src/layout-model.js` 新增只读纯数据 `GLOSSARY_ITEMS` 与 `filterGlossary`，覆盖 **PE 分位、ERP、MA200、折溢价、跟踪误差、风险预算** 六项核心指标（含定义、口径与读法、边界与局限、常见位置，严格零交易指令/目标价/收益承诺）；接入「设置 → 快捷键与帮助」可搜索卡片，并在研判页口径脚注提供「查看术语表」快捷入口（同时修正脚注中遗留的「近 5 个自然年」为「近 10 个自然年」）。
+- **报告与证据快照引用 Pack 哈希（`A-16`）**：`MarketSnapshot`、`research::EvidenceSnapshot`、每日研判 `report::render` 与研报 `research::report_markdown` 透传并输出实际使用的 `pack_id` 与 `manifest_sha256`（未使用为 `None`，绝不伪造）。
+- **罗盘决策日志复盘提醒（`A-06`）**：`src/research-model.js` 新增 `compassReviewReminder()` 严格日历校验并区分 `overdue`/`today`/`soon`/`scheduled`/`invalid`/`none`，罗盘决策日志与折叠状态 chip 展示纯本地只读复盘提醒（不含交易建议）。
 
 ### Fixed
 
@@ -22,6 +24,7 @@
 
 - P3 审查修复验收记录：[audit-p3-2026-12-21](docs/acceptance/shisui/audit-p3-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 593 passed / 1 ignored + `shisui-setup-helper` 16 passed = 609 passed；Node 11 `node --check` + 10 套件 210 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）；未触碰 `Cargo.toml`/`Cargo.lock` 与 `docs/PLAN.md` §8（11 项仍 `[ ]`）。
 - `B-17` 与术语表批次验收记录：[b17-glossary-2026-12-21](docs/acceptance/shisui/b17-glossary-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 609 passed / 1 ignored；Node 214 passed；`SMOKE_OK` / `TEST_OK`）；同时已对历史实验分支 `recover/qoder-floating-ui`（`73db989`）建立本地归档 tag `archive/qoder-floating-ui-2026-12-12` 并清理分支。
+- 批次 2 收口与隔离补测验收记录：[batch2-remediation-2026-12-21](docs/acceptance/shisui/batch2-remediation-2026-12-21/report.md)（`A-16`/`A-06`/`B-38`/`B-04`/`C-10`/`C-13`）。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 598 + 16 = 614 passed / 1 ignored；Node 216 passed；含 `SERVE_STOPPED_REFUSED_OK`/`SERVE_RESTART_OLD_TOKEN_401_OK`/`SERVE_RESTART_RECOVERY_OK`/`SMOKE_OK`/`TEST_OK`）。
 
 ## [1.5.3] - 2026-12-21
 
