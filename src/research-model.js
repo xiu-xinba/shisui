@@ -937,6 +937,95 @@
   }
 
   /**
+   * 复盘日期解析为 UTC 日序号（严格校验日历合法性，拒绝 2026-02-31 等非法日期）。
+   */
+  function parseYmdDayNumber(raw) {
+    const text = String(raw ?? "").trim();
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const ms = Date.UTC(y, mo - 1, d);
+    const dt = new Date(ms);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+      return null;
+    }
+    return Math.floor(ms / 86400000);
+  }
+
+  /**
+   * A-06 决策日志复盘提醒（纯本地日期比对，不构成交易建议）：
+   * - none：未填写复盘日期；
+   * - invalid：日期格式或日历不合法；
+   * - overdue / today：已到复盘日（due=true）；
+   * - soon：7 天内到期；
+   * - scheduled：7 天以上。
+   */
+  function compassReviewReminder(logOrDate, todayYmd) {
+    const rawDate = typeof logOrDate === "string"
+      ? logOrDate
+      : (logOrDate?.reviewDate ?? logOrDate?.review_date ?? "");
+    const reviewDate = String(rawDate ?? "").trim();
+    if (!reviewDate) {
+      return { kind: "none", due: false, daysDiff: null, reviewDate: "", short: "", label: "未设复盘日期" };
+    }
+    const targetDay = parseYmdDayNumber(reviewDate);
+    if (targetDay == null) {
+      return { kind: "invalid", due: false, daysDiff: null, reviewDate, short: "复盘日期无效", label: `复盘日期无效（${reviewDate}）` };
+    }
+    const todayStr = String(todayYmd ?? "").trim() || (() => {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    })();
+    const todayDay = parseYmdDayNumber(todayStr);
+    if (todayDay == null) {
+      return { kind: "scheduled", due: false, daysDiff: null, reviewDate, short: `复盘 ${reviewDate}`, label: `计划复盘日 ${reviewDate}` };
+    }
+    const daysDiff = targetDay - todayDay;
+    if (daysDiff < 0) {
+      const overdue = -daysDiff;
+      return {
+        kind: "overdue",
+        due: true,
+        daysDiff,
+        reviewDate,
+        short: `复盘已到期 ${overdue} 天`,
+        label: `已过复盘日 ${overdue} 天（${reviewDate}）`,
+      };
+    }
+    if (daysDiff === 0) {
+      return {
+        kind: "today",
+        due: true,
+        daysDiff: 0,
+        reviewDate,
+        short: "今日复盘",
+        label: `今日到期复盘（${reviewDate}）`,
+      };
+    }
+    if (daysDiff <= 7) {
+      return {
+        kind: "soon",
+        due: false,
+        daysDiff,
+        reviewDate,
+        short: `${daysDiff} 天后复盘`,
+        label: `距复盘还有 ${daysDiff} 天（${reviewDate}）`,
+      };
+    }
+    return {
+      kind: "scheduled",
+      due: false,
+      daysDiff,
+      reviewDate,
+      short: `复盘 ${reviewDate}`,
+      label: `计划复盘日 ${reviewDate}（还有 ${daysDiff} 天）`,
+    };
+  }
+
+  /**
    * 草稿与已保存日志的比较快照：文本去空白，计划批次统一成文本
    * （表单原始输入与已保存的数字可比）。只用于判断「是否有未保存的修改」。
    */
@@ -1054,6 +1143,7 @@
     compassWalkforwardView,
     compassDecisionLogView,
     compassPlannedBatchesIssue,
+    compassReviewReminder,
     compassLogSnapshot,
   };
 });

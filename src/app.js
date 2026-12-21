@@ -6686,10 +6686,32 @@ function compassLogDirty() {
   return JSON.stringify(RM.compassLogSnapshot(c.logDraft)) !== JSON.stringify(RM.compassLogSnapshot(saved));
 }
 
+function localTodayYmd() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function compassReviewReminderNow() {
+  const entry = state.compass.log || RM.compassDecisionLogView({});
+  return RM.compassReviewReminder(entry, localTodayYmd());
+}
+
 function compassLogStatusText() {
   if (compassLogDirty()) return "未保存的修改";
   const entry = state.compass.log || RM.compassDecisionLogView({});
-  return entry.empty ? "未保存" : `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
+  if (entry.empty) return "未保存";
+  const rem = compassReviewReminderNow();
+  const base = `已保存${entry.savedAt ? ` · ${entry.savedAt}` : ""}`;
+  return rem.due || rem.kind === "soon" ? `${base} · ${rem.short}` : base;
+}
+
+function compassReminderText(rem) {
+  if (!rem || rem.kind === "none") return "";
+  if (rem.due) return `${rem.label} — 仅提示按本人原定触发条件与反事实复核，不构成交易建议。`;
+  if (rem.kind === "soon") return `${rem.label} — 届时可结合最新证据核对原定假设（仅本地提醒，不构成交易建议）。`;
+  if (rem.kind === "invalid") return `${rem.label} — 请更正为有效日期（YYYY-MM-DD）。`;
+  return `${rem.label}（本地提醒，不上传）。`;
 }
 
 /** 二级折叠区的状态 chip：walk-forward 三态/读取失败与日志保存状态。 */
@@ -6720,18 +6742,29 @@ function syncCompassLogStatus() {
     node.textContent = compassLogStatusText();
     node.dataset.dirty = compassLogDirty() ? "true" : "false";
   }
+  const remNode = $("#cp-log-reminder");
+  if (remNode && remNode.isConnected) {
+    const rem = compassReviewReminderNow();
+    const text = compassReminderText(rem);
+    remNode.hidden = !text;
+    remNode.dataset.kind = rem.kind;
+    remNode.textContent = text;
+  }
   syncCompassSecondarySummary();
 }
 
 function compassLogHtml() {
   const c = state.compass;
   const saved = c.log || RM.compassDecisionLogView({});
+  const rem = compassReviewReminderNow();
+  const remText = compassReminderText(rem);
   // 有草稿先回填草稿（用户原样输入，含未通过校验的值）；否则显示已保存日志。
   const v = (name, fallback = "") => (c.logDraft ? c.logDraft[name] ?? "" : fallback);
   const invalid = (name) => (c.logInvalidField === name ? ` aria-invalid="true"` : "");
   return `<div class="rs-card" aria-label="决策日志">
     <div class="rs-card-head"><span class="rs-card-title">决策日志（本地）</span><span class="rs-card-sub" id="cp-log-status" data-dirty="${compassLogDirty() ? "true" : "false"}">${esc(compassLogStatusText())}</span></div>
     <div class="rs-note">由你逐项填写，保存在本机 localStorage；不自动填充、不上传、不写 APPDATA、不做同步。未保存的修改只留在本次会话。</div>
+    <div id="cp-log-reminder" class="cp-log-reminder" data-kind="${esc(rem.kind)}" role="status"${remText ? "" : " hidden"}>${esc(remText)}</div>
     <form id="cp-log-form" class="cp-log-form" autocomplete="off">
       <label>期限<input name="horizon" value="${esc(v("horizon", saved.horizon))}" placeholder="如：3 年"${invalid("horizon")}></label>
       <label>风险预算<input name="riskBudget" value="${esc(v("riskBudget", saved.riskBudget))}" placeholder="如：单指数不超过总资产 10%"${invalid("riskBudget")}></label>

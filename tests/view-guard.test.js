@@ -2066,3 +2066,18 @@ test("Glossary panel renders all six terms inside settings keys section", () => 
     assert.ok(panel.innerHTML.includes(term), `术语表缺少 ${term}`);
   }
 });
+
+test("A-06 compassLogHtml displays local overdue review reminder without trading advice", () => {
+  const { ctx, getState } = loadAppHarness();
+  const st = getState();
+  st.compass.log = RM.compassDecisionLogView({
+    horizon: "3 年",
+    riskBudget: "单指数不超 10%",
+    reviewDate: "2020-01-01",
+    savedAt: "2026-12-21",
+  });
+  const html = ctx.compassLogHtml();
+  assert.match(html, /id="cp-log-reminder"[^>]*data-kind="overdue"/);
+  assert.match(html, /不构成交易建议/);
+  assert.match(ctx.compassLogStatusText(), /复盘已到期/);
+});

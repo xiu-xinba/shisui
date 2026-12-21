@@ -330,6 +330,26 @@
 #cp-log-status[data-dirty="true"] { color: var(--orange); font-weight: 650; }
 #cp-log-status[data-dirty="true"]::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
 .cp-log-form [aria-invalid="true"] { border-color: var(--red); }
+.cp-log-reminder {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--label-2);
+}
+.cp-log-reminder[data-kind="overdue"],
+.cp-log-reminder[data-kind="today"] {
+  border-color: var(--orange);
+  color: var(--label);
+  background: color-mix(in srgb, var(--orange) 10%, var(--bg));
+}
+.cp-log-reminder[data-kind="invalid"] {
+  border-color: var(--red);
+  color: var(--red);
+}
 [data-compass-pick][aria-busy="true"], #compass-assessment-reload[aria-busy="true"] { cursor: progress; }
 @media (max-width: 860px) {
   .cp-q-grid, .cp-log-form { grid-template-columns: minmax(0, 1fr); }

@@ -1058,3 +1058,29 @@ test("SSE50 CSV preview/import are host-write actions: blocked and labelled 仅�
     assert.equal(policy.label, "");
   }
 });
+
+test("A-06 compassReviewReminder handles overdue, today, soon, scheduled, none, and invalid dates", () => {
+  assert.equal(RM.compassReviewReminder({ reviewDate: "" }, "2026-12-21").kind, "none");
+  assert.equal(RM.compassReviewReminder({ reviewDate: "2026-02-31" }, "2026-12-21").kind, "invalid");
+
+  const overdue = RM.compassReviewReminder({ reviewDate: "2026-12-18" }, "2026-12-21");
+  assert.equal(overdue.kind, "overdue");
+  assert.equal(overdue.due, true);
+  assert.equal(overdue.daysDiff, -3);
+  assert.match(overdue.label, /已过复盘日 3 天/);
+
+  const today = RM.compassReviewReminder({ reviewDate: "2026-12-21" }, "2026-12-21");
+  assert.equal(today.kind, "today");
+  assert.equal(today.due, true);
+  assert.equal(today.daysDiff, 0);
+
+  const soon = RM.compassReviewReminder({ reviewDate: "2026-12-25" }, "2026-12-21");
+  assert.equal(soon.kind, "soon");
+  assert.equal(soon.due, false);
+  assert.equal(soon.daysDiff, 4);
+
+  const scheduled = RM.compassReviewReminder({ reviewDate: "2027-01-15" }, "2026-12-21");
+  assert.equal(scheduled.kind, "scheduled");
+  assert.equal(scheduled.due, false);
+  assert.equal(scheduled.daysDiff, 25);
+});
