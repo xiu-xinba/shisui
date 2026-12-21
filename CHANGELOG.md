@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-22
+
+> 本次为 1.5.x 小版本（patch 更新）：交付 **1.7.0 海外观察域**（前置实时 Spike、最小只读实现与 **NYSE Rule 7.2 美股交易日历 / EST-EDT 时钟 / 滞后守卫**），覆盖 U.S. Treasury 官方 par/real yield（10Y/2Y/2s10s/10Y TIPS）、CFETS 官方 USD/CNY 中间价、标普500（`100.SPX`）与纳斯达克100（`100.NDX100`）日线与 MA200、国内 QDII ETF（`513500` / `513100` / `159941`）同日同币种 CNY 折溢价核验，以及研判页独立「海外观察」只读子页签与演示适配。**不占用、也不宣称完成原 1.7.0 完整路线图**（S&P 500 / Nasdaq-100 官方指数估值未获许可前保持 `missing / OVERSEAS_INDEX_VALUATION_UNLICENSED`）。
+
 ### Added
 
 - **1.7.0 海外观察域（前置 Spike + 最小只读版 + NYSE 交易日历，不占用 `1.7.0` 发布号）**：
