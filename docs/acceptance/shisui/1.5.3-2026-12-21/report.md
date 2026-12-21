@@ -50,3 +50,24 @@
 - **真实 NSIS `/S` 静默安装/升级/卸载/回滚与第二用户矩阵**：未在隔离 Windows VM 执行，保持 `NOT_RUN`。
 - **真实公网供应商联调**：保持 `NOT_RUN`。
 - **剩余 7 项 P3 审查发现、`docs/PLAN.md` §8（11 项 `[ ]`）与账本 `A-01`**：保持原状态未变更。
+
+## 6. 用户实测补记（2026-12-21）
+
+- 性质与来源：**用户实测 + 本机只读核对**（只读读取注册表与更新日志/结果，未写入任何用户数据目录文件）；用户反馈从 `1.5.2` 桌面版应用内升级到 `1.5.3` 完成。
+- 注册表卸载项（只读）：`DisplayVersion=1.5.3.0`，`InstallLocation=E:\Shisui`。
+- `%APPDATA%\ashare-quant\updates\update.log` 关键序列（18:26:25–18:26:34，全程约 8.5 秒，路径脱敏）：
+
+```text
+[2026-12-21T18:26:25.686+08:00] update-agent started app_pid=14356 target=1.5.3 installer=%APPDATA%\ashare-quant\updates\Shisui-Setup-1.5.3.exe
+[2026-12-21T18:26:26.509+08:00] app process exited or is no longer Shisui.exe
+[2026-12-21T18:26:26.552+08:00] staged installer %APPDATA%\ashare-quant\updates\Shisui-Setup-<32hex>.exe sha256=3cbed5ed29f90ed077e962d36733980da5b536e6a29098c14b983f0f27b17c22
+[2026-12-21T18:26:26.553+08:00] starting installer ... ["/UPDATEVIEW", "/D=E:\\Shisui"]
+[2026-12-21T18:26:34.195+08:00] installer exited code=Some(0)
+[2026-12-21T18:26:34.198+08:00] installed FileVersion=1.5.3.0 target=1.5.3
+[2026-12-21T18:26:34.227+08:00] runtime reported version=1.5.3 target=1.5.3
+[2026-12-21T18:26:34.227+08:00] update verified; writing success result -> restarting app
+```
+
+- `%APPDATA%\ashare-quant\updates\update_result.json`：`{"message":"更新完成，正在重启应用。","status":"success","version":"1.5.3"}`。
+- 发布文档提交 CI：`ba45fba` 触发的 GitHub Actions run **`50687358806`**（`https://github.com/xiu-xinba/shisui/actions/runs/50687358806`）结论 **`success`**。
+- 边界（仍保持 `NOT_RUN`）：本次覆盖单次 `1.5.2 → 1.5.3` 应用内 `/UPDATEVIEW` 原位升级，不含更新窗口逐步截图、`/S` 静默安装/卸载矩阵、跨目录升级回滚、第二用户权限与公网数据源实测。
