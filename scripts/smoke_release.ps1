@@ -465,19 +465,30 @@ try {
     Write-Output "SERVE_RESTART_RECOVERY_OK"
 
     # 9) A-17：真实进程 --sync-incremental --dry-run 交易日历门控与水位计划探针（离线、不联网、不创系统任务）。
+    # release exe 为 windows GUI 子系统，必须用 Start-Process -Wait -RedirectStandardOutput 同步等待并捕获退出码与输出。
     $etlDir = Join-Path $tempRoot "etl-dry"
     New-Item -ItemType Directory -Force -Path $etlDir | Out-Null
-    $etlClosedOut = & $ExePath --sync-incremental --dry-run --data-dir $etlDir --date 2026-01-01 2>&1
-    if ($LASTEXITCODE -ne 0) { Fail "--sync-incremental 休市日 dry-run 失败：$etlClosedOut" }
-    $etlClosed = ($etlClosedOut -join "`n") | ConvertFrom-Json
+    $etlClosedOutFile = Join-Path $tempRoot "etl-closed.out"
+    $etlClosedErrFile = Join-Path $tempRoot "etl-closed.err"
+    $etlClosedProc = Start-Process -FilePath $ExePath -ArgumentList @("--sync-incremental", "--dry-run", "--data-dir", (Quote-Arg $etlDir), "--date", "2026-01-01") -Wait -PassThru -RedirectStandardOutput $etlClosedOutFile -RedirectStandardError $etlClosedErrFile -NoNewWindow
+    if ($etlClosedProc.ExitCode -ne 0) {
+        $errTxt = if (Test-Path -LiteralPath $etlClosedErrFile) { Get-Content -LiteralPath $etlClosedErrFile -Raw -Encoding UTF8 } else { "" }
+        Fail "--sync-incremental 休市日 dry-run 失败（exit=$($etlClosedProc.ExitCode)）：$errTxt"
+    }
+    $etlClosed = (Get-Content -LiteralPath $etlClosedOutFile -Raw -Encoding UTF8) | ConvertFrom-Json
     if ($etlClosed.gate_status -ne "skipped_closed" -or $etlClosed.due_count -ne 0) {
         Fail "休市日 dry-run 预期 skipped_closed/due=0，实际 $($etlClosed.gate_status)/$($etlClosed.due_count)"
     }
     Write-Output "ETL_DRY_RUN_CLOSED_OK"
 
-    $etlOpenOut = & $ExePath --sync-incremental --dry-run --data-dir $etlDir --date 2026-12-21 2>&1
-    if ($LASTEXITCODE -ne 0) { Fail "--sync-incremental 交易日 dry-run 失败：$etlOpenOut" }
-    $etlOpen = ($etlOpenOut -join "`n") | ConvertFrom-Json
+    $etlOpenOutFile = Join-Path $tempRoot "etl-open.out"
+    $etlOpenErrFile = Join-Path $tempRoot "etl-open.err"
+    $etlOpenProc = Start-Process -FilePath $ExePath -ArgumentList @("--sync-incremental", "--dry-run", "--data-dir", (Quote-Arg $etlDir), "--date", "2026-12-21") -Wait -PassThru -RedirectStandardOutput $etlOpenOutFile -RedirectStandardError $etlOpenErrFile -NoNewWindow
+    if ($etlOpenProc.ExitCode -ne 0) {
+        $errTxt = if (Test-Path -LiteralPath $etlOpenErrFile) { Get-Content -LiteralPath $etlOpenErrFile -Raw -Encoding UTF8 } else { "" }
+        Fail "--sync-incremental 交易日 dry-run 失败（exit=$($etlOpenProc.ExitCode)）：$errTxt"
+    }
+    $etlOpen = (Get-Content -LiteralPath $etlOpenOutFile -Raw -Encoding UTF8) | ConvertFrom-Json
     if ($etlOpen.gate_status -ne "trading_day" -or $etlOpen.due_count -ne 6) {
         Fail "交易日 dry-run 预期 trading_day/due=6，实际 $($etlOpen.gate_status)/$($etlOpen.due_count)"
     }
