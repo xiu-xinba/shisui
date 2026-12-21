@@ -225,6 +225,9 @@ pub struct MarketSnapshot {
     pub pack_id: Option<String>,
     #[serde(default)]
     pub pack_as_of: Option<String>,
+    /// 本次实际使用的 Pack 清单 SHA-256（来自 current.json manifest_sha256；未使用为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_hash: Option<String>,
     /// 核心行情日（沪深300 日线最后日期）；报告目标日必须与它一致。
     #[serde(default)]
     pub core_date: String,

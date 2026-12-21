@@ -131,7 +131,22 @@ pub fn build_research_snapshot(
                         .or_else(|| (!normalized_f.disclosed_at.trim().is_empty()).then_some(normalized_f.disclosed_at.as_str()))
                         .unwrap_or(&default_eval);
                     let quote = market.as_ref().and_then(|m| m.get("quote"));
-                    return R::build_stock_series_snapshot(&series, eval_date, false, quote);
+                    let mut snap = R::build_stock_series_snapshot(&series, eval_date, false, quote)?;
+                    snap.pack_id = market
+                        .as_ref()
+                        .and_then(|m| m.get("pack_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    snap.pack_hash = market
+                        .as_ref()
+                        .and_then(|m| m.get("pack_hash"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    return Ok(snap);
                 }
             }
         }

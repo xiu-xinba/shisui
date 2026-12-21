@@ -42,6 +42,11 @@ pub struct EvidenceSnapshot {
     pub eval_date: String,
     pub scope: String,
     pub created_at: String,
+    /// 本次快照若引用了本地离线 Pack，透传其 pack_id 与 manifest_sha256（未使用为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_hash: Option<String>,
     pub coverage: Coverage,
     pub items: Vec<EvidenceItem>,
     pub gaps: Vec<String>,
@@ -512,9 +517,23 @@ pub fn build_snapshot(
         missing: items.iter().filter(|i| i.status == "missing").count(),
         insufficient: items.iter().filter(|i| i.status == "insufficient_sample").count(),
     };
+    let pack_id = market
+        .as_ref()
+        .and_then(|m| m.get("pack_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let pack_hash = market
+        .as_ref()
+        .and_then(|m| m.get("pack_hash"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     Ok(EvidenceSnapshot {
         id: id[..16].to_string(), structure_version: SNAPSHOT_VERSION.into(), rule_version: RULE_VERSION.into(),
-        eval_date, scope: scope.into(), created_at: now(), coverage, items, gaps,
+        eval_date, scope: scope.into(), created_at: now(), pack_id, pack_hash, coverage, items, gaps,
     })
 }
 
@@ -978,6 +997,8 @@ pub fn build_stock_series_snapshot(
         eval_date: eval_date.to_string(),
         scope: "stock".into(),
         created_at: now(),
+        pack_id: None,
+        pack_hash: None,
         coverage,
         items,
         gaps,
@@ -1124,6 +1145,12 @@ pub fn validate_report(r: &mut ResearchReport, s: &EvidenceSnapshot) {
     if let Some(reason) = &r.degradation_reason {
         fields_to_scan.push(reason);
     }
+    if let Some(pid) = &s.pack_id {
+        fields_to_scan.push(pid);
+    }
+    if let Some(ph) = &s.pack_hash {
+        fields_to_scan.push(ph);
+    }
     for f in &r.findings {
         fields_to_scan.push(&f.text);
         for id in &f.evidence_ids {
@@ -1269,6 +1296,13 @@ pub fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
 pub fn report_markdown(r: &ResearchReport, s: &EvidenceSnapshot) -> String {
     let mut out = format!("# {}\n\n- 快照：{}（{}）\n- 范围：{}\n- 生成：{} / {}\n- 数据截至：{}\n- 规则：{}\n",
         r.title, s.id, s.structure_version, r.scope, r.generated_at, r.mode, s.eval_date, s.rule_version);
+    if s.pack_id.is_some() || s.pack_hash.is_some() {
+        out.push_str(&format!(
+            "- 本地 Pack：{}（manifest sha256 {}）\n",
+            s.pack_id.as_deref().unwrap_or("—"),
+            s.pack_hash.as_deref().unwrap_or("—")
+        ));
+    }
     if let Some(reason) = &r.degradation_reason {
         out.push_str(&format!("- 降级原因：{reason}\n"));
     }
@@ -1303,6 +1337,21 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert!(a.items.iter().any(|i| i.id == "pe:000300"));
         assert_eq!(a.coverage.available, a.items.iter().filter(|i| i.status == "available").count());
+        assert!(a.pack_id.is_none() && a.pack_hash.is_none());
+    }
+
+    #[test]
+    fn snapshot_and_markdown_propagate_pack_id_and_hash() {
+        let s = build_snapshot("market", Some(serde_json::json!({
+            "pack_id": "pack-20261221",
+            "pack_hash": "a1b2c3d4e5f6",
+            "review": {"eval_date":"2026-12-21","pe":[],"dividend_spread":{"status":"missing","reason":"EMPTY"},"earnings_spread":{"status":"missing","reason":"EMPTY"}}
+        })), vec![], None).unwrap();
+        assert_eq!(s.pack_id.as_deref(), Some("pack-20261221"));
+        assert_eq!(s.pack_hash.as_deref(), Some("a1b2c3d4e5f6"));
+        let r = deterministic_report(&s);
+        let md = report_markdown(&r, &s);
+        assert!(md.contains("本地 Pack：pack-20261221（manifest sha256 a1b2c3d4e5f6）"), "{md}");
     }
 
     #[test]

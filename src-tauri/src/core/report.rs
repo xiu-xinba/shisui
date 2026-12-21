@@ -353,6 +353,12 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     let _ = writeln!(out, "| 报告目标日 | {} |", report_date);
     let _ = writeln!(out, "| 核心行情日 | {} |", if snap.core_date.is_empty() { "—" } else { &snap.core_date });
     let _ = writeln!(out, "| 数据日期 | {} |", snap.trade_date);
+    if snap.pack_id.is_some() || snap.pack_hash.is_some() {
+        let pid = snap.pack_id.as_deref().unwrap_or("—");
+        let as_of = snap.pack_as_of.as_deref().unwrap_or("—");
+        let hash = snap.pack_hash.as_deref().unwrap_or("—");
+        let _ = writeln!(out, "| 本地 Pack | {}（as_of {}，manifest sha256 {}） |", pid, as_of, hash);
+    }
     let temperature_missing =
         snap.temperature_missing || !snap.temperature.is_finite() || snap.temperature < 0.0;
     if temperature_missing || snap.temperature_stale {
@@ -1644,5 +1650,24 @@ mod hs300_report_tests {
             path.display()
         );
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn report_render_includes_pack_id_and_hash_only_when_present() {
+        let mut snap = super::tests::snapshot_with_review();
+        snap.pack_id = None;
+        snap.pack_as_of = None;
+        snap.pack_hash = None;
+        let online_md = render("2026-12-21", &snap, &[]);
+        assert!(!online_md.contains("| 本地 Pack |"), "{online_md}");
+
+        snap.pack_id = Some("pack-20261221".into());
+        snap.pack_as_of = Some("2026-12-21".into());
+        snap.pack_hash = Some("deadbeef1234".into());
+        let pack_md = render("2026-12-21", &snap, &[]);
+        assert!(
+            pack_md.contains("| 本地 Pack | pack-20261221（as_of 2026-12-21，manifest sha256 deadbeef1234） |"),
+            "{pack_md}"
+        );
     }
 }

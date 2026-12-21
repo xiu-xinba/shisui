@@ -2886,19 +2886,23 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
         }
     }
     let degraded_note = sqlite_used.then(|| "部分行情/估值源已降级读取本地 SQLite 历史库".to_string());
-    let (pack_id, pack_as_of) = if pack_used {
+    let (pack_id, pack_as_of, pack_hash) = if pack_used {
         match &pack_attempt {
             Ok(loaded) => {
                 notes.push(format!(
                     "本地 Pack {}（as_of {}）",
                     loaded.manifest.pack_id, loaded.manifest.as_of
                 ));
-                (Some(loaded.manifest.pack_id.clone()), Some(loaded.manifest.as_of.clone()))
+                (
+                    Some(loaded.manifest.pack_id.clone()),
+                    Some(loaded.manifest.as_of.clone()),
+                    Some(loaded.current.manifest_sha256.clone()),
+                )
             }
-            Err(_) => (None, None),
+            Err(_) => (None, None, None),
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
     let data_mode = data_mode_from(&sources);
 
@@ -2907,6 +2911,7 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
         data_mode,
         pack_id,
         pack_as_of,
+        pack_hash,
         core_date,
         breadth_date,
         idx_points: hs300,
