@@ -77,12 +77,37 @@
     return { rows: next, error: null };
   }
 
+  function findDuplicateCodes(preview) {
+    const list = Array.isArray(preview) ? preview : [];
+    const byCode = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const code = codeOf(list[i]);
+      if (!CODE_RE.test(code)) continue;
+      if (!byCode.has(code)) byCode.set(code, []);
+      byCode.get(code).push(i);
+    }
+    const codes = [];
+    const indices = new Set();
+    const counts = {};
+    for (const [code, idxs] of byCode.entries()) {
+      if (idxs.length >= 2) {
+        codes.push(code);
+        counts[code] = idxs.length;
+        for (const idx of idxs) indices.add(idx);
+      }
+    }
+    return { codes, indices, counts };
+  }
+
   function mergeOcr(rows, preview) {
     const next = (Array.isArray(rows) ? rows : []).slice();
     const list = Array.isArray(preview) ? preview : [];
     let added = 0;
     let updated = 0;
     let skipped = 0;
+    const validRows = [];
+    const seen = new Map();
+    const duplicates = [];
 
     for (const item of list) {
       // B1：OCR 行必须逐行人工核对；未勾选“已核对”不得写入。
@@ -97,6 +122,25 @@
         continue;
       }
       const row = checked.row;
+      const count = (seen.get(row.code) || 0) + 1;
+      seen.set(row.code, count);
+      if (count === 2) duplicates.push(row.code);
+      validRows.push(row);
+    }
+
+    // B-17：同一导入批次存在重复证券代码时，拒绝静默覆盖前一行。
+    if (duplicates.length > 0) {
+      return {
+        rows: null,
+        error: `导入批次包含重复证券代码（${duplicates.join("、")}），请先删除或修改重复行后再合并；不会静默覆盖前一行。`,
+        duplicates,
+        added: 0,
+        updated: 0,
+        skipped,
+      };
+    }
+
+    for (const row of validRows) {
       const existing = next.findIndex((x) => codeOf(x) === row.code);
       if (existing >= 0) {
         // B1 日期语义：as_of_known=false（文件快照、日期未知）→ 连同新来源一起
@@ -126,7 +170,7 @@
         added += 1;
       }
     }
-    return { rows: next, added, updated, skipped };
+    return { rows: next, added, updated, skipped, duplicates: [] };
   }
 
   function draftValue(value) {
@@ -251,6 +295,7 @@
     validateRow,
     upsert,
     remove,
+    findDuplicateCodes,
     mergeOcr,
     isDraftDirty,
     createCommitQueue,

@@ -2015,3 +2015,44 @@ test("P3-06 closeSheet resets closeChoiceOpen and holdings error disposes panelC
   const redacted = ctx.redactDiagnosticText("Error at file:///C:/Users/alice/app.js:12 sk-1234567890abcdef");
   assert.doesNotMatch(redacted, /alice|sk-1234567890abcdef/);
 });
+
+test("B-17 import preview highlights duplicate codes and mergePreview blocks commit", async () => {
+  const { ctx, getState, getEl, setInvoke } = loadAppHarness();
+  const st = getState();
+  let saveCalls = 0;
+  setInvoke((cmd) => {
+    if (cmd === "save_holdings" || cmd === "save_holdings_checked") {
+      saveCalls += 1;
+      return Promise.resolve({ revision: "rev-2" });
+    }
+    return Promise.resolve(null);
+  });
+
+  st.ocr = {
+    kind: "file",
+    batchId: 1,
+    path: "dup.csv",
+    preview: [
+      { code: "510300", name: "第一笔", cost: 3.8, shares: 100 },
+      { code: "510300", name: "第二笔", cost: 4.1, shares: 200 },
+    ],
+    lines: [],
+    source: "dup.csv",
+    as_of: "2026-12-21",
+    as_of_known: true,
+    file_modified: null,
+    busy: false,
+    pendingKind: null,
+    runId: 0,
+    error: "",
+  };
+  ctx.renderImportResult();
+  const previewHtml = getEl("#import-preview").innerHTML;
+  assert.match(previewHtml, /row-duplicate/);
+  assert.match(previewHtml, /id="import-dup-hint"[^>]*>本批次存在重复证券代码（510300）/);
+  assert.match(getEl("#import-confirm").innerHTML, /重复代码 1 项（510300）/);
+
+  await ctx.mergePreview();
+  assert.equal(saveCalls, 0, "重复代码批次必须阻断落盘");
+  assert.match(getEl("#import-notice").innerHTML, /重复证券代码（510300）/);
+});

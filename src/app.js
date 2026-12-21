@@ -2976,15 +2976,20 @@ function renderImportResult({ keepPreview = false } = {}) {
     return;
   }
   const isFile = state.ocr.kind === "file";
+  const initialDup = HM.findDuplicateCodes(state.ocr.preview);
+  const dupHintText = (codes) => (codes.length
+    ? `本批次存在重复证券代码（${codes.join("、")}），请先删除或修改重复行后再合并；不会静默覆盖前一行。`
+    : "");
   // OCR 行的字段可能是「未识别」（null）：空输入框 + 待确认标记，
   // 与「识别为零」区分；必须补全后才能合并。
   const rowsHtml = state.ocr.preview.map((row, i) => {
     const costKnown = row.cost != null && Number.isFinite(Number(row.cost));
     const sharesKnown = row.shares != null && Number.isFinite(Number(row.shares));
     const pending = !costKnown || !sharesKnown;
+    const isDup = initialDup.indices.has(i);
     return `
-    <div class="row-grid${pending ? " row-pending" : ""}">
-      <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}" aria-label="第 ${i + 1} 行代码">
+    <div class="row-grid${pending ? " row-pending" : ""}${isDup ? " row-duplicate" : ""}" data-row-index="${i}">
+      <input class="cell num" data-i="${i}" data-k="code" value="${esc(row.code)}" aria-label="第 ${i + 1} 行代码"${isDup ? ' aria-invalid="true" aria-describedby="import-dup-hint"' : ""}>
       <input class="cell" data-i="${i}" data-k="name" value="${esc(row.name || "")}" aria-label="第 ${i + 1} 行名称">
       <input class="cell num" data-i="${i}" data-k="cost" value="${costKnown ? esc(String(Number(row.cost))) : ""}"
         placeholder="${costKnown ? "" : "待确认"}" aria-label="第 ${i + 1} 行成本价${costKnown ? "" : "（未识别，请填写）"}"
@@ -3006,21 +3011,27 @@ function renderImportResult({ keepPreview = false } = {}) {
   const modifiedText = isFile && state.ocr.file_modified ? `文件修改于 ${state.ocr.file_modified}` : "";
   // B3：计数抽成函数，勾选/改字段后就地更新，不重建预览 DOM。
   const buildCounts = () => {
-    const simNow = HM.mergeOcr(state.rows, state.ocr.preview);
+    const dup = HM.findDuplicateCodes(state.ocr.preview);
+    const simNow = dup.codes.length
+      ? { added: 0, updated: 0, skipped: 0 }
+      : HM.mergeOcr(state.rows, state.ocr.preview);
     const pending = state.ocr.preview.filter((r) =>
       r.cost == null || !Number.isFinite(Number(r.cost)) || r.shares == null || !Number.isFinite(Number(r.shares))).length;
     const unreviewed = state.ocr.preview.filter((r) => r.requires_manual_review && r.reviewed !== true).length;
+    const dupSummary = dup.codes.length
+      ? `重复代码 ${dup.codes.length} 项（${dup.codes.slice(0, 3).join("、")}${dup.codes.length > 3 ? " 等" : ""}）`
+      : "";
     const text = [
       sourceText,
       asOfText,
       modifiedText,
-      `新增 ${simNow.added}`,
-      `更新 ${simNow.updated}`,
-      simNow.skipped ? `跳过 ${simNow.skipped} 行（未核对/无效）` : "",
+      dupSummary || `新增 ${simNow.added}`,
+      dupSummary ? "" : `更新 ${simNow.updated}`,
+      !dupSummary && simNow.skipped ? `跳过 ${simNow.skipped} 行（未核对/无效）` : "",
       pending ? `待确认 ${pending} 行` : "",
       unreviewed ? `待核对 ${unreviewed} 行` : "",
     ].filter(Boolean).join(" · ");
-    return { text, pending };
+    return { text, pending, dup };
   };
   const initialCounts = buildCounts();
   const metaText = initialCounts.text;
@@ -3034,6 +3045,7 @@ function renderImportResult({ keepPreview = false } = {}) {
       <div class="row-grid head"><span>代码</span><span>名称</span><span>成本价</span><span>份额</span><span>${isFile ? "" : "核对"}</span><span></span></div>
       <div id="ocr-rows">${rowsHtml || `<div style="font-size:13px;color:var(--label-2);padding:8px 2px">未解析出有效持仓行。</div>`}</div>
       ${!isFile ? `<div class="hint" style="margin-top:8px">OCR 结果必须逐行人工核对：代码、成本与份额都可能识别错（基线合成图 510300 被识别成 510388）。未核对前不要合并；无法确认的行请留空或删除。</div>` : ""}
+      <div id="import-dup-hint" class="error" role="alert" style="margin-top:8px"${initialDup.codes.length ? "" : " hidden"}>${esc(dupHintText(initialDup.codes))}</div>
       <div id="ocr-pending-hint" class="hint" style="margin-top:8px"${pendingCount ? "" : " hidden"}>${pendingCount ? `有 ${pendingCount} 行的成本价 / 份额未识别（输入框为空），请确认填写后再合并；不会用猜测值或 0 覆盖已有持仓。` : ""}</div>
     </div>`;
 
@@ -3049,11 +3061,33 @@ function renderImportResult({ keepPreview = false } = {}) {
     $("#btn-clear-ocr")?.addEventListener("click", clearImportBatch);
   }
 
-  // B3：就地更新计数/提示，不重建行 DOM（焦点留在当前复选框）。
+  // B3：就地更新计数/提示，不重建行 DOM（焦点留在当前复选框/输入框）。
   const updateCounts = () => {
     const counts = buildCounts();
     const sub = prev.querySelector(".card-sub");
     if (sub) sub.textContent = counts.text || "可直接修改再入库";
+    const dupHint = prev.querySelector("#import-dup-hint");
+    if (dupHint) {
+      dupHint.hidden = counts.dup.codes.length === 0;
+      dupHint.textContent = dupHintText(counts.dup.codes);
+    }
+    prev.querySelectorAll(".row-grid[data-row-index]").forEach((rowEl) => {
+      const idx = +rowEl.dataset.rowIndex;
+      const isDup = counts.dup.indices.has(idx);
+      rowEl.classList.toggle("row-duplicate", isDup);
+      const codeInput = rowEl.querySelector('input[data-k="code"]');
+      if (codeInput) {
+        if (isDup) {
+          codeInput.setAttribute("aria-invalid", "true");
+          codeInput.setAttribute("aria-describedby", "import-dup-hint");
+        } else {
+          codeInput.removeAttribute("aria-invalid");
+          if (codeInput.getAttribute("aria-describedby") === "import-dup-hint") {
+            codeInput.removeAttribute("aria-describedby");
+          }
+        }
+      }
+    });
     const hint = prev.querySelector("#ocr-pending-hint");
     if (hint) {
       hint.hidden = counts.pending === 0;
@@ -3207,7 +3241,22 @@ async function mergePreview() {
     scrollImportNotice();
     return;
   }
+  // B-17：同一导入批次存在重复证券代码时，阻断合并并高亮提示，不静默覆盖前一行。
+  const dup = HM.findDuplicateCodes(frozenPreview);
+  if (dup.codes.length) {
+    if (notice) {
+      notice.innerHTML = `<div class="error">本批次存在重复证券代码（${esc(dup.codes.join("、"))}），请先删除或修改重复行后再合并；不会静默覆盖前一行。</div>`;
+    }
+    scrollImportNotice();
+    document.querySelector('#import-preview .row-duplicate input[data-k="code"]')?.focus?.();
+    return;
+  }
   const probe = HM.mergeOcr(state.rows, frozenPreview);
+  if (probe.error) {
+    if (notice) notice.innerHTML = `<div class="error">${esc(probe.error)}</div>`;
+    scrollImportNotice();
+    return;
+  }
   if (probe.added + probe.updated === 0) {
     if (notice) {
       notice.innerHTML = `<div class="error">没有可导入的有效行（代码需为 6 位数字，成本价与份额需填写完整）${probe.skipped ? `；已跳过 ${probe.skipped} 行` : ""}。</div>`;

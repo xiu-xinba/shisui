@@ -184,16 +184,31 @@ test("mergeOcr counts added, updated and skipped rows without mutating inputs", 
   assert.equal(JSON.stringify(preview), beforePreview);
 });
 
-test("mergeOcr treats a repeated new code as an update", () => {
-  const res = HM.mergeOcr([], [
-    { code: "510300", name: "第一次", cost: 1, shares: 1 },
-    { code: "510300", name: "第二次", cost: 2, shares: 2 },
+test("findDuplicateCodes identifies repeated 6-digit codes and ignores invalid codes (B-17)", () => {
+  const dup = HM.findDuplicateCodes([
+    { code: " 510300 ", name: "第一行" },
+    { code: "510500", name: "唯一行" },
+    { code: "510300", name: "第二行" },
+    { code: "BAD", name: "无效1" },
+    { code: "BAD", name: "无效2" },
+    { code: "", name: "空行" },
   ]);
-  assert.equal(res.added, 1);
-  assert.equal(res.updated, 1);
-  assert.equal(res.skipped, 0);
-  assert.equal(res.rows.length, 1);
-  assert.equal(res.rows[0].name, "第二次");
+  assert.deepEqual(dup.codes, ["510300"]);
+  assert.equal(dup.counts["510300"], 2);
+  assert.deepEqual(Array.from(dup.indices).sort(), [0, 2]);
+});
+
+test("mergeOcr rejects duplicate valid codes in the same batch instead of silently overwriting (B-17)", () => {
+  const existing = [{ code: "510800", name: "原有", cost: 1, shares: 100 }];
+  const res = HM.mergeOcr(existing, [
+    { code: "510300", name: "第一次", cost: 1, shares: 10 },
+    { code: " 510300 ", name: "第二次", cost: 2, shares: 20 },
+  ]);
+  assert.equal(res.rows, null);
+  assert.deepEqual(res.duplicates, ["510300"]);
+  assert.match(res.error, /重复证券代码.*510300/);
+  assert.equal(res.added, 0);
+  assert.equal(res.updated, 0);
 });
 
 test("mergeOcr treats null or empty cost as invalid and skips the row", () => {
