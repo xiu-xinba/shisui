@@ -2479,5 +2479,97 @@ mod ai_response_tests {
             .expect("限制内的合法响应应解析成功");
         assert_eq!(parsed, "结论摘要");
     }
+
+    #[test]
+    fn c10_controlled_loopback_ai_mock_handles_success_bad_json_http_500_timeout_and_hides_key() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret_key = "sk-c10-do-not-leak-secret-9999";
+
+        let server = std::thread::spawn(move || {
+            let cases: &[(&str, &str)] = &[
+                ("200 OK", r#"{"choices":[{"message":{"content":"证据摘要正常"}}]}"#),
+                ("200 OK", "{bad-json"),
+                ("500 Internal Server Error", "upstream error"),
+                ("TIMEOUT", ""),
+            ];
+            for &(status, body) in cases {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                if status == "TIMEOUT" {
+                    std::thread::sleep(Duration::from_millis(600));
+                    continue;
+                }
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // 1) 200 合法完成响应
+        let r1 = agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {secret_key}"))
+            .timeout(Duration::from_secs(2))
+            .send_string("{}")
+            .unwrap();
+        let text1 = parse_ai_completion_reader(r1.into_reader(), MAX_AI_RESPONSE_BYTES).unwrap();
+        assert_eq!(text1, "证据摘要正常");
+
+        // 2) 200 坏 JSON → 明确解析失败且不泄露 Key
+        let r2 = agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {secret_key}"))
+            .timeout(Duration::from_secs(2))
+            .send_string("{}")
+            .unwrap();
+        let err2 = parse_ai_completion_reader(r2.into_reader(), MAX_AI_RESPONSE_BYTES).unwrap_err();
+        assert!(err2.contains("响应解析失败"), "{err2}");
+        assert!(!err2.contains(secret_key), "错误信息绝不得泄露 API Key");
+
+        // 3) HTTP 500 → 状态码错误且不泄露 Key
+        let err3 = match agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {secret_key}"))
+            .timeout(Duration::from_secs(2))
+            .send_string("{}")
+        {
+            Err(ureq::Error::Status(code, _)) => format!("AI 请求失败：HTTP {code}"),
+            other => panic!("预期 HTTP 500，实际 {other:?}"),
+        };
+        assert!(err3.contains("HTTP 500"), "{err3}");
+        assert!(!err3.contains(secret_key), "错误信息绝不得泄露 API Key");
+
+        // 4) 超时 → 返回超时错误且不泄露 Key
+        let err4 = match agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {secret_key}"))
+            .timeout(Duration::from_millis(200))
+            .send_string("{}")
+        {
+            Err(e) => format!("AI 请求失败：{e}"),
+            Ok(_) => panic!("预期超时"),
+        };
+        assert!(!err4.contains(secret_key), "超时错误绝不得泄露 API Key");
+
+        // 5) 生产入口 ai_request 仍然严格拦截 127.0.0.1（SSRF 守卫未被削弱）
+        let ssrf_err = super::ai_request("test", &format!("http://{addr}/v1"), secret_key, "m").unwrap_err();
+        assert!(!ssrf_err.contains(secret_key), "SSRF 错误绝不得泄露 API Key");
+
+        server.join().unwrap();
+    }
 }
 

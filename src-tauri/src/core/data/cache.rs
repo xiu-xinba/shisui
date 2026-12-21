@@ -396,3 +396,93 @@ pub fn clear_cache() {
         }
     }
 }
+
+#[cfg(test)]
+mod b04_cache_clock_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::cell::Cell;
+
+    #[test]
+    fn b04_preclose_and_intraday_target_day_cache_refetch_and_retry_window() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("b04-cache-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cal_dir = root.join("calendar");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cal_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let cal = r#"{"year":2026,"market":"cn","source":"exchange_notice","source_urls":["https://www.sse.com.cn/"],"published_at":"2025-12-20","generated_at":"2025-12-20T00:00:00Z","inferred":false,"open_days":["2026-12-18","2026-12-21"]}"#;
+        std::fs::write(cal_dir.join("2026.json"), cal).unwrap();
+
+        let preclose = cst_offset().with_ymd_and_hms(2026, 12, 21, 10, 30, 0).unwrap();
+        let postclose = cst_offset().with_ymd_and_hms(2026, 12, 21, 15, 30, 0).unwrap();
+        let target_pre = kline_target_in(&cal_dir, preclose).format("%Y-%m-%d").to_string();
+        let target_post = kline_target_in(&cal_dir, postclose).format("%Y-%m-%d").to_string();
+        assert_eq!(target_pre, "2026-12-18", "盘前目标日必须是上一交易日");
+        assert_eq!(target_post, "2026-12-21", "收盘后目标日必须是当日");
+
+        // 预置当日缓存仅含 2026-12-18：盘前命中有效，收盘后因落后目标日被拒。
+        let today = today_yyyymmdd();
+        let key = "b04_kline_sh000300";
+        let cache_file = cache_dir.join(format!("{key}_{today}.json"));
+        std::fs::write(&cache_file, r#"["2026-12-18"]"#).unwrap();
+
+        let fetches = Cell::new(0usize);
+        let pre_hit = cached_json_in_route_validated(
+            &cache_dir,
+            key,
+            || {
+                fetches.set(fetches.get() + 1);
+                Ok(Cached::plain_online(vec![target_post.clone()]))
+            },
+            false,
+            &|v: &Vec<String>| v.last().map(String::as_str) == Some(target_pre.as_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), 0, "盘前命中 2026-12-18 缓存不得触发重抓");
+        assert!(!pre_hit.stale);
+
+        // 收盘后在重试节流窗口内（retry_after = 60s）被拒缓存直接返回 stale，避免频繁重抓。
+        let throttled = cached_json_in_route_validated(
+            &cache_dir,
+            key,
+            || {
+                fetches.set(fetches.get() + 1);
+                Ok(Cached::plain_online(vec![target_post.clone()]))
+            },
+            false,
+            &|v: &Vec<String>| v.last().map(String::as_str) == Some(target_post.as_str()),
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), 0, "重试窗口内必须节流返回 stale");
+        assert!(throttled.stale);
+        assert_eq!(throttled.value, vec!["2026-12-18".to_string()]);
+
+        // 超出重试窗口（retry_after = None）触发重抓并原子写回新目标日。
+        let refetched = cached_json_in_route_validated(
+            &cache_dir,
+            key,
+            || {
+                fetches.set(fetches.get() + 1);
+                Ok(Cached::plain_online(vec!["2026-12-18".into(), target_post.clone()]))
+            },
+            false,
+            &|v: &Vec<String>| v.last().map(String::as_str) == Some(target_post.as_str()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), 1, "过期缓存超出重试窗口必须重抓");
+        assert!(!refetched.stale);
+        assert_eq!(refetched.value.last().map(String::as_str), Some("2026-12-21"));
+        let persisted = std::fs::read_to_string(&cache_file).unwrap();
+        assert!(persisted.contains("2026-12-21"), "新目标日数据必须原子落盘：{persisted}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

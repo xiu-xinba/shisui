@@ -994,4 +994,67 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].disclosed_at, "2026-04-20");
     }
+
+    #[test]
+    fn b38_save_and_export_return_clear_errors_without_corrupting_existing_files_on_write_failure() {
+        let root = scratch("b38-write-fail");
+        let ok_dir = root.join("ok");
+        let snapshot = R::build_snapshot(
+            "market",
+            Some(serde_json::json!({
+                "review": {
+                    "eval_date": "2026-12-21",
+                    "pe": [{
+                        "index_code": "000300",
+                        "name": "沪深300",
+                        "pe": 12.2,
+                        "pct": 0.30,
+                        "status": "available",
+                        "reason": "OK",
+                        "as_of": "2026-12-21",
+                        "sample": 500,
+                        "window_start": "2016-12-21",
+                        "window_end": "2026-12-21"
+                    }],
+                    "dividend_spread": {"status": "missing", "reason": "EMPTY"},
+                    "earnings_spread": {"status": "missing", "reason": "EMPTY"}
+                }
+            })),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let report = R::deterministic_report(&snapshot);
+        let mut bundle = bundle_from_report(report, snapshot).unwrap();
+
+        let saved_json = save_research_bundle_in(&ok_dir, &mut bundle).expect("首次保存应成功");
+        let saved_bytes = std::fs::read(&saved_json).unwrap();
+
+        // 1) 目录本身被同名普通文件占用 → create_dir_all 失败，返回可读中文错误。
+        let blocked_dir = root.join("not-a-dir");
+        std::fs::write(&blocked_dir, b"occupied").unwrap();
+        let err_save = save_research_bundle_in(&blocked_dir, &mut bundle).unwrap_err();
+        assert!(err_save.contains("创建研报目录失败"), "{err_save}");
+        let err_export = export_research_bundle_in(&blocked_dir, &mut bundle).unwrap_err();
+        assert!(err_export.contains("创建导出目录失败"), "{err_export}");
+        let err_pack = export_evidence_pack_in(&blocked_dir, &bundle.snapshot).unwrap_err();
+        assert!(err_pack.contains("创建导出目录失败"), "{err_pack}");
+
+        // 2) 目标文件被目录占用 → write_atomic 失败且不残留临时文件，已存原件保持完好。
+        let target_as_dir = root.join("existing-dir-target.json");
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+        assert!(
+            crate::core::store::write_atomic(&target_as_dir, b"{}").is_err(),
+            "目标路径为目录时原子写入必须报错"
+        );
+        let stray_temps: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(stray_temps.is_empty(), "写盘失败不得残留 .tmp 文件：{stray_temps:?}");
+
+        assert_eq!(std::fs::read(&saved_json).unwrap(), saved_bytes, "已有研报不得被无关写盘失败破坏");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

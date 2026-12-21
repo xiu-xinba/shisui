@@ -408,6 +408,62 @@ try {
         Write-Output ("SERVE_REAL_HEADER_TIMEOUT_OK elapsed={0:N1}s" -f $elapsed)
     } finally { try { $slow.Close() } catch {} }
 
+    # 8) C-13：真实 --serve 中途停止后客户端断连报错、锁释放，重启后旧 token 被拒且新 token 恢复可用。
+    Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue
+    $null = $serve.WaitForExit(5000)
+    $stoppedFailed = $false
+    try {
+        $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $apiUrl -Headers @{
+            "x-shisui-token" = $token
+            "Origin"         = $origin
+        } -ContentType "application/json" -Body '{"cmd":"load_holdings_state","args":{}}' -TimeoutSec 3
+    } catch {
+        $stoppedFailed = $true
+    }
+    if (-not $stoppedFailed) { Fail "serve 停止后请求旧地址仍意外成功" }
+    Write-Output "SERVE_STOPPED_REFUSED_OK"
+
+    $outFile2 = Join-Path $tempRoot "serve-restart.out"
+    $errFile2 = Join-Path $tempRoot "serve-restart.err"
+    $serve = Start-Process -FilePath $ExePath -ArgumentList @("--serve", "--data-dir", (Quote-Arg $dataDir), "--web-dir", (Quote-Arg $webDir), "--port", "0") -PassThru -RedirectStandardOutput $outFile2 -RedirectStandardError $errFile2 -NoNewWindow
+    $deadline2 = (Get-Date).AddSeconds(15)
+    $baseUrl2 = $null
+    while ((Get-Date) -lt $deadline2) {
+        if (Test-Path -LiteralPath $outFile2) {
+            $ready2 = Get-Content -LiteralPath $outFile2 -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($ready2 -match "SHISUI_SERVE_READY (http://127\.0\.0\.1:\d+/)") {
+                $baseUrl2 = $Matches[1]
+                break
+            }
+        }
+        if ($serve.HasExited) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $baseUrl2) {
+        $stderr2 = if (Test-Path -LiteralPath $errFile2) { Get-Content -LiteralPath $errFile2 -Raw -Encoding UTF8 } else { "" }
+        Fail "serve 重启后未就绪（可能锁未释放）：$stderr2"
+    }
+    $indexResp2 = Invoke-WebRequest -UseBasicParsing -Uri $baseUrl2 -TimeoutSec 10
+    if ([string]$indexResp2.Content -notmatch 'name="shisui-serve-token" content="([0-9a-f]+)"') {
+        Fail "serve 重启后页面未注入新 token"
+    }
+    $token2 = $Matches[1]
+    $origin2 = $baseUrl2.TrimEnd('/')
+    $apiUrl2 = $origin2 + "/api/invoke"
+    $staleTokenResp = Invoke-ServeRawPost -Uri $apiUrl2 -Headers @{ "x-shisui-token" = $token; "Origin" = $origin2 } -Body '{"cmd":"load_holdings_state","args":{}}'
+    if ($staleTokenResp.StatusCode -ne 401) {
+        Fail "serve 重启后旧 token 应返回 401，实际 $($staleTokenResp.StatusCode)"
+    }
+    Write-Output "SERVE_RESTART_OLD_TOKEN_401_OK"
+    $apiUrl = $apiUrl2
+    $token = $token2
+    $origin = $origin2
+    $recovered = Invoke-ServeApi -Command "load_holdings_state" -CommandArgs @{}
+    if (-not $recovered -or $recovered.holdings.Count -lt 1) {
+        Fail "serve 重启后新 token 未能恢复读取已保存持仓"
+    }
+    Write-Output "SERVE_RESTART_RECOVERY_OK"
+
     Write-Output "SMOKE_OK"
 } finally {
     foreach ($proc in @($dupServe, $serve)) {
