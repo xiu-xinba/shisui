@@ -130,7 +130,7 @@
 ## 尚未实现（登记为 NOT_RUN / 计划）
 
 - 回购增减持、IPO/解禁、汇金/社保等事件证据（第三阶段）。
-- 历史确定性回放与样本外验证（第三阶段；数据接入另估）。
+- 历史确定性回放与样本外验证：2.0 研究 Spike 口径、10 年 PE 窗口（`shisui-compass-analysis/2`）与样本外 Walk-Forward 准入闸门已定稿于 [`docs/rules/research-spike-2.0.md`](research-spike-2.0.md)；首份 1.4.0 真实数据样本外诊断报告见 [`docs/acceptance/shisui/compass-walkforward-2026-12-21/report.md`](../acceptance/shisui/compass-walkforward-2026-12-21/report.md)（8 项阻断未解除，`conclusion_allowed=false`）。
 - ETF 费率已随登记条目提供；费用之外的费用明细（申购/赎回档位）未入包。折溢价/净值/跟踪偏离与误差已于 1.2.15 接入（MR-ETF-02/03）。
 - 底层质量分项（盈利/现金流稳定性、资本回报、分红可持续、回购与净稀释、集中度、治理）——依赖历史成分与披露时间数据（第三阶段），当前无任何代填评分。
 

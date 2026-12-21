@@ -9,10 +9,12 @@
 - **术语表与新手解释（`PLAN.md` §8 候选 1）**：在 `src/layout-model.js` 新增只读纯数据 `GLOSSARY_ITEMS` 与 `filterGlossary`，覆盖 **PE 分位、ERP、MA200、折溢价、跟踪误差、风险预算** 六项核心指标（含定义、口径与读法、边界与局限、常见位置，严格零交易指令/目标价/收益承诺）；接入「设置 → 快捷键与帮助」可搜索卡片，并在研判页口径脚注提供「查看术语表」快捷入口（同时修正脚注中遗留的「近 5 个自然年」为「近 10 个自然年」）。
 - **报告与证据快照引用 Pack 哈希（`A-16`）**：`MarketSnapshot`、`research::EvidenceSnapshot`、每日研判 `report::render` 与研报 `research::report_markdown` 透传并输出实际使用的 `pack_id` 与 `manifest_sha256`（未使用为 `None`，绝不伪造）。
 - **罗盘决策日志复盘提醒（`A-06`）**：`src/research-model.js` 新增 `compassReviewReminder()` 严格日历校验并区分 `overdue`/`today`/`soon`/`scheduled`/`invalid`/`none`，罗盘决策日志与折叠状态 chip 展示纯本地只读复盘提醒（不含交易建议）。
+- **2.0 研究 Spike 规格与 1.4.0 真实样本外诊断报告（`A-02` / `A-03`）**：新增 `docs/rules/research-spike-2.0.md` 锁定 6 指数数据就绪矩阵、代表性 ETF 规则、未复权/防未来函数月周线口径、`shisui-compass-analysis/2` 预注册阈值与 8 项 Walk-Forward 准入阻断闸门，并冻结隔离实盘 6 指数 Walk-Forward 诊断验收报告（`docs/acceptance/shisui/compass-walkforward-2026-12-21/report.md`，全部 6 指数 `conclusion_allowed = false`）。
 
 ### Fixed
 
 - **持仓导入重复证券代码阻断（`B-17`）**：`src/holdings-model.js` 新增 `findDuplicateCodes(preview)` 并加固 `mergeOcr()` 在同批次存在重复有效代码时直接拒绝返回错误（不再静默覆盖前一行）；导入预览界面实时标红重复代码行（`.row-duplicate` + `aria-invalid` + `#import-dup-hint`），在 `mergePreview()` 入口阻断落盘并把焦点移至首个重复代码输入框，改码或删行后就地恢复计数不重建 DOM。
+- **罗盘真实数据装配与 CSIndex PE 预热修复（`A-03` 实盘诊断暴露）**：`data/kline.rs::csindex_kline_uncached` 在拉取 CSIndex 全量 `index-perf` 日线时同步经 `valid_pe_db_rows`（单日无冲突且全值域有效）预热 SQLite `index_valuation` 并将 CSIndex `index-perf` 超时调至 25s（`http_text_with_timeout`），根治 `000016` 紧随其后二次 1.75 MB 请求超时回退至 `danjuan` 周频的问题；`compass/analysis/real_data.rs` 改为透传实际 `active_source`（修复 `399006` 与降级场景 PE/ERP/股息错标 `"csindex"`），非 `399006` 发生降级时显式记录 `PE_SOURCE_FALLBACK:*` / `DIVIDEND_SOURCE_FALLBACK:*` 缺口。
 
 - **全面审查 P3 修复批（7 项，`P3-01`..`P3-07`，本地提交未发布，版本保持 1.5.3）**：
   - **安全与更新链（`P3-01`..`P3-03`）**：`update::check()` 入口增加 `cleanup_stale_staging_in` 尽力清理历史 `ShisuiUpdateAgent-<32hex>.exe` / `Shisui-Setup-<32hex>.exe` 暂存残留，且 `update_agent.rs` 在读校验失败时清理暂存包；`serve.rs` 增加 `single_utf8_header` 拒绝重复/非 UTF-8 `Host`/`Origin`、`connection_owner_pid` 改用 `offset_of!` + 长度边界校验消除空表 UB、`main.rs::app_status` 在隔离模式下跳过宿主机 `schtasks_query()`；`winutil.rs` 改用 `ptr::read_unaligned` 读取 `VS_FIXEDFILEINFO`、`publish_update.ps1` 强制校验 64 位十六进制 `helper_exe_sha256` 并捕获 `AbandonedMutexException`、`init_update_signing.ps1` 改用临时文件生成与 ACL 校验后再原子替换。
@@ -24,7 +26,8 @@
 
 - P3 审查修复验收记录：[audit-p3-2026-12-21](docs/acceptance/shisui/audit-p3-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 593 passed / 1 ignored + `shisui-setup-helper` 16 passed = 609 passed；Node 11 `node --check` + 10 套件 210 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）；未触碰 `Cargo.toml`/`Cargo.lock` 与 `docs/PLAN.md` §8（11 项仍 `[ ]`）。
 - `B-17` 与术语表批次验收记录：[b17-glossary-2026-12-21](docs/acceptance/shisui/b17-glossary-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 609 passed / 1 ignored；Node 214 passed；`SMOKE_OK` / `TEST_OK`）；同时已对历史实验分支 `recover/qoder-floating-ui`（`73db989`）建立本地归档 tag `archive/qoder-floating-ui-2026-12-12` 并清理分支。
-- 批次 2 收口与隔离补测验收记录：[batch2-remediation-2026-12-21](docs/acceptance/shisui/batch2-remediation-2026-12-21/report.md)（`A-16`/`A-06`/`B-38`/`B-04`/`C-10`/`C-13`）。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 598 + 16 = 614 passed / 1 ignored；Node 216 passed；含 `SERVE_STOPPED_REFUSED_OK`/`SERVE_RESTART_OLD_TOKEN_401_OK`/`SERVE_RESTART_RECOVERY_OK`/`SMOKE_OK`/`TEST_OK`）。
+- 批次 2 收口与隔离补测验收记录：[batch2-remediation-2026-12-21](docs/acceptance/shisui/batch2-remediation-2026-12-21/report.md)（`A-16`/`A-06`/`B-38`/`B-04`/`C-10`/`C-13`）。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 598 + 16 = 614 passed / 1 ignored；Node 216 passed；含 `SERVE_STOPPED_REFUSED_OK`/`SERVE_RESTART_OLD_TOKEN_401_OK`/`SERVE_RESTART_RECOVERY_OK`/`SMOKE_OK`/`TEST_OK`；CI `50794396061` `success`）。
+- 路线 A（`A-02` + `A-03`）验收记录：[compass-walkforward-2026-12-21](docs/acceptance/shisui/compass-walkforward-2026-12-21/report.md) 与 [research-spike-2.0.md](docs/rules/research-spike-2.0.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 600 + `shisui-setup-helper` 16 = 616 passed / 0 failed / 1 ignored；Node 216 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）。
 
 ## [1.5.3] - 2026-12-21
 

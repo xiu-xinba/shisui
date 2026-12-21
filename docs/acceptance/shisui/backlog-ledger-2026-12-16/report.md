@@ -16,11 +16,17 @@
 
 | 分组 | 行数 | 已覆盖 | 仍开放 | 明确不做 | 无法确认 |
 | --- | --- | --- | --- | --- | --- |
-| A 路线图 / 数据层 2.0 / 顺延 | 26 | 11 | 12 | 3 | 0 |
+| A 路线图 / 数据层 2.0 / 顺延 | 26 | 13 | 10 | 3 | 0 |
 | B 审查整改残留 / P2-P3 | 38 | 24 | 12 | 2 | 0 |
 | C 旧 attempt / UI 证据 / 旧 NOT_RUN | 24 | 9 | 13 | 2 | 0 |
 | D 分支 / 第二用户 / 明确边界 | 4 | 1 | 1 | 2 | 0 |
-| **合计** | **92** | **45** | **38** | **9** | **0** |
+| **合计** | **92** | **47** | **36** | **9** | **0** |
+
+## 2026-12-21 路线 A 主线收口补记（A-02 2.0 研究 Spike + A-03 1.4.0 真实样本外诊断报告）
+
+- 2026-12-21 完成 **2.0 研究 Spike 规格定稿（A-02）** 与 **1.4.0 罗盘真实 6 指数隔离样本外 Walk-Forward 诊断收口（A-03）**，新增关闭 2 项并重算统计（**92 行 = 已覆盖 47 / 仍开放 36 / 明确不做 9 / 无法确认 0**）：
+  - **A-02**：新增 [`docs/rules/research-spike-2.0.md`](../../../rules/research-spike-2.0.md) 并在 `market-review-rules.md` 建立交叉引用，冻结 6 指数数据就绪矩阵（含 `etf_evidence.json` 代表性 ETF 规则与许可未核对声明）、未复权/总收益边界与日历对齐防未来函数周/月线协议、v2 预注册阈值与无记忆状态机（`shisui-compass-analysis/2`）、3 折非重叠 Walk-Forward 协议与 8 项准入阻断闸门，以及 1.5–2.0 资产域边界。
+  - **A-03**：执行隔离实盘 `--compass-walkforward` 暴露并修复 2 处真实生产缺陷（`kline.rs` 拉取 CSIndex 全量 `index-perf` 时顺带经 `valid_pe_db_rows` 预热 SQLite `index_valuation` + 25s 超时消除 `000016` 紧随其后的二次 1.75 MB 请求超时回退；`real_data.rs` 透传实际 `active_source` 修复 `399006`/降级场景 PE/ERP/股息来源误标为 `"csindex"` 问题）；冻结 6 指数样本外实证诊断报告 [compass-walkforward-2026-12-21/report.md](../compass-walkforward-2026-12-21/report.md)（`000300`/`000016`/`000905`/`000688`/`H30269` 均完成 3 折评估、`399006` 蛋卷周频 516 点诚实保持 `InsufficientSample`，全部 6 指数 `conclusion_allowed = false`，8 项策略阻断完整保留；历史 PIT 发布时间仍留 `B-07`）。
 
 ## 2026-12-21 批次 2 收口补记（A-16 / A-06 / B-38 / B-04 / C-10 / C-13）
 
@@ -83,8 +89,8 @@
 | ID | 来源 | 事项 | 状态 | 证据（file:line / commit / 报告） | 建议（补做/决策/不做 + 环境） |
 | --- | --- | --- | --- | --- | --- |
 | A-01 | PLAN:227-231,292,501；acc152:28；git log | 1.5.0「上证50 研究卡」未交付（1.5.0 实际为投资内核 v2）。 | 已覆盖 | 2026-12-17 按用户确认规格完成最小版（`70a88ff`..`457b9e8`，静态 50 名单、5 类行业模板、15 列手工 CSV schema v3 事务导入、四类只读卡与研判子页签），并随 `v1.5.3`（`7f81ae5`）正式发布、用户实机升级通过；验收见 `sse50-minimal-2026-12-17/report.md`、`1.5.3-2026-12-21/report.md`。 | 最小版已交付发布；真实 Tauri/WebView2 GUI 交互路径仍属桌面 E2E `NOT_RUN`（B-10/C-18）。 |
-| A-02 | PLAN:225,282,290；docs/rules/market-review-rules.md:133 | 2.0 研究 spike：数据就绪矩阵、复权/总收益与月/周线口径、阈值/状态机、walk-forward 回测方案。 | 仍开放 | 仓库 `docs/` 无独立研究 spike 文档；仅罗盘代码/规则实验与 `market-review-rules.md:133` 将样本外验证列为第三阶段；PLAN §8:290 仍 `[ ]`。 | 先做文档/数据就绪矩阵与口径评审；本机可写文档，真实数据验证需网络/许可。 |
-| A-03 | PLAN:225,291；att13:77；CH:105,217,247；cli.rs:144-166 | 1.4.0 罗盘回测报告与样本外真实数据口径未收口。 | 仍开放 | 已有 walk-forward 逻辑与三态报告桩（`--compass-walkforward`、`get_compass_walkforward_report`、`comparable` 样本外口径），CH:217 明确历史可得性写 `HISTORICAL_AVAILABILITY_UNVERIFIED` blocker；无真实样本外报告/验收，PLAN §8:291 仍 `[ ]`。 | 作为 P1 研究缺口：先冻结真实数据快照与口径并产出 walk-forward 报告；本机可做代码/回放，真实数据需授权/网络。 |
+| A-02 | PLAN:225,282,290；docs/rules/market-review-rules.md:133 | 2.0 研究 spike：数据就绪矩阵、复权/总收益与月/周线口径、阈值/状态机、walk-forward 回测方案。 | 已覆盖 | 2026-12-21 新增 `docs/rules/research-spike-2.0.md` 并在 `market-review-rules.md` 建立交叉引用，完整对齐当前源码冻结 6 指数数据就绪矩阵、代表性 ETF 规则、未复权/防未来函数月周线口径、`shisui-compass-analysis/2` 预注册阈值与无记忆状态机、3 折非重叠 Walk-Forward 协议与 8 项阻断闸门，以及 1.5–2.0 各资产域边界；PLAN §8 同步勾销。 | 已覆盖；各源 `license_url` 核对与历史 PIT 仍按后续里程碑单独推进。 |
+| A-03 | PLAN:225,291；att13:77；CH:105,217,247；cli.rs:144-166 | 1.4.0 罗盘回测报告与样本外真实数据口径未收口。 | 已覆盖 | 2026-12-21 在隔离 `--data-dir` 与 `$env:APPDATA` 下完成 6 指数真实 `--compass-walkforward` 运行（报告 98,194 B，SHA-256 `d55baf73...`），修复 `000016` 二次全量请求超时回退与 `real_data.rs` 来源归属失真，补齐 2 项隔离单测并冻结诊断验收报告 `compass-walkforward-2026-12-21/report.md`（5 指数 3 折 `Available`、`399006` 周频 516 点诚实 `InsufficientSample`，全部 6 指数 `conclusion_allowed=false` 完整保留 8 项策略阻断）。 | 1.4.0 诊断报告与口径已收口；策略有效性仍受 8 项阻断（含 `HISTORICAL_AVAILABILITY_UNVERIFIED`），真实 PIT 发布时间另留 `B-07` 与 1.6.0。 |
 | A-04 | PLAN:297 | 术语表与新手解释（PE 分位、ERP、MA200、折溢价、跟踪误差、风险预算）。 | 已覆盖 | 2026-12-21 提交 `6361c74`：`src/layout-model.js` 新增只读 `GLOSSARY_ITEMS`/`filterGlossary` 覆盖全部 6 项指标与禁用词断言测试，接入「设置 → 快捷键与帮助」可筛选卡片与研判页脚注直达入口；验收见 `b17-glossary-2026-12-21/report.md`。 | 已覆盖；真实桌面 GUI 视觉复核随 B-10 归档 `NOT_RUN`。 |
 | A-05 | PLAN:298；CH:246 | 决策日志导出 JSON 能力。 | 已覆盖 | CH:246（1.4.0）记录「localStorage 保存/清空/导出 JSON」；`src/app.js:6601-6613` 生成 `shisui-compass-decision-log.json` 并提示未保存修改不导出。 | 已交付；建议用户确认后单独勾掉子项（不改本次 PLAN §8 勾选）。 |
 | A-06 | PLAN:298 | 决策日志「复盘提醒」能力。 | 已覆盖 | 2026-12-21 提交 `8a954c6`：`src/research-model.js` 新增 `compassReviewReminder()` 严格校验日历日期并区分 overdue/today/soon/scheduled/invalid/none；`src/app.js` 在 `#cp-log-reminder` 与折叠摘要 chip 展示纯本地只读复盘提醒（不含交易建议），单测见 `research-model.test.js` 与 `view-guard.test.js`。 | 已覆盖；真实桌面 GUI 截图随 B-10 留 NOT_RUN。 |
