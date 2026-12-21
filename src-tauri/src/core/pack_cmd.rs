@@ -59,6 +59,14 @@ pub struct DbDatasetHealth {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct QualityFailureItem {
+    pub scope: String,
+    pub target: String,
+    pub reason_code: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct DataHealth {
     pub data_mode: String,
     pub pack_id: Option<String>,
@@ -67,6 +75,16 @@ pub struct DataHealth {
     pub gaps: Vec<String>,
     #[serde(default)]
     pub db_datasets: Vec<DbDatasetHealth>,
+    #[serde(default)]
+    pub raw_archive: crate::core::raw_archive::RawArchiveSummary,
+    #[serde(default)]
+    pub conflicts: crate::core::reconcile::ConflictSummary,
+    #[serde(default)]
+    pub quality_failures: Vec<QualityFailureItem>,
+    #[serde(default)]
+    pub pit_summary: crate::core::pit::PitAuditSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etl_status: Option<crate::core::etl::EtlLastRunSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -523,6 +541,11 @@ pub fn health_from_snapshot(
             .collect(),
         gaps: gaps.into_iter().collect(),
         db_datasets: Vec::new(),
+        raw_archive: crate::core::raw_archive::RawArchiveSummary::default(),
+        conflicts: crate::core::reconcile::ConflictSummary::default(),
+        quality_failures: Vec::new(),
+        pit_summary: crate::core::pit::PitAuditSummary::default(),
+        etl_status: None,
     }
 }
 
@@ -581,13 +604,103 @@ fn db_datasets_health_at(data_dir: &std::path::Path) -> Vec<DbDatasetHealth> {
         .collect()
 }
 
+/// A-14：按指定数据目录补齐数据健康全矩阵（本地库水位、raw 归档、冲突台账、质量失败、PIT 审计与增量 ETL 状态）。
+pub fn enrich_data_health_at(
+    health: &mut DataHealth,
+    data_dir: &std::path::Path,
+    pack_status: Option<&PackStatus>,
+) {
+    health.db_datasets = db_datasets_health_at(data_dir);
+    health.raw_archive = crate::core::raw_archive::summarize_at(&data_dir.join("raw"));
+    health.conflicts = crate::core::reconcile::summarize_conflicts_at(data_dir, 10);
+    health.pit_summary = crate::core::pit::pit_audit_summary_at(data_dir);
+    health.etl_status = crate::core::etl::load_last_run_at(data_dir);
+
+    let mut failures = Vec::new();
+    if let Some(ps) = pack_status {
+        if ps.initialized && !ps.current_valid {
+            failures.push(QualityFailureItem {
+                scope: "pack".to_string(),
+                target: "current.json".to_string(),
+                reason_code: "PACK_INVALID".to_string(),
+                detail: ps.error.clone().unwrap_or_else(|| "Pack 校验失败".to_string()),
+            });
+        }
+    }
+    for src in &health.sources {
+        if src.status == "missing" || src.status == "stale" {
+            failures.push(QualityFailureItem {
+                scope: "source".to_string(),
+                target: src.label.clone(),
+                reason_code: if src.status == "missing" {
+                    "SOURCE_MISSING".to_string()
+                } else {
+                    "SOURCE_STALE".to_string()
+                },
+                detail: if src.reason.is_empty() {
+                    format!("status={}", src.status)
+                } else {
+                    src.reason.clone()
+                },
+            });
+        }
+    }
+    for ds in &health.db_datasets {
+        if ds.circuit_open || ds.consecutive_failures > 0 || ds.degraded {
+            failures.push(QualityFailureItem {
+                scope: "db_dataset".to_string(),
+                target: ds.label.clone(),
+                reason_code: if ds.circuit_open {
+                    "CIRCUIT_OPEN".to_string()
+                } else {
+                    "SOURCE_DEGRADED".to_string()
+                },
+                detail: ds.last_error.clone().unwrap_or_else(|| {
+                    format!(
+                        "active={} failures={}",
+                        ds.active_source, ds.consecutive_failures
+                    )
+                }),
+            });
+        }
+    }
+    if health.raw_archive.orphan_bins > 0 || health.raw_archive.orphan_metas > 0 {
+        failures.push(QualityFailureItem {
+            scope: "raw_archive".to_string(),
+            target: "raw".to_string(),
+            reason_code: "RAW_ARCHIVE_ORPHAN_PAIR".to_string(),
+            detail: format!(
+                "孤儿文件：bin {} / meta {}",
+                health.raw_archive.orphan_bins, health.raw_archive.orphan_metas
+            ),
+        });
+    }
+    if let Some(err) = &health.conflicts.ledger_error {
+        failures.push(QualityFailureItem {
+            scope: "reconcile".to_string(),
+            target: crate::core::reconcile::CONFLICT_LEDGER_FILE.to_string(),
+            reason_code: "CONFLICT_LEDGER_ERROR".to_string(),
+            detail: err.clone(),
+        });
+    } else if health.conflicts.count > 0 {
+        failures.push(QualityFailureItem {
+            scope: "reconcile".to_string(),
+            target: "conflict_ledger".to_string(),
+            reason_code: "MULTI_SOURCE_CONFLICT".to_string(),
+            detail: format!("记录 {} 条多源超容差冲突（绝不平均）", health.conflicts.count),
+        });
+    }
+    health.quality_failures = failures;
+}
+
 fn get_data_health_blocking() -> Result<DataHealth, String> {
     let data_dir = store::data_dir();
     let snapshot = data::fetch_market(false)
         .map_err(|e| format!("REQUIRED_DATA_UNAVAILABLE：{e:#}"))?;
     let manifest = pack::load_current(&data_dir).ok();
+    let pack_status = get_pack_status_at(&data_dir);
     let mut health = health_from_snapshot(&snapshot, manifest.as_ref().map(|p| &p.manifest));
-    health.db_datasets = db_datasets_health_at(&data_dir);
+    enrich_data_health_at(&mut health, &data_dir, Some(&pack_status));
     Ok(health)
 }
 
@@ -1055,6 +1168,84 @@ mod tests {
             spec.gaps.iter().any(|g| g.contains("Margin")),
             "应显式记录 Margin 缺口：{:?}",
             spec.gaps
+        );
+    }
+
+    #[test]
+    fn enrich_data_health_populates_raw_conflicts_quality_failures_pit_and_etl() {
+        let data = scratch("health-matrix");
+        let now = chrono::Local::now();
+        crate::core::raw_archive::archive_bytes_at(
+            &data.join("raw"),
+            now,
+            "csindex",
+            "IndexPe",
+            "https://example.invalid/pe",
+            "application/json",
+            b"{}",
+        )
+        .unwrap();
+        let orphan_dir = data.join("raw").join("sina").join("IndexDaily").join("2026-12-21");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("broken.bin"), b"x").unwrap();
+
+        crate::core::reconcile::append_conflict_at(
+            &data,
+            crate::core::reconcile::ConflictRecord {
+                recorded_at: "2026-12-21T15:30:00+08:00".into(),
+                dataset: "IndexPe".into(),
+                symbol: "000300".into(),
+                date: "2026-12-21".into(),
+                field: "pe".into(),
+                reason_code: crate::core::reconcile::R_MULTI_SOURCE_CONFLICT.into(),
+                policy: crate::core::reconcile::ConflictPolicy::Reject,
+                max_diff: 0.8,
+                abs_tol: 0.0,
+                rel_tol: 0.01,
+                chosen_source: None,
+                candidates: vec![],
+            },
+        )
+        .unwrap();
+
+        crate::core::etl::run_incremental_etl_at(
+            &data,
+            &crate::core::etl::IncrementalEtlOptions {
+                eval_date: Some("2026-12-21".into()),
+                dry_run: true,
+                force: false,
+                after_close: Some(true),
+            },
+        )
+        .unwrap();
+
+        let snap = input().snapshot;
+        let mut health = health_from_snapshot(&snap, None);
+        let ps = get_pack_status_at(&data);
+        enrich_data_health_at(&mut health, &data, Some(&ps));
+
+        assert!(health.raw_archive.exists);
+        assert_eq!(health.raw_archive.file_pairs, 1);
+        assert_eq!(health.raw_archive.orphan_bins, 1);
+        assert_eq!(health.conflicts.count, 1);
+        assert_eq!(
+            health.pit_summary.entries.len(),
+            crate::core::source_registry::DatasetId::all().len()
+        );
+        assert!(health.etl_status.as_ref().is_some_and(|e| e.dry_run && e.eval_date == "2026-12-21"));
+        assert!(
+            health
+                .quality_failures
+                .iter()
+                .any(|f| f.reason_code == "RAW_ARCHIVE_ORPHAN_PAIR"),
+            "孤儿 raw 文件必须进入 quality_failures"
+        );
+        assert!(
+            health
+                .quality_failures
+                .iter()
+                .any(|f| f.reason_code == "MULTI_SOURCE_CONFLICT"),
+            "冲突台账必须进入 quality_failures"
         );
     }
 }

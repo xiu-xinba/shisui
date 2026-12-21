@@ -1084,3 +1084,84 @@ test("A-06 compassReviewReminder handles overdue, today, soon, scheduled, none, 
   assert.equal(scheduled.due, false);
   assert.equal(scheduled.daysDiff, 25);
 });
+
+test("A-14 packHealthView maps raw_archive, conflicts, quality_failures, pit_summary, and etl_status", () => {
+  const health = RM.packHealthView({
+    data_mode: "online",
+    sources: [],
+    gaps: [],
+    raw_archive: {
+      exists: true,
+      file_pairs: 12,
+      orphan_bins: 1,
+      orphan_metas: 0,
+      total_bytes: 4096,
+      sources_count: 3,
+      datasets_count: 4,
+      earliest_date: "2026-12-01",
+      latest_date: "2026-12-21",
+    },
+    conflicts: {
+      count: 1,
+      ledger_error: null,
+      recent: [
+        {
+          recorded_at: "2026-12-21T15:30:00+08:00",
+          dataset: "IndexPe",
+          symbol: "000300",
+          date: "2026-12-21",
+          field: "pe",
+          reason_code: "MULTI_SOURCE_CONFLICT",
+          max_diff: 0.75,
+          chosen_source: null,
+        },
+      ],
+    },
+    quality_failures: [
+      {
+        scope: "reconcile",
+        target: "conflict_ledger",
+        reason_code: "MULTI_SOURCE_CONFLICT",
+        detail: "1 条冲突",
+      },
+    ],
+    pit_summary: {
+      verified_count: 2,
+      partial_count: 4,
+      unverified_count: 12,
+      entries: [
+        {
+          dataset: "Announcements",
+          label: "公告元数据",
+          coverage: "verified",
+          published_field: "announcement_at",
+          coverage_start: null,
+          reason_code: "PIT_OK",
+          note: "ok",
+        },
+      ],
+    },
+    etl_status: {
+      ok: true,
+      dry_run: true,
+      executed: false,
+      eval_date: "2026-12-21",
+      target_trade_day: "2026-12-21",
+      gate_status: "trading_day",
+      generated_at: "2026-12-21T20:00:00+08:00",
+      due_count: 4,
+      skipped_count: 2,
+      failed_count: 0,
+    },
+  });
+  assert.equal(health.rawArchive.filePairs, 12);
+  assert.equal(health.rawArchive.orphanBins, 1);
+  assert.equal(health.conflicts.count, 1);
+  assert.equal(health.conflicts.recent[0].reasonCode, "MULTI_SOURCE_CONFLICT");
+  assert.equal(health.qualityFailures.length, 1);
+  assert.equal(health.qualityFailures[0].reasonCode, "MULTI_SOURCE_CONFLICT");
+  assert.equal(health.pitSummary.verifiedCount, 2);
+  assert.equal(health.pitSummary.unverifiedCount, 12);
+  assert.equal(health.etlStatus.dryRun, true);
+  assert.equal(health.etlStatus.dueCount, 4);
+});

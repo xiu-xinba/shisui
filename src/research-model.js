@@ -399,6 +399,11 @@
     const mode = String(health?.data_mode ?? "").trim();
     const sources = Array.isArray(health?.sources) ? health.sources : [];
     const dbDatasets = Array.isArray(health?.db_datasets) ? health.db_datasets : [];
+    const raw = health?.raw_archive && typeof health.raw_archive === "object" ? health.raw_archive : null;
+    const conflicts = health?.conflicts && typeof health.conflicts === "object" ? health.conflicts : null;
+    const qualityFailures = Array.isArray(health?.quality_failures) ? health.quality_failures : [];
+    const pit = health?.pit_summary && typeof health.pit_summary === "object" ? health.pit_summary : null;
+    const etl = health?.etl_status && typeof health.etl_status === "object" ? health.etl_status : null;
     return {
       mode,
       modeLabel: dataModeLabel(mode),
@@ -423,6 +428,75 @@
         lastError: d?.last_error ? String(d.last_error) : null,
         circuitOpen: d?.circuit_open === true,
       })),
+      rawArchive: raw
+        ? {
+            exists: raw.exists === true,
+            filePairs: Number(raw.file_pairs) || 0,
+            orphanBins: Number(raw.orphan_bins) || 0,
+            orphanMetas: Number(raw.orphan_metas) || 0,
+            totalBytes: Number(raw.total_bytes) || 0,
+            sourcesCount: Number(raw.sources_count) || 0,
+            datasetsCount: Number(raw.datasets_count) || 0,
+            earliestDate: raw.earliest_date ? String(raw.earliest_date) : null,
+            latestDate: raw.latest_date ? String(raw.latest_date) : null,
+          }
+        : null,
+      conflicts: conflicts
+        ? {
+            count: Number(conflicts.count) || 0,
+            ledgerError: conflicts.ledger_error ? String(conflicts.ledger_error) : null,
+            recent: Array.isArray(conflicts.recent)
+              ? conflicts.recent.map((c) => ({
+                  recordedAt: String(c?.recorded_at ?? ""),
+                  dataset: String(c?.dataset ?? ""),
+                  symbol: String(c?.symbol ?? ""),
+                  date: String(c?.date ?? ""),
+                  field: String(c?.field ?? ""),
+                  reasonCode: String(c?.reason_code ?? ""),
+                  maxDiff: Number.isFinite(Number(c?.max_diff)) ? Number(c.max_diff) : null,
+                  chosenSource: c?.chosen_source ? String(c.chosen_source) : null,
+                }))
+              : [],
+          }
+        : null,
+      qualityFailures: qualityFailures.map((q) => ({
+        scope: String(q?.scope ?? ""),
+        target: String(q?.target ?? ""),
+        reasonCode: String(q?.reason_code ?? ""),
+        detail: String(q?.detail ?? ""),
+      })),
+      pitSummary: pit
+        ? {
+            verifiedCount: Number(pit.verified_count) || 0,
+            partialCount: Number(pit.partial_count) || 0,
+            unverifiedCount: Number(pit.unverified_count) || 0,
+            entries: Array.isArray(pit.entries)
+              ? pit.entries.map((e) => ({
+                  dataset: String(e?.dataset ?? ""),
+                  label: String(e?.label ?? e?.dataset ?? ""),
+                  coverage: String(e?.coverage ?? "unverified"),
+                  publishedField: e?.published_field ? String(e.published_field) : null,
+                  coverageStart: e?.coverage_start ? String(e.coverage_start) : null,
+                  reasonCode: String(e?.reason_code ?? ""),
+                  note: String(e?.note ?? ""),
+                }))
+              : [],
+          }
+        : null,
+      etlStatus: etl
+        ? {
+            ok: etl.ok === true,
+            dryRun: etl.dry_run === true,
+            executed: etl.executed === true,
+            evalDate: String(etl.eval_date ?? ""),
+            targetTradeDay: String(etl.target_trade_day ?? ""),
+            gateStatus: String(etl.gate_status ?? ""),
+            generatedAt: String(etl.generated_at ?? ""),
+            dueCount: Number(etl.due_count) || 0,
+            skippedCount: Number(etl.skipped_count) || 0,
+            failedCount: Number(etl.failed_count) || 0,
+          }
+        : null,
       gaps: Array.isArray(health?.gaps) ? health.gaps : [],
     };
   }

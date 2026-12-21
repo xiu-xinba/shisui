@@ -464,6 +464,28 @@ try {
     }
     Write-Output "SERVE_RESTART_RECOVERY_OK"
 
+    # 9) A-17：真实进程 --sync-incremental --dry-run 交易日历门控与水位计划探针（离线、不联网、不创系统任务）。
+    $etlDir = Join-Path $tempRoot "etl-dry"
+    New-Item -ItemType Directory -Force -Path $etlDir | Out-Null
+    $etlClosedOut = & $ExePath --sync-incremental --dry-run --data-dir $etlDir --date 2026-01-01 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail "--sync-incremental 休市日 dry-run 失败：$etlClosedOut" }
+    $etlClosed = ($etlClosedOut -join "`n") | ConvertFrom-Json
+    if ($etlClosed.gate_status -ne "skipped_closed" -or $etlClosed.due_count -ne 0) {
+        Fail "休市日 dry-run 预期 skipped_closed/due=0，实际 $($etlClosed.gate_status)/$($etlClosed.due_count)"
+    }
+    Write-Output "ETL_DRY_RUN_CLOSED_OK"
+
+    $etlOpenOut = & $ExePath --sync-incremental --dry-run --data-dir $etlDir --date 2026-12-21 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail "--sync-incremental 交易日 dry-run 失败：$etlOpenOut" }
+    $etlOpen = ($etlOpenOut -join "`n") | ConvertFrom-Json
+    if ($etlOpen.gate_status -ne "trading_day" -or $etlOpen.due_count -ne 6) {
+        Fail "交易日 dry-run 预期 trading_day/due=6，实际 $($etlOpen.gate_status)/$($etlOpen.due_count)"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $etlDir "reports\etl_incremental_last.json"))) {
+        Fail "--sync-incremental dry-run 未落盘 reports/etl_incremental_last.json"
+    }
+    Write-Output "ETL_DRY_RUN_TRADING_OK"
+
     Write-Output "SMOKE_OK"
 } finally {
     foreach ($proc in @($dupServe, $serve)) {

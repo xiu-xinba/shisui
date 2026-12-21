@@ -275,6 +275,118 @@ fn cleanup_with(root: &Path, today: NaiveDate, keep_days: i64, max_bytes: u64) -
     Ok(())
 }
 
+/// 只读 Bronze 原始归档统计摘要（供数据健康页展示，不暴露 URL/请求头/凭据）。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RawArchiveSummary {
+    pub exists: bool,
+    pub file_pairs: usize,
+    pub orphan_bins: usize,
+    pub orphan_metas: usize,
+    pub total_bytes: u64,
+    pub sources_count: usize,
+    pub datasets_count: usize,
+    pub earliest_date: Option<String>,
+    pub latest_date: Option<String>,
+}
+
+/// 只读扫描 `<data_dir>/raw` 目录，统计完整 bin+meta 对、孤儿半套文件、字节占用与日期范围。
+pub fn summarize_at(root: &Path) -> RawArchiveSummary {
+    if !root.is_dir() {
+        return RawArchiveSummary::default();
+    }
+    let mut sources = std::collections::BTreeSet::new();
+    let mut datasets = std::collections::BTreeSet::new();
+    let mut file_pairs = 0usize;
+    let mut orphan_bins = 0usize;
+    let mut orphan_metas = 0usize;
+    let mut total_bytes = 0u64;
+    let mut earliest: Option<NaiveDate> = None;
+    let mut latest: Option<NaiveDate> = None;
+
+    let Ok(src_entries) = std::fs::read_dir(root) else {
+        return RawArchiveSummary::default();
+    };
+    for src in src_entries.flatten() {
+        if !src.path().is_dir() {
+            continue;
+        }
+        let src_name = src.file_name().to_string_lossy().to_string();
+        let Ok(ds_entries) = std::fs::read_dir(src.path()) else {
+            continue;
+        };
+        for ds in ds_entries.flatten() {
+            if !ds.path().is_dir() {
+                continue;
+            }
+            let ds_name = ds.file_name().to_string_lossy().to_string();
+            let Ok(day_entries) = std::fs::read_dir(ds.path()) else {
+                continue;
+            };
+            for day in day_entries.flatten() {
+                if !day.path().is_dir() {
+                    continue;
+                }
+                let day_name = day.file_name().to_string_lossy().to_string();
+                let Ok(date) = NaiveDate::parse_from_str(&day_name, "%Y-%m-%d") else {
+                    continue;
+                };
+                let Ok(files) = std::fs::read_dir(day.path()) else {
+                    continue;
+                };
+                let mut bins = std::collections::BTreeSet::new();
+                let mut metas = std::collections::BTreeSet::new();
+                let mut day_has_files = false;
+                for f in files.flatten() {
+                    let Ok(md) = f.metadata() else { continue };
+                    if !md.is_file() {
+                        continue;
+                    }
+                    let fname = f.file_name().to_string_lossy().to_string();
+                    if let Some(stem) = fname.strip_suffix(".bin") {
+                        total_bytes = total_bytes.saturating_add(md.len());
+                        bins.insert(stem.to_string());
+                        day_has_files = true;
+                    } else if let Some(stem) = fname.strip_suffix(".meta.json") {
+                        total_bytes = total_bytes.saturating_add(md.len());
+                        metas.insert(stem.to_string());
+                        day_has_files = true;
+                    }
+                }
+                if day_has_files {
+                    sources.insert(src_name.clone());
+                    datasets.insert(ds_name.clone());
+                    earliest = Some(earliest.map_or(date, |d| d.min(date)));
+                    latest = Some(latest.map_or(date, |d| d.max(date)));
+                }
+                for b in &bins {
+                    if metas.contains(b) {
+                        file_pairs += 1;
+                    } else {
+                        orphan_bins += 1;
+                    }
+                }
+                for m in &metas {
+                    if !bins.contains(m) {
+                        orphan_metas += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    RawArchiveSummary {
+        exists: true,
+        file_pairs,
+        orphan_bins,
+        orphan_metas,
+        total_bytes,
+        sources_count: sources.len(),
+        datasets_count: datasets.len(),
+        earliest_date: earliest.map(|d| d.format("%Y-%m-%d").to_string()),
+        latest_date: latest.map(|d| d.format("%Y-%m-%d").to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,6 +615,31 @@ mod tests {
         std::fs::write(&bogus, b"x").unwrap();
         // 根路径是文件：遍历失败应直接返回，不 panic。
         let _ = cleanup_with(&bogus, NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 30, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarize_at_counts_pairs_orphans_bytes_and_date_span() {
+        let root = scratch("summary");
+        let d1 = at(2026, 11, 20);
+        let d2 = at(2026, 11, 25);
+        archive_bytes_at(&root, d1, "csindex", "IndexPe", "u1", "application/json", b"payload-1").unwrap();
+        archive_bytes_at(&root, d2, "eastmoney", "Bond10", "u2", "application/json", b"payload-22").unwrap();
+        // 构造一个孤儿 .bin（缺 .meta.json）
+        let orphan_dir = root.join("sina").join("IndexDaily").join("2026-11-25");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("deadbeef.bin"), b"orphan").unwrap();
+
+        let sum = summarize_at(&root);
+        assert!(sum.exists);
+        assert_eq!(sum.file_pairs, 2);
+        assert_eq!(sum.orphan_bins, 1);
+        assert_eq!(sum.orphan_metas, 0);
+        assert_eq!(sum.sources_count, 3);
+        assert_eq!(sum.datasets_count, 3);
+        assert_eq!(sum.earliest_date.as_deref(), Some("2026-11-20"));
+        assert_eq!(sum.latest_date.as_deref(), Some("2026-11-25"));
+        assert!(sum.total_bytes > 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

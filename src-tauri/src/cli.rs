@@ -216,6 +216,7 @@ enum HeadlessInvocation {
     VersionInfo(String),
     CompassWalkforward,
     Serve,
+    SyncIncremental,
     SyncResearch,
     ImportConstituentsMissingPath,
     ImportConstituents(String),
@@ -245,6 +246,10 @@ fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
     // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
     if has_mode_flag(argv, "--serve") {
         return HeadlessInvocation::Serve;
+    }
+    // A-17 交易日历驱动增量 ETL（opt-in，支持 --dry-run / --date / --force；必须隔离 --data-dir 或显式 --allow-real-data-dir）。
+    if has_mode_flag(argv, "--sync-incremental") {
+        return HeadlessInvocation::SyncIncremental;
     }
     // 1.6.0 显式研究数据同步 / 手动成分 CSV 导入：不新增默认计划任务。
     if has_mode_flag(argv, "--sync-research") {
@@ -313,6 +318,26 @@ fn parse_sync_research_options(argv: &[String]) -> core::hs300::SyncResearchOpti
     opt
 }
 
+fn parse_sync_incremental_options(argv: &[String]) -> core::etl::IncrementalEtlOptions {
+    core::etl::IncrementalEtlOptions {
+        eval_date: arg_value(argv, "--date").or_else(|| arg_value(argv, "--as-of")),
+        dry_run: has_mode_flag(argv, "--dry-run"),
+        force: has_mode_flag(argv, "--force"),
+        after_close: None,
+    }
+}
+
+fn run_sync_incremental(argv: &[String]) -> Result<core::etl::IncrementalEtlReport, String> {
+    apply_data_dir_arg(argv)?;
+    let opts = parse_sync_incremental_options(argv);
+    let data_dir = core::store::data_dir();
+    let report = core::etl::run_incremental_etl_at(&data_dir, &opts)?;
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("序列化增量 ETL 报告失败：{e}"))?;
+    println!("{json}");
+    Ok(report)
+}
+
 fn run_sync_research(argv: &[String]) -> Result<core::hs300::SyncResearchReport, String> {
     apply_data_dir_arg(argv)?;
     let mut db = core::db::ShisuiDb::open()?;
@@ -367,6 +392,19 @@ pub fn run_if_headless(argv: &[String]) -> Option<i32> {
                 Some(0)
             }
         }
+        HeadlessInvocation::SyncIncremental => match run_sync_incremental(argv) {
+            Ok(rep) => {
+                if rep.ok {
+                    Some(0)
+                } else {
+                    Some(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("--sync-incremental 失败：{e}");
+                Some(1)
+            }
+        },
         HeadlessInvocation::SyncResearch => {
             match run_sync_research(argv) {
                 Ok(rep) => {
@@ -537,6 +575,22 @@ mod tests {
         let defaults = parse_sync_research_options(&args(&["Shisui.exe", "--sync-research"]));
         assert!(defaults.sources.is_empty(), "CLI 空 sources 交给同步服务默认 csindex+sse+breadth，公告不默认");
         assert!(defaults.announcement_codes.is_empty());
+
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--sync-incremental", "--dry-run"])),
+            HeadlessInvocation::SyncIncremental
+        );
+        let inc = parse_sync_incremental_options(&args(&[
+            "Shisui.exe",
+            "--sync-incremental",
+            "--date",
+            "2026-12-21",
+            "--dry-run",
+            "--force",
+        ]));
+        assert_eq!(inc.eval_date.as_deref(), Some("2026-12-21"));
+        assert!(inc.dry_run);
+        assert!(inc.force);
     }
 
     #[test]

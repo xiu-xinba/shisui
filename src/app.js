@@ -7277,15 +7277,36 @@ function packHealthHtml(health, error = "") {
   }
   const view = RM.packHealthView(health);
   const available = view.sources.filter((s) => s.status === "available").length;
-  const summary = `${view.modeLabel} · 来源 ${view.sources.length} 项（可用 ${available}）${view.gaps.length ? ` · 缺口 ${view.gaps.length} 项` : ""}${view.packId ? ` · Pack ${view.packId}${view.packAsOf ? `（as_of ${view.packAsOf}）` : ""}` : ""}`;
+  const conflictNote = view.conflicts
+    ? (view.conflicts.ledgerError ? " · 冲突台账异常" : (view.conflicts.count > 0 ? ` · 冲突 ${view.conflicts.count} 条` : " · 无冲突"))
+    : "";
+  const failNote = view.qualityFailures.length ? ` · 质量告警 ${view.qualityFailures.length} 项` : "";
+  const summary = `${view.modeLabel} · 来源 ${view.sources.length} 项（可用 ${available}）${view.gaps.length ? ` · 缺口 ${view.gaps.length} 项` : ""}${conflictNote}${failNote}${view.packId ? ` · Pack ${view.packId}${view.packAsOf ? `（as_of ${view.packAsOf}）` : ""}` : ""}`;
   const dbRowsHtml = view.dbDatasets.length
     ? `<div class="report-status">${view.dbDatasets.map((d) => `<div class="rs-kv"><span class="k">${esc(d.label || d.dataset)}</span><span class="v">主源 ${esc(d.activeSource)} · 本地库 ${esc(d.latestDate || "暂无")} · ${d.degraded ? "已降级" : "正常"}${d.circuitOpen ? "（熔断冷却）" : ""}</span></div>`).join("")}</div>`
     : "";
+  const rawHtml = view.rawArchive
+    ? `<div class="rs-kv"><span class="k">Raw 原始归档</span><span class="v">${view.rawArchive.exists ? `完整 ${view.rawArchive.filePairs} 对 · ${fmtBytes(view.rawArchive.totalBytes)} · ${view.rawArchive.sourcesCount} 源 / ${view.rawArchive.datasetsCount} 集${view.rawArchive.latestDate ? ` · 最新 ${esc(view.rawArchive.latestDate)}` : ""}${view.rawArchive.orphanBins + view.rawArchive.orphanMetas > 0 ? ` · 孤儿 ${view.rawArchive.orphanBins + view.rawArchive.orphanMetas}` : ""}` : "尚未生成"}</span></div>`
+    : "";
+  const conflictHtml = view.conflicts
+    ? `<div class="rs-kv"><span class="k">多源冲突台账</span><span class="v">${view.conflicts.ledgerError ? esc(view.conflicts.ledgerError) : (view.conflicts.count > 0 ? `${view.conflicts.count} 条超容差冲突（绝不平均）：${view.conflicts.recent.slice(0, 3).map((c) => `${esc(c.dataset)}/${esc(c.symbol)}@${esc(c.date)}`).join("，")}` : "0 条冲突")}</span></div>`
+    : "";
+  const pitHtml = view.pitSummary
+    ? `<div class="rs-kv"><span class="k">PIT 发布时间覆盖</span><span class="v">已核验 ${view.pitSummary.verifiedCount} · 部分 ${view.pitSummary.partialCount} · 未核验 ${view.pitSummary.unverifiedCount}</span></div>`
+    : "";
+  const etlHtml = view.etlStatus
+    ? `<div class="rs-kv"><span class="k">增量 ETL 最近状态</span><span class="v">${esc(view.etlStatus.evalDate)}（目标日 ${esc(view.etlStatus.targetTradeDay)}）· ${esc(view.etlStatus.gateStatus)}${view.etlStatus.dryRun ? " · dry-run" : ""} · 待更 ${view.etlStatus.dueCount} / 跳过 ${view.etlStatus.skippedCount}${view.etlStatus.failedCount > 0 ? ` / 失败 ${view.etlStatus.failedCount}` : ""}</span></div>`
+    : "";
+  const failuresHtml = view.qualityFailures.length
+    ? `<div class="rs-note">质量告警（${view.qualityFailures.length} 项）：${view.qualityFailures.map((q) => `${esc(q.target)}[${esc(q.reasonCode)}] ${esc(q.detail)}`).join("；")}</div>`
+    : "";
   return `<div class="health-summary" role="status">${esc(summary)}</div>
   ${error ? `<div class="settings-status err">${esc(error)}</div>` : ""}
-  <details class="health-details"><summary>逐来源与本地库明细（${view.sources.length} 项）</summary>
+  <details class="health-details"><summary>逐来源、归档、冲突与 PIT 明细（${view.sources.length} 项）</summary>
     <div class="report-status">${view.sources.map((s) => `<div class="rs-kv"><span class="k">${esc(s.label || s.key)}</span><span class="v">${esc(RM.statusLabel(s.status) || "未知")} · ${esc(s.originLabel)} · 数据日期 ${esc(s.dataDate || "—")} · ${esc(s.reason || "—")}</span></div>`).join("")}
+    ${rawHtml}${conflictHtml}${pitHtml}${etlHtml}
     ${dbRowsHtml}
+    ${failuresHtml}
     ${view.gaps.length ? `<div class="rs-note">缺口：${esc(view.gaps.join("；"))}</div>` : ""}
     </div>
   </details>`;
