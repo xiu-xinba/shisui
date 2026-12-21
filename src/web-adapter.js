@@ -694,7 +694,7 @@
     exit_fullscreen: () => exitFullscreen(),
     clear_data_cache: () => null,
     check_update: () => ({
-      current: "1.5.3-web",
+      current: "1.5.4-web",
       available: false,
       latest: null,
       notes: "网页预览不检查更新；请在桌面版检查。",
