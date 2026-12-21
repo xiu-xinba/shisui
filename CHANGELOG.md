@@ -10,6 +10,11 @@
 - **报告与证据快照引用 Pack 哈希（`A-16`）**：`MarketSnapshot`、`research::EvidenceSnapshot`、每日研判 `report::render` 与研报 `research::report_markdown` 透传并输出实际使用的 `pack_id` 与 `manifest_sha256`（未使用为 `None`，绝不伪造）。
 - **罗盘决策日志复盘提醒（`A-06`）**：`src/research-model.js` 新增 `compassReviewReminder()` 严格日历校验并区分 `overdue`/`today`/`soon`/`scheduled`/`invalid`/`none`，罗盘决策日志与折叠状态 chip 展示纯本地只读复盘提醒（不含交易建议）。
 - **2.0 研究 Spike 规格与 1.4.0 真实样本外诊断报告（`A-02` / `A-03`）**：新增 `docs/rules/research-spike-2.0.md` 锁定 6 指数数据就绪矩阵、代表性 ETF 规则、未复权/防未来函数月周线口径、`shisui-compass-analysis/2` 预注册阈值与 8 项 Walk-Forward 准入阻断闸门，并冻结隔离实盘 6 指数 Walk-Forward 诊断验收报告（`docs/acceptance/shisui/compass-walkforward-2026-12-21/report.md`，全部 6 指数 `conclusion_allowed = false`）。
+- **1.6.0 数据层基础设施收口（`A-13` / `A-14` / `A-17` / `A-20` 契约）**：
+  - 新增 `core::reconcile`（`A-13`）统一多源容差、永不平均冲突值、确定性优先级选主与 `<data_dir>/reconcile_conflicts.json` 原子去重台账；
+  - 新增 `core::pit`（`A-20` 契约与审计）统一 `check_pit_visibility` 守卫与全 18 数据集 `pit_audit_summary_at` 诚实登记；
+  - 完善数据健康页（`A-14`）：`raw_archive::summarize_at`、`pack_cmd::DataHealth` 与设置页数据健康视图新增 Raw 原始归档、冲突台账、质量告警聚合、PIT 覆盖与增量 ETL 状态；
+  - 新增交易日历驱动的 opt-in 增量 ETL `core::etl` 与 CLI `--sync-incremental`（`A-17`，支持 `--dry-run`/`--date`/`--force`、强制隔离 `--data-dir`、休市跳过、水位跳更与重试预算、公告永不默认、opt-in 08:45 任务参数纯函数校验且绝不默认创建系统任务）。
 
 ### Fixed
 
@@ -28,6 +33,7 @@
 - `B-17` 与术语表批次验收记录：[b17-glossary-2026-12-21](docs/acceptance/shisui/b17-glossary-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 609 passed / 1 ignored；Node 214 passed；`SMOKE_OK` / `TEST_OK`）；同时已对历史实验分支 `recover/qoder-floating-ui`（`73db989`）建立本地归档 tag `archive/qoder-floating-ui-2026-12-12` 并清理分支。
 - 批次 2 收口与隔离补测验收记录：[batch2-remediation-2026-12-21](docs/acceptance/shisui/batch2-remediation-2026-12-21/report.md)（`A-16`/`A-06`/`B-38`/`B-04`/`C-10`/`C-13`）。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 598 + 16 = 614 passed / 1 ignored；Node 216 passed；含 `SERVE_STOPPED_REFUSED_OK`/`SERVE_RESTART_OLD_TOKEN_401_OK`/`SERVE_RESTART_RECOVERY_OK`/`SMOKE_OK`/`TEST_OK`；CI `50794396061` `success`）。
 - 路线 A（`A-02` + `A-03`）验收记录：[compass-walkforward-2026-12-21](docs/acceptance/shisui/compass-walkforward-2026-12-21/report.md) 与 [research-spike-2.0.md](docs/rules/research-spike-2.0.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 600 + `shisui-setup-helper` 16 = 616 passed / 0 failed / 1 ignored；Node 216 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）。
+- 1.6.0 数据层收口批验收记录：[data-layer-160-2026-12-21](docs/acceptance/shisui/data-layer-160-2026-12-21/report.md)（`A-13`/`A-14`/`A-17` 关闭 + `A-20` 统一 PIT 契约与审计）。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 612 + `shisui-setup-helper` 16 = 628 passed / 0 failed / 1 ignored；Node 217 passed；`clippy -D warnings` 0 警告；含 `ETL_DRY_RUN_CLOSED_OK`/`ETL_DRY_RUN_TRADING_OK`/`SMOKE_OK`/`TEST_OK`）。
 
 ## [1.5.3] - 2026-12-21
 

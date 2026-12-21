@@ -16,11 +16,20 @@
 
 | 分组 | 行数 | 已覆盖 | 仍开放 | 明确不做 | 无法确认 |
 | --- | --- | --- | --- | --- | --- |
-| A 路线图 / 数据层 2.0 / 顺延 | 26 | 13 | 10 | 3 | 0 |
+| A 路线图 / 数据层 2.0 / 顺延 | 26 | 16 | 7 | 3 | 0 |
 | B 审查整改残留 / P2-P3 | 38 | 24 | 12 | 2 | 0 |
 | C 旧 attempt / UI 证据 / 旧 NOT_RUN | 24 | 9 | 13 | 2 | 0 |
 | D 分支 / 第二用户 / 明确边界 | 4 | 1 | 1 | 2 | 0 |
-| **合计** | **92** | **47** | **36** | **9** | **0** |
+| **合计** | **92** | **50** | **33** | **9** | **0** |
+
+## 2026-12-21 1.6.0 数据层收口补记（A-13 / A-14 / A-17 关闭 + A-20 契约落地）
+
+- 2026-12-21 完成 1.6.0 数据层本机可做收口批次，新增关闭 3 项（`A-13`、`A-14`、`A-17`）并落地 `A-20` 统一 PIT 契约与健康审计（`A-20` 因 12 个行情/估值/宏观源仍缺上游历史 `published_at` 时间戳而诚实保持开放），重算统计：**92 行 = 已覆盖 50 / 仍开放 33 / 明确不做 9 / 无法确认 0**：
+  - **A-13（多源 Reconcile 与冲突台账）**：新增 `core::reconcile`（逐数据集默认容差、`Reject`/`PreferPrimaryWithAlert` 绝不平均、确定性优先级选主、`<data_dir>/reconcile_conflicts.json` 原子去重持久化与损坏检测），接入数据健康页并补齐 4 项单测。
+  - **A-14（完整数据健康页）**：`raw_archive::summarize_at` + `pack_cmd::DataHealth`（`raw_archive`/`conflicts`/`quality_failures`/`pit_summary`/`etl_status`）+ `research-model.js`/`app.js` 完整渲染与单测；真实桌面 GUI 视觉复核仍随 `B-10` 留 `NOT_RUN`。
+  - **A-17（交易日历驱动增量 ETL）**：新增 `core::etl` + `--sync-incremental`（`--dry-run`/`--date`/`--force`、强制隔离 `--data-dir`、休市跳过/水位跳更/失败重试/公告永不默认、落盘 `reports/etl_incremental_last.json`、opt-in 08:45 任务参数纯函数不默认创任务），并加入 `smoke_release.ps1` 真实进程离线探针（`ETL_DRY_RUN_CLOSED_OK`/`ETL_DRY_RUN_TRADING_OK`）。
+  - **A-20（PIT `published_at` 统一契约与审计，仍开放）**：新增 `core::pit` 统一 `check_pit_visibility` 守卫与全 18 数据集 `pit_audit_summary_at` 审计（接入数据健康页），诚实标明 12 个行情/宏观/估值数据集仍缺上游历史 `published_at`。
+- 验收报告见 [data-layer-160-2026-12-21/report.md](../data-layer-160-2026-12-21/report.md)。
 
 ## 2026-12-21 路线 A 主线收口补记（A-02 2.0 研究 Spike + A-03 1.4.0 真实样本外诊断报告）
 
@@ -100,14 +109,14 @@
 | A-10 | PLAN:108,132；source_registry.rs:208-221 | 数据层 P2：基金公司净值覆盖 2–3 家持仓 ETF 管理人。 | 仍开放 | 注册表只有 `eastmoney_fund`/`tiantian`（`source_registry.rs:208-221` 及 `sources_for(EtfNav)` 测试）；无基金公司官网 adapter/fixture；PLAN §2.4 未收口。 | 仍开放；需逐家许可与页面 fixture；本机需网络/许可，不可做通用爬虫。 |
 | A-11 | PLAN:105；hs300.rs:987,993；acc16 §4.2 | 数据层 P2：深交所 ETF 列表/官方份额（SZSE）。 | 仍开放 | `hs300.rs:987,993` 显式 `szse_status="missing"` / `SSE_ONLY_CONFIRMED_SOURCE_SZSE_UNAVAILABLE`；注册表无 SZSE 源；1.6.0 验收 §4.2 保持缺失。 | 仍开放；需 SZSE 官方页面/接口 spike 与许可；当前 1.5.2 已诚实保持 missing，需用户决定是否排期。 |
 | A-12 | PLAN:112,115,148；CH:70-85；source_registry.rs:129-263,557-625；acc152 §4.2 | 数据层 P2：≥2 官方源、fixture/失败回退的基础路由与降级链路。 | 已覆盖 | `source_registry.rs:129-263` 注册 CSIndex/SSE/CNINFO 等官方源，`source_router_failover_and_circuit_breaker_and_sqlite_degradation`、`circuit_breaker_is_scoped_per_dataset` 测试；CH:70-85（1.5.0/1.5.0.1）记录 SQLite 增量底座、SourceRouter 熔断与降级；隔离 live：CSIndex/SSE/CNINFO 见 acc152 §4.2。 | 基础能力已覆盖；但统一 reconcile 与 §2.8 正式签收见 A-13/A-15，不等同全部收口。 |
-| A-13 | PLAN:116,142,149；§9.3:330 | 数据层 P2：多源 reconcile（同日同字段容差、冲突记录、不平均、优先级、UI 原因码）。 | 仍开放 | 全源检索无统一 `reconcile` 实现；仅有分域保护（CH:165 旧 Pack 冲突标记、CH:227 Pack Bond10 冲突整段不写入、`etf_metrics.rs:189` 同日净值 1e-9 容差/冲突拒绝、`data` 各原因码）；无跨官方源同日容差/冲突台账/UI 统一验收。 | 仍需定义统一 reconcile 契约或明确降级为各域规则并做验收；本机可做规则/测试，真实源需网络。 |
-| A-14 | PLAN:117；src/app.js:6657-6750；CH:70-85 | 数据层 P2：完整数据健康页（按数据集/源最新日期、stale/conflict、raw 归档、pack 版本、质量失败）。 | 仍开放 | `src/app.js:6657-6750` 已有数据模式/逐来源/缺口/Pack 区；CH:70-85 记录逐数据集来源、本地最新日期、降级/熔断；但未找到 raw 归档、conflict 台账、质量失败在健康页的完整验收。 | 基础健康页/罗盘健康条已覆盖（A-07）；补全矩阵并定义可见性，本机可做。 |
-| A-15 | PLAN:145-152；acc152:28 | 数据层 P2/P3 按 §2.8 的正式验收收口。 | 仍开放 | 无针对 §2.8 六条验收的完整报告/签收；acc152:28 仍将数据层 2.0 §2 P2/P3 列为未正式收口；1.5.2 验收只覆盖本次研究增量。 | 应先列数据就绪/验收矩阵、补 A-13/A-14/A-16/A-17/A-20，再签收；本机为主，真实源需网络。 |
+| A-13 | PLAN:116,142,149；§9.3:330 | 数据层 P2：多源 reconcile（同日同字段容差、冲突记录、不平均、优先级、UI 原因码）。 | 已覆盖 | 2026-12-21 新增 `src-tauri/src/core/reconcile.rs`：定义逐数据集默认 `ToleranceSpec`、`Reject`/`PreferPrimaryWithAlert`（均严禁平均）、确定性 `(priority, source_id)` 选主、原因码与 `<data_dir>/reconcile_conflicts.json` 原子去重台账，接入 `DataHealth` 与设置页展示并补齐 4 项单测；验收见 `data-layer-160-2026-12-21/report.md`。 | 契约、台账与健康页展示已覆盖；双官方源实盘比对待外部官方备源（A-08/A-09/A-10）补齐后接线。 |
+| A-14 | PLAN:117；src/app.js:6657-6750；CH:70-85 | 数据层 P2：完整数据健康页（按数据集/源最新日期、stale/conflict、raw 归档、pack 版本、质量失败）。 | 已覆盖 | 2026-12-21 `raw_archive::summarize_at` + `pack_cmd::enrich_data_health_at` 为 `DataHealth` 补齐 `raw_archive`（完整对/孤儿/字节/日期范围）、`conflicts` 台账、`quality_failures`（Pack/来源/SQLite/孤儿/冲突聚合）、`pit_summary` 与 `etl_status`；`research-model.js`/`app.js` 完整映射与展示，Rust+Node 单测覆盖；验收见 `data-layer-160-2026-12-21/report.md`。 | 已覆盖；真实桌面 WebView2 视觉复核随 `B-10` 留 `NOT_RUN`。 |
+| A-15 | PLAN:145-152；acc152:28 | 数据层 P2/P3 按 §2.8 的正式验收收口。 | 仍开放 | A-13/A-14/A-16/A-17 已关闭，但 A-08/A-09/A-10/A-11/A-19/A-20 仍待外部官方源与历史 PIT 时间戳；尚未做 §2.8 六条总签收。 | 待外部官方源与 A-20 实源明确后再做总签收。 |
 | A-16 | PLAN:121；CH:5-36；acc152 | 数据层 P3：报告/证据快照引用 pack hash。 | 已覆盖 | 2026-12-21 提交 `8f2ec40`：`MarketSnapshot` 与 `EvidenceSnapshot` 新增可选 `pack_id`/`pack_hash`（来自 `LoadedPack.current.manifest_sha256`），日报 `report::render` 与研报 `research::report_markdown` 仅在真实使用 Pack 时输出 `pack_id` + `manifest sha256`，纯在线模式不伪造；单测覆盖。 | 已覆盖。 |
-| A-17 | PLAN:122；cli.rs:144-166；acc152 §3.2 | 数据层 P3：定时增量 ETL 使用交易日历。 | 仍开放 | `cli.rs` 仅有显式 `--sync-research` 手动同步与单一 16:10 报告任务；无增量 ETL 调度/交易日历驱动队列；`trading_calendar`/缓存目标日测试只覆盖读取路径。 | 仍开放；需设计 opt-in 增量任务与日历/重试/水位；本机可设计/实现，若涉计划任务需用户确认。 |
+| A-17 | PLAN:122；cli.rs:144-166；acc152 §3.2 | 数据层 P3：定时增量 ETL 使用交易日历。 | 已覆盖 | 2026-12-21 新增 `src-tauri/src/core/etl.rs` 与 CLI `--sync-incremental`（强制隔离 `--data-dir`、支持 `--dry-run`/`--date`/`--force`、交易日历休市跳过与未知年份工作日兜底、SQLite 水位跳更与重试预算、公告永不默认、落盘 `reports/etl_incremental_last.json` 接入健康页、opt-in 08:45 任务参数纯函数不默认创建系统任务）；4 项 Rust 单测 + `smoke_release.ps1` 真实进程探针 `ETL_DRY_RUN_CLOSED_OK`/`ETL_DRY_RUN_TRADING_OK` 通过；验收见 `data-layer-160-2026-12-21/report.md`。 | 本机架构、日历门控与离线真实进程验证已覆盖；公网全量执行与是否注册本机 08:45 任务由用户按需显式触发。 |
 | A-18 | PLAN:123；CH:5-36；acc152 §4.2 | 数据层 P3：ETF 份额/净流入（本次已交付的 SSE 510300 范围）。 | 已覆盖 | CH:5-36（1.5.2）交付 SSE 官方份额原始十进制字符串、`estimated_net_flow_cny` 仅最终份额/相邻交易日/当日净值/无拆分时估算并标注非官方；acc152 §4.2 隔离 live 510300 9 条；深市/其他基金见 A-11。 | 已按限定范围交付；请勿宣称全市场/全 ETF 份额或官方净流入；其余仍开放。 |
 | A-19 | PLAN:123；CH:86-112；source_registry | 数据层 P3：基金持仓与宏观扩展。 | 仍开放 | 1.5.0 扩展了 Tier 1 宏观（10Y、两融、AH 溢价、PE 剪刀差等，见 CH:86-112）；未找到基金持仓/十大重仓/持有人数据表或 adapter；宏观 Tier 2 仍预留。 | 宏观 Tier 1 已覆盖但非全部扩展；基金持仓仍开放，需数据许可/网络与字段定义。 |
-| A-20 | PLAN:123；trading_calendar.rs:51,81,111；acc152 | 数据层 P3：PIT 字段 published_at 的统一接入。 | 仍开放 | `trading_calendar.rs:51,81,111` 有 `published_at`/`generated_at` 校验；1.5.2 有财报版本与公告披露日/可观测截止 PIT；但宏观/ETF/日均未统一 `published_at`，历史可用性仍标 unverified。 | 按数据集列 PIT 口径与发布字段，优先研究域；本机可做契约/测试，真实历史源需许可。 |
+| A-20 | PLAN:123；trading_calendar.rs:51,81,111；acc152 | 数据层 P3：PIT 字段 published_at 的统一接入。 | 仍开放 | 2026-12-21 新增 `src-tauri/src/core/pit.rs` 统一 `check_pit_visibility` 守卫与全 18 数据集 `pit_audit_summary_at`（接入数据健康页）；但其中 12 个行情/估值/宏观数据集仍缺上游历史真实 `published_at` 时间戳，诚实维持 `Unverified` / `HISTORICAL_AVAILABILITY_UNVERIFIED`。 | 契约/守卫/审计已落地；关闭仍需上游真实历史发布时间戳源（需网络/许可）。 |
 | A-21 | PLAN:124 | 数据层 P4（可选）：官方公开文件采集器（只保留已接入固定来源，不做通用采集器）。 | 明确不做 | 现有 CSIndex `.xls`、SSE 份额、CNINFO 元数据为窄场景 fetcher；无独立官方文件采集器框架；PLAN:124 标可选，通用爬虫明确不做。 | 2026-12-16 用户拍板：明确不做，只保留已接入的定向固定来源（CSIndex/SSE/CNINFO 等）；不做通用爬虫。 |
 | A-22 | PLAN:157 | §3 顺延：上传能力（用户数据/档案上传）。 | 明确不做 | 全仓无上传 endpoint/UI 能力（仅有本地文件导入/CSV/研报导入）；PLAN:157 仍列顺延。 | 2026-12-16 用户拍板：明确不做，从 §3 顺延队列移除；理由：本地工具优先手动刷新/导入，上传涉及隐私与服务端边界且无明确需求。若未来需上传另立需求评审。 |
 | A-23 | PLAN:157 | §3 顺延：SSE 热刷新（Server-Sent Events 实时行情/状态推送）。 | 明确不做 | `src/`/`src-tauri/` 检索无 `EventSource`/`text/event-stream` 实现；PLAN:157 仍列顺延。 | 2026-12-16 用户拍板：明确不做，从 §3 顺延队列移除；理由：无授权实时行情源/本地研判优先手动刷新，不引入持续实时推送。若未来获得实时源另立项。 |
