@@ -1815,6 +1815,7 @@ fn main() {
             commands::get_data_health,
             commands::get_hs300_research,
             commands::get_sse50_research,
+            commands::get_overseas_research,
             commands::sync_research_data,
             commands::get_compass_readiness,
             commands::get_compass_assessment,

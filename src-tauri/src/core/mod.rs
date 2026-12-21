@@ -14,6 +14,7 @@ pub mod financial_fetch;
 pub mod holdings_import;
 pub mod hs300;
 pub mod ocr;
+pub mod overseas;
 pub mod pack;
 pub mod pack_cmd;
 pub mod pit;

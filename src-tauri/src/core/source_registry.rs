@@ -31,6 +31,9 @@ pub enum DatasetId {
     StockDaily,
     BreadthMa200,
     Announcements,
+    UsTreasury,
+    FxUsdCny,
+    OverseasIndex,
 }
 
 impl DatasetId {
@@ -54,6 +57,9 @@ impl DatasetId {
             DatasetId::StockDaily => "StockDaily",
             DatasetId::BreadthMa200 => "BreadthMa200",
             DatasetId::Announcements => "Announcements",
+            DatasetId::UsTreasury => "UsTreasury",
+            DatasetId::FxUsdCny => "FxUsdCny",
+            DatasetId::OverseasIndex => "OverseasIndex",
         }
     }
 
@@ -77,6 +83,9 @@ impl DatasetId {
             DatasetId::StockDaily => "个股前复权日线",
             DatasetId::BreadthMa200 => "沪深300 MA200 广度",
             DatasetId::Announcements => "公告元数据",
+            DatasetId::UsTreasury => "美债官方收益率曲线",
+            DatasetId::FxUsdCny => "美元兑人民币汇率",
+            DatasetId::OverseasIndex => "海外指数日线",
         }
     }
 
@@ -100,6 +109,9 @@ impl DatasetId {
             DatasetId::StockDaily,
             DatasetId::BreadthMa200,
             DatasetId::Announcements,
+            DatasetId::UsTreasury,
+            DatasetId::FxUsdCny,
+            DatasetId::OverseasIndex,
         ]
     }
 }
@@ -190,6 +202,8 @@ pub static SOURCES: &[SourceSpec] = &[
             dp(DatasetId::Margin, 0),
             dp(DatasetId::AhPremium, 0),
             dp(DatasetId::EtfDaily, 2),
+            dp(DatasetId::FxUsdCny, 1),
+            dp(DatasetId::OverseasIndex, 0),
         ],
         cadence: "日频",
         license_url: None,
@@ -258,6 +272,22 @@ pub static SOURCES: &[SourceSpec] = &[
         cadence: "opt-in 按需（不默认运行/不自动批量）",
         license_url: None,
         license_note: "巨潮资讯公告查询页面内部接口；无公开开放 API 许可，仅存元数据/链接/哈希，不抓 PDF 正文、不重分发，需条款复核",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "us_treasury",
+        datasets: &[dp(DatasetId::UsTreasury, 0)],
+        cadence: "美东交易日盘后（每日 par yield 与 TIPS real yield CSV）",
+        license_url: Some("https://home.treasury.gov/policy-issues/financing-the-government/interest-rate-statistics"),
+        license_note: "美国财政部公开政府数据（U.S. Government public domain）；仅本地研究使用，不替代商业许可数据",
+        enabled: true,
+    },
+    SourceSpec {
+        id: "cfets",
+        datasets: &[dp(DatasetId::FxUsdCny, 0)],
+        cadence: "中国银行间交易日 09:15 CST（人民币汇率中间价）",
+        license_url: Some("https://www.chinamoney.com.cn/chinese/bkccpr/"),
+        license_note: "中国外汇交易中心（CFETS）官方人民币汇率中间价公开接口；仅本地研究对照，不重分发",
         enabled: true,
     },
 ];
@@ -636,6 +666,18 @@ mod tests {
         assert_eq!(
             sources_for(DatasetId::Quotes).iter().map(|s| s.id).collect::<Vec<_>>(),
             vec!["sina"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::UsTreasury).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["us_treasury"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::FxUsdCny).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["cfets", "eastmoney"]
+        );
+        assert_eq!(
+            sources_for(DatasetId::OverseasIndex).iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["eastmoney"]
         );
     }
 

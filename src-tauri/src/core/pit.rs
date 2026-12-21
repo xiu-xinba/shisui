@@ -197,6 +197,27 @@ pub fn pit_audit_summary_at(data_dir: &Path) -> PitAuditSummary {
                 "DEPENDS_ON_PIT_CONSTITUENTS".to_string(),
                 "广度计算绑定当日 PIT 成分宇宙，受成分覆盖起点约束".to_string(),
             ),
+            DatasetId::UsTreasury => (
+                PitCoverage::Partial,
+                Some("curve_date (America/New_York)".to_string()),
+                None,
+                "PIT_OFFICIAL_CURVE_DATE_ONLY".to_string(),
+                "美国财政部每日盘后发布 par/real yield CSV，按美东曲线日期标识，无盘中精确发布时间戳".to_string(),
+            ),
+            DatasetId::FxUsdCny => (
+                PitCoverage::Verified,
+                Some("lastDate (Asia/Shanghai 09:15)".to_string()),
+                None,
+                R_PIT_OK.to_string(),
+                "CFETS 人民币汇率中间价携带官方发布时间（09:15 CST）；降级到离岸 USDCNH 时显式标 offshore_spot_fallback".to_string(),
+            ),
+            DatasetId::OverseasIndex => (
+                PitCoverage::Unverified,
+                None,
+                None,
+                R_HISTORICAL_AVAILABILITY_UNVERIFIED.to_string(),
+                "海外指数日线（SPX/NDX100）仅存美东 trade_date 与本地抓取时间；官方估值未获许可保持 missing".to_string(),
+            ),
             _ => (
                 PitCoverage::Unverified,
                 None,
