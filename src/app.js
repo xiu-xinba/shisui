@@ -147,6 +147,7 @@ const state = {
   researchTab: "valuation",
   hs300: { loading: false, loaded: false, data: null, error: null, seq: 0, syncing: false, syncMsg: "" },
   sse50: { loading: false, loaded: false, data: null, error: null, seq: 0, importName: "", importText: "", preview: null, previewError: "", importMessage: "", importBusy: false, importing: false },
+  overseas: { loading: false, loaded: false, data: null, error: null, seq: 0 },
   detailCode: null,
   detailSheetOpen: false,
   sheetKind: null,
@@ -3342,7 +3343,7 @@ const RESEARCH_TABS = [
   ["checklist", "观察清单"],
 ];
 
-const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"], ["hs300", "沪深300研究"], ["sse50", "上证50研究"]];
+const RESEARCH_VIEWS = [["market", "市场研判"], ["reports", "研报工作台"], ["hs300", "沪深300研究"], ["sse50", "上证50研究"], ["overseas", "海外观察"]];
 const RESEARCH_SCOPES = [["market", "市场"], ["portfolio", "组合"], ["stock", "个股"]];
 const EVIDENCE_STATUS = {
   available: "可用", stale: "已过期", missing: "缺失", insufficient_sample: "样本不足",
@@ -4187,6 +4188,129 @@ function updateSse50ReadOnly() {
   writeReadOnlyHtml(el, sse50EvidenceHtml());
 }
 
+/** 1.7.0：海外观察只读子页签（标普500 / 纳指100 / 美债官方曲线 / USD-CNY / QDII 同日折溢价）。
+ *  独立于 A 股罗盘；异步加载只写只读槽位，不触碰任何页面表单。 */
+function overseasEvidenceHtml() {
+  const o = state.overseas;
+  if (!o.data) {
+    if (o.error) {
+      return `<div class="rs-card" role="alert"><strong>海外观察读取失败：</strong>${esc(o.error)}。页面不会代填估值或默认数字。</div>`;
+    }
+    return `<div class="rs-card" role="status"><span class="spinner on" aria-hidden="true"></span> 正在读取海外观察证据（U.S. Treasury / CFETS / SPX / NDX100 / QDII）…</div>`;
+  }
+  const v = RM.overseasResearchView(o.data);
+  const fmtNum = (val, digits = 2, suffix = "") =>
+    val == null || !Number.isFinite(val) ? "缺失" : `${val.toFixed(digits)}${suffix}`;
+  const fmtSigned = (val, digits = 2, suffix = "") =>
+    val == null || !Number.isFinite(val) ? "缺失" : `${val >= 0 ? "+" : ""}${val.toFixed(digits)}${suffix}`;
+  const notice = v.demo
+    ? '<div class="notice" role="status"><strong>网页演示快照：</strong>当前不联网，以下为演示数据；官方指数估值仍按规约保持缺失（OVERSEAS_INDEX_VALUATION_UNLICENSED）。</div>'
+    : (o.error ? `<div class="notice" role="status">刷新失败，保留上次证据：${esc(o.error)}</div>` : "");
+  const t = v.treasury;
+  const fx = v.fx;
+  const idxRows = v.indices.map((idx) => {
+    const posLabel = idx.ma200Position === "above" ? "站上 MA200" : idx.ma200Position === "below" ? "低于 MA200" : "样本不足";
+    return `<tr>
+      <td><strong>${esc(idx.name)}</strong><div class="page-sub">${esc(idx.code)} · ${esc(idx.secid)}</div></td>
+      <td>${hs300StatusMark(idx.status)}<div class="page-sub">${esc(idx.tradeDate || "缺失")} (${esc(idx.timezone)})</div></td>
+      <td class="num">${fmtNum(idx.close, 2)}</td>
+      <td class="num">${fmtSigned(idx.change1dPct, 2, "%")}</td>
+      <td class="num">${fmtSigned(idx.return20dPct, 2, "%")}</td>
+      <td>${fmtNum(idx.ma200, 2)}<div class="page-sub">${esc(posLabel)}（样本 ${idx.samples}）</div></td>
+      <td>${hs300StatusMark(idx.valuationStatus)}<div class="page-sub"><code>${esc(idx.valuationReason)}</code></div></td>
+    </tr>`;
+  }).join("");
+  const qdiiRows = v.qdiiEtfs.map((e) => {
+    const premReason = e.premiumReason ? ` · <code>${esc(e.premiumReason)}</code>` : "";
+    const premDate = e.premiumAsOf ? `共同日 ${esc(e.premiumAsOf)}` : "无共同日";
+    return `<tr>
+      <td><strong>${esc(e.fundCode)}</strong> ${esc(e.fundName)}<div class="page-sub">跟踪 ${esc(e.tracksName)} (${esc(e.tracksIndex)}) · 币种 ${esc(e.currency)}</div></td>
+      <td class="num">${fmtNum(e.close, 3)}<div class="page-sub">${esc(e.closeDate || "缺失")}</div></td>
+      <td class="num">${fmtNum(e.unitNav, 4)}<div class="page-sub">${esc(e.navDate || "缺失")}</div></td>
+      <td>${hs300StatusMark(e.premiumStatus)} <strong>${fmtSigned(e.premiumPct, 2, "%")}</strong><div class="page-sub">${premDate}${premReason}</div></td>
+      <td class="num">${e.avgAmount20dYi == null ? "缺失" : `${e.avgAmount20dYi.toFixed(2)} 亿`}</td>
+    </tr>`;
+  }).join("");
+  return `
+    ${notice}
+    <div class="rs-card" data-overseas-overlap role="note">
+      <strong>重叠与独立域提示：</strong>${esc(v.overlapWarning || "标普500 与纳斯达克100 成分高度重叠，不合并评分。")}
+      <div class="page-sub" style="margin-top:4px">Schema ${esc(v.schema)} · 生成 ${esc(v.generatedAt || "—")} · 美东时区 ${esc(v.usTimezone)} / 北京时区 ${esc(v.cnTimezone)}</div>
+    </div>
+    <div class="rs-card" data-overseas-macro>
+      <h3>宏观锚：美债官方曲线与 USD/CNY 汇率</h3>
+      <div class="check-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-top:8px">
+        <div class="hs300-row">
+          <div><strong>U.S. Treasury 官方收益率曲线</strong> ${hs300StatusMark(t.status)}</div>
+          <div class="hs300-meta">10Y 名义：<strong>${fmtNum(t.y10Pct, 2, "%")}</strong> · 2Y 名义：<strong>${fmtNum(t.y2Pct, 2, "%")}</strong> · 2s10s：<strong>${fmtSigned(t.spread2s10sPp, 2, " pp")}</strong></div>
+          <div class="hs300-meta">10Y TIPS 实际利率：<strong>${fmtNum(t.tips10Pct, 2, "%")}</strong>${t.tipsAsOf ? `（${esc(t.tipsAsOf)}）` : ""} · 隐含盈亏平衡通胀：<strong>${fmtNum(t.breakeven10Pct, 2, "%")}</strong></div>
+          <div class="page-sub">曲线日 ${esc(t.asOf || "缺失")} (${esc(t.timezone)}) · 来源 ${esc(t.source || "—")}${t.reason ? ` · ${esc(t.reason)}` : ""}</div>
+          ${t.licenseNote ? `<div class="page-sub">${esc(t.licenseNote)}</div>` : ""}
+        </div>
+        <div class="hs300-row">
+          <div><strong>汇率锚（${esc(fx.pair)}）</strong> ${hs300StatusMark(fx.status)}</div>
+          <div class="hs300-meta">汇率：<strong>${fmtNum(fx.rate, 4)}</strong> · 口径：<strong>${esc(fx.kindLabel)}</strong></div>
+          <div class="page-sub">日期 ${esc(fx.asOf || "缺失")}${fx.publishedAt ? ` · 发布 ${esc(fx.publishedAt)}` : ""} (${esc(fx.timezone)}) · 来源 ${esc(fx.source || "—")}${fx.reason ? ` · ${esc(fx.reason)}` : ""}</div>
+          <div class="page-sub">人民币计价 QDII 同时承担美元指数波动与 USD/CNY 汇率波动，不得忽略汇率风险。</div>
+        </div>
+      </div>
+    </div>
+    <div class="rs-card" data-overseas-indices>
+      <h3>海外核心指数（价格与 MA200 趋势观察；官方估值未获许可前恒为缺失）</h3>
+      ${idxRows ? `<div class="table-scroll"><table><thead><tr><th>指数</th><th>状态与交易日</th><th class="num">收盘点位</th><th class="num">1日变动</th><th class="num">20日变动</th><th>MA200 位置</th><th>官方估值</th></tr></thead><tbody>${idxRows}</tbody></table></div>` : '<p class="page-sub">暂无海外指数数据（missing）。</p>'}
+    </div>
+    <div class="rs-card" data-overseas-qdii>
+      <h3>国内可投 QDII ETF（同日同币种 CNY 折溢价核验）</h3>
+      <p class="page-sub">严格按「同日人民币收盘价 ÷ 同日人民币单位净值 − 1」计算；QDII 净值常见 T+1/T+2 滞后，滞后时如实标注 <code>stale / NAV_LAGS_CLOSE</code>，绝不跨日错配。</p>
+      ${qdiiRows ? `<div class="table-scroll"><table><thead><tr><th>QDII ETF</th><th class="num">收盘价 (CNY)</th><th class="num">单位净值 (CNY)</th><th>同日折溢价</th><th class="num">20日均成交额</th></tr></thead><tbody>${qdiiRows}</tbody></table></div>` : '<p class="page-sub">暂无 QDII ETF 数据（missing）。</p>'}
+    </div>
+    <div class="rs-card" data-overseas-gaps>
+      <h3>数据缺口与口径声明</h3>
+      <ul>${v.gaps.length ? v.gaps.map((g) => `<li><code>${esc(g)}</code></li>`).join("") : "<li>无显式缺口</li>"}</ul>
+      <ul class="page-sub">${v.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+    </div>`;
+}
+
+function updateOverseasReadOnly() {
+  if (currentPage !== "research" || state.researchMode !== "overseas") return;
+  const el = $("#overseas-research-readonly");
+  if (!el) return;
+  writeReadOnlyHtml(el, overseasEvidenceHtml());
+  const btn = $("#overseas-reload");
+  if (btn) setBusyButton(btn, state.overseas.loading);
+}
+
+function wireOverseasResearch() {
+  $("#overseas-reload")?.addEventListener("click", () => {
+    if (state.overseas.loading) return;
+    loadOverseasResearch();
+  });
+}
+
+async function loadOverseasResearch() {
+  const seq = ++state.overseas.seq;
+  state.overseas.loading = true;
+  updateOverseasReadOnly();
+  try {
+    const data = await inv("get_overseas_research", {});
+    if (seq !== state.overseas.seq) return;
+    if (currentPage !== "research" || state.researchMode !== "overseas") return;
+    state.overseas.data = data;
+    state.overseas.error = null;
+    state.overseas.loaded = true;
+    updateOverseasReadOnly();
+  } catch (e) {
+    if (seq !== state.overseas.seq) return;
+    state.overseas.error = String(e);
+    updateOverseasReadOnly();
+  } finally {
+    if (seq === state.overseas.seq) {
+      state.overseas.loading = false;
+      updateOverseasReadOnly();
+    }
+  }
+}
+
 function refreshResearchReadOnly() {
   if (currentPage !== "research") return false;
   if (state.researchMode === "reports") return false;
@@ -4194,6 +4318,7 @@ function refreshResearchReadOnly() {
   if (!pane) return false;
   if (state.researchMode === "hs300") return true; // 只读页签由显式加载/手动同步更新，后台行情/持仓刷新不触碰它
   if (state.researchMode === "sse50") return true; // 上证50只读槽位与 CSV 表单分离：后台刷新不重绘页签，也不触碰表单
+  if (state.researchMode === "overseas") return true; // 海外观察只读槽位独立于 A 股行情刷新，由显式加载/刷新更新
   if (!state.market) {
     // 无行情时页面只有状态/加载骨架（没有研报工作台或纪律表单）；显式反映状态。
     renderResearch();
@@ -4279,6 +4404,21 @@ function renderResearch() {
     wireSse50Research();
     updateSse50ReadOnly();
     loadSse50Research();
+    return;
+  }
+  if (mode === "overseas") {
+    pane.innerHTML = frame(`
+      <div class="rs-card" id="overseas-controls" data-render-form>
+        <div class="page-sub">海外观察独立只读域（标普500 / 纳指100 / U.S. Treasury 官方收益率曲线 / CFETS USD-CNY / QDII 同日 CNY 折溢价；独立于 A 股罗盘，不构成交易指令或收益承诺）。</div>
+        <div class="setting-actions" style="margin-top:8px">
+          <button type="button" class="btn btn-ghost btn-sm" id="overseas-reload"${busyAttrs(state.overseas.loading)}>刷新海外观察</button>
+        </div>
+      </div>
+      <section id="overseas-research-readonly" data-render-readonly aria-label="海外观察只读证据">${overseasEvidenceHtml()}</section>
+      <div class="sample-note">口径边界：美债仅采用 U.S. Treasury 官方公开 CSV（10Y/2Y/10Y TIPS）；汇率首选 CFETS 官方中间价；标普500 与纳指100 官方估值未获许可前恒为 missing（OVERSEAS_INDEX_VALUATION_UNLICENSED）；QDII 折溢价仅在同日同币种（CNY）下计算，滞后标 stale；不构成投资建议。</div>`);
+    wireMode();
+    wireOverseasResearch();
+    loadOverseasResearch();
     return;
   }
   if (!state.market) {

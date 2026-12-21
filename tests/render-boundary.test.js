@@ -195,3 +195,17 @@ test("P2-16 markup: update and AI sheet bodies keep sticky .sheet-actions contra
   const layoutCss = fs.readFileSync(path.join(__dirname, "..", "src", "layout.css"), "utf8");
   assert.match(layoutCss, /\.sheet\s*>\s*\.sheet-actions,\s*\.sheet-body\s*>\s*\.sheet-actions\s*\{[\s\S]*?position:\s*sticky;/);
 });
+
+test("1.7.0 Overseas UI: readonly evidence tab isolates from A-share refresh and keeps forms separate", () => {
+  assert.match(appSource, /\["overseas", "海外观察"\]/);
+  const load = topLevelFunction("loadOverseasResearch");
+  assert.match(load, /inv\("get_overseas_research", \{\}\)/);
+  assert.match(load, /updateOverseasReadOnly\(\)/);
+  const update = topLevelFunction("updateOverseasReadOnly");
+  assert.match(update, /currentPage !== "research" \|\| state\.researchMode !== "overseas"/);
+  assert.match(update, /writeReadOnlyHtml\(el, overseasEvidenceHtml\(\)\)/);
+  const ro = topLevelFunction("refreshResearchReadOnly");
+  assert.match(ro, /researchMode === "overseas"\) return true/);
+  assert.match(appSource, /id="overseas-controls" data-render-form/);
+  assert.match(appSource, /id="overseas-research-readonly" data-render-readonly/);
+});

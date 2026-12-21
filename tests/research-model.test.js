@@ -1165,3 +1165,29 @@ test("A-14 packHealthView maps raw_archive, conflicts, quality_failures, pit_sum
   assert.equal(health.etlStatus.dryRun, true);
   assert.equal(health.etlStatus.dueCount, 4);
 });
+
+test("1.7.0 overseasResearchView preserves dual timezones, unlicensed valuation missing, CNY QDII lag, and zero directive words", async () => {
+  const { adapter } = makeDemoAdapter();
+  const snap = await adapter.invoke("get_overseas_research", {});
+  const view = RM.overseasResearchView(snap);
+  assert.equal(view.schema, "shisui-overseas/1");
+  assert.equal(view.demo, true);
+  assert.equal(view.usTimezone, "America/New_York");
+  assert.equal(view.cnTimezone, "Asia/Shanghai");
+  assert.equal(view.treasury.status, "available");
+  assert.equal(view.treasury.y10Pct, 4.98);
+  assert.equal(view.treasury.tips10Pct, 2.84);
+  assert.equal(view.fx.kind, "central_parity");
+  assert.equal(view.fx.kindLabel, "CFETS 官方中间价");
+  assert.equal(view.indices.length, 2);
+  for (const idx of view.indices) {
+    assert.equal(idx.valuationStatus, "missing");
+    assert.equal(idx.valuationReason, "OVERSEAS_INDEX_VALUATION_UNLICENSED");
+  }
+  assert.ok(view.qdiiEtfs.every((e) => e.currency === "CNY" && e.premiumStatus === "stale" && e.premiumReason === "NAV_LAGS_CLOSE"));
+  assert.ok(view.overlapWarning.includes("重叠"));
+  const text = JSON.stringify(snap);
+  for (const banned of ["建议买入", "建议卖出", "加仓", "减仓", "目标价", "承诺收益"]) {
+    assert.ok(!text.includes(banned), `演示海外快照不得包含禁用词: ${banned}`);
+  }
+});

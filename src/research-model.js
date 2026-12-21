@@ -1179,6 +1179,100 @@
     return { blocked: desktopOnly, desktopOnly, label: desktopOnly ? "仅桌面版" : "" };
   }
 
+  /** 1.7.0 海外域只读证据视图（纯格式化与字段规范化；不复算、不改写缺失状态）。 */
+  function overseasResearchView(data) {
+    const raw = data || {};
+    const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+    const t = raw.treasury || {};
+    const fx = raw.fx || {};
+    const fxKind = String(fx.kind ?? "");
+    const fxKindLabel = fxKind === "central_parity"
+      ? "CFETS 官方中间价"
+      : fxKind === "offshore_spot_fallback"
+        ? "离岸参考（非中间价）"
+        : (fxKind || "—");
+    const indices = (Array.isArray(raw.indices) ? raw.indices : []).map((idx) => ({
+      code: String(idx?.code ?? ""),
+      name: String(idx?.name ?? ""),
+      secid: String(idx?.secid ?? ""),
+      timezone: String(idx?.timezone ?? raw.us_timezone ?? "America/New_York"),
+      status: String(idx?.status ?? "missing"),
+      statusLabel: statusLabel(idx?.status),
+      tradeDate: String(idx?.trade_date ?? ""),
+      close: num(idx?.close),
+      change1dPct: num(idx?.change_1d_pct),
+      return20dPct: num(idx?.return_20d_pct),
+      ma200: num(idx?.ma200),
+      ma200Position: String(idx?.ma200_position ?? ""),
+      ma200Status: String(idx?.ma200_status ?? "missing"),
+      samples: Number.isFinite(Number(idx?.samples)) ? Number(idx.samples) : 0,
+      source: String(idx?.source ?? ""),
+      valuationStatus: String(idx?.valuation_status ?? "missing"),
+      valuationStatusLabel: statusLabel(idx?.valuation_status ?? "missing"),
+      valuationReason: String(idx?.valuation_reason ?? "OVERSEAS_INDEX_VALUATION_UNLICENSED"),
+      reason: String(idx?.reason ?? ""),
+    }));
+    const qdiiEtfs = (Array.isArray(raw.qdii_etfs) ? raw.qdii_etfs : []).map((e) => ({
+      fundCode: String(e?.fund_code ?? ""),
+      fundName: String(e?.fund_name ?? ""),
+      tracksIndex: String(e?.tracks_index ?? ""),
+      tracksName: String(e?.tracks_name ?? ""),
+      currency: String(e?.currency ?? "CNY"),
+      timezone: String(e?.timezone ?? raw.cn_timezone ?? "Asia/Shanghai"),
+      close: num(e?.close),
+      closeDate: String(e?.close_date ?? ""),
+      unitNav: num(e?.unit_nav),
+      navDate: String(e?.nav_date ?? ""),
+      premiumAsOf: String(e?.premium_as_of ?? ""),
+      premiumPct: num(e?.premium_pct),
+      premiumStatus: String(e?.premium_status ?? "missing"),
+      premiumStatusLabel: statusLabel(e?.premium_status ?? "missing"),
+      premiumReason: String(e?.premium_reason ?? ""),
+      avgAmount20dYi: num(e?.avg_amount_20d_yi),
+      source: String(e?.source ?? ""),
+    }));
+    return {
+      schema: String(raw.schema ?? "shisui-overseas/1"),
+      generatedAt: String(raw.generated_at ?? ""),
+      demo: raw.demo === true,
+      usTimezone: String(raw.us_timezone ?? "America/New_York"),
+      cnTimezone: String(raw.cn_timezone ?? "Asia/Shanghai"),
+      treasury: {
+        status: String(t.status ?? "missing"),
+        statusLabel: statusLabel(t.status ?? "missing"),
+        asOf: String(t.as_of ?? ""),
+        timezone: String(t.timezone ?? raw.us_timezone ?? "America/New_York"),
+        source: String(t.source ?? ""),
+        licenseNote: String(t.license_note ?? ""),
+        y10Pct: num(t.y10_pct),
+        y2Pct: num(t.y2_pct),
+        spread2s10sPp: num(t.spread_2s10s_pp),
+        tips10Pct: num(t.tips10_pct),
+        tipsAsOf: String(t.tips_as_of ?? ""),
+        breakeven10Pct: num(t.breakeven10_pct),
+        reason: String(t.reason ?? ""),
+      },
+      fx: {
+        status: String(fx.status ?? "missing"),
+        statusLabel: statusLabel(fx.status ?? "missing"),
+        pair: String(fx.pair ?? "USD/CNY"),
+        rate: num(fx.rate),
+        asOf: String(fx.as_of ?? ""),
+        publishedAt: String(fx.published_at ?? ""),
+        timezone: String(fx.timezone ?? raw.cn_timezone ?? "Asia/Shanghai"),
+        source: String(fx.source ?? ""),
+        kind: fxKind,
+        kindLabel: fxKindLabel,
+        reason: String(fx.reason ?? ""),
+      },
+      indices,
+      qdiiEtfs,
+      overlapWarning: String(raw.overlap_warning ?? ""),
+      gaps: Array.isArray(raw.gaps) ? raw.gaps.map(String) : [],
+      notes: Array.isArray(raw.notes) ? raw.notes.map(String) : [],
+    };
+  }
+
   return {
     fmtPct,
     researchActionPolicy,
@@ -1201,6 +1295,7 @@
     originLabel,
     packStatusView,
     packHealthView,
+    overseasResearchView,
     compassMetricLabel,
     compassReasonLabel,
     compassStateLabel,
