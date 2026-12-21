@@ -253,15 +253,37 @@ fn early_reject(
     response
 }
 
+/// 严格读取至多一条且为合法 UTF-8 的请求头：
+/// - 缺失：Ok(None)
+/// - 恰好一条且 UTF-8 合法：Ok(Some(value))
+/// - 重复多条或含非 UTF-8 字节：Err(())（绝不 fail-open 为 None）
+fn single_utf8_header(
+    headers: &hyper::HeaderMap,
+    name: hyper::header::HeaderName,
+) -> Result<Option<&str>, ()> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
 async fn handle(
     req: Request<Incoming>,
     cfg: Arc<ServeConfig>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
+    let Ok(host) = single_utf8_header(req.headers(), HOST) else {
+        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
+    };
     if !host_ok(&cfg, host) {
         return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
     }
-    let origin = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok());
+    let Ok(origin) = single_utf8_header(req.headers(), ORIGIN) else {
+        return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
+    };
     if !origin_ok(&cfg, origin) {
         return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
     }
@@ -606,15 +628,29 @@ mod win_peer {
                 0,
             )
         };
-        if ret != 0 {
+        if ret != 0 || (size as usize) < std::mem::size_of::<u32>() {
             return None;
         }
-        // SAFETY：结构以 dwNumEntries + 变长 table 布局写回，长度由 API 保证。
-        let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-        // SAFETY：dwNumEntries 行均在分配的缓冲区内。
-        let rows = unsafe {
-            std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+        let dw_num_entries = buf[0] as usize;
+        if dw_num_entries == 0 {
+            return None;
+        }
+        let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let row_size = std::mem::size_of::<windows::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>();
+        let needed = dw_num_entries
+            .checked_mul(row_size)
+            .and_then(|n| n.checked_add(table_offset))?;
+        let byte_len = buf.len() * std::mem::size_of::<u32>();
+        if needed > byte_len || (size as usize) < needed {
+            return None;
+        }
+        // SAFETY：table_offset + dw_num_entries * size_of::<MIB_TCPROW_OWNER_PID>() <= byte_len，
+        // 且 buf 为 u32 对齐，满足 MIB_TCPROW_OWNER_PID 对齐与边界要求。
+        let rows_ptr = unsafe {
+            (buf.as_ptr() as *const u8).add(table_offset)
+                as *const windows::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID
         };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, dw_num_entries) };
         rows.iter()
             .find(|row| {
                 // 端口/地址在该结构中以网络字节序存放；这里匹配客户端方向：
@@ -1536,5 +1572,21 @@ Host: 127.0.0.1
         let lower = resp.to_ascii_lowercase();
         assert!(lower.starts_with("http/1.1 401"), "unexpected status: {resp}");
         assert!(lower.contains("\r\nconnection: close\r\n"), "missing Connection: close in {resp}");
+    }
+
+    #[test]
+    fn duplicate_and_non_utf8_origin_headers_are_rejected_with_403() {
+        let mut headers = hyper::HeaderMap::new();
+        assert_eq!(single_utf8_header(&headers, ORIGIN), Ok(None));
+
+        headers.append(ORIGIN, hyper::header::HeaderValue::from_static("http://127.0.0.1:8080"));
+        assert_eq!(single_utf8_header(&headers, ORIGIN), Ok(Some("http://127.0.0.1:8080")));
+
+        headers.append(ORIGIN, hyper::header::HeaderValue::from_static("http://evil.example"));
+        assert_eq!(single_utf8_header(&headers, ORIGIN), Err(()), "重复 Origin 必须拒绝");
+
+        let mut bad = hyper::HeaderMap::new();
+        bad.insert(ORIGIN, hyper::header::HeaderValue::from_bytes(b"http://127.0.0.1/\xff").unwrap());
+        assert_eq!(single_utf8_header(&bad, ORIGIN), Err(()), "非 UTF-8 Origin 不得 fail-open 为 None");
     }
 }

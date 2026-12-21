@@ -99,7 +99,7 @@ pub fn file_version(path: &Path) -> Result<String, String> {
     if !ok.as_bool() || ptr.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
         return Err(format!("无法定位文件版本资源：{}", path.display()));
     }
-    let info = unsafe { &*(ptr as *const VS_FIXEDFILEINFO) };
+    let info = unsafe { std::ptr::read_unaligned(ptr as *const VS_FIXEDFILEINFO) };
     let ms = info.dwFileVersionMS;
     let ls = info.dwFileVersionLS;
     Ok(format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff))

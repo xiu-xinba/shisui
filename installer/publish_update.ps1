@@ -92,7 +92,7 @@ Write-Output "version check: installer=$installerVersionNorm payload=$payloadVer
 $manifestPath = Join-Path $dist "build-manifest-$version.json"
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "缺少构建溯源清单：$manifestPath" }
 $buildManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "setup_size", "payload_exe_sha256", "archive_check")) {
+foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "setup_size", "payload_exe_sha256", "helper_exe_sha256", "archive_check")) {
     if ($null -eq $buildManifest.$field -or [string]::IsNullOrWhiteSpace([string]$buildManifest.$field)) {
         throw "构建溯源清单缺少字段：$field"
     }
@@ -103,6 +103,7 @@ if ($buildManifest.source_clean -isnot [bool] -or $buildManifest.source_clean -n
 if ($buildManifest.setup_size -isnot [int64] -and $buildManifest.setup_size -isnot [int] -and $buildManifest.setup_size -isnot [long]) { throw "setup_size 必须是整型，拒绝字符串/布尔伪装" }
 if (([string]$buildManifest.sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 sha256 格式无效" }
 if (([string]$buildManifest.payload_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 payload_exe_sha256 格式无效" }
+if (([string]$buildManifest.helper_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 helper_exe_sha256 格式无效" }
 if ([string]$buildManifest.archive_check -ne "OK") { throw "构建归档核验未通过，拒绝发布" }
 if ([string]$buildManifest.build_source_commit -ne $ExpectedCommit) {
     throw "构建提交与经审核的预期提交不一致：清单=$($buildManifest.build_source_commit)，预期=$ExpectedCommit"
@@ -204,7 +205,11 @@ try {
     $publishMutex = New-Object System.Threading.Mutex($false, $lockName)
     $lockTaken = $false
     try {
-        $lockTaken = $publishMutex.WaitOne([TimeSpan]::FromMinutes(2))
+        try {
+            $lockTaken = $publishMutex.WaitOne([TimeSpan]::FromMinutes(2))
+        } catch [System.Threading.AbandonedMutexException] {
+            $lockTaken = $true
+        }
         if (-not $lockTaken) { throw "等待发布互斥锁超时：$updates" }
     $updatesSetup = Join-Path $updates $setup.Name
     if (Test-Path -LiteralPath $updatesSetup) {

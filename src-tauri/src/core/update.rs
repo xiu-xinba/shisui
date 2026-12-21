@@ -227,7 +227,36 @@ fn verify_manifest(m: &Manifest) -> Result<(), String> {
     verify_manifest_with_key(m, UPDATE_PUBLIC_KEY_HEX.trim())
 }
 
+fn is_stale_staging_exe_name(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("ShisuiUpdateAgent-")
+        .or_else(|| name.strip_prefix("Shisui-Setup-"));
+    let Some(rest) = rest else { return false };
+    let Some(hex) = rest.strip_suffix(".exe") else { return false };
+    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 尽力清理更新目录中残留的历史暂存可执行文件（`ShisuiUpdateAgent-<32hex>.exe` / `Shisui-Setup-<32hex>.exe`）。
+/// 正在运行或被锁定的文件会因权限/共享冲突自然跳过，不影响正常安装包与清单。
+pub fn cleanup_stale_staging_in(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !is_stale_staging_exe_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 pub fn check() -> UpdateInfo {
+    cleanup_stale_staging_in(&updates_dir());
     let current = current_version();
     let source = manifest_path().display().to_string();
     let text = match std::fs::read_to_string(manifest_path()) {
@@ -857,6 +886,28 @@ mod tests {
         assert!(verify_manifest_with_key(&m, TEST_PUBLIC_KEY_HEX).is_err());
 
         assert!(verify_manifest_with_key(&base, "00").is_err());
+    }
+
+    #[test]
+    fn cleanup_stale_staging_removes_only_random_32hex_staging_exes() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("update-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale_agent = dir.join(format!("ShisuiUpdateAgent-{}.exe", "a1".repeat(16)));
+        let stale_setup = dir.join(format!("Shisui-Setup-{}.exe", "b2".repeat(16)));
+        let real_setup = dir.join("Shisui-Setup-1.5.3.exe");
+        let latest = dir.join("latest.json");
+        for f in [&stale_agent, &stale_setup, &real_setup, &latest] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        cleanup_stale_staging_in(&dir);
+        assert!(!stale_agent.exists(), "历史 ShisuiUpdateAgent-<32hex>.exe 应被清理");
+        assert!(!stale_setup.exists(), "历史 Shisui-Setup-<32hex>.exe 应被清理");
+        assert!(real_setup.exists(), "正式版本安装包不得被误删");
+        assert!(latest.exists(), "latest.json 不得被误删");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

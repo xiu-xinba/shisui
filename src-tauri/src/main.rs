@@ -1438,7 +1438,11 @@ fn app_status() -> AppStatus {
         last_run,
         last_error,
         latest_write_error: core::report::latest_write_error(),
-        task_enabled: schtasks_query(),
+        task_enabled: if core::store::data_dir_overridden() {
+            false
+        } else {
+            schtasks_query()
+        },
     }
 }
 

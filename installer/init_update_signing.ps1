@@ -27,24 +27,26 @@ if ($LASTEXITCODE -ne 0) {
 }
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $pubHexPath) | Out-Null
 
-$generated = $false
+$nonce = [guid]::NewGuid().ToString("N")
+$tmpKey = Join-Path $keyDir ".update-signing-key.$nonce.tmp.pem"
+$tmpDer = Join-Path $keyDir ".update-signing-key.$nonce.tmp.der"
+$tmpHex = Join-Path (Split-Path -Parent $pubHexPath) ".update_signing_pub.$nonce.tmp.hex"
 try {
-    & $openssl.Source genpkey -algorithm ED25519 -out $keyPath
+    & $openssl.Source genpkey -algorithm ED25519 -out $tmpKey
     if ($LASTEXITCODE -ne 0) {
         throw "生成 Ed25519 私钥失败（openssl exit $LASTEXITCODE）"
     }
-    $generated = $true
-    & icacls.exe $keyPath /inheritance:r /grant:r "$($me):(F)" | Out-Null
+    & icacls.exe $tmpKey /inheritance:r /grant:r "$($me):(F)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "收紧私钥 ACL 失败：$keyPath"
+        throw "收紧私钥 ACL 失败：$tmpKey"
     }
 
-    & $openssl.Source pkey -in $keyPath -pubout -outform DER -out $pubDer
+    & $openssl.Source pkey -in $tmpKey -pubout -outform DER -out $tmpDer
     if ($LASTEXITCODE -ne 0) {
         throw "导出 Ed25519 公钥失败（openssl exit $LASTEXITCODE）"
     }
 
-    $der = [IO.File]::ReadAllBytes($pubDer)
+    $der = [IO.File]::ReadAllBytes($tmpDer)
     if ($der.Length -eq 32) {
         $raw = $der
     } elseif ($der.Length -eq 44) {
@@ -59,7 +61,7 @@ try {
     }
 
     $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($pubHexPath, $hex + [Environment]::NewLine, $utf8)
+    [IO.File]::WriteAllText($tmpHex, $hex + [Environment]::NewLine, $utf8)
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -67,9 +69,27 @@ try {
     } finally {
         $sha.Dispose()
     }
+
+    # 全部校验通过后再替换目标文件，避免 -Force 中途失败导致旧私钥丢失。
+    if (Test-Path -LiteralPath $keyPath -PathType Leaf) {
+        [IO.File]::Replace($tmpKey, $keyPath, [NullString]::Value)
+    } else {
+        Move-Item -LiteralPath $tmpKey -Destination $keyPath
+    }
+    if (Test-Path -LiteralPath $pubDer -PathType Leaf) {
+        [IO.File]::Replace($tmpDer, $pubDer, [NullString]::Value)
+    } else {
+        Move-Item -LiteralPath $tmpDer -Destination $pubDer
+    }
+    if (Test-Path -LiteralPath $pubHexPath -PathType Leaf) {
+        [IO.File]::Replace($tmpHex, $pubHexPath, [NullString]::Value)
+    } else {
+        Move-Item -LiteralPath $tmpHex -Destination $pubHexPath
+    }
 } catch {
-    if ($generated -and (Test-Path -LiteralPath $keyPath)) { Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $pubDer) { Remove-Item -LiteralPath $pubDer -Force -ErrorAction SilentlyContinue }
+    foreach ($t in @($tmpKey, $tmpDer, $tmpHex)) {
+        if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+    }
     throw
 }
 

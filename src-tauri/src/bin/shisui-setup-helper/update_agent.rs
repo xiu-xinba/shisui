@@ -139,7 +139,14 @@ fn stage_installer(source: &Path, expected_sha: &str, log: &Path, staging_dir: &
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
         loop {
-            let n = guard.read(&mut buf).map_err(|e| format!("重哈希暂存副本失败：{e}"))?;
+            let n = match guard.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(guard);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("重哈希暂存副本失败：{e}"));
+                }
+            };
             if n == 0 { break; }
             hasher.update(&buf[..n]);
         }
