@@ -4,7 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **术语表与新手解释（`PLAN.md` §8 候选 1）**：在 `src/layout-model.js` 新增只读纯数据 `GLOSSARY_ITEMS` 与 `filterGlossary`，覆盖 **PE 分位、ERP、MA200、折溢价、跟踪误差、风险预算** 六项核心指标（含定义、口径与读法、边界与局限、常见位置，严格零交易指令/目标价/收益承诺）；接入「设置 → 快捷键与帮助」可搜索卡片，并在研判页口径脚注提供「查看术语表」快捷入口（同时修正脚注中遗留的「近 5 个自然年」为「近 10 个自然年」）。
+
 ### Fixed
+
+- **持仓导入重复证券代码阻断（`B-17`）**：`src/holdings-model.js` 新增 `findDuplicateCodes(preview)` 并加固 `mergeOcr()` 在同批次存在重复有效代码时直接拒绝返回错误（不再静默覆盖前一行）；导入预览界面实时标红重复代码行（`.row-duplicate` + `aria-invalid` + `#import-dup-hint`），在 `mergePreview()` 入口阻断落盘并把焦点移至首个重复代码输入框，改码或删行后就地恢复计数不重建 DOM。
 
 - **全面审查 P3 修复批（7 项，`P3-01`..`P3-07`，本地提交未发布，版本保持 1.5.3）**：
   - **安全与更新链（`P3-01`..`P3-03`）**：`update::check()` 入口增加 `cleanup_stale_staging_in` 尽力清理历史 `ShisuiUpdateAgent-<32hex>.exe` / `Shisui-Setup-<32hex>.exe` 暂存残留，且 `update_agent.rs` 在读校验失败时清理暂存包；`serve.rs` 增加 `single_utf8_header` 拒绝重复/非 UTF-8 `Host`/`Origin`、`connection_owner_pid` 改用 `offset_of!` + 长度边界校验消除空表 UB、`main.rs::app_status` 在隔离模式下跳过宿主机 `schtasks_query()`；`winutil.rs` 改用 `ptr::read_unaligned` 读取 `VS_FIXEDFILEINFO`、`publish_update.ps1` 强制校验 64 位十六进制 `helper_exe_sha256` 并捕获 `AbandonedMutexException`、`init_update_signing.ps1` 改用临时文件生成与 ACL 校验后再原子替换。
@@ -15,6 +21,7 @@
 ### Notes
 
 - P3 审查修复验收记录：[audit-p3-2026-12-21](docs/acceptance/shisui/audit-p3-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 593 passed / 1 ignored + `shisui-setup-helper` 16 passed = 609 passed；Node 11 `node --check` + 10 套件 210 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）；未触碰 `Cargo.toml`/`Cargo.lock` 与 `docs/PLAN.md` §8（11 项仍 `[ ]`）。
+- `B-17` 与术语表批次验收记录：[b17-glossary-2026-12-21](docs/acceptance/shisui/b17-glossary-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust 609 passed / 1 ignored；Node 214 passed；`SMOKE_OK` / `TEST_OK`）；同时已对历史实验分支 `recover/qoder-floating-ui`（`73db989`）建立本地归档 tag `archive/qoder-floating-ui-2026-12-12` 并清理分支。
 
 ## [1.5.3] - 2026-12-21
 
