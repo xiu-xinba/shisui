@@ -2,6 +2,20 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本的 patch 递增习惯：没有重大内容更新时只递增最后一位。
 
+## [Unreleased]
+
+### Fixed
+
+- **全面审查 P3 修复批（7 项，`P3-01`..`P3-07`，本地提交未发布，版本保持 1.5.3）**：
+  - **安全与更新链（`P3-01`..`P3-03`）**：`update::check()` 入口增加 `cleanup_stale_staging_in` 尽力清理历史 `ShisuiUpdateAgent-<32hex>.exe` / `Shisui-Setup-<32hex>.exe` 暂存残留，且 `update_agent.rs` 在读校验失败时清理暂存包；`serve.rs` 增加 `single_utf8_header` 拒绝重复/非 UTF-8 `Host`/`Origin`、`connection_owner_pid` 改用 `offset_of!` + 长度边界校验消除空表 UB、`main.rs::app_status` 在隔离模式下跳过宿主机 `schtasks_query()`；`winutil.rs` 改用 `ptr::read_unaligned` 读取 `VS_FIXEDFILEINFO`、`publish_update.ps1` 强制校验 64 位十六进制 `helper_exe_sha256` 并捕获 `AbandonedMutexException`、`init_update_signing.ps1` 改用临时文件生成与 ACL 校验后再原子替换。
+  - **AI / CLI / 数据层诊断（`P3-04`..`P3-05`）**：`ai_models::parse_models_list` 改用 `BTreeSet` 消除 $O(n^2)$ 去重；`ai_providers::save_provider_to` 在复用旧 Key 时按最终有 Key 状态重跑 HTTPS 校验；`quota.rs` `mask_email` 无 `@` 时改用 `mask_github_login` 且对 OpenCode Key `.trim()`；`main.rs` `TASK_OP_IN_PROGRESS` 引入 RAII `TaskOpGuard`；`cli.rs` `--version-info` 拒绝 `-` 开头标志当作路径；`valuation.rs` 对 `Status::Stale` PE 写入 `reason="DATA_STALE"`、冲突抹掉唯一共同日返回 `SPREAD_DATE_CONFLICT`、摘要优先判断 `breadth_stale`；`report.rs` Section 七保留 `origin`/`reason`；`data/http.rs` 显式拒绝 `status >= 300`；`macro_feeds.rs` 宽基快照写入 `core_date`；`kline.rs` 增加 `is_finite()` 校验；`holdings_import.rs` 拦截极端 `amount / shares` 溢出。
+  - **前端无障碍与体验（`P3-06`）**：`watchSystemTheme` 加 `try/catch`；持仓加载/错误态先调用 `disposePanelChart()`；非详情弹层跨 1280px 缩窄时清理 `state.detailCode` 防止吃掉下次 `Esc`；研判错误折叠堆栈与复制按钮先经 `redactDiagnosticText` 脱敏；外观面板切主题/密度/动效重绘后归还焦点；AI 编辑器校验失败设置/清除 `aria-invalid` 与 `aria-describedby`；`#btn-toggle-task` 加忙态防双击；`#btn-about-open-data` 错误改写 `#diagnostics-status`；`closeSheet()` 复位 `state.closeChoiceOpen`。
+  - **文档同步、断链与路径脱敏（`P3-07`）**：对齐 `compass.rs` 就绪矩阵 10 年 PE 窗口与蛋卷许可说明；更新 `UX-CONTRACT.md`、`DESIGN.md`、`README.md`、`PRODUCT.md`、`installer/payload/README.txt` 与 `docs/PLAN.md`（T5 状态、反斜杠与 92 行一致）；修复 6 处文档断链并脱敏 2 处开发者路径泄露。
+
+### Notes
+
+- P3 审查修复验收记录：[audit-p3-2026-12-21](docs/acceptance/shisui/audit-p3-2026-12-21/report.md)。隔离 `$env:APPDATA` 下完整 `scripts/test.ps1 -Smoke` 通过（Rust `shisui` 593 passed / 1 ignored + `shisui-setup-helper` 16 passed = 609 passed；Node 11 `node --check` + 10 套件 210 passed；`clippy -D warnings` 0 警告；`SMOKE_OK` / `TEST_OK`）；未触碰 `Cargo.toml`/`Cargo.lock` 与 `docs/PLAN.md` §8（11 项仍 `[ ]`）。
+
 ## [1.5.3] - 2026-12-21
 
 > 本次为 1.5.x 小版本（patch 更新）：交付上证50 最小研究卡（只读）与手工财报 CSV 导入，并完成全面审查 **40 项修复（P0 1 / P1 22 / P2 17）** 及测试/CI 门禁加固；**不占用、也不宣称完成原 1.6.0 路线图**（`docs/PLAN.md` §8 仍为 11 项 `[ ]`）。剩余 7 项 P3 暂缓。

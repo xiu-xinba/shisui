@@ -114,7 +114,7 @@
 - 命令：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -NodePath "C:\Users\31948\.dsh\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1 -Smoke -NodePath "<local-node-path>"
 ```
 
 - 结果：`TEST_OK`、`SMOKE_OK`；版本一致性 `OK`；`CARGO_PROFILE_GUARDS_OK`；`NO_HIDDEN_POWERSHELL_OK`。

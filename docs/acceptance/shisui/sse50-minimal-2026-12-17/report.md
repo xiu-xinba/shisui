@@ -68,7 +68,7 @@
 
 - 本轮新增 Rust 单测 **11** 个（WP1 3、WP2 4、WP3/WP4 4）；每次先观察到失败/无法编译，再实现转绿。
 - Node 新增 **2** 个测试（desktop-only policy、SSE50 T3 静态契约）；与之相关套件通过。
-- 在实现完成后的最终工作树运行：`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke -NodePath "C:\Users\31948\.dsh\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"` → `GATE_EXIT=0`，`TEST_OK`、`SMOKE_OK`。
+- 在实现完成后的最终工作树运行：`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke -NodePath "<local-node-path>"` → `GATE_EXIT=0`，`TEST_OK`、`SMOKE_OK`。
   - Rust：**550 passed / 0 failed / 1 ignored**；helper：**6 passed**；Node：**199 passed / 0 failed**（含新增 2 个）。
   - Clippy `--all-targets -- -D warnings`：通过；`VERSION_INFO_OK 1.5.2`；真实进程 smoke 全通过。日志：`target/sse50-gate-preaccept.log`（未跟踪）。
 - 单独 `git diff --check` 无输出；结果见本步骤最终复跑记录/提交。

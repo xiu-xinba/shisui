@@ -17,7 +17,7 @@
 | 间距与形状 | `--space-1…6`、`--radius-control` / `--radius-pill` / `--radius-panel` | 4、8、12、16、24、32 px，控件、标签与面板统一 2 px |
 | 字号 | `--font-title`、`--font-body`、`--font-aux` | 页题 34 / 30 / 28 px，正文 14 px，辅助 12 px |
 
-`src/layout.css` 负责应用外壳、页头、指标账簿、持仓表格与设置布局。`src/research.css` 负责研判页签、证据列表、研报及录入区。`src/quota.css` 定义额度卡和额度条。通用按钮、输入、弹层和焦点使用共享令牌。交互状态见 [UX 契约](UX-CONTRACT.md)。
+`src/layout.css` 负责应用外壳、页头、指标账簿、持仓表格与设置布局。`src/research.css` 负责研判页签、证据列表、研报及录入区。`src/quota.css` 定义额度卡和额度条。通用按钮、输入、弹层和焦点使用共享令牌。交互状态见 [UX 契约](../UX-CONTRACT.md)。
 
 ## 阅读顺序
 

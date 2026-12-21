@@ -32,7 +32,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
 - Reading order per page:
   1. 总览: ledger (market value / computable P&L / technical coverage) → focus list + market key evidence side by side → full market evidence → sources details.
   2. 持仓: compact ledger → table `hold-layout` (table + adjacent detail at ≥1280) → technical notes → collapsible portfolio review.
-  3. 研判: single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid. The workbench stays reachable during a market failure.
+  3. 研判: four workspace tabs (`市场研判` / `研报工作台` / `沪深300研究` / `上证50研究`); single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid; 沪深300研究 & 上证50研究: readonly evidence cards with isolated manual sync / desktop-only CSV form. The workbench and readonly research tabs stay reachable during a market failure.
   4. 罗盘: page status/health line → index list + four-question evidence (`cp-work`) → walk-forward/decision log disclosures.
   5. 每日研判: three state cards → action row/status message.
   6. 设置: 224px grouped header with `返回工作台` + demo badge, six-section nav, page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow (`ol.update-steps-bar`) + sticky actions.

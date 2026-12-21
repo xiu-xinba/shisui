@@ -34,7 +34,7 @@ A local-first evidence workbench rather than a signal feed: every market, portfo
 ## Capabilities and Constraints
 
 - Existing workflows and terminology must be preserved: 总览, 持仓, 研判, AI 额度, 设置, 研报工作台, 证据包, 财报.
-- Data: Sina/Tencent kline, Eastmoney, CSIndex, ChinaBond, fund registry, local caches.
+- Data: Sina/Tencent kline, Eastmoney (including 10Y CGB public feed; ChinaBond not yet integrated), CSIndex, fund registry, local caches and SQLite.
 - All analysis is descriptive; no trade execution, position sizing, target price, or return prediction.
 - AI keys and holdings stay local; the UI must not expose stored keys.
 - The app must work offline for cached data, local reports, and imported financials.

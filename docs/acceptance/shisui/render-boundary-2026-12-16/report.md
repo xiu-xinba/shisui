@@ -3,7 +3,7 @@
 - 日期：2026-12-16
 - 基线：`ed6c99e`（1.5.1 发布后文档记录，工作树干净）
 - 范围：`docs/PLAN.md` §12 T3；无前端框架/构建链、无版本号变更、未 push/publish/tag。
-- 关联硬规则：[docs/rules/render-boundary.md](../../../../rules/render-boundary.md)
+- 关联硬规则：[docs/rules/render-boundary.md](../../../rules/render-boundary.md)
 - 浏览器证据：[browser-evidence.json](browser-evidence.json)
 
 ## 1. 结论

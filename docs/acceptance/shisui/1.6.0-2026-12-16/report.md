@@ -74,9 +74,9 @@
 - **opt-in CNINFO 元数据**：初次仅 stock 代码查询返回空，补 orgId 解析后 `--sync-research --sources announcements --announcement-codes 000001 --announcements-start 2026-01-01 --announcements-end 2026-03-31 --as-of 2026-12-16` 返回 `ok:true, rows:30`，最新 announcement_at 2026-03-26；未下载/解析 PDF。
 - **serve `/api/invoke` + headless Edge**：隔离 `--serve --port 19462 --data-dir target/t3/sync-smoke`；API 200 返回 constituents available/300、weights available/300、ETF fund stale/整体 missing、breadth/announcements/financials missing，缺口列表完整；cutoff 晚于 as_of 返回 `{"ok":false,"error":"KNOWLEDGE_CUTOFF_AFTER_AS_OF"}`。Edge 159.0.4402.55 CDP 7/7 检查通过：serve 页面加载隔离数据、只读页签展示 300/300 与缺失/估算口径、`refreshResearchReadOnly()` 不重写 HS300 只读槽位、demo `file://` 页面显示「演示/缺失状态」且无伪造数字、demo 手动同步被拒绝不写库。截图与证据：
 
-![serve 隔离数据：沪深300研究只读证据](/D:/Desktop/code/just a demo/ashare-quant-tauri/docs/acceptance/shisui/1.6.0-2026-12-16/01-hs300-serve-evidence.png)
+![serve 隔离数据：沪深300研究只读证据](01-hs300-serve-evidence.png)
 
-![demo 演示/缺失状态](/D:/Desktop/code/just a demo/ashare-quant-tauri/docs/acceptance/shisui/1.6.0-2026-12-16/02-hs300-demo-missing.png)
+![demo 演示/缺失状态](02-hs300-demo-missing.png)
 
 - 证据 JSON：`docs/acceptance/shisui/1.6.0-2026-12-16/browser-evidence.json`；说明：Edge 截图/API 检查在 CNINFO live 同步之前录制，故截图里 announcements 为 missing（符合当时本地库状态）；CNINFO live 结果见上条，未重录截图。
 

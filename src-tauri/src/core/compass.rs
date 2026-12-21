@@ -81,6 +81,8 @@ const LICENSE_MARKET: &str =
     "CSIndex/新浪/腾讯公开接口；许可/再分发条款均未核对（license_url 未提供）";
 const LICENSE_EASTMONEY: &str =
     "东方财富基金档案公开页（转载基金公开文件）；再分发许可未核对，仅作本地研究证据";
+const LICENSE_DANJUAN: &str =
+    "蛋卷基金公开估值接口；许可/再分发条款未核对（license_url 未提供）";
 const LICENSE_NOT_APPLICABLE: &str = "无数据源，许可不适用";
 
 /// 数据/生产路径状态。与 `Status` 分开：`Status` 是数据可用性，`Pipeline` 是接入状态。
@@ -1005,7 +1007,7 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     )
     .license(LICENSE_CSINDEX)
     .fallback("none（无同口径备用源）")
-    .sample("全历史；PE 分位近 5 自然年且 ≥500 有效样本")
+    .sample("全历史；PE 分位近 10 自然年且 ≥500 有效样本")
     .tradable(TradableBasis::IndexAttribution)
     .detail("CSIndex `peg` 字段（沿用 parse_csindex_pe_payload 口径）。");
     let pe = capability_row(
@@ -1017,7 +1019,7 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     );
 
     let pb = RowDraft::new("index_pb", "valuation", "danjuan + sqlite", "IndexPb", "pb", "daily+weekly")
-        .license(LICENSE_EASTMONEY)
+        .license(LICENSE_DANJUAN)
         .fallback("sqlite_local（全源失败回退本地库）")
         .sample("全历史 + 当日快照")
         .tradable(TradableBasis::IndexAttribution)
@@ -1071,7 +1073,7 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
     )
     .license(LICENSE_CSINDEX)
     .fallback("none（禁止跨指数 PE 代替）")
-    .sample("近 5 年 PE 分位 + 同日 10Y 国债")
+    .sample("近 10 年 PE 序列 + 同日 10Y 国债")
     .tradable(TradableBasis::IndexAttribution)
     .detail(erp_detail);
     let erp = capability_row(erp, spec.erp, R_NO_PE_SOURCE, "none（缺少 PE）", "");
@@ -1137,7 +1139,7 @@ fn valuation_rows(spec: &IndexSpec) -> Vec<MetricRow> {
         "PB 分位（0..1）",
         "weekly+daily",
     )
-    .license(LICENSE_EASTMONEY)
+    .license(LICENSE_DANJUAN)
     .fallback("sqlite_local")
     .sample("近 10 自然年、≥500 有效样本")
     .tradable(TradableBasis::IndexAttribution)
