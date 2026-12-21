@@ -893,7 +893,21 @@ fn render(report_date: &str, snap: &MarketSnapshot, results: &[HoldingResult]) -
     let _ = writeln!(out, "| --- | --- | --- | --- |");
     for s in &snap.sources {
         let cache = if s.stale {
-            format!("回退缓存（抓取日 {}）", s.cache_date.as_deref().unwrap_or("—"))
+            let origin_label = match s.origin.as_str() {
+                "pack" => "本地 Pack",
+                "sqlite" => "本地 SQLite",
+                "online" => "在线滞后/不完整",
+                _ => "回退缓存",
+            };
+            let detail = match (s.cache_date.as_deref(), s.reason.as_str()) {
+                (Some(cd), r) if !r.is_empty() && r != "OK" && r != "STALE_CACHE" => {
+                    format!("抓取日 {cd}；{r}")
+                }
+                (Some(cd), _) => format!("抓取日 {cd}"),
+                (None, r) if !r.is_empty() && r != "OK" => r.to_string(),
+                (None, _) => "—".to_string(),
+            };
+            format!("{origin_label}（{detail}）")
         } else if s.reason == "NO_VALID_DATE" {
             "源可用，日期未知".to_string()
         } else if s.reason != "OK" {

@@ -325,12 +325,15 @@ pub fn save_provider_to(path: &Path, input: ProviderInput) -> Result<ProvidersVi
                         .to_string(),
                 );
             }
+            let final_key = if api_key.is_empty() { old.api_key } else { api_key };
+            // 复用旧 Key 时也必须按最终有 Key 状态重跑目标地址校验（拦截遗留 http:// + 已存 Key）。
+            let validated = ai_endpoint::validate_ai_target(&base_url, !final_key.trim().is_empty())?;
             Provider {
                 id: id.clone(),
                 name,
                 base_url: validated,
                 model,
-                api_key: if api_key.is_empty() { old.api_key } else { api_key },
+                api_key: final_key,
                 updated_at: now_rfc3339(),
             }
         }
@@ -672,5 +675,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("SSRF") || err.contains("本机或内网"), "{err}");
+    }
+
+    #[test]
+    fn save_rejects_legacy_http_provider_when_reusing_stored_key() {
+        let dir = scratch("legacy-http-key");
+        let path = dir.join("ai_config.json");
+        let legacy = FileV2 {
+            version: FILE_VERSION,
+            active_id: "legacy".into(),
+            providers: vec![Provider {
+                id: "legacy".into(),
+                name: "旧档案".into(),
+                base_url: "http://legacy.example.com/v1".into(),
+                api_key: fixture_key("stored"),
+                model: "m1".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }],
+        };
+        save_to(&path, &legacy).unwrap();
+        let err = save_provider_to(
+            &path,
+            ProviderInput {
+                id: "legacy".into(),
+                name: "改名后".into(),
+                base_url: "http://legacy.example.com/v1".into(),
+                api_key: String::new(),
+                model: "m2".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("HTTPS"), "复用已存 Key 的 http:// 档案必须在保存期被拦截：{err}");
     }
 }

@@ -562,7 +562,19 @@ fn parse_holdings_text(
             let amount_raw = cell(scan.map.amount);
             let amount = parse_number(&amount_raw);
             match amount {
-                Some(amount) if amount.is_finite() && shares > 0.0 => Some(amount / shares),
+                Some(amount) if amount.is_finite() && shares > 0.0 => {
+                    let unit = amount / shares;
+                    if unit.is_finite() {
+                        Some(unit)
+                    } else {
+                        push_skip(
+                            &mut skipped,
+                            &mut skip_detail,
+                            format!("第 {row_no} 行：成本金额「{amount_raw}」换算单价溢出"),
+                        );
+                        continue;
+                    }
+                }
                 Some(_) => {
                     push_skip(
                         &mut skipped,
@@ -950,5 +962,15 @@ mod tests {
         assert!(stream_err.contains("过大"), "{stream_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amount_over_subnormal_shares_is_skipped_instead_of_infinite_cost() {
+        let csv = "证券代码,证券名称,持仓数量,成本金额\n510300,沪深300ETF,1e-320,1e100\n510500,中证500ETF,1000,5000\n";
+        let res = parse_holdings_text(csv, "subnormal.csv", None).unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].code, "510500");
+        assert_eq!(res.skipped, 1);
+        assert!(res.skipped_detail.iter().any(|s| s.contains("溢出")), "{:?}", res.skipped_detail);
     }
 }

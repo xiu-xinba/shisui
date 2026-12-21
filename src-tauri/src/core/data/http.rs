@@ -59,6 +59,15 @@ pub fn guarded_agent() -> ureq::Agent {
         })
         .clone()
 }
+/// `guarded_agent()` 关闭了自动重定向（`.redirects(0)`），ureq 会将 3xx 当成 `Ok(resp)` 返回；
+/// 这里显式拒绝非 2xx（包括 3xx 重定向页 HTML），避免把跳转页当作正常数据源正文归档或解析。
+fn ensure_ok_status(url: &str, status: u16) -> Result<()> {
+    if !(200..300).contains(&status) {
+        return Err(anyhow!("{url}: HTTP 状态异常 ({status})"));
+    }
+    Ok(())
+}
+
 pub fn http_text(
     url: &str,
     referer: Option<&str>,
@@ -74,6 +83,7 @@ pub fn http_text(
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    ensure_ok_status(url, resp.status())?;
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
@@ -95,6 +105,7 @@ pub fn http_text_gbk(
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    ensure_ok_status(url, resp.status())?;
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
@@ -118,6 +129,7 @@ pub fn http_bytes(
         req = req.set("Referer", r);
     }
     let resp = req.call().map_err(|e| anyhow!("{url}: {e}"))?;
+    ensure_ok_status(url, resp.status())?;
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
@@ -161,6 +173,7 @@ pub fn http_post_form(
         req = req.set("Referer", r);
     }
     let resp = req.send_string(&body).map_err(|e| anyhow!("{url}: {e}"))?;
+    ensure_ok_status(url, resp.status())?;
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let raw = read_body_limited(resp.into_reader(), MAX_TEXT_RESPONSE_BYTES)
         .map_err(|e| anyhow!("{url}: {e}"))?;
@@ -292,5 +305,14 @@ mod kline_target_tests {
         assert_ne!(no_prev, chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
         assert_eq!(no_prev, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_ok_status_rejects_redirects_and_errors() {
+        assert!(ensure_ok_status("https://example.com", 200).is_ok());
+        assert!(ensure_ok_status("https://example.com", 206).is_ok());
+        assert!(ensure_ok_status("https://example.com", 301).is_err());
+        assert!(ensure_ok_status("https://example.com", 302).is_err());
+        assert!(ensure_ok_status("https://example.com", 404).is_err());
     }
 }

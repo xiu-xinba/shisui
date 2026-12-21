@@ -1522,22 +1522,29 @@ async fn run_report_now() -> Result<String, String> {
 static TASK_OP_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+struct TaskOpGuard;
+impl Drop for TaskOpGuard {
+    fn drop(&mut self) {
+        TASK_OP_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn set_daily_task(enabled: bool) -> Result<String, String> {
     use std::sync::atomic::Ordering;
-    // compare_exchange 抢占，失败即拒绝重复提交。
+    // compare_exchange 抢占，失败即拒绝重复提交；RAII 守卫确保任意退出/取消都会复位。
     if TASK_OP_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return Err("正在更新计划任务，请稍候…".to_string());
     }
+    let _guard = TaskOpGuard;
     #[cfg(windows)]
     let result = tokio::task::spawn_blocking(move || set_daily_task_blocking(enabled))
         .await
         .map_err(|e| format!("计划任务线程异常退出：{e}"));
     #[cfg(not(windows))]
     let result: Result<String, String> = Err("仅支持 Windows".to_string());
-    TASK_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
     result?
 }
 

@@ -563,8 +563,9 @@ pub fn parse_tencent_kline(text: &str, symbol: &str) -> Result<Vec<IndexPoint>> 
         let Some(a) = row.as_array() else { continue };
         let day = a.first().and_then(|x| x.as_str()).unwrap_or_default().to_string();
         let close = a.get(2).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
-        let volume = a.get(5).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
-        if !day.is_empty() && close > 0.0 {
+        let raw_volume = a.get(5).and_then(|x| x.as_str()).unwrap_or("0").parse::<f64>().unwrap_or(0.0);
+        let volume = if raw_volume.is_finite() && raw_volume >= 0.0 { raw_volume } else { 0.0 };
+        if !day.is_empty() && close.is_finite() && close > 0.0 {
             out.push(IndexPoint { date: day, close, volume, ..Default::default() });
         }
     }
@@ -580,8 +581,9 @@ pub fn sina_kline_primary(symbol: &str, datalen: u32) -> Result<Vec<IndexPoint>>
     for row in arr.as_array().ok_or_else(|| anyhow!("sina kline 非数组"))? {
         let day = row["day"].as_str().unwrap_or_default().to_string();
         let close = row["close"].as_str().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
-        let volume = row["volume"].as_str().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
-        if !day.is_empty() && close > 0.0 {
+        let raw_volume = row["volume"].as_str().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
+        let volume = if raw_volume.is_finite() && raw_volume >= 0.0 { raw_volume } else { 0.0 };
+        if !day.is_empty() && close.is_finite() && close > 0.0 {
             out.push(IndexPoint { date: day, close, volume, ..Default::default() });
         }
     }

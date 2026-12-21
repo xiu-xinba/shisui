@@ -234,8 +234,8 @@ fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
     // --version-info <file>：供更新助手在安装后回读四段运行版本（与 AppStatus 同源）。
     if let Some(pos) = argv.iter().position(|a| a == "--version-info") {
         return match argv.get(pos + 1) {
-            Some(path) => HeadlessInvocation::VersionInfo(path.clone()),
-            None => HeadlessInvocation::VersionInfoMissingPath,
+            Some(path) if !path.starts_with('-') => HeadlessInvocation::VersionInfo(path.clone()),
+            _ => HeadlessInvocation::VersionInfoMissingPath,
         };
     }
     // --compass-walkforward：真实数据装配/样本外诊断；必须用 --data-dir 隔离。
@@ -514,6 +514,11 @@ mod tests {
         // --version-info 沿用旧 main 的全 argv position 语义（仅程序名等于该串的极端场景）。
         assert_eq!(
             classify_headless_args(&args(&["--version-info"])),
+            HeadlessInvocation::VersionInfoMissingPath
+        );
+        // 后续参数以 '-' 开头时不得误当作输出文件路径。
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--version-info", "--serve"])),
             HeadlessInvocation::VersionInfoMissingPath
         );
     }

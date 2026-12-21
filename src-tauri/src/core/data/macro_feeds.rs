@@ -2215,7 +2215,7 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
             sources.push(source_status(
                 "quotes",
                 "宽基快照",
-                String::new(),
+                core_date.clone(),
                 cached,
                 "新浪快照",
             ));

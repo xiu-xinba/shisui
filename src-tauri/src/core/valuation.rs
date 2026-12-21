@@ -478,6 +478,7 @@ pub fn pe_assess(
         ..base
     };
     if status == Status::Stale {
+        out.reason = "DATA_STALE".to_string();
         out.detail = format!("序列截至 {}，超过 {} 天未更新：只展示数值，不出分档（旧缓存不生成有效估值）。", out.as_of.clone().unwrap_or_default(), STALE_AFTER_DAYS);
     }
     // A5：同日冲突值——整个日期剔除，不按顺序/最大值/随机挑选；
@@ -662,6 +663,17 @@ pub(crate) fn spread_assess(
     }
     let pairs = common_dates(a, b);
     if pairs.is_empty() {
+        let conflict_erased_common = sa
+            .candidate_dates
+            .intersection(&sb.candidate_dates)
+            .any(|d| sa.conflict_dates.contains(d) || sb.conflict_dates.contains(d));
+        if conflict_erased_common {
+            return SpreadAssess {
+                reason: "SPREAD_DATE_CONFLICT".to_string(),
+                detail: "两列序列的共同候选日因同日冲突值被剔除，本期价差不可用；不得按最后一条取值。".into(),
+                ..empty_spread("SPREAD_DATE_CONFLICT")
+            };
+        }
         return SpreadAssess {
             reason: "NO_COMMON_DATE".to_string(),
             detail: "两列序列没有同一有效日期，不得生成价差（防止日期错配）。".into(),
@@ -1282,10 +1294,10 @@ pub fn build_review(input: &ReviewInput) -> MarketReview {
     } else if input.vol_stale {
         sentiment_summary.push_str("；量能：数据过期");
     }
-    if input.adv.is_none() || input.dec.is_none() {
-        sentiment_summary.push_str("；涨跌家数：数据缺失，未知");
-    } else if input.breadth_stale {
+    if input.breadth_stale {
         sentiment_summary.push_str("；涨跌家数：数据过期");
+    } else if input.adv.is_none() || input.dec.is_none() {
+        sentiment_summary.push_str("；涨跌家数：数据缺失，未知");
     }
     summary.push_str(&format!(
         "；{}。估值与情绪证据并列展示；本工具只陈述证据与缺口，不提供任何交易建议。",
@@ -1420,9 +1432,50 @@ mod tests {
         old.truncate(600 - 17);
         let a = pe_assess("000300", "沪深300", Some(&old), EVAL);
         assert_eq!(a.status, Status::Stale);
+        assert_eq!(a.reason, "DATA_STALE");
         assert_eq!(a.as_of.as_deref(), Some("2026-11-01"));
         assert!(a.pe.is_some() && a.pct.is_some(), "数值保留用于透明展示");
         assert!(a.band.is_none(), "过期数据不得生成分档结论");
+    }
+
+    #[test]
+    fn spread_reports_conflict_when_conflict_erases_only_common_date() {
+        let div = vec![
+            (ymd(EVAL - Duration::days(2)), 2.5),
+            (ymd(EVAL), 2.8),
+            (ymd(EVAL), 3.4), // 唯一共同日同日冲突
+        ];
+        let bond = vec![
+            (ymd(EVAL - Duration::days(1)), 1.9),
+            (ymd(EVAL), 1.8),
+        ];
+        let s = dividend_spread(&div, &bond, EVAL);
+        assert_eq!(s.status, Status::Missing);
+        assert_eq!(s.reason, "SPREAD_DATE_CONFLICT");
+    }
+
+    #[test]
+    fn summary_prefers_breadth_stale_even_when_counts_are_none() {
+        let review = build_review(&ReviewInput {
+            eval: EVAL,
+            pe_series: vec![("000300", "沪深300", None)],
+            dividend_rows: &[],
+            bond: &[],
+            temperature: None,
+            temperature_stale: false,
+            vol_pct: None,
+            vol_stale: false,
+            adv: None,
+            dec: None,
+            breadth_stale: true,
+            spread20: None,
+            hs300_price_pct: None,
+            margin_pct_float: None,
+            ah_premium: None,
+            valuation_scissors: None,
+        });
+        assert!(review.summary.contains("涨跌家数：数据过期"), "{}", review.summary);
+        assert!(!review.summary.contains("涨跌家数：数据缺失"), "{}", review.summary);
     }
 
     #[test]

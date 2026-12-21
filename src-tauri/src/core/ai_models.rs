@@ -22,7 +22,7 @@ pub fn parse_models_list(text: &str) -> Result<Vec<String>, String> {
         return Err("模型列表结构无法识别（应为 {data:[{id}]} 或 {models:[{id|name}]}）".into());
     };
 
-    let mut out: Vec<String> = Vec::new();
+    let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for item in arr {
         let id = item
             .get("id")
@@ -30,15 +30,14 @@ pub fn parse_models_list(text: &str) -> Result<Vec<String>, String> {
             .or_else(|| item.get("name").and_then(|x| x.as_str()));
         let Some(id) = id else { continue };
         let id = id.trim();
-        if !id.is_empty() && !out.iter().any(|x| x == id) {
-            out.push(id.to_string());
+        if !id.is_empty() {
+            out.insert(id.to_string());
         }
     }
     if out.is_empty() {
         return Err("模型列表为空（接口可达但没有可用模型）".into());
     }
-    out.sort();
-    Ok(out)
+    Ok(out.into_iter().collect())
 }
 
 #[cfg(test)]

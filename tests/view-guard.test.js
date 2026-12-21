@@ -1994,3 +1994,24 @@ test("P2-16 & P2-17: HS300/SSE50 VM runtime resets loading on tab switch, persis
   assert.equal(st.hs300.syncing, false);
   assert.match(st.hs300.syncMsg, /2026-12-20/);
 });
+
+test("P3-06 closeSheet resets closeChoiceOpen and holdings error disposes panelChart", () => {
+  const { ctx, getState, getEl } = loadAppHarness();
+  const st = getState();
+  let disposed = 0;
+  st.panelChart = { dispose() { disposed += 1; } };
+  st.holdingsError = "损坏文件";
+  ctx.renderHoldings();
+  assert.equal(disposed, 1, "持仓错态必须先销毁已有 panelChart");
+  assert.equal(st.panelChart, null);
+
+  st.closeChoiceOpen = true;
+  ctx.openSheet('<div class="sheet-title">测试</div>', { kind: "generic" });
+  ctx.closeSheet();
+  assert.equal(st.closeChoiceOpen, false, "closeSheet 必须复位 closeChoiceOpen");
+
+  const researchPane = getEl("#tab-research");
+  assert.ok(researchPane);
+  const redacted = ctx.redactDiagnosticText("Error at file:///C:/Users/alice/app.js:12 sk-1234567890abcdef");
+  assert.doesNotMatch(redacted, /alice|sk-1234567890abcdef/);
+});

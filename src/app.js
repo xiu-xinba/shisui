@@ -194,7 +194,9 @@ function watchSystemTheme() {
   if (systemThemeWatcher || !window.matchMedia) return;
   const mq = window.matchMedia("(prefers-color-scheme: light)");
   const onChange = () => {
-    if (localStorage.getItem("cm-theme") !== "system") return;
+    let saved = null;
+    try { saved = localStorage.getItem("cm-theme"); } catch (e) { return; }
+    if (saved !== "system") return;
     applyTheme("system", false);
   };
   try {
@@ -1544,6 +1546,7 @@ function renderHoldings() {
   const scrollTop = tableScroll?.scrollTop ?? 0;
   const scrollLeft = tableScroll?.scrollLeft ?? 0;
   if (state.holdingsLoadState === "loading" && !state.rows.length) {
+    disposePanelChart();
     pane.innerHTML = `
       <div class="page-head"><div class="page-title-row"><h1>持仓</h1>${demoBadgeHtml()}</div></div>
       <div class="rs-card"><span class="spinner on"></span> 正在读取持仓…</div>
@@ -1551,6 +1554,7 @@ function renderHoldings() {
     return;
   }
   if (state.holdingsError) {
+    disposePanelChart();
     pane.innerHTML = `
       <div class="page-head">
         <div class="page-title-row"><h1>持仓</h1>${demoBadgeHtml()}</div>
@@ -2554,7 +2558,11 @@ window.addEventListener("resize", () => {
     if (currentPage !== "holdings" || state.detailCode == null) return;
     // 只有详情弹层可跟随断点迁移；导入/编辑/AI/更新等工作面不得被详情顶替。
     if (overlayEl.classList.contains("open") && state.sheetKind !== "detail") {
-      if (!wide) renderDetailPanel(); // 窄窗隐藏背后侧栏，但不触碰当前工作面
+      if (!wide) {
+        // 窄窗收起背后侧栏并清掉 detailCode，避免关闭当前弹层后残留状态吃掉下一次 Esc。
+        state.detailCode = null;
+        renderDetailPanel();
+      }
       return;
     }
     if (wide) {
@@ -4254,8 +4262,8 @@ function renderResearch() {
     ${aiReviewCardHtml()}
     <div class="sample-note">数据：${esc(state.market.source_note)} · 规则 ${esc(model.ruleVersion || "未运行")} · PE 分位来自中证指数官网序列（近 5 个自然年窗口、样本 ≥500，并列按 0.5 计）· 股息率来自中证指数估值文件（总股本口径，仅近 20 交易日）· 股债差取同标的同日交集 · 两融来自东财 · 汇金/社保/外资动向需人工跟踪。按《李大霄投资战略（第三版）》与巴菲特股东信的方法论整理证据，框架推演不代表作者本人观点。分析仅供参考，不构成投资建议。</div>`);
   } catch (err) {
-    // A6：正文只给可行动的短句；堆栈默认折叠，需要时展开复制。
-    const detail = String(err && err.stack || err);
+    // A6：正文只给可行动的短句；堆栈默认折叠，先做诊断脱敏再展示与复制。
+    const detail = redactDiagnosticText(String(err && err.stack || err));
     pane.innerHTML = `<div class="page-head"><div class="page-title-row"><h1>研判</h1>${demoBadgeHtml()}</div><div class="sub" style="color:var(--red)">研判页暂时无法正常显示，请刷新或稍后重试。</div></div>
       <details class="rs-card research-error">
         <summary>查看技术细节</summary>
@@ -4849,24 +4857,30 @@ function renderAppearancePanel(panel) {
     </div>`;
   panel.querySelectorAll("[data-theme-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      applyTheme(btn.dataset.themeChoice, false);
+      const choice = btn.dataset.themeChoice;
+      applyTheme(choice, false);
       renderSettingsPanel("appearance");
+      panel.querySelector(`[data-theme-choice="${CSS.escape(choice)}"]`)?.focus?.();
     });
   });
   panel.querySelectorAll("[data-density-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      densityName = btn.dataset.densityChoice;
+      const choice = btn.dataset.densityChoice;
+      densityName = choice;
       try { localStorage.setItem("cm-density", densityName); } catch (e) {}
       applyDisplayPrefs();
       renderSettingsPanel("appearance");
+      panel.querySelector(`[data-density-choice="${CSS.escape(choice)}"]`)?.focus?.();
     });
   });
   panel.querySelectorAll("[data-motion-choice]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      motionName = btn.dataset.motionChoice;
+      const choice = btn.dataset.motionChoice;
+      motionName = choice;
       try { localStorage.setItem("cm-motion", motionName); } catch (e) {}
       applyDisplayPrefs();
       renderSettingsPanel("appearance");
+      panel.querySelector(`[data-motion-choice="${CSS.escape(choice)}"]`)?.focus?.();
     });
   });
 }
@@ -5568,13 +5582,20 @@ function bindAiEditor(editor) {
       api_key: keyInput.value,
     };
   };
-  const markDirty = () => {
+  const clearFieldError = (el) => {
+    el?.removeAttribute("aria-invalid");
+    if (el?.getAttribute("aria-describedby") === "ai-editor-status") {
+      el.removeAttribute("aria-describedby");
+    }
+  };
+  const markDirty = (e) => {
+    if (e?.target) clearFieldError(e.target);
     syncDraft();
     state.aiDirty = true;
   };
   [nameInput, keyInput, modelInput].forEach((el) => el.addEventListener("input", markDirty));
-  urlInput.addEventListener("input", () => {
-    markDirty();
+  urlInput.addEventListener("input", (e) => {
+    markDirty(e);
     picker.refresh();
   });
 
@@ -5666,8 +5687,18 @@ function bindAiEditor(editor) {
 
   saveBtn?.addEventListener("click", async () => {
     if (state.aiBusy) return;
+    clearFieldError(nameInput);
+    clearFieldError(urlInput);
     const checked = AP.validateDraft(readDraft());
     if (!checked.ok) {
+      if (checked.errors.name) {
+        nameInput.setAttribute("aria-invalid", "true");
+        nameInput.setAttribute("aria-describedby", "ai-editor-status");
+      }
+      if (checked.errors.base_url) {
+        urlInput.setAttribute("aria-invalid", "true");
+        urlInput.setAttribute("aria-describedby", "ai-editor-status");
+      }
       setStatus(Object.values(checked.errors)[0], "settings-status err");
       (checked.errors.name ? nameInput : urlInput).focus();
       return;
@@ -6070,11 +6101,16 @@ function wireReportPanel() {
   };
   const bindStatusActions = () => {
     // 状态带内容每次刷新重建，按钮事件随内容重新绑定。
-    $("#btn-toggle-task")?.addEventListener("click", async () => {
+    let taskToggleBusy = false;
+    $("#btn-toggle-task")?.addEventListener("click", async (ev) => {
       if (IS_SERVE) {
         setMsg("计划任务请在桌面版设置", "settings-status err");
         return;
       }
+      const btn = ev.currentTarget;
+      if (taskToggleBusy || btn?.getAttribute("aria-busy") === "true") return;
+      taskToggleBusy = true;
+      setBusyButton(btn, true);
       setMsg("正在更新计划任务…");
       try {
         const st = await loadAppStatus(true);
@@ -6085,6 +6121,9 @@ function wireReportPanel() {
         await refresh();
       } catch (e) {
         setMsg("更新失败：" + e, "settings-status err");
+      } finally {
+        taskToggleBusy = false;
+        if (btn && btn.isConnected) setBusyButton(btn, false);
       }
     });
     $("#btn-open-latest")?.addEventListener("click", () => {
@@ -7631,9 +7670,9 @@ function renderAboutPanel(panel) {
     }
   });
   $("#btn-about-open-data")?.addEventListener("click", () => inv("open_folder", { kind: "data" }).catch((e) => {
-    if (updateStatus) {
-      updateStatus.textContent = "打开数据目录失败：" + e;
-      updateStatus.className = "settings-status err";
+    if (status) {
+      status.textContent = "打开数据目录失败：" + e;
+      status.className = "settings-status err";
     }
   }));
   syncAboutUpdate();
@@ -7927,6 +7966,7 @@ function openSheet(html, opts = {}) {
 function closeSheet(opts = {}) {
   sheetSeq += 1;
   sheetCloseGuard = null;
+  state.closeChoiceOpen = false;
   // 详情模态关闭：清除上下文；断点切换时由调用方保留 detailCode。
   if (state.detailSheetOpen && !opts.keepDetail) {
     state.detailSheetOpen = false;

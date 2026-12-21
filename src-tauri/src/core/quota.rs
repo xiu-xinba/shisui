@@ -241,7 +241,7 @@ fn mask_email(email: &str) -> String {
             let head: String = local.chars().take(3).collect();
             format!("{head}***@{domain}")
         }
-        None => email.to_string(),
+        None => mask_github_login(email),
     }
 }
 
@@ -323,6 +323,7 @@ fn opencode_card_with(base_url: &str, key: &str) -> QuotaCard {
         return card;
     }
 
+    let key = key.trim();
     let headers = vec![
         ("Authorization", format!("Bearer {key}")),
         ("Accept", "application/json".to_string()),
@@ -854,6 +855,9 @@ mod tests {
         assert_ne!(masked, "secretuser");
         assert!(masked.contains("***"), "{masked}");
         assert!(!masked.contains("secret"), "{masked}");
+        let email_no_at = mask_email("rawaccountname");
+        assert_ne!(email_no_at, "rawaccountname");
+        assert!(email_no_at.contains("***"), "{email_no_at}");
     }
 }
 
