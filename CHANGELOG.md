@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **1.7.0 海外观察域（前置 Spike + 最小只读版，不占用 `1.7.0` 发布号）**：
+  - 新增独立海外域模块 `core::overseas`（Schema `shisui-overseas/1`）：接入 U.S. Department of the Treasury 官方 `daily_treasury_yield_curve`（10Y / 2Y / 2s10s）与 `daily_treasury_real_yield_curve`（10Y TIPS 与同日隐含盈亏平衡通胀）、CFETS 官方 `USD/CNY` 中间价（备源 `133.USDCNH` 显式标 `offshore_spot_fallback`）、标普500（`100.SPX`）与纳斯达克100（`100.NDX100`）日线与 MA200，以及国内 QDII ETF（`513500` / `513100` / `159941`）同日同币种（`CNY`）折溢价核验（净值滞后诚实标 `stale / NAV_LAGS_CLOSE`）；
+  - 坚守许可与独立域硬边界：不混入 A 股罗盘、不复用 A 股 PE / 股息 / 股债差；S&P 500 与 Nasdaq-100 官方估值未获许可前恒为 `missing`（`OVERSEAS_INDEX_VALUATION_UNLICENSED`）；显式输出标普500 / 纳指100 重叠提示（`overlap_warning`）与双时区标识（`America/New_York` / `Asia/Shanghai`）；
+  - 补齐 `source_registry` / `pit` 登记、`commands::get_overseas_research`（`spawn_blocking`）、前端 `research-model.js::overseasResearchView`、`web-adapter.js::demoOverseasResearch` 及研判页「海外观察」只读子页签（遵守 T3 渲染边界与零交易指令守卫）。规格与验收见 [overseas-domain-1.7.0.md](docs/rules/overseas-domain-1.7.0.md) 与 [overseas-170-2026-12-22](docs/acceptance/shisui/overseas-170-2026-12-22/report.md)。
+
 ## [1.5.4] - 2026-12-21
 
 > 本次为 1.5.x 小版本（patch 更新）：完成全面审查剩余 **7 项 P3 清零（47/47）**、持仓导入重复代码阻断（`B-17`）、新手术语表（`A-04`）、报告/快照 Pack 哈希透传（`A-16`）、罗盘决策日志复盘提醒（`A-06`）、2.0 研究 Spike 定稿（`A-02`）与 1.4.0 真实 6 指数样本外诊断收口（`A-03`，修复 `000016` CSIndex PE 预热与来源归属），并完成 1.6.0 数据层基础设施本机收口（`A-13` 多源 Reconcile 与冲突台账、`A-14` 完整数据健康页、`A-17` 交易日历驱动 opt-in 增量 ETL `--sync-incremental`、`A-20` 统一 PIT 契约与 18 数据集审计）。**不占用、也不宣称完成原 1.6.0 完整路线图**（历史 PIT 成分官方源、SZSE 份额与全市场广度仍保持 `[ ]`）。
