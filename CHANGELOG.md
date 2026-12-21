@@ -6,8 +6,9 @@
 
 ### Added
 
-- **1.7.0 海外观察域（前置 Spike + 最小只读版，不占用 `1.7.0` 发布号）**：
-  - 新增独立海外域模块 `core::overseas`（Schema `shisui-overseas/1`）：接入 U.S. Department of the Treasury 官方 `daily_treasury_yield_curve`（10Y / 2Y / 2s10s）与 `daily_treasury_real_yield_curve`（10Y TIPS 与同日隐含盈亏平衡通胀）、CFETS 官方 `USD/CNY` 中间价（备源 `133.USDCNH` 显式标 `offshore_spot_fallback`）、标普500（`100.SPX`）与纳斯达克100（`100.NDX100`）日线与 MA200，以及国内 QDII ETF（`513500` / `513100` / `159941`）同日同币种（`CNY`）折溢价核验（净值滞后诚实标 `stale / NAV_LAGS_CLOSE`）；
+- **1.7.0 海外观察域（前置 Spike + 最小只读版 + NYSE 交易日历，不占用 `1.7.0` 发布号）**：
+  - 新增 `core::us_calendar`（`nyse_rule_7_2_builtin`）：覆盖 NYSE Rule 7.2 常规 10 个年度法定休市日（含周六元旦不向 12-31 调休特例、历史哀悼日与 13:00 ET 提前收盘日）及美国联邦夏令时（EST/EDT），计算美东目标交易日与跳休市滞后统计；
+  - 新增独立海外域模块 `core::overseas`（Schema `shisui-overseas/1`）：接入 U.S. Department of the Treasury 官方 `daily_treasury_yield_curve`（10Y / 2Y / 2s10s）与 `daily_treasury_real_yield_curve`（10Y TIPS 与同日隐含盈亏平衡通胀）、CFETS 官方 `USD/CNY` 中间价（备源 `133.USDCNH` 显式标 `offshore_spot_fallback`）、标普500（`100.SPX`）与纳斯达克100（`100.NDX100`）日线与 MA200（接入 NYSE 交易日滞后守卫，滞后 ≥2 日标 `stale`），以及国内 QDII ETF（`513500` / `513100` / `159941`）同日同币种（`CNY`）折溢价核验（净值滞后诚实标 `stale / NAV_LAGS_CLOSE`）；
   - 坚守许可与独立域硬边界：不混入 A 股罗盘、不复用 A 股 PE / 股息 / 股债差；S&P 500 与 Nasdaq-100 官方估值未获许可前恒为 `missing`（`OVERSEAS_INDEX_VALUATION_UNLICENSED`）；显式输出标普500 / 纳指100 重叠提示（`overlap_warning`）与双时区标识（`America/New_York` / `Asia/Shanghai`）；
   - 补齐 `source_registry` / `pit` 登记、`commands::get_overseas_research`（`spawn_blocking`）、前端 `research-model.js::overseasResearchView`、`web-adapter.js::demoOverseasResearch` 及研判页「海外观察」只读子页签（遵守 T3 渲染边界与零交易指令守卫）。规格与验收见 [overseas-domain-1.7.0.md](docs/rules/overseas-domain-1.7.0.md) 与 [overseas-170-2026-12-22](docs/acceptance/shisui/overseas-170-2026-12-22/report.md)。
 

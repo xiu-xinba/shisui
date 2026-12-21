@@ -22,7 +22,8 @@
 ## 2. 落地范围与架构边界
 
 1. **后端（Rust）**：
-   - 新增 `src-tauri/src/core/overseas.rs`（Schema `shisui-overseas/1`）：纯解析函数（U.S. Treasury par/real CSV、CFETS JSON）、纯组装函数（美债/指数/QDII/重叠警告）、SSRF 守卫隔离抓取（`get_overseas_research`），以及 5 个离线单测。
+   - 新增 `src-tauri/src/core/us_calendar.rs`（`nyse_rule_7_2_builtin`）：内置 NYSE Rule 7.2 年度 10 个法定休市日（含周六元旦不向 12-31 调休特例、历史全国哀悼日 `2025-01-09` / `2018-12-05`、13:00 ET 提前收盘日）及美国联邦夏令时（EST/EDT）转换，计算美东当前盘次与目标收盘交易日，并提供跳休市的交易日滞后统计（4 个单测）；
+   - 新增 `src-tauri/src/core/overseas.rs`（Schema `shisui-overseas/1`）：纯解析函数（U.S. Treasury par/real CSV、CFETS JSON）、纯组装函数（美债/指数/QDII/重叠警告 + NYSE 交易日滞后守卫：指数滞后 ≥2 个交易日标 `stale / OVERSEAS_INDEX_STALE`，美债滞后 ≥3 个交易日标 `stale / US_TREASURY_STALE`）、SSRF 守卫隔离抓取（`get_overseas_research`），以及 6 个离线单测。
    - 登记数据源与 PIT：`src-tauri/src/core/source_registry.rs` 新增 `UsTreasury` / `FxUsdCny` / `OverseasIndex` 与 `us_treasury` / `cfets`（21 个数据集全覆盖）；`src-tauri/src/core/pit.rs` 逐项诚实登记 PIT 覆盖状态（`UsTreasury: Partial`、`FxUsdCny: Verified`、`OverseasIndex: Unverified`）。
    - 命令与阻塞隔离：`src-tauri/src/commands.rs` 新增 `get_overseas_research`（经 `tokio::task::spawn_blocking` 执行，遵守 `PLAN.md` §3 非阻塞约定）并注册于 `src-tauri/src/main.rs::generate_handler![]`。
 2. **前端与演示适配（Web / Tauri / `--serve`）**：
@@ -43,7 +44,7 @@
 - `cargo clippy --offline --locked --all-targets -- -D warnings`：**0 警告通过**
 - `scripts/test.ps1 -Smoke`：**`TEST_OK` / `SMOKE_OK`**
   - 版本一致性 / Cargo D8050 守卫 / 无隐藏 PowerShell 守卫 / 许可证完整性 / 安装器与发布链 8 项自检：全部通过
-  - Rust 单测：`shisui` **617 passed / 0 failed / 1 ignored**（含 `core::overseas::tests` 5 测）+ `shisui-setup-helper` **16 passed / 0 failed** = **633 passed**
+  - Rust 单测：`shisui` **622 passed / 0 failed / 1 ignored**（含 `core::us_calendar::tests` 4 测、`core::overseas::tests` 6 测）+ `shisui-setup-helper` **16 passed / 0 failed** = **638 passed**
   - Node 测试：11 项语法检查 + 10 个测试套件 **219 passed / 0 failed**（含 `research-model.test.js` 45/45、`render-boundary.test.js` 13/13、`contract-sync.test.js` 17/17 注册闭环）
   - 入口冒烟：`VERSION_INFO_OK 1.5.4`、serve 安全头/401/403/CAS/连接上限/超时/重启/ETL dry-run 全部通过
 
@@ -51,7 +52,8 @@
 
 通过独立 `--data-dir` 启动编译产物 `shisui.exe --serve`，经合法 `X-Shisui-Token` + `Origin` 调用 `/api/invoke` (`get_overseas_research`)，返回 `OVERSEAS_LIVE_OK`：
 
-- **美债**：`status=available`, `as_of=2026-12-18` (`America/New_York`), `10Y=4.98%`, `2Y=4.81%`, `2s10s=+0.17 pp`, `10Y TIPS=2.84%`, `breakeven10=2.14%`
+- **美东日历时钟（NYSE Rule 7.2）**：`et=2026-12-21 16:45 EST`, `is_trading_day=true`, `session_status=after_close`, `target_trade_date=2026-12-21`, `calendar_source=nyse_rule_7_2_builtin`
+- **美债**：`status=available`, `as_of=2026-12-21` (`America/New_York`), `2s10s=+0.16 pp`, `breakeven10=2.15%`（此前 12-18 探针为 `10Y=4.98%` / `2Y=4.81%` / `10Y TIPS=2.84%`）
 - **汇率**：`status=available`, `kind=central_parity`, `USD/CNY=6.7083`, `as_of=2026-12-21`, `pub=2026-12-21 9:15`
 - **指数**：
   - `SPX`（标普500）：`date=2026-12-21`, `close=7339.08`, `ma200=7382.41` (`below`, 260 samples), `valuation=missing/OVERSEAS_INDEX_VALUATION_UNLICENSED`
@@ -66,7 +68,7 @@
 
 ## 4. 明确未覆盖项（NOT_RUN / 后续项）
 
-1. **美股官方节假日日历（NYSE / Nasdaq Calendar）**：当前按美东交易日与上游返回日期展示，尚未内置 NYSE 年度休市日历，后续完善 1.7.0 完整版时补齐。
-2. **S&P 500 / Nasdaq-100 官方指数估值**：未取得官方许可前保持 `missing / OVERSEAS_INDEX_VALUATION_UNLICENSED`。
+1. **S&P 500 / Nasdaq-100 官方指数估值**：未取得官方许可前保持 `missing / OVERSEAS_INDEX_VALUATION_UNLICENSED`（不替代第三方估值）。
+2. **未来突发性美股临时休市**：`us_calendar.rs` 覆盖 NYSE Rule 7.2 常规 10 个年度法定休市日及历史已知全国哀悼日（2018-12-05、2025-01-09），未来突发性临时休市无法预知。
 3. **真实 Tauri/WebView2 桌面 GUI 视觉与键盘焦点复核**：本次在无头隔离 `--serve` 与单测下验证，桌面窗口实机视觉复核标记为 `NOT_RUN`。
 4. **未发版**：版本保持 `1.5.4`，未生成安装包或替换本地签名更新源。
