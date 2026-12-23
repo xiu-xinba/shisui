@@ -419,14 +419,9 @@ const PAGE_META = {
   report: { root: "工作台", title: "每日研判" },
   settings: { root: "系统", title: "设置" },
 };
-const SETTINGS_LABELS = {
-  appearance: "外观",
-  tray: "启动与托盘",
-  keys: "快捷键与帮助",
-  ai: "模型设置",
-  data: "数据与缓存",
-  about: "关于",
-};
+const SETTINGS_LABELS = Object.fromEntries(
+  LM.SETTINGS_NAV_GROUPS.flatMap((g) => g.items.map((it) => [it.key, it.label])),
+);
 function settingsLabel(section) {
   return SETTINGS_LABELS[section] || SETTINGS_LABELS.appearance;
 }
@@ -4936,13 +4931,6 @@ function ringSvg(value, band) {
 }
 
 /* ---------- 设置 ---------- */
-const SETTINGS_GROUPS = [
-  ["通用", ["appearance", "tray", "keys"]],
-  ["AI", ["ai"]],
-  ["数据", ["data"]],
-  ["关于", ["about"]],
-];
-
 function settingsPageHead(title, desc, meta = "") {
   return `<header class="settings-page-head">
     <div><h2>${title}</h2><p class="desc">${desc}</p></div>
@@ -4955,6 +4943,7 @@ function renderSettings(section) {
   if (!pane) return;
   if (!SETTINGS_LABELS[section]) section = "appearance";
   state.settingsSection = section;
+  const hasUpdate = Boolean(state.updateInfo && state.updateInfo.available);
   pane.innerHTML = `
     <div class="settings-surface">
       <nav class="settings-nav" aria-label="设置分区">
@@ -4965,9 +4954,15 @@ function renderSettings(section) {
           </div>
           <button type="button" class="settings-return" data-nav="overview" aria-label="返回工作台">${icon("chevron")}返回工作台</button>
         </div>
-        ${SETTINGS_GROUPS.map(([group, sections]) => `<div class="settings-nav-group">
-          <div class="settings-nav-label">${group}</div>
-          ${sections.map((k) => `<button data-settings="${k}" class="${k === section ? "active" : ""}" ${k === section ? 'aria-current="page"' : ""}>${SETTINGS_LABELS[k]}</button>`).join("")}
+        ${LM.SETTINGS_NAV_GROUPS.map((group) => `<div class="settings-nav-group" data-settings-group="${esc(group.id)}">
+          <div class="settings-nav-label">${esc(group.label)}</div>
+          ${group.items.map((item) => `<button type="button" class="settings-nav-item${item.key === section ? " active" : ""}" data-settings="${esc(item.key)}" ${item.key === section ? 'aria-current="page"' : ""}>
+            <span class="snav-ic" aria-hidden="true">${icon(item.icon)}</span>
+            <span class="snav-text">
+              <span class="snav-title-row"><span class="snav-title">${esc(item.label)}</span>${item.key === "about" && hasUpdate ? `<span class="snav-badge">有更新</span>` : ""}</span>
+              <span class="snav-desc">${esc(item.desc)}</span>
+            </span>
+          </button>`).join("")}
         </div>`).join("")}
       </nav>
       <div class="settings-panel" id="settings-panel"></div>
@@ -5009,7 +5004,7 @@ function renderSettingsPanel(section) {
 
 function renderAppearancePanel(panel) {
   panel.innerHTML = `
-    ${settingsPageHead("外观", "深色适合看盘，浅色适合白天阅读；选择会保存在本机。", "本机设置")}
+    ${settingsPageHead("外观与显示", "深色适合看盘，浅色适合白天阅读；主题、界面密度与动效偏好仅保存在本机。", "偏好与行为")}
     <div class="settings-stack">
       <section class="settings-card settings-card-theme">
         <div class="settings-card-head">
@@ -5084,7 +5079,7 @@ function renderAppearancePanel(panel) {
 /* ---------- B1 启动与托盘 ---------- */
 function renderTrayPanel(panel) {
   panel.innerHTML = `
-    ${settingsPageHead("启动与托盘", "关闭与启动行为都保存在本机 app_prefs.json。", "系统行为")}
+    ${settingsPageHead("启动与托盘", "关闭与启动行为都保存在本机 app_prefs.json。", "偏好与行为")}
     <div class="settings-grid">
       <section class="settings-card">
         <div class="settings-card-head"><div><h3>关闭行为</h3><p class="desc">点 X 后退出程序或最小化到托盘；选择会被记住。</p></div></div>
@@ -5191,7 +5186,7 @@ function glossaryListHtml(items) {
 function renderKeysPanel(panel) {
   const allItems = LM.filterGlossary("");
   panel.innerHTML = `
-    ${settingsPageHead("快捷键与帮助", "快捷键速查与核心指标口径解释；所有术语仅作事实口径说明，不构成投资建议。", "操作与术语")}
+    ${settingsPageHead("快捷键与术语", "快捷键速查与核心指标口径解释；所有术语仅作事实口径说明，不构成投资建议。", "帮助与系统")}
     <div class="settings-stack">
       <section class="settings-card">
         <div class="settings-card-head"><div><h3>快捷键与常用入口</h3><p class="desc">与实际行为一致的速查；不新增快捷键。</p></div></div>
@@ -5585,7 +5580,7 @@ function renderAiPackagePanel(panel) {
       ? "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机数据目录 ai_config.json，界面与错误信息不会回显。"
       : "管理多条 OpenAI 兼容接口档案；AI 解读、测试连接、每日研判与 OpenCode 额度都使用「当前」档案。Key 只保存在本机 ai_config.json，界面与错误信息不会回显。";
   panel.innerHTML = `
-    ${settingsPageHead("模型设置", aiPanelDesc, "AI 接口")}
+    ${settingsPageHead("AI 模型与额度", aiPanelDesc, "服务与数据")}
     <section class="settings-card settings-card-ai">
       <div class="ai-provider-layout">
         <aside class="ai-provider-side" aria-label="接口档案">
@@ -7742,7 +7737,7 @@ async function refreshPackState() {
 
 function renderDataPanel(panel) {
   panel.innerHTML = `
-    ${settingsPageHead("数据与缓存", "持仓、AI Key、报告与行情缓存都保存在本机；升级和卸载不会删除持仓与设置。", "本地数据")}
+    ${settingsPageHead("数据与本地库", "持仓、AI Key、报告、本地 Pack 与行情缓存都保存在本机；升级和卸载不会删除持仓与设置。", "服务与数据")}
     <div class="settings-stack">
       <section class="settings-card settings-card-summary">
         <div class="settings-card-head"><div><h3>存储概览</h3><p class="desc">查看数据目录、缓存占用与报告份数；清理缓存不会影响持仓和报告。</p></div></div>
@@ -8151,7 +8146,7 @@ async function chooseCloseBehavior(value) {
 
 function renderAboutPanel(panel) {
   panel.innerHTML = `
-    ${settingsPageHead("关于拾穗", "A股 ETF 持仓研判工具。完全本地运行，行情来自公开接口。", "版本与支持")}
+    ${settingsPageHead("更新与关于", "查看当前版本、检查 Ed25519 签名更新与复制本机诊断信息。完全本地运行，行情来自公开接口。", "帮助与系统")}
     <div class="settings-stack">
       <div class="settings-grid">
         <section class="settings-card">
@@ -8235,9 +8230,10 @@ function renderAboutPanel(panel) {
     }
   });
   $("#btn-about-open-data")?.addEventListener("click", () => inv("open_folder", { kind: "data" }).catch((e) => {
-    if (status) {
-      status.textContent = "打开数据目录失败：" + e;
-      status.className = "settings-status err";
+    const diagStatus = $("#diagnostics-status");
+    if (diagStatus) {
+      diagStatus.textContent = "打开数据目录失败：" + e;
+      diagStatus.className = "settings-status err";
     }
   }));
   syncAboutUpdate();

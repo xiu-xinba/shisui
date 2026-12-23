@@ -112,3 +112,19 @@ test("glossary covers all six PLAN §8 terms with neutral, non-directive definit
   assert.equal(LM.filterGlossary("跟踪误差")[0].id, "tracking-error");
   assert.equal(LM.filterGlossary("不存在的术语").length, 0);
 });
+
+test("settings navigation groups are balanced, non-redundant, and cover all six sections", () => {
+  assert.equal(LM.SETTINGS_NAV_GROUPS.length, 3);
+  const keys = [];
+  for (const group of LM.SETTINGS_NAV_GROUPS) {
+    assert.ok(group.items.length >= 2, `设置分组「${group.label}」不应只有 1 项`);
+    for (const item of group.items) {
+      assert.notEqual(item.label, group.label, `项名「${item.label}」不应与分组名重复`);
+      assert.ok(item.desc && item.icon, `设置项 ${item.key} 必须带图标与简介`);
+      keys.push(item.key);
+    }
+  }
+  assert.deepEqual(keys, ["appearance", "tray", "ai", "data", "keys", "about"]);
+  assert.equal(LM.settingsSectionMeta("about").label, "更新与关于");
+  assert.equal(LM.settingsSectionMeta("unknown").key, "appearance");
+});

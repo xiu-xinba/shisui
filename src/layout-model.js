@@ -145,5 +145,49 @@
     });
   }
 
-  return { pageStatus, metricKind, metricNote, GLOSSARY_ITEMS, filterGlossary };
+  /** 设置页分组导航元数据（3 组 × 2 项，无单条孤立组，无组名与项名重复）。 */
+  const SETTINGS_NAV_GROUPS = Object.freeze([
+    Object.freeze({
+      id: "preferences",
+      label: "偏好与行为",
+      items: Object.freeze([
+        Object.freeze({ key: "appearance", label: "外观与显示", desc: "主题、界面密度、动效", icon: "sun" }),
+        Object.freeze({ key: "tray", label: "启动与托盘", desc: "关闭行为、开机托盘", icon: "monitor" }),
+      ]),
+    }),
+    Object.freeze({
+      id: "services",
+      label: "服务与数据",
+      items: Object.freeze([
+        Object.freeze({ key: "ai", label: "AI 模型与额度", desc: "接口档案、模型、额度", icon: "sparkle" }),
+        Object.freeze({ key: "data", label: "数据与本地库", desc: "缓存、Pack、数据健康", icon: "database" }),
+      ]),
+    }),
+    Object.freeze({
+      id: "system",
+      label: "帮助与系统",
+      items: Object.freeze([
+        Object.freeze({ key: "keys", label: "快捷键与术语", desc: "快捷键速查、指标术语表", icon: "book" }),
+        Object.freeze({ key: "about", label: "更新与关于", desc: "版本、签名更新、诊断", icon: "info" }),
+      ]),
+    }),
+  ]);
+
+  function settingsSectionMeta(key) {
+    for (const group of SETTINGS_NAV_GROUPS) {
+      const found = group.items.find((item) => item.key === key);
+      if (found) return found;
+    }
+    return SETTINGS_NAV_GROUPS[0].items[0];
+  }
+
+  return {
+    pageStatus,
+    metricKind,
+    metricNote,
+    GLOSSARY_ITEMS,
+    filterGlossary,
+    SETTINGS_NAV_GROUPS,
+    settingsSectionMeta,
+  };
 });
