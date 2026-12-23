@@ -120,7 +120,8 @@ test("settings navigation groups are balanced, non-redundant, and cover all six 
     assert.ok(group.items.length >= 2, `设置分组「${group.label}」不应只有 1 项`);
     for (const item of group.items) {
       assert.notEqual(item.label, group.label, `项名「${item.label}」不应与分组名重复`);
-      assert.ok(item.desc && item.icon, `设置项 ${item.key} 必须带图标与简介`);
+      assert.ok(item.desc, `设置项 ${item.key} 必须带简介`);
+      assert.equal(item.icon, undefined, `设置项 ${item.key} 不使用图标`);
       keys.push(item.key);
     }
   }

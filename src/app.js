@@ -4957,11 +4957,8 @@ function renderSettings(section) {
         ${LM.SETTINGS_NAV_GROUPS.map((group) => `<div class="settings-nav-group" data-settings-group="${esc(group.id)}">
           <div class="settings-nav-label">${esc(group.label)}</div>
           ${group.items.map((item) => `<button type="button" class="settings-nav-item${item.key === section ? " active" : ""}" data-settings="${esc(item.key)}" ${item.key === section ? 'aria-current="page"' : ""}>
-            <span class="snav-ic" aria-hidden="true">${icon(item.icon)}</span>
-            <span class="snav-text">
-              <span class="snav-title-row"><span class="snav-title">${esc(item.label)}</span>${item.key === "about" && hasUpdate ? `<span class="snav-badge">有更新</span>` : ""}</span>
-              <span class="snav-desc">${esc(item.desc)}</span>
-            </span>
+            <span class="snav-title-row"><span class="snav-title">${esc(item.label)}</span>${item.key === "about" && hasUpdate ? `<span class="snav-badge">有更新</span>` : ""}</span>
+            <span class="snav-desc">${esc(item.desc)}</span>
           </button>`).join("")}
         </div>`).join("")}
       </nav>

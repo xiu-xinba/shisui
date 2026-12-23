@@ -35,7 +35,7 @@ Display: Songti SC / STSong / SimSun, 600, tracking -0.02 to -0.025em. UI/data: 
   3. 研判: four workspace tabs (`市场研判` / `研报工作台` / `沪深300研究` / `上证50研究`); single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid; 沪深300研究 & 上证50研究: readonly evidence cards with isolated manual sync / desktop-only CSV form. The workbench and readonly research tabs stay reachable during a market failure.
   4. 罗盘: page status/health line → index list + four-question evidence (`cp-work`) → walk-forward/decision log disclosures.
   5. 每日研判: three state cards → action row/status message.
-  6. 设置: 252px grouped header with `返回工作台` + demo badge, 3 balanced groups (偏好与行为 / 服务与数据 / 帮助与系统) × 2 icon+hint sections, page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow (`ol.update-steps-bar`) + sticky actions.
+  6. 设置: full-window surface (hiding main sidebar rail, topbar & footer), 252px grouped header with `返回工作台` + demo badge, 3 balanced groups (偏好与行为 / 服务与数据 / 帮助与系统) × 2 clean typographic (icon-free) sections, page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow (`ol.update-steps-bar`) + sticky actions.
 
 ## Primitives
 
