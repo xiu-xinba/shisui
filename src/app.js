@@ -6679,6 +6679,14 @@ function wireReportPanel() {
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
     setExportMsg("打开目录失败：" + e, "settings-status err");
   }));
+  $("#report-reader-body")?.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-report-sec]") : null;
+    if (!btn) return;
+    const secId = btn.dataset.reportSec;
+    if (!secId) return;
+    const target = document.getElementById(secId);
+    target?.scrollIntoView?.({ behavior: motionName === "reduced" ? "auto" : "smooth", block: "start" });
+  });
 }
 
 function renderReportPage() {

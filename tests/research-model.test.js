@@ -1195,28 +1195,41 @@ test("1.7.0 overseasResearchView preserves dual timezones, unlicensed valuation 
   }
 });
 
-test("daily report Markdown renderer formats headings, tables, blockquotes, lists, bold/code and escapes XSS", async () => {
+test("daily report Markdown renderer formats editorial sections, TOC, KV grid, rich tables, nested lists and escapes XSS", async () => {
   const md = [
     "# 拾穗 · 每日研判 2026-12-22",
     "",
     "> ⚠️ 缓存回退提示 <script>alert(1)</script>",
     "",
-    "## 一、市场观察",
+    "## 一、市场观察（规则版本 shisui-market-review/1）",
+    "",
+    "**评估日 2026-12-22 · 徽标：情绪与量能常态**",
+    "",
+    "| 观察 | 数值 | 状态 | 截至 | 原因码 |",
+    "| --- | --- | --- | --- | --- |",
+    "| 市场温度 | `52.0` | 可用 | 2026-12-22 | OK |",
+    "| 涨跌家数 | — | 过期 | 2026-12-19 | BREADTH_STALE |",
+    "",
+    "## 二、市场快照",
     "",
     "| 指标 | 数值 |",
     "| --- | --- |",
     "| **温度** | `52.0` <img src=x onerror=alert(2)> |",
     "",
     "- 条目一：**加粗**与`代码`",
+    "  - 口径：二级缩进说明",
     "- 条目二",
     "",
     "---",
   ].join("\n");
   const html = RM.renderDailyReportMarkdown(md);
-  assert.match(html, /<h1>拾穗 · 每日研判 2026-12-22<\/h1>/);
+  assert.match(html, /<header class="report-md-hero">[\s\S]*<h1>拾穗 · 每日研判 2026-12-22<\/h1>/);
   assert.match(html, /<blockquote class="report-md-quote warn">⚠️ 缓存回退提示 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/blockquote>/);
-  assert.match(html, /<table class="report-md-table"><thead><tr><th>指标<\/th><th>数值<\/th><\/tr><\/thead><tbody><tr><td><strong>温度<\/strong><\/td><td><code>52\.0<\/code> &lt;img src=x onerror=alert\(2\)&gt;<\/td><\/tr><\/tbody><\/table>/);
-  assert.match(html, /<ul class="report-md-list"><li>条目一：<strong>加粗<\/strong>与<code>代码<\/code><\/li><li>条目二<\/li><\/ul>/);
+  assert.match(html, /<nav class="report-md-toc"[\s\S]*data-report-sec="report-sec-1">一、市场观察<\/button>[\s\S]*data-report-sec="report-sec-2">二、市场快照<\/button>/);
+  assert.match(html, /<p class="report-md-lead"><strong>评估日 2026-12-22 · 徽标：情绪与量能常态<\/strong><\/p>/);
+  assert.match(html, /<table class="report-md-table">[\s\S]*report-pill-ok">可用<\/span>[\s\S]*<code class="report-code-tag">OK<\/code>[\s\S]*report-pill-warn">过期<\/span>/);
+  assert.match(html, /<dl class="report-md-kv"><div class="report-md-kv-item"><dt><strong>温度<\/strong><\/dt><dd><code>52\.0<\/code> &lt;img src=x onerror=alert\(2\)&gt;<\/dd><\/div><\/dl>/);
+  assert.match(html, /<ul class="report-md-list"><li>条目一：<strong>加粗<\/strong>与<code>代码<\/code><ul class="report-md-sublist"><li>口径：二级缩进说明<\/li><\/ul><\/li><li>条目二<\/li><\/ul>/);
   assert.match(html, /<hr class="report-md-hr">/);
   assert.ok(!html.includes("<script>"), "必须转义 script 标签");
   assert.ok(!html.includes("<img "), "必须转义 img 标签");

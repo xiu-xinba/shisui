@@ -1334,15 +1334,66 @@
     return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(t);
   }
 
+  const REPORT_NUM_HEADERS = new Set([
+    "PE", "样本", "分位", "现价", "成本", "份额", "浮动盈亏", "代码", "截至", "数值", "管理/托管费",
+  ]);
+
+  function reportCellClass(header, rawValue) {
+    const h = String(header ?? "").trim();
+    const v = String(rawValue ?? "").trim();
+    const classes = [];
+    if (REPORT_NUM_HEADERS.has(h)) classes.push("num");
+    if (h === "浮动盈亏") {
+      if (/^\+\d/.test(v)) classes.push("val-up");
+      else if (/^-\d/.test(v)) classes.push("val-down");
+    }
+    return classes.length ? ` class="${classes.join(" ")}"` : "";
+  }
+
+  function renderReportTableCell(header, rawValue) {
+    const h = String(header ?? "").trim();
+    const v = String(rawValue ?? "").trim();
+    if (h === "状态") {
+      const tone = v === "可用" || v === "verified"
+        ? "ok"
+        : v === "过期"
+          ? "warn"
+          : v === "不适用"
+            ? "dim"
+            : "muted";
+      return `<span class="report-pill report-pill-${tone}">${escMdHtml(v || "—")}</span>`;
+    }
+    if (h === "技术语气") {
+      const tone = v === "偏强" ? "up" : v === "偏弱" ? "down" : v === "中性" ? "neutral" : "muted";
+      return `<span class="report-pill report-pill-${tone}">${escMdHtml(v || "—")}</span>`;
+    }
+    if (h === "原因码" && v && v !== "—") {
+      return `<code class="report-code-tag">${escMdHtml(v)}</code>`;
+    }
+    return renderMdInline(v);
+  }
+
+  function shortTocLabel(heading) {
+    return String(heading ?? "").trim().replace(/（[^）]*）$/g, "").trim();
+  }
+
   /**
-   * 将每日研判 Markdown 转为软件内只读安全 HTML（纯函数，Node 可测）。
-   * 支持：h1~h4、引用块（含 ⚠️ 提示态）、管道表格（可横向滚动）、无序/有序列表、分割线、段落、加粗与行内代码。
+   * 将每日研判 Markdown 转为软件内只读排版 HTML（纯函数，Node 可测）。
+   * 支持：报告题头、章节目录跳转条、分节卡片、2 列快照 KV 网格、多列表格（数值对齐/状态徽标/原因码胶囊）、
+   * 嵌套列表、引用块（含 ⚠️ 提示态）、分割线、强调导语、加粗与行内代码；全量先做 HTML 转义杜绝 XSS。
    */
   function renderDailyReportMarkdown(md) {
     const source = String(md ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (!source.trim()) return "";
     const lines = source.split("\n");
-    const blocks = [];
+    const heroBlocks = [];
+    const sections = [];
+    let currentSection = null;
+    const pushBlock = (html) => {
+      if (currentSection) currentSection.blocks.push(html);
+      else heroBlocks.push(html);
+    };
+
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -1353,15 +1404,27 @@
       }
       // 分割线
       if (/^-{3,}$/.test(trimmed) || /^\*{3,}$/.test(trimmed)) {
-        blocks.push('<hr class="report-md-hr">');
+        pushBlock('<hr class="report-md-hr">');
         i += 1;
         continue;
       }
-      // 标题 h1~h4
+      // 标题 h1~h4（## 自动切分章节卡片并进入目录导航）
       const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
       if (hMatch) {
         const level = hMatch[1].length;
-        blocks.push(`<h${level}>${renderMdInline(hMatch[2].trim())}</h${level}>`);
+        const text = hMatch[2].trim();
+        if (level === 2) {
+          const secId = `report-sec-${sections.length + 1}`;
+          currentSection = {
+            id: secId,
+            title: text,
+            tocLabel: shortTocLabel(text),
+            blocks: [`<h2>${renderMdInline(text)}</h2>`],
+          };
+          sections.push(currentSection);
+        } else {
+          pushBlock(`<h${level}>${renderMdInline(text)}</h${level}>`);
+        }
         i += 1;
         continue;
       }
@@ -1374,16 +1437,26 @@
           rows.push(splitMdTableRow(lines[i]));
           i += 1;
         }
-        const ths = headers.map((h) => `<th>${renderMdInline(h)}</th>`).join("");
-        const trs = rows
-          .map((cells) => {
-            const tds = headers
-              .map((_, idx) => `<td>${renderMdInline(cells[idx] ?? "")}</td>`)
-              .join("");
-            return `<tr>${tds}</tr>`;
-          })
-          .join("");
-        blocks.push(`<div class="table-scroll" tabindex="0"><table class="report-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        // 2 列「指标 / 数值」类快照表渲染为双列键值网格，更易扫读。
+        if (headers.length === 2 && headers[0] === "指标" && headers[1] === "数值") {
+          const items = rows
+            .map((cells) => `<div class="report-md-kv-item"><dt>${renderMdInline(cells[0] ?? "")}</dt><dd>${renderMdInline(cells[1] ?? "")}</dd></div>`)
+            .join("");
+          pushBlock(`<dl class="report-md-kv">${items}</dl>`);
+        } else {
+          const ths = headers
+            .map((h) => `<th${REPORT_NUM_HEADERS.has(h) ? ' class="num"' : ""}>${renderMdInline(h)}</th>`)
+            .join("");
+          const trs = rows
+            .map((cells) => {
+              const tds = headers
+                .map((h, idx) => `<td${reportCellClass(h, cells[idx] ?? "")}>${renderReportTableCell(h, cells[idx] ?? "")}</td>`)
+                .join("");
+              return `<tr>${tds}</tr>`;
+            })
+            .join("");
+          pushBlock(`<div class="table-scroll report-md-table-wrap" tabindex="0"><table class="report-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        }
         continue;
       }
       // 引用块
@@ -1394,17 +1467,32 @@
           i += 1;
         }
         const warn = qLines.some((q) => q.includes("⚠️"));
-        blocks.push(`<blockquote class="report-md-quote${warn ? " warn" : ""}">${qLines.map((q) => renderMdInline(q)).join("<br>")}</blockquote>`);
+        pushBlock(`<blockquote class="report-md-quote${warn ? " warn" : ""}">${qLines.map((q) => renderMdInline(q)).join("<br>")}</blockquote>`);
         continue;
       }
-      // 无序列表
-      if (/^[-*]\s+/.test(trimmed)) {
+      // 无序列表（支持缩进二级子项如 `  - 口径：...`）
+      if (/^\s*[-*]\s+/.test(line)) {
         const items = [];
-        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-          items.push(lines[i].trim().replace(/^[-*]\s+/, ""));
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          const m = /^(\s*)[-*]\s+(.+)$/.exec(lines[i]);
+          const indent = m[1].length;
+          const body = m[2].trim();
+          if (indent >= 2 && items.length > 0) {
+            items[items.length - 1].children.push(body);
+          } else {
+            items.push({ text: body, children: [] });
+          }
           i += 1;
         }
-        blocks.push(`<ul class="report-md-list">${items.map((it) => `<li>${renderMdInline(it)}</li>`).join("")}</ul>`);
+        const liHtml = items
+          .map((it) => {
+            const sub = it.children.length
+              ? `<ul class="report-md-sublist">${it.children.map((c) => `<li>${renderMdInline(c)}</li>`).join("")}</ul>`
+              : "";
+            return `<li>${renderMdInline(it.text)}${sub}</li>`;
+          })
+          .join("");
+        pushBlock(`<ul class="report-md-list">${liHtml}</ul>`);
         continue;
       }
       // 有序列表
@@ -1414,7 +1502,7 @@
           items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
           i += 1;
         }
-        blocks.push(`<ol class="report-md-list">${items.map((it) => `<li>${renderMdInline(it)}</li>`).join("")}</ol>`);
+        pushBlock(`<ol class="report-md-list">${items.map((it) => `<li>${renderMdInline(it)}</li>`).join("")}</ol>`);
         continue;
       }
       // 普通段落
@@ -1426,7 +1514,7 @@
           /^(#{1,4})\s+/.test(cur) ||
           /^-{3,}$/.test(cur) ||
           /^>\s?/.test(cur) ||
-          /^[-*]\s+/.test(cur) ||
+          /^\s*[-*]\s+/.test(lines[i]) ||
           /^\d+\.\s+/.test(cur) ||
           (cur.includes("|") && i + 1 < lines.length && isMdTableSeparator(lines[i + 1]))
         ) {
@@ -1436,12 +1524,27 @@
         i += 1;
       }
       if (pLines.length) {
-        blocks.push(`<p>${pLines.map((p) => renderMdInline(p)).join("<br>")}</p>`);
+        const isLead = pLines.length === 1 && /^\*\*[^*]+\*\*$/.test(pLines[0]);
+        pushBlock(`<p${isLead ? ' class="report-md-lead"' : ""}>${pLines.map((p) => renderMdInline(p)).join("<br>")}</p>`);
       } else {
         i += 1;
       }
     }
-    return blocks.join("\n");
+
+    const out = [];
+    if (heroBlocks.length) {
+      out.push(`<header class="report-md-hero">${heroBlocks.join("\n")}</header>`);
+    }
+    if (sections.length >= 2) {
+      const navBtns = sections
+        .map((s) => `<button type="button" class="report-toc-btn" data-report-sec="${escMdHtml(s.id)}">${escMdHtml(s.tocLabel)}</button>`)
+        .join("");
+      out.push(`<nav class="report-md-toc" aria-label="报告章节导航"><span class="report-toc-label">章节</span>${navBtns}</nav>`);
+    }
+    for (const sec of sections) {
+      out.push(`<section class="report-md-section" id="${escMdHtml(sec.id)}">${sec.blocks.join("\n")}</section>`);
+    }
+    return out.join("\n");
   }
 
   function dailyReportExportFileName(doc) {
