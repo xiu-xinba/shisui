@@ -216,12 +216,12 @@ test("web-adapter isPrivateHost rejects IPv4-mapped IPv6 and embedded private IP
   }
 });
 
-test("web-adapter and web-fixtures expose 1.5.5-web runtime version", async () => {
+test("web-adapter and web-fixtures expose 1.5.6-web runtime version", async () => {
   const demo = makeDemoAdapter();
   const upd = await demo.invoke("check_update");
-  assert.equal(upd.current, "1.5.5-web");
+  assert.equal(upd.current, "1.5.6-web");
   const status = await demo.invoke("get_app_status");
-  assert.equal(status.version, "1.5.5-web");
+  assert.equal(status.version, "1.5.6-web");
 });
 
 test("web-adapter supports both camelCase and snake_case params for get_etf_metrics and save_holdings_checked", async () => {
