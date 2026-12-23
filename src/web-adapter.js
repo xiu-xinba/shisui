@@ -601,6 +601,7 @@
     open_folder: "网页预览无法打开本机文件夹",
     reveal_report: "网页预览无法在资源管理器中定位报告",
     run_report_now: "网页预览不生成每日研判报告",
+    export_daily_report: "网页预览通过浏览器直接下载导出文件",
     set_daily_task: "网页预览不能创建或修改 Windows 计划任务",
     prepare_update: "网页预览不下载或校验桌面安装包",
     install_update: "网页预览不能安装桌面更新",
@@ -807,6 +808,55 @@
     };
   }
 
+  function demoDailyReportDocs() {
+    const mk = (id, date, temp, band, hs300) => {
+      const content = [
+        `# 拾穗 · 每日研判 ${date}（网页演示）`,
+        "",
+        "> 网页预览使用演示报告，不读取本机磁盘；桌面版与本地服务模式直接读取已生成的真实每日研判报告，需要时可导出为 Markdown 文件。",
+        "",
+        "## 一、市场观察（规则版本 shisui-market-review/1）",
+        "",
+        `**评估日 ${date} · 徽标：${band}**`,
+        "",
+        "| 观察 | 数值 | 状态 | 截至 | 原因码 |",
+        "| --- | --- | --- | --- | --- |",
+        `| 市场温度 | ${temp} / 100 | 可用 | ${date} | OK |`,
+        `| 沪深300 | ${hs300} | 可用 | ${date} | OK |`,
+        "",
+        "## 二、说明",
+        "",
+        "- 本工具只陈述结构化证据与缺口，不提供任何交易建议。",
+        "- 点击上方「导出文件…」可将当前报告保存为 `.md` 文件。",
+      ].join("\n");
+      return {
+        id,
+        date,
+        file_name: `report_${id}.md`,
+        size_bytes: content.length,
+        updated_at: `${date} 16:12`,
+        content,
+      };
+    };
+    return [
+      mk("20261222", "2026-12-22", "54.2", "情绪与量能常态", "4012.35（+0.42%）"),
+      mk("20261221", "2026-12-21", "51.8", "情绪与量能常态", "3995.58（-0.18%）"),
+    ];
+  }
+
+  function demoListDailyReports() {
+    return demoDailyReportDocs().map(({ content, ...meta }) => meta);
+  }
+
+  function demoReadDailyReport(args) {
+    const docs = demoDailyReportDocs();
+    const rawId = String((args && args.id) || "").trim().replace(/-/g, "");
+    if (!rawId) return docs[0];
+    const found = docs.find((d) => d.id === rawId);
+    if (!found) throw `未找到日期为 ${rawId} 的演示报告`;
+    return found;
+  }
+
   const HANDLERS = {
     load_holdings: () => loadHoldings(),
     load_holdings_state: () => loadHoldingsState(),
@@ -862,6 +912,8 @@
     get_hs300_research: (args) => demoHs300Evidence(args),
     get_sse50_research: (args) => demoSse50Evidence(args),
     get_overseas_research: () => demoOverseasResearch(),
+    list_daily_reports: () => demoListDailyReports(),
+    read_daily_report: (args) => demoReadDailyReport(args),
     dev_ocr_test: () => null,
   };
 

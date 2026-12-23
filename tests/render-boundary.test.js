@@ -209,3 +209,17 @@ test("1.7.0 Overseas UI: readonly evidence tab isolates from A-share refresh and
   assert.match(appSource, /id="overseas-controls" data-render-form/);
   assert.match(appSource, /id="overseas-research-readonly" data-render-readonly/);
 });
+
+test("Daily Report in-app viewer keeps form toolbar separate from readonly body and wires list/read/export", () => {
+  assert.match(appSource, /id="report-reader-controls" data-render-form/);
+  assert.match(appSource, /id="report-reader-body" data-render-readonly/);
+  const loadList = topLevelFunction("loadDailyReportList");
+  assert.match(loadList, /inv\("list_daily_reports"\)/);
+  const loadDoc = topLevelFunction("loadDailyReportDoc");
+  assert.match(loadDoc, /inv\("read_daily_report"/);
+  const updateBody = topLevelFunction("updateReportReaderBody");
+  assert.match(updateBody, /writeReadOnlyHtml\(body, reportReaderBodyHtml\(\)\)/);
+  const wire = topLevelFunction("wireReportPanel");
+  assert.match(wire, /inv\("export_daily_report"/);
+  assert.match(wire, /downloadDailyReportInBrowser\(/);
+});

@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **每日研判软件内阅读器与按需导出**：
+  - 后端新增 `list_daily_reports`、`read_daily_report`（严格校验 `YYYYMMDD` / `YYYY-MM-DD` 编号、拒绝符号链接/路径穿越、2 MiB 读取上限，`spawn_blocking` 非阻塞）及桌面端 `export_daily_report`（系统原生「另存为」对话框，原子写入且拒绝 UNC/设备路径与符号链接目标）；
+  - 前端 `src/research-model.js` 新增纯函数安全 Markdown 渲染器 `renderDailyReportMarkdown`（先全量转义 HTML 再格式化标题/引用块/表格/列表/粗体/行内代码，杜绝 XSS）；
+  - 「每日研判」页升级为软件内直接阅读体验：自动加载最新报告、支持下拉切换历史日期、切换「排版阅读 / 原始 Markdown」、一键「复制全文」，点击「立即生成」后自动在软件内打开新报告；仅在用户点击「导出文件…」（桌面端另存为 / 网页与 `--serve` 浏览器下载 `.md`）时才导出外部文件。
+
 ## [1.5.5] - 2026-12-22
 
 > 本次为 1.5.x 小版本（patch 更新）：交付 **1.7.0 海外观察域**（前置实时 Spike、最小只读实现与 **NYSE Rule 7.2 美股交易日历 / EST-EDT 时钟 / 滞后守卫**），覆盖 U.S. Treasury 官方 par/real yield（10Y/2Y/2s10s/10Y TIPS）、CFETS 官方 USD/CNY 中间价、标普500（`100.SPX`）与纳斯达克100（`100.NDX100`）日线与 MA200、国内 QDII ETF（`513500` / `513100` / `159941`）同日同币种 CNY 折溢价核验，以及研判页独立「海外观察」只读子页签与演示适配。**不占用、也不宣称完成原 1.7.0 完整路线图**（S&P 500 / Nasdaq-100 官方指数估值未获许可前保持 `missing / OVERSEAS_INDEX_VALUATION_UNLICENSED`）。

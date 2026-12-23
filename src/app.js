@@ -148,6 +148,7 @@ const state = {
   hs300: { loading: false, loaded: false, data: null, error: null, seq: 0, syncing: false, syncMsg: "" },
   sse50: { loading: false, loaded: false, data: null, error: null, seq: 0, importName: "", importText: "", preview: null, previewError: "", importMessage: "", importBusy: false, importing: false },
   overseas: { loading: false, loaded: false, data: null, error: null, seq: 0 },
+  reportViewer: { list: [], listLoading: false, listError: null, selectedId: "", doc: null, docLoading: false, docError: null, viewMode: "rendered", listSeq: 0, docSeq: 0 },
   detailCode: null,
   detailSheetOpen: false,
   sheetKind: null,
@@ -6335,9 +6336,8 @@ function reportStatusHtml(st) {
     <article class="report-state-card">
       <h3>最近成功报告</h3>
       <p class="report-state-value">${fileName ? esc(dateText || "日期未知") : "还没有报告"}</p>
-      <p class="report-state-meta">${fileName ? `<span class="num" title="${esc(st.latest_report)}">${esc(fileName)}</span>` : "首次生成后会出现在这里。"}</p>
-      <p class="report-state-meta">历史报告 ${finiteNumber(st.report_count) ?? 0} 份</p>
-      ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-open-latest" data-report-path="${esc(st.latest_report)}" title="在资源管理器中显示该报告">在文件夹中显示</button>` : ""}
+      <p class="report-state-meta">历史报告 ${finiteNumber(st.report_count) ?? 0} 份 · 可在下方直接阅读</p>
+      ${fileName ? `<button class="btn btn-quiet btn-sm" id="btn-view-latest" data-report-id="${esc(st.latest_report_date || "")}">查看最新报告</button>` : `<p class="report-state-meta">首次生成后会直接在下方打开。</p>`}
     </article>
   </div>
   ${st.latest_write_error ? `<div class="rs-note" style="color:var(--orange)">latest.md 快照更新失败：${esc(st.latest_write_error)}（按日期的报告已生成）</div>` : ""}`;
@@ -6348,18 +6348,197 @@ function reportPanelHtml() {
     <div id="report-status"><div class="settings-status">读取状态…</div></div>
     <div class="setting-actions" style="margin-top:16px">
       <button class="btn btn-primary btn-sm" id="btn-run-report">${icon("refresh")}立即生成</button>
-      <button class="btn btn-ghost btn-sm" id="btn-open-reports">${icon("external")}打开报告文件夹</button>
     </div>
     <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>`;
+}
+
+function reportReaderBodyHtml() {
+  const rv = state.reportViewer;
+  if (rv.listError && !rv.doc) {
+    return `<div class="rs-card" role="alert"><strong>报告列表读取失败：</strong>${esc(rv.listError)}</div>`;
+  }
+  if (rv.listLoading && !rv.doc && !rv.list.length) {
+    return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在加载历史每日研判报告…</div>`;
+  }
+  if (!rv.list.length && !rv.doc) {
+    return `<div class="report-reader-empty">还没有可查看的每日研判报告。<br>点击上方「立即生成」后，报告将直接在此处展示；需要外部归档时可再按需导出为文件。</div>`;
+  }
+  if (rv.docLoading && (!rv.doc || rv.doc.id !== rv.selectedId)) {
+    return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在打开 ${esc(rv.selectedId ? `${rv.selectedId.slice(0, 4)}-${rv.selectedId.slice(4, 6)}-${rv.selectedId.slice(6, 8)}` : "最新")} 报告…</div>`;
+  }
+  if (rv.docError) {
+    return `<div class="rs-card" role="alert"><strong>读取报告失败：</strong>${esc(rv.docError)}</div>`;
+  }
+  if (!rv.doc) {
+    return `<div class="report-reader-empty">请选择上方日期查看报告内容。</div>`;
+  }
+  if (rv.viewMode === "raw") {
+    return `<pre class="report-md-raw">${esc(rv.doc.content)}</pre>`;
+  }
+  return `<article class="report-md" aria-label="每日研判报告正文">${RM.renderDailyReportMarkdown(rv.doc.content)}</article>`;
+}
+
+function reportReaderCardHtml() {
+  const rv = state.reportViewer;
+  const rendered = rv.viewMode !== "raw";
+  const exportLabel = IS_TAURI ? "导出文件…" : "下载 .md 文件";
+  const folderAction = IS_TAURI
+    ? `<button type="button" class="link-btn" id="btn-open-reports">打开内部存储目录</button>`
+    : "";
+  return `
+    <section class="rs-card report-reader-card" aria-label="每日研判软件内阅读器">
+      <div class="rs-card-head">
+        <span class="rs-card-title">报告阅读</span>
+        <span class="rs-card-sub" id="report-reader-sub">${rv.doc ? `${esc(rv.doc.date)} · ${fmtBytes(rv.doc.size_bytes)}` : "软件内直接查看，按需导出"}</span>
+      </div>
+      <div class="report-reader-bar" id="report-reader-controls" data-render-form>
+        <select class="report-reader-select" id="report-history-select" aria-label="选择历史每日研判报告"></select>
+        <span class="report-reader-meta" id="report-reader-meta"></span>
+        <div class="report-reader-actions">
+          <div class="report-reader-seg" role="group" aria-label="阅读模式">
+            <button type="button" id="btn-report-mode-rendered" class="${rendered ? "active" : ""}" aria-pressed="${rendered}">排版阅读</button>
+            <button type="button" id="btn-report-mode-raw" class="${rendered ? "" : "active"}" aria-pressed="${!rendered}">原始 Markdown</button>
+          </div>
+          <button type="button" class="btn btn-quiet btn-sm" id="btn-copy-report">复制全文</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-export-report">${icon("external")}${exportLabel}</button>
+        </div>
+      </div>
+      <div class="settings-status" id="report-export-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="report-reader-body" id="report-reader-body" data-render-readonly>${reportReaderBodyHtml()}</div>
+      <div class="report-reader-foot">
+        <span>报告默认保存在软件本地数据目录中供随时回看；仅在点击「${exportLabel}」时导出到外部位置。</span>
+        ${folderAction}
+      </div>
+    </section>`;
+}
+
+function updateReportReaderControls() {
+  if (currentPage !== "report") return;
+  const rv = state.reportViewer;
+  const sel = $("#report-history-select");
+  if (sel) {
+    if (!rv.list.length) {
+      sel.innerHTML = `<option value="">暂无历史报告</option>`;
+      sel.disabled = true;
+    } else {
+      sel.disabled = false;
+      sel.innerHTML = rv.list
+        .map((item) => `<option value="${esc(item.id)}"${item.id === rv.selectedId ? " selected" : ""}>${esc(item.date)}（${fmtBytes(item.size_bytes)}）</option>`)
+        .join("");
+    }
+  }
+  const meta = $("#report-reader-meta");
+  if (meta) {
+    meta.textContent = rv.doc && rv.doc.updated_at ? `更新于 ${rv.doc.updated_at}` : (rv.list.length ? `共 ${rv.list.length} 份历史报告` : "");
+  }
+  const sub = $("#report-reader-sub");
+  if (sub) {
+    sub.textContent = rv.doc ? `${rv.doc.date} · ${fmtBytes(rv.doc.size_bytes)}` : "软件内直接查看，按需导出";
+  }
+  const rendered = rv.viewMode !== "raw";
+  const btnR = $("#btn-report-mode-rendered");
+  const btnRaw = $("#btn-report-mode-raw");
+  if (btnR) { btnR.classList.toggle("active", rendered); btnR.setAttribute("aria-pressed", String(rendered)); }
+  if (btnRaw) { btnRaw.classList.toggle("active", !rendered); btnRaw.setAttribute("aria-pressed", String(!rendered)); }
+  const hasDoc = Boolean(rv.doc && rv.doc.content);
+  const copyBtn = $("#btn-copy-report");
+  const expBtn = $("#btn-export-report");
+  if (copyBtn) copyBtn.setAttribute("aria-disabled", hasDoc ? "false" : "true");
+  if (expBtn) expBtn.setAttribute("aria-disabled", hasDoc ? "false" : "true");
+}
+
+function updateReportReaderBody() {
+  if (currentPage !== "report") return;
+  updateReportReaderControls();
+  const body = $("#report-reader-body");
+  if (!body) return;
+  writeReadOnlyHtml(body, reportReaderBodyHtml());
+}
+
+async function loadDailyReportDoc(id) {
+  const rv = state.reportViewer;
+  const seq = ++rv.docSeq;
+  rv.selectedId = id || "";
+  rv.docLoading = true;
+  rv.docError = null;
+  updateReportReaderBody();
+  try {
+    const doc = await inv("read_daily_report", id ? { id } : {});
+    if (seq !== rv.docSeq) return;
+    rv.doc = doc;
+    rv.selectedId = doc && doc.id ? doc.id : rv.selectedId;
+    rv.docError = null;
+  } catch (e) {
+    if (seq !== rv.docSeq) return;
+    rv.doc = null;
+    rv.docError = String(e);
+  } finally {
+    if (seq === rv.docSeq) {
+      rv.docLoading = false;
+      updateReportReaderBody();
+    }
+  }
+}
+
+async function loadDailyReportList(preferId = "") {
+  const rv = state.reportViewer;
+  const seq = ++rv.listSeq;
+  rv.listLoading = true;
+  rv.listError = null;
+  updateReportReaderBody();
+  try {
+    const list = await inv("list_daily_reports");
+    if (seq !== rv.listSeq) return;
+    rv.list = Array.isArray(list) ? list : [];
+    rv.listError = null;
+    rv.listLoading = false;
+    if (!rv.list.length) {
+      rv.selectedId = "";
+      rv.doc = null;
+      rv.docError = null;
+      updateReportReaderBody();
+      return;
+    }
+    const want = preferId && rv.list.some((x) => x.id === preferId)
+      ? preferId
+      : (rv.selectedId && rv.list.some((x) => x.id === rv.selectedId) ? rv.selectedId : rv.list[0].id);
+    await loadDailyReportDoc(want);
+  } catch (e) {
+    if (seq !== rv.listSeq) return;
+    rv.listLoading = false;
+    rv.listError = String(e);
+    updateReportReaderBody();
+  }
+}
+
+function downloadDailyReportInBrowser(doc) {
+  const fileName = RM.dailyReportExportFileName(doc);
+  const blob = new Blob([String(doc.content || "")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return fileName;
 }
 
 function wireReportPanel() {
   const statusBox = $("#report-status");
   const msg = $("#report-msg");
+  const exportMsg = $("#report-export-msg");
   const setMsg = (text, cls = "settings-status") => {
     if (msg && msg.isConnected) {
       msg.textContent = text;
       msg.className = cls;
+    }
+  };
+  const setExportMsg = (text, cls = "settings-status") => {
+    if (exportMsg && exportMsg.isConnected) {
+      exportMsg.textContent = text;
+      exportMsg.className = cls;
     }
   };
   const bindStatusActions = () => {
@@ -6389,11 +6568,10 @@ function wireReportPanel() {
         if (btn && btn.isConnected) setBusyButton(btn, false);
       }
     });
-    $("#btn-open-latest")?.addEventListener("click", () => {
-      const path = $("#btn-open-latest")?.dataset.reportPath || "";
-      inv("reveal_report", { path }).catch((e) => {
-        setMsg("定位失败：" + e, "settings-status err");
-      });
+    $("#btn-view-latest")?.addEventListener("click", async () => {
+      const id = $("#btn-view-latest")?.dataset.reportId || "";
+      await loadDailyReportList(id);
+      $("#report-reader-body")?.scrollIntoView?.({ behavior: motionName === "reduced" ? "auto" : "smooth", block: "start" });
     });
   };
   const refresh = async () => {
@@ -6409,6 +6587,7 @@ function wireReportPanel() {
     }
   };
   refresh();
+  loadDailyReportList();
   $("#btn-run-report")?.addEventListener("click", async () => {
     const btn = $("#btn-run-report");
     if (!msg || !msg.isConnected) return;
@@ -6421,13 +6600,15 @@ function wireReportPanel() {
       btn.setAttribute("aria-busy", "true");
       btn.textContent = "正在生成…";
     }
-    setMsg("正在生成报告（约 5–15 秒）；完成后会刷新最近报告。", "settings-status");
+    setMsg("正在生成每日研判报告（约 5–15 秒）；完成后将直接在下方打开。", "settings-status");
     try {
-      const path = await inv("run_report_now");
-      setMsg(`已生成：${path}`, "settings-status ok");
+      await inv("run_report_now");
       await refresh();
+      const latestId = state.appStatus?.latest_report_date || "";
+      await loadDailyReportList(latestId);
+      setMsg("报告已生成并在下方打开；如需保存外部副本可点击「导出文件…」。", "settings-status ok");
     } catch (e) {
-      setMsg(`生成失败：${e}。可直接再次点击「立即生成」重试；已生成的报告不受影响。`, "settings-status err");
+      setMsg(`生成失败：${e}。可直接再次点击「立即生成」重试；已有历史报告不受影响。`, "settings-status err");
     } finally {
       if (btn && btn.isConnected) {
         btn.removeAttribute("aria-disabled");
@@ -6437,8 +6618,66 @@ function wireReportPanel() {
       }
     }
   });
+  $("#report-history-select")?.addEventListener("change", (ev) => {
+    const id = ev.target && ev.target.value ? String(ev.target.value) : "";
+    if (!id || id === state.reportViewer.selectedId) return;
+    setExportMsg("");
+    loadDailyReportDoc(id);
+  });
+  $("#btn-report-mode-rendered")?.addEventListener("click", () => {
+    if (state.reportViewer.viewMode === "rendered") return;
+    state.reportViewer.viewMode = "rendered";
+    updateReportReaderBody();
+  });
+  $("#btn-report-mode-raw")?.addEventListener("click", () => {
+    if (state.reportViewer.viewMode === "raw") return;
+    state.reportViewer.viewMode = "raw";
+    updateReportReaderBody();
+  });
+  $("#btn-copy-report")?.addEventListener("click", async () => {
+    const doc = state.reportViewer.doc;
+    if (!doc || !doc.content) {
+      setExportMsg("当前没有可复制的报告。", "settings-status");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(doc.content);
+      setExportMsg(`已复制 ${doc.date} 报告全文到剪贴板。`, "settings-status ok");
+    } catch (e) {
+      setExportMsg("剪贴板不可用，可切换「原始 Markdown」手动复制。", "settings-status err");
+    }
+  });
+  $("#btn-export-report")?.addEventListener("click", async (ev) => {
+    const doc = state.reportViewer.doc;
+    if (!doc || !doc.content) {
+      setExportMsg("当前没有可导出的报告。", "settings-status");
+      return;
+    }
+    const btn = ev.currentTarget;
+    if (btn && btn.getAttribute("aria-busy") === "true") return;
+    if (!IS_TAURI) {
+      try {
+        const name = downloadDailyReportInBrowser(doc);
+        setExportMsg(`已下载文件：${name}`, "settings-status ok");
+      } catch (e) {
+        setExportMsg(`下载失败：${e}`, "settings-status err");
+      }
+      return;
+    }
+    if (btn) setBusyButton(btn, true);
+    setExportMsg("请选择导出保存位置…");
+    try {
+      const saved = await inv("export_daily_report", { id: doc.id });
+      if (saved) setExportMsg(`已导出至：${saved}`, "settings-status ok");
+      else setExportMsg("已取消导出。", "settings-status");
+    } catch (e) {
+      setExportMsg(`导出失败：${e}`, "settings-status err");
+    } finally {
+      if (btn && btn.isConnected) setBusyButton(btn, false);
+    }
+  });
   $("#btn-open-reports")?.addEventListener("click", () => inv("open_folder", { kind: "reports" }).catch((e) => {
-    setMsg("打开失败：" + e, "settings-status err");
+    setExportMsg("打开目录失败：" + e, "settings-status err");
   }));
 }
 
@@ -6446,20 +6685,21 @@ function renderReportPage() {
   const pane = $("#tab-report");
   if (!pane) return;
   const reportDescription = IS_DEMO
-    ? "网页预览不生成报告；桌面版每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告并保存在本机 reports 目录。"
+    ? "网页预览展示演示报告；桌面版每个交易日 16:10 自动生成并保存在软件内供随时阅读，需要时可导出为文件。"
     : IS_SERVE
-      ? "每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告，保存在本机 reports 目录；计划任务请在桌面版设置。"
-      : "每个交易日 16:10（工作日触发；非交易日自动跳过）生成 Markdown 报告，保存在本机 reports 目录。";
-  const reportCardSub = "每个交易日 16:10 · Markdown";
+      ? "可在软件内直接查看历史每日研判报告并按需下载导出；计划任务请在桌面版设置。"
+      : "每个交易日 16:10（工作日触发；非交易日自动跳过）自动生成每日研判，可在软件内直接阅读历史报告，需要时再导出为文件。";
+  const reportCardSub = "每个交易日 16:10 · 软件内阅读";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
     <section class="rs-card">
       <div class="rs-card-head">
-        <span class="rs-card-title">任务与最近报告</span>
+        <span class="rs-card-title">任务与生成</span>
         <span class="rs-card-sub">${reportCardSub}</span>
       </div>
       ${reportPanelHtml()}
-    </section>`;
+    </section>
+    ${reportReaderCardHtml()}`;
   wireReportPanel();
 }
 

@@ -1194,3 +1194,40 @@ test("1.7.0 overseasResearchView preserves dual timezones, unlicensed valuation 
     assert.ok(!text.includes(banned), `演示海外快照不得包含禁用词: ${banned}`);
   }
 });
+
+test("daily report Markdown renderer formats headings, tables, blockquotes, lists, bold/code and escapes XSS", async () => {
+  const md = [
+    "# 拾穗 · 每日研判 2026-12-22",
+    "",
+    "> ⚠️ 缓存回退提示 <script>alert(1)</script>",
+    "",
+    "## 一、市场观察",
+    "",
+    "| 指标 | 数值 |",
+    "| --- | --- |",
+    "| **温度** | `52.0` <img src=x onerror=alert(2)> |",
+    "",
+    "- 条目一：**加粗**与`代码`",
+    "- 条目二",
+    "",
+    "---",
+  ].join("\n");
+  const html = RM.renderDailyReportMarkdown(md);
+  assert.match(html, /<h1>拾穗 · 每日研判 2026-12-22<\/h1>/);
+  assert.match(html, /<blockquote class="report-md-quote warn">⚠️ 缓存回退提示 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/blockquote>/);
+  assert.match(html, /<table class="report-md-table"><thead><tr><th>指标<\/th><th>数值<\/th><\/tr><\/thead><tbody><tr><td><strong>温度<\/strong><\/td><td><code>52\.0<\/code> &lt;img src=x onerror=alert\(2\)&gt;<\/td><\/tr><\/tbody><\/table>/);
+  assert.match(html, /<ul class="report-md-list"><li>条目一：<strong>加粗<\/strong>与<code>代码<\/code><\/li><li>条目二<\/li><\/ul>/);
+  assert.match(html, /<hr class="report-md-hr">/);
+  assert.ok(!html.includes("<script>"), "必须转义 script 标签");
+  assert.ok(!html.includes("<img "), "必须转义 img 标签");
+
+  assert.equal(RM.dailyReportExportFileName({ date: "2026-12-22" }), "拾穗-每日研判-2026-12-22.md");
+  const { adapter } = makeDemoAdapter();
+  const list = await adapter.invoke("list_daily_reports", {});
+  assert.ok(Array.isArray(list) && list.length >= 2);
+  const latest = await adapter.invoke("read_daily_report", {});
+  assert.equal(latest.id, list[0].id);
+  assert.ok(latest.content.includes("拾穗 · 每日研判"));
+  const older = await adapter.invoke("read_daily_report", { id: list[1].id });
+  assert.equal(older.id, list[1].id);
+});

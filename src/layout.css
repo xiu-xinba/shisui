@@ -1138,6 +1138,35 @@ ol.update-steps-bar li[data-state="done"] { color: var(--label-2); }
 .report-state-card .btn { margin-top: 8px; }
 .report-state-card .settings-status { overflow-wrap: anywhere; }
 @media (max-width: 860px) { .report-state-grid { grid-template-columns: minmax(0, 1fr); } }
+/* 每日研判：软件内报告阅读器 */
+.report-reader-card { margin-top: 14px; }
+.report-reader-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--hairline); }
+.report-reader-select { min-width: 210px; max-width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); color: var(--label); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.report-reader-meta { color: var(--label-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.report-reader-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.report-reader-seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-control); overflow: hidden; background: var(--surface-2); }
+.report-reader-seg button { padding: 4px 10px; border: 0; background: transparent; color: var(--label-2); font-size: 12px; cursor: pointer; }
+.report-reader-seg button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.report-reader-body { min-height: 160px; }
+.report-reader-empty { padding: 28px 16px; text-align: center; color: var(--label-3); font-size: 13px; line-height: 1.7; border: 1px dashed var(--hairline); border-radius: var(--radius-card); }
+.report-md { max-width: 960px; color: var(--label); font-size: 13.5px; line-height: 1.75; overflow-wrap: anywhere; }
+.report-md h1 { margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid var(--hairline); font: 650 20px/1.35 var(--serif); color: var(--label); }
+.report-md h2 { margin: 22px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--hairline); font: 650 16px/1.35 var(--serif); color: var(--label); }
+.report-md h3 { margin: 16px 0 8px; font: 600 14px/1.4 var(--serif); color: var(--label); }
+.report-md h4 { margin: 12px 0 6px; font: 600 13px/1.4 var(--sans); color: var(--label-2); }
+.report-md p { margin: 8px 0; }
+.report-md code { padding: 1px 5px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--hairline); font-family: var(--mono); font-size: 12px; }
+.report-md-quote { margin: 10px 0; padding: 9px 12px; border-left: 3px solid var(--border); border-radius: 0 var(--radius-control) var(--radius-control) 0; background: var(--surface-2); color: var(--label-2); font-size: 12.5px; line-height: 1.65; }
+.report-md-quote.warn { border-left-color: var(--orange); color: var(--label); }
+.report-md-list { margin: 8px 0 10px; padding-left: 20px; }
+.report-md-list li { margin: 4px 0; }
+.report-md-hr { border: 0; border-top: 1px solid var(--hairline); margin: 16px 0; }
+.report-md-table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.report-md-table th, .report-md-table td { padding: 7px 10px; border: 1px solid var(--hairline); text-align: left; vertical-align: top; }
+.report-md-table th { background: var(--surface-2); color: var(--label-2); font-weight: 600; white-space: nowrap; }
+.report-md-raw { margin: 0; padding: 14px; border: 1px solid var(--hairline); border-radius: var(--radius-control); background: var(--surface-2); color: var(--label); font: 12px/1.65 var(--mono); white-space: pre-wrap; word-break: break-word; overflow-x: auto; max-height: 68vh; }
+.report-reader-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--hairline); color: var(--label-3); font-size: 11.5px; }
+@media (max-width: 720px) { .report-reader-actions { margin-left: 0; width: 100%; } .report-reader-select { width: 100%; } }
 .about-line { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; padding: 10px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; }
 .about-line:last-child { border-bottom: 0; }
 .about-line span:first-child { flex: none; color: var(--label-3); }

@@ -1296,6 +1296,159 @@
     };
   }
 
+  /** 安全 HTML 转义（纯函数，用于软件内每日研判 Markdown 渲染，杜绝原始 HTML/脚本注入）。 */
+  function escMdHtml(text) {
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  /** 行内 Markdown 渲染：先全量转义 HTML，再仅解析 `code` 与 **bold**，绝不渲染原始标签或不受信任链接。 */
+  function renderMdInline(raw) {
+    const escaped = escMdHtml(raw);
+    const parts = escaped.split("`");
+    let out = "";
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i % 2 === 1 && i < parts.length - 1) {
+        out += `<code>${parts[i]}</code>`;
+      } else {
+        const chunk = i % 2 === 1 ? "`" + parts[i] : parts[i];
+        out += chunk.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+      }
+    }
+    return out;
+  }
+
+  function splitMdTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((c) => c.trim());
+  }
+
+  function isMdTableSeparator(line) {
+    const t = String(line ?? "").trim();
+    return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(t);
+  }
+
+  /**
+   * 将每日研判 Markdown 转为软件内只读安全 HTML（纯函数，Node 可测）。
+   * 支持：h1~h4、引用块（含 ⚠️ 提示态）、管道表格（可横向滚动）、无序/有序列表、分割线、段落、加粗与行内代码。
+   */
+  function renderDailyReportMarkdown(md) {
+    const source = String(md ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (!source.trim()) return "";
+    const lines = source.split("\n");
+    const blocks = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+      // 分割线
+      if (/^-{3,}$/.test(trimmed) || /^\*{3,}$/.test(trimmed)) {
+        blocks.push('<hr class="report-md-hr">');
+        i += 1;
+        continue;
+      }
+      // 标题 h1~h4
+      const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+      if (hMatch) {
+        const level = hMatch[1].length;
+        blocks.push(`<h${level}>${renderMdInline(hMatch[2].trim())}</h${level}>`);
+        i += 1;
+        continue;
+      }
+      // 管道表格（首行含 | 且次行为分隔行）
+      if (trimmed.includes("|") && i + 1 < lines.length && isMdTableSeparator(lines[i + 1])) {
+        const headers = splitMdTableRow(trimmed);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          rows.push(splitMdTableRow(lines[i]));
+          i += 1;
+        }
+        const ths = headers.map((h) => `<th>${renderMdInline(h)}</th>`).join("");
+        const trs = rows
+          .map((cells) => {
+            const tds = headers
+              .map((_, idx) => `<td>${renderMdInline(cells[idx] ?? "")}</td>`)
+              .join("");
+            return `<tr>${tds}</tr>`;
+          })
+          .join("");
+        blocks.push(`<div class="table-scroll" tabindex="0"><table class="report-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        continue;
+      }
+      // 引用块
+      if (/^>\s?/.test(trimmed)) {
+        const qLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        const warn = qLines.some((q) => q.includes("⚠️"));
+        blocks.push(`<blockquote class="report-md-quote${warn ? " warn" : ""}">${qLines.map((q) => renderMdInline(q)).join("<br>")}</blockquote>`);
+        continue;
+      }
+      // 无序列表
+      if (/^[-*]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^[-*]\s+/, ""));
+          i += 1;
+        }
+        blocks.push(`<ul class="report-md-list">${items.map((it) => `<li>${renderMdInline(it)}</li>`).join("")}</ul>`);
+        continue;
+      }
+      // 有序列表
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
+          i += 1;
+        }
+        blocks.push(`<ol class="report-md-list">${items.map((it) => `<li>${renderMdInline(it)}</li>`).join("")}</ol>`);
+        continue;
+      }
+      // 普通段落
+      const pLines = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (
+          !cur ||
+          /^(#{1,4})\s+/.test(cur) ||
+          /^-{3,}$/.test(cur) ||
+          /^>\s?/.test(cur) ||
+          /^[-*]\s+/.test(cur) ||
+          /^\d+\.\s+/.test(cur) ||
+          (cur.includes("|") && i + 1 < lines.length && isMdTableSeparator(lines[i + 1]))
+        ) {
+          break;
+        }
+        pLines.push(cur);
+        i += 1;
+      }
+      if (pLines.length) {
+        blocks.push(`<p>${pLines.map((p) => renderMdInline(p)).join("<br>")}</p>`);
+      } else {
+        i += 1;
+      }
+    }
+    return blocks.join("\n");
+  }
+
+  function dailyReportExportFileName(doc) {
+    const rawDate = String(doc?.date ?? doc?.id ?? "").replace(/[^0-9-]/g, "");
+    return rawDate ? `拾穗-每日研判-${rawDate}.md` : "拾穗-每日研判.md";
+  }
+
   return {
     fmtPct,
     researchActionPolicy,
@@ -1319,6 +1472,8 @@
     packStatusView,
     packHealthView,
     overseasResearchView,
+    renderDailyReportMarkdown,
+    dailyReportExportFileName,
     compassMetricLabel,
     compassReasonLabel,
     compassStateLabel,

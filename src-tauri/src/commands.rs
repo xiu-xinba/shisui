@@ -215,6 +215,19 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         }
         "check_update" => out(crate::check_update().await?),
         "run_report_now" => out(crate::run_report_now().await?),
+        "list_daily_reports" => {
+            let result = tokio::task::spawn_blocking(crate::core::report::list_daily_reports)
+                .await
+                .map_err(|e| format!("DAILY_REPORT_LIST_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "read_daily_report" => {
+            let id: Option<String> = opt(&args, &["id"], "id")?;
+            let result = tokio::task::spawn_blocking(move || crate::core::report::read_daily_report(id))
+                .await
+                .map_err(|e| format!("DAILY_REPORT_READ_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
         "set_daily_task" => {
             let enabled: bool = req(&args, &["enabled"], "enabled")?;
             out(crate::set_daily_task(enabled).await?)
@@ -237,7 +250,8 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         | "save_research_bundle" | "export_research_bundle" | "export_evidence_pack"
         | "import_research_bundle" | "parse_financial_text" | "save_financial_report"
         | "prepare_update" | "install_update" | "exit_app" | "hide_to_tray"
-        | "preview_sse50_financials_csv" | "import_sse50_financials_csv" => {
+        | "preview_sse50_financials_csv" | "import_sse50_financials_csv"
+        | "export_daily_report" => {
             unsupported(cmd)
         }
         other => Err(format!("未知命令：{other}")),
@@ -310,6 +324,8 @@ wrapper!(get_data_source_tokens);
 wrapper!(set_data_source_token, provider: String, token: String);
 wrapper!(check_update);
 wrapper!(run_report_now);
+wrapper!(list_daily_reports);
+wrapper!(read_daily_report, id: Option<String>);
 wrapper!(set_daily_task, enabled: bool);
 wrapper!(open_folder, kind: String);
 wrapper!(reveal_report, path: String);

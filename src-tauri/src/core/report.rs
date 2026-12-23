@@ -4,10 +4,12 @@
 //! 1.2.13 起市场结论全部来自 `valuation::MarketReview`（规则版本/状态/原因码），
 //! 本文件只负责排版；技术指标归入「技术观察」，不输出加减仓或仓位比例。
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
 
 use crate::core::data::{self, MarketSnapshot};
 use crate::core::signals::{self, TechView};
@@ -219,6 +221,201 @@ pub fn latest_write_error() -> Option<String> {
     } else {
         Some(trimmed)
     }
+}
+
+/// 单个每日研判报告最大可读字节数（2 MiB），防止异常大文件耗尽内存。
+pub const MAX_REPORT_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyReportItem {
+    /// 8 位日期标识（`YYYYMMDD`），仅含 ASCII 数字。
+    pub id: String,
+    /// 人类可读日期（`YYYY-MM-DD`）。
+    pub date: String,
+    /// 内部文件名（`report_YYYYMMDD.md`）。
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyReportDoc {
+    pub id: String,
+    pub date: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub updated_at: Option<String>,
+    pub content: String,
+}
+
+/// 严格校验报告 ID：只接受 `YYYYMMDD` 或 `YYYY-MM-DD` 的有效日历日期，
+/// 拒绝路径分隔符、`..`、控制字符与任意文件名。
+pub fn normalize_report_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let digits = if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.to_string()
+    } else if trimmed.len() == 10 {
+        let bytes = trimmed.as_bytes();
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            format!("{}{}{}", &trimmed[0..4], &trimmed[5..7], &trimmed[8..10])
+        } else {
+            return Err("报告日期编号无效（需 YYYYMMDD 或 YYYY-MM-DD）".to_string());
+        }
+    } else {
+        return Err("报告日期编号无效（需 YYYYMMDD 或 YYYY-MM-DD）".to_string());
+    };
+    NaiveDate::parse_from_str(&digits, "%Y%m%d")
+        .map_err(|_| "报告日期编号不是有效日期".to_string())?;
+    Ok(digits)
+}
+
+fn format_report_date(id: &str) -> String {
+    format!("{}-{}-{}", &id[0..4], &id[4..6], &id[6..8])
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_modified_cst(meta: &std::fs::Metadata) -> Option<String> {
+    let mtime = meta.modified().ok()?;
+    let dt: chrono::DateTime<chrono::Utc> = mtime.into();
+    let offset = chrono::FixedOffset::east_opt(8 * 3600)?;
+    Some(dt.with_timezone(&offset).format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// 列出指定 `reports` 目录下的所有合法每日研判报告（按日期倒序，最新在前）。
+pub fn list_daily_reports_in(reports_dir: &Path) -> Result<Vec<DailyReportItem>, String> {
+    if !reports_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let dir_meta = std::fs::symlink_metadata(reports_dir)
+        .map_err(|e| format!("读取报告目录元信息失败：{e}"))?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err("报告目录无效或为符号链接，拒绝读取".to_string());
+    }
+    let entries =
+        std::fs::read_dir(reports_dir).map_err(|e| format!("读取报告目录失败：{e}"))?;
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_prefix("report_").and_then(|s| s.strip_suffix(".md")) else {
+            continue;
+        };
+        if stem.len() != 8 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(id) = normalize_report_id(stem) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_REPORT_READ_BYTES {
+            continue;
+        }
+        items.push(DailyReportItem {
+            date: format_report_date(&id),
+            id,
+            file_name: name,
+            size_bytes: meta.len(),
+            updated_at: format_modified_cst(&meta),
+        });
+    }
+    items.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(items)
+}
+
+/// 从指定 `reports` 目录安全读取单份每日研判报告；`id` 为 `None` 时自动读取最新一份。
+pub fn read_daily_report_in(
+    reports_dir: &Path,
+    id: Option<&str>,
+) -> Result<DailyReportDoc, String> {
+    let target_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_report_id(raw)?,
+        None => {
+            let list = list_daily_reports_in(reports_dir)?;
+            list.into_iter()
+                .next()
+                .map(|item| item.id)
+                .ok_or_else(|| "暂无可查看的每日研判报告".to_string())?
+        }
+    };
+    let file_name = format!("report_{target_id}.md");
+    let path = reports_dir.join(&file_name);
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|_| format!("未找到日期为 {} 的每日研判报告", format_report_date(&target_id)))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err("报告文件不是常规文件或为符号链接，拒绝读取".to_string());
+    }
+    if meta.len() > MAX_REPORT_READ_BYTES {
+        return Err("报告文件超过 2MB 上限，拒绝读取".to_string());
+    }
+    let root_canon = reports_dir
+        .canonicalize()
+        .map_err(|e| format!("报告目录不可用：{e}"))?;
+    let file_canon = path
+        .canonicalize()
+        .map_err(|e| format!("报告文件不可访问：{e}"))?;
+    if !file_canon.starts_with(&root_canon) {
+        return Err("报告文件路径越界，拒绝读取".to_string());
+    }
+    let file = std::fs::File::open(&file_canon).map_err(|e| format!("打开报告失败：{e}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_REPORT_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取报告内容失败：{e}"))?;
+    if buf.len() as u64 > MAX_REPORT_READ_BYTES {
+        return Err("报告文件超过 2MB 上限，拒绝读取".to_string());
+    }
+    let content = String::from_utf8(buf).map_err(|_| "报告文件不是有效的 UTF-8 文本".to_string())?;
+    Ok(DailyReportDoc {
+        date: format_report_date(&target_id),
+        id: target_id,
+        file_name,
+        size_bytes: meta.len(),
+        updated_at: format_modified_cst(&meta),
+        content,
+    })
+}
+
+/// 将已读取的每日研判报告原子导出到用户指定本地路径（拒绝 UNC/设备路径与符号链接目标）。
+pub fn export_daily_report_to(dest: &Path, doc: &DailyReportDoc) -> Result<String, String> {
+    if store::is_disallowed_local_path(dest, dest.to_str()) {
+        return Err("拒绝导出到网络共享或设备路径（UNC）".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if is_symlink_or_reparse(&meta) || meta.is_dir() {
+            return Err("导出目标为目录或符号链接，拒绝覆盖".to_string());
+        }
+    }
+    store::write_atomic(dest, doc.content.as_bytes())
+        .map_err(|e| format!("导出报告失败：{e:#}"))?;
+    Ok(dest.display().to_string())
+}
+
+pub fn list_daily_reports() -> Result<Vec<DailyReportItem>, String> {
+    list_daily_reports_in(&store::data_dir().join("reports"))
+}
+
+pub fn read_daily_report(id: Option<String>) -> Result<DailyReportDoc, String> {
+    read_daily_report_in(&store::data_dir().join("reports"), id.as_deref())
 }
 
 fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
@@ -1669,5 +1866,59 @@ mod hs300_report_tests {
             pack_md.contains("| 本地 Pack | pack-20261221（as_of 2026-12-21，manifest sha256 deadbeef1234） |"),
             "{pack_md}"
         );
+    }
+
+    #[test]
+    fn list_read_and_export_daily_reports_enforce_id_bounds_and_sorting() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("report-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let reports_dir = root.join("reports");
+        std::fs::create_dir_all(&reports_dir).unwrap();
+
+        // 空目录返回空列表；读取最新返回友好提示。
+        assert!(list_daily_reports_in(&reports_dir).unwrap().is_empty());
+        assert!(read_daily_report_in(&reports_dir, None).is_err());
+
+        // 写入多份报告 + 非法文件名 + 无效日期 + 超过 2MB 文件。
+        std::fs::write(reports_dir.join("report_20261219.md"), "# 拾穗 · 每日研判 2026-12-19\n旧版").unwrap();
+        std::fs::write(reports_dir.join("report_20261222.md"), "# 拾穗 · 每日研判 2026-12-22\n新版").unwrap();
+        std::fs::write(reports_dir.join("latest.md"), "ignored").unwrap();
+        std::fs::write(reports_dir.join("report_20260230.md"), "invalid date").unwrap();
+        std::fs::write(reports_dir.join("report_20261220.md"), vec![b'a'; (MAX_REPORT_READ_BYTES as usize) + 16]).unwrap();
+        std::fs::write(root.join("holdings.json"), r#"[{"code":"510300"}]"#).unwrap();
+
+        let list = list_daily_reports_in(&reports_dir).unwrap();
+        assert_eq!(list.len(), 2, "只应列出合法且不超限的报告：{list:?}");
+        assert_eq!(list[0].id, "20261222");
+        assert_eq!(list[0].date, "2026-12-22");
+        assert_eq!(list[1].id, "20261219");
+
+        // None 默认读最新；同时支持 YYYYMMDD 与 YYYY-MM-DD。
+        let latest = read_daily_report_in(&reports_dir, None).unwrap();
+        assert_eq!(latest.id, "20261222");
+        assert!(latest.content.contains("新版"));
+        let by_dash = read_daily_report_in(&reports_dir, Some("2026-12-19")).unwrap();
+        assert_eq!(by_dash.id, "20261219");
+        assert!(by_dash.content.contains("旧版"));
+
+        // 路径穿越、非法编号、超限文件一律拒绝。
+        for bad in ["../holdings.json", "latest.md", "20261222/../../x", "20260230", "20261220"] {
+            assert!(
+                read_daily_report_in(&reports_dir, Some(bad)).is_err(),
+                "应拒绝非法或超限报告读取：{bad}"
+            );
+        }
+
+        // 导出原子写入成功且拒绝 UNC 路径与目录目标。
+        let out_file = root.join("exported.md");
+        let saved = export_daily_report_to(&out_file, &latest).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), latest.content);
+        assert!(saved.ends_with("exported.md"));
+        assert!(export_daily_report_to(Path::new(r"\\evil\share\out.md"), &latest).is_err());
+        assert!(export_daily_report_to(&reports_dir, &latest).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

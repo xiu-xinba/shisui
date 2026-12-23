@@ -1518,6 +1518,36 @@ async fn run_report_now() -> Result<String, String> {
     }
 }
 
+/// 按需将指定日期的每日研判报告导出为用户选择的本地文件（桌面端原生「另存为」对话框）。
+#[tauri::command]
+async fn export_daily_report(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let doc = core::report::read_daily_report(Some(id))?;
+        let default_name = format!("拾穗-每日研判-{}.md", doc.date);
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("Markdown 报告", &["md"])
+            .add_filter("纯文本", &["txt"])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let dest = picked
+            .into_path()
+            .map_err(|e| format!("读取导出路径失败：{e}"))?;
+        let saved = core::report::export_daily_report_to(&dest, &doc)?;
+        Ok(Some(saved))
+    })
+    .await
+    .map_err(|e| format!("导出报告线程异常退出：{e}"))?
+}
+
 /// 计划任务开关进行中标记：防止连续点击重复提交 schtasks（进程等待较慢）。
 static TASK_OP_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1827,6 +1857,9 @@ fn main() {
             commands::get_data_source_tokens,
             commands::set_data_source_token,
             commands::run_report_now,
+            commands::list_daily_reports,
+            commands::read_daily_report,
+            export_daily_report,
             commands::set_daily_task,
             commands::open_folder,
             commands::reveal_report,
