@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **本机网页版启动入口 `--serve-web`（未发布，未改版本号）**：固定使用真实用户数据目录 `%APPDATA%\ashare-quant`，可直接由桌面快捷方式启动；默认随机端口仅绑定 `127.0.0.1`，通过默认浏览器打开 `http://127.0.0.1:<port>/`（token 不进入 URL，不弹出控制台）；前端资源由 Tauri `generate_context!()` 内嵌到 exe，不再依赖仓库/安装目录旁的 `src/`。
+- **桌面版 ↔ 网页版跨进程单写者锁**：桌面壳与 `--serve-web` 共用数据目录 `.serve.lock`（桌面壳在单实例检查后、WebView2 创建前获取并全程持有）；网页版被桌面版占用时原生提示并退出 1，桌面版被网页版占用时原生提示并退出 2；普通 `--serve --data-dir <隔离目录>` 的隔离语义与既有行为不变。
+- **网页版 presence 自动退出**：仅网页模式注入 presence meta 与 `src/serve-presence.js`，页面通过带 token 的 `GET /api/serve-presence` SSE 流登记活跃标签（500ms 服务端心跳）；最后一个标签页断开后经 2.5s 重连宽限自动关闭服务、释放锁并以 0 退出；支持多标签、刷新/重连不误退、崩溃/RST 无 pagehide 退出；不使用 `setInterval`/后台页面定时器。
+- **测试与验收支撑**：新增 Rust 单测（模式/参数/锁互斥/presence 状态机/内嵌资源与安全边界）、Node 测试 `tests/serve-presence.test.js`（presence 页面生命周期）、真实进程脚本 `scripts/test_serve_web.ps1`（隔离 `%APPDATA%`；多连接、宽限重连、锁冲突退出码、RST 断开、退出后重启）并接入 `scripts/test.ps1 -Smoke`。
+
 ## [1.5.7.1] - 2026-12-23
 
 > 四段小步修订（不升三段号、不打 tag，直推本地签名更新源）：设置页改为全屏独立展示并移除设置导航图标。

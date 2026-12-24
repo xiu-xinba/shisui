@@ -242,6 +242,19 @@ Shisui.exe --serve --data-dir <隔离目录> [--web-dir src] [--open]
 - 网页模式不含：截图 OCR、文件选择、研报工作台写盘/财报、上证50 手工财报 CSV 导入（`preview_sse50_financials_csv` / `import_sse50_financials_csv`）、更新安装、计划任务；这些命令在 serve 下直接返回不支持。研判页「沪深300研究」（`get_hs300_research`）与「上证50研究」（`get_sse50_research`）只读证据通过 `/api/invoke` 读取隔离数据目录，手动同步走显式命令；普通浏览器 demo 明确显示演示/缺失状态且拒绝写入。
 - AI Key 由服务端按档案解析，不写入浏览器存储。
 
+#### 本机网页版入口（`--serve-web`，未发布）
+
+面向桌面快捷方式的真正本机网页版启动模式（本轮仅本地实现与验证，**不改版本号、不发布、不替换安装目录或桌面快捷方式**）：
+
+```powershell
+Shisui.exe --serve-web [--port <端口>] [--no-open] [--open]
+```
+
+- **数据目录与互斥**：固定使用真实用户数据目录 `%APPDATA%\ashare-quant`，不接受 `--data-dir` 绕过。桌面版与网页版共用数据目录 `.serve.lock` 单写者锁（全程持有，进程退出自动释放）；网页版遇桌面版占用时会弹出原生 MessageBox 并退出 1，桌面版在单实例检查之后、创建 WebView2 之前获取同一把锁，遇网页版占用时原生提示并退出 2，绝不静默并发写。再次启动已运行的桌面版仍由既有单实例插件聚焦已有窗口。
+- **内嵌前端资源**：由 `tauri::generate_context!()` 内嵌到 exe，不依赖安装目录旁的 `src/`，也不接受 `--web-dir`；静态文件沿用路径清理、扩展名白名单、CSP 与 token `<meta>` 注入，token 不进入 URL。默认随机端口只绑定 `127.0.0.1`，通过 `explorer.exe` 打开默认浏览器；release 无控制台窗口，启动错误写 stderr 并弹原生错误框。
+- **浏览器页面 presence 与自动退出**：仅 `--serve-web` 的首页会额外注入 `<meta name="shisui-serve-presence">` 与 `/serve-presence.js`；页面以 token 请求头建立同源流式 `GET /api/serve-presence`（SSE 心跳 500ms，不使用 `setInterval`/页面心跳定时器）。每个标签页一条连接；最后一个连接断开后宽限 2.5s 再优雅关闭 listener、释放锁并以 0 退出。宽限内刷新/重连会取消退出；多标签只关一个不退出；浏览器崩溃/RST/连接静默断开依赖 TCP 关闭与下一次 SSE 心跳写失败触发计数归零。普通 `--serve` 不注入、不启用 presence，原有隔离语义与测试保持不变。
+- **自动化测试参数**：`--no-open` 仅供测试（正常启动默认打开默认浏览器）；`SHISUI_SERVE_WEB_NO_DIALOG=1` / `SHISUI_DESKTOP_NO_DIALOG=1` 仅用于测试抑制 MessageBox，生产使用不要设置。真实进程集成测试：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test_serve_web.ps1 -ExePath <shisui.exe> [-TestDesktopConflict]`（使用隔离的 `%APPDATA%`，不触碰真实持仓）。
+
 ### CLI 自检与研究数据命令（v1.5.2）
 
 ```bash
