@@ -10,10 +10,10 @@ Unicode true
   !define PRODUCT_VERSION "1.5.7"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.5.7.1"
+  !define PRODUCT_VERSION4 "1.5.7.2"
 !endif
 !ifndef PRODUCT_VERSION_FULL
-  !define PRODUCT_VERSION_FULL "1.5.7.1"
+  !define PRODUCT_VERSION_FULL "1.5.7.2"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"

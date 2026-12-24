@@ -242,9 +242,9 @@ Shisui.exe --serve --data-dir <隔离目录> [--web-dir src] [--open]
 - 网页模式不含：截图 OCR、文件选择、研报工作台写盘/财报、上证50 手工财报 CSV 导入（`preview_sse50_financials_csv` / `import_sse50_financials_csv`）、更新安装、计划任务；这些命令在 serve 下直接返回不支持。研判页「沪深300研究」（`get_hs300_research`）与「上证50研究」（`get_sse50_research`）只读证据通过 `/api/invoke` 读取隔离数据目录，手动同步走显式命令；普通浏览器 demo 明确显示演示/缺失状态且拒绝写入。
 - AI Key 由服务端按档案解析，不写入浏览器存储。
 
-#### 本机网页版入口（`--serve-web`，未发布）
+#### 本机网页版入口（`--serve-web`，v1.5.7.2 起提供）
 
-面向桌面快捷方式的真正本机网页版启动模式（本轮仅本地实现与验证，**不改版本号、不发布、不替换安装目录或桌面快捷方式**）：
+面向桌面快捷方式的本机网页版启动模式（v1.5.7.2 起随安装包提供；桌面快捷方式可将目标设为 `<安装目录>\Shisui.exe`、参数 `--serve-web`）：
 
 ```powershell
 Shisui.exe --serve-web [--port <端口>] [--no-open] [--open]
