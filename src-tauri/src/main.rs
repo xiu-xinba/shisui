@@ -20,6 +20,9 @@ use core::ocr::{OcrLine, OcrPreviewRow};
 use core::signals::TechView;
 use core::store::Holding;
 
+/// 桌面壳全程持有的数据目录单写者锁；与 `--serve-web` 共用同一 `.serve.lock`。
+static DESKTOP_DATA_DIR_LOCK: OnceLock<core::store::ServeDataDirLock> = OnceLock::new();
+
 // CLI 模式把报告状态辅助函数放在 cli 模块；这里导入以保持既有调用点与测试不变。
 use cli::{record_report_failure, record_report_success};
 #[cfg(test)]
@@ -1741,7 +1744,7 @@ fn main() {
         }
         return;
     }
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
@@ -1888,8 +1891,24 @@ fn main() {
             prepare_update,
             install_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    // Single-instance 已在 build() 内处理重复桌面启动（聚焦已有窗口并 exit 0）。
+    // 主实例在创建 WebView2/窗口之前获取与 --serve-web 共用的数据目录单写者锁：
+    // 网页版占用同一 APPDATA 时明确提示并退出，绝不让 WebView2 先以资源占用错误失败。
+    match serve::acquire_desktop_data_dir_lock(&core::store::default_app_data_dir()) {
+        Ok((_, lock)) => {
+            let _ = DESKTOP_DATA_DIR_LOCK.set(lock);
+        }
+        Err(e) => {
+            eprintln!("desktop data-dir lock failed: {e}");
+            if std::env::var_os("SHISUI_DESKTOP_NO_DIALOG").is_none() {
+                serve::show_native_error("拾穗 · 桌面版无法启动", &e);
+            }
+            std::process::exit(2);
+        }
+    }
+    app.run(|_app_handle, _event| {});
 }
 
 
@@ -2639,4 +2658,3 @@ mod ai_response_tests {
         server.join().unwrap();
     }
 }
-

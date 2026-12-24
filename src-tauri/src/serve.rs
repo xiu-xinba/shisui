@@ -4,16 +4,20 @@
 //! 静态页注入 token meta，API 校验 token/Host/Origin；不做 CORS。
 //! 业务命令统一走 [`crate::commands::dispatch`]。
 
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use futures_util::stream;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE, EXPECT, HOST, ORIGIN};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// 早拒响应最多后台排空的请求体；超出即停止，避免早拒路径变成无上限读取。
@@ -21,9 +25,150 @@ const EARLY_REJECT_DRAIN_LIMIT: usize = 64 * 1024;
 /// 早拒响应后台排空的总超时；超时后放弃并关闭连接。
 const EARLY_REJECT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const TOKEN_HEADER: &str = "x-shisui-token";
+/// 网页版 presence 全部断开后的重连宽限（2–5s：刷新/页内跳转不误退）。
+const WEB_PRESENCE_GRACE: Duration = Duration::from_millis(2500);
+/// presence 流心跳间隔；客户端崩溃/静默断开后，下一次写入失败触发连接释放。
+const WEB_PRESENCE_HEARTBEAT: Duration = Duration::from_millis(500);
+/// 统一响应体：普通响应是 `Full`，presence 路由是 SSE 流式 body。
+type ServeBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+/// 网页模式的内嵌静态资源来源（生产为 Tauri context 内嵌的 `src/`）。
+pub trait EmbeddedAssetSource: Send + Sync {
+    fn get(&self, path: &str) -> Option<Vec<u8>>;
+}
+
+/// Tauri `generate_context!()` 内嵌的前端资源；不依赖安装目录旁边的 `src/`。
+pub struct TauriEmbeddedAssets {
+    context: Arc<tauri::Context<tauri::Wry>>,
+}
+
+impl TauriEmbeddedAssets {
+    pub fn new() -> Result<Self, String> {
+        let context = tauri::generate_context!();
+        Ok(Self {
+            context: Arc::new(context),
+        })
+    }
+}
+
+impl EmbeddedAssetSource for TauriEmbeddedAssets {
+    fn get(&self, path: &str) -> Option<Vec<u8>> {
+        let key = tauri::utils::assets::AssetKey::from(Path::new(path));
+        self.context
+            .assets()
+            .get(&key)
+            .map(|content| content.into_owned())
+    }
+}
+
+/// 校验网页模式启动所必需的内嵌/静态资源。
+pub fn validate_web_assets(assets: &dyn EmbeddedAssetSource) -> Result<(), String> {
+    if assets.get("index.html").is_none() {
+        return Err("WEB_ASSETS_MISSING_INDEX：内嵌前端资源缺少 index.html".to_string());
+    }
+    if assets.get("serve-presence.js").is_none() {
+        return Err("WEB_ASSETS_MISSING_PRESENCE_SCRIPT：内嵌前端资源缺少 serve-presence.js".to_string());
+    }
+    Ok(())
+}
+
+/// 活跃网页连接状态：首次连接前不退出；归零后经过宽限期只请求退出一次。
+struct PresenceState {
+    active: usize,
+    zero_since: Option<Instant>,
+    shutdown: bool,
+}
+
+pub struct ServePresence {
+    state: Mutex<PresenceState>,
+    grace: Duration,
+    heartbeat: Duration,
+}
+
+impl ServePresence {
+    pub fn new(grace: Duration, heartbeat: Duration) -> Self {
+        Self {
+            state: Mutex::new(PresenceState {
+                active: 0,
+                zero_since: None,
+                shutdown: false,
+            }),
+            grace,
+            heartbeat,
+        }
+    }
+
+    pub fn connect(self: &Arc<Self>) -> PresenceGuard {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let tracked = !state.shutdown;
+        if tracked {
+            state.active += 1;
+            state.zero_since = None;
+        }
+        PresenceGuard {
+            tracker: self.clone(),
+            tracked,
+        }
+    }
+
+    fn disconnect(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            state.zero_since = Some(Instant::now());
+        }
+    }
+
+    /// 仅当至少出现过连接、当前活跃数为 0 且超过宽限期时返回一次 true。
+    pub fn should_exit_at(&self, now: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown || state.active != 0 {
+            return false;
+        }
+        let Some(since) = state.zero_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) >= self.grace {
+            state.shutdown = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+}
+
+/// presence 连接守卫：响应流或连接结束时 Drop，归还活跃计数。
+pub struct PresenceGuard {
+    tracker: Arc<ServePresence>,
+    tracked: bool,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        if self.tracked {
+            self.tracker.disconnect();
+        }
+    }
+}
 
 pub struct ServeConfig {
     pub web_dir: PathBuf,
+    /// Some：从 Tauri 内嵌资源服务网页（--serve-web）；None：普通 --serve 读 web_dir。
+    pub embedded_assets: Option<Arc<dyn EmbeddedAssetSource>>,
+    /// Some：启用浏览器 presence 自动退出（仅 --serve-web）；普通 --serve 必须为 None。
+    pub presence: Option<Arc<ServePresence>>,
     pub token: String,
     pub port: u16,
     /// 同时存活的连接上限；超出直接关闭，避免本机进程用空闲连接占满任务与 fd。
@@ -62,23 +207,23 @@ fn with_security_headers(
         .header("X-Frame-Options", "DENY")
 }
 
-fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn text(status: StatusCode, msg: &str) -> Response<ServeBody> {
     with_security_headers(Response::builder())
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
-        .body(Full::new(Bytes::from(msg.to_string())))
+        .body(Full::new(Bytes::from(msg.to_string())).boxed())
         .unwrap()
 }
 
-fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+fn json_response(status: StatusCode, body: String) -> Response<ServeBody> {
     with_security_headers(Response::builder())
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
-        .body(Full::new(Bytes::from(body)))
+        .body(Full::new(Bytes::from(body)).boxed())
         .unwrap()
 }
 
@@ -121,7 +266,7 @@ fn allowed_ext(ext: &str) -> bool {
     matches!(ext, "html" | "css" | "js" | "png" | "ico" | "svg" | "json" | "woff2")
 }
 
-async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
+async fn static_file(cfg: &ServeConfig, path: &str) -> Response<ServeBody> {
     let raw_path = path.split(['?', '#']).next().unwrap_or("/");
     if raw_path.contains('\\') || raw_path.contains('\0') {
         return text(StatusCode::NOT_FOUND, "文件不存在");
@@ -147,37 +292,57 @@ async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
     } else {
         rel.to_string()
     };
-    let candidate = cfg.web_dir.join(&rel);
-    let canonical = match tokio::fs::canonicalize(&candidate).await {
-        Ok(p) => p,
-        Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
-    };
-    if !canonical.starts_with(&cfg.web_dir) {
-        return text(StatusCode::NOT_FOUND, "文件不存在");
-    }
-    let is_file = tokio::fs::metadata(&canonical).await.map(|m| m.is_file()).unwrap_or(false);
-    if !is_file {
-        return text(StatusCode::NOT_FOUND, "文件不存在");
-    }
-    let ext = canonical
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !allowed_ext(&ext) {
-        return text(StatusCode::NOT_FOUND, "文件不存在");
-    }
-    let mut body = match tokio::fs::read(&canonical).await {
-        Ok(b) => b,
-        Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+    let (mut body, ext) = if let Some(assets) = &cfg.embedded_assets {
+        // 内嵌资源同样先做扩展名白名单与路径清理；AssetKey 只按静态资源表查找。
+        let ext = Path::new(&rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !allowed_ext(&ext) {
+            return text(StatusCode::NOT_FOUND, "文件不存在");
+        }
+        let Some(body) = assets.get(&rel) else {
+            return text(StatusCode::NOT_FOUND, "文件不存在");
+        };
+        (body, ext)
+    } else {
+        let candidate = cfg.web_dir.join(&rel);
+        let canonical = match tokio::fs::canonicalize(&candidate).await {
+            Ok(p) => p,
+            Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+        };
+        if !canonical.starts_with(&cfg.web_dir) {
+            return text(StatusCode::NOT_FOUND, "文件不存在");
+        }
+        let is_file = tokio::fs::metadata(&canonical).await.map(|m| m.is_file()).unwrap_or(false);
+        if !is_file {
+            return text(StatusCode::NOT_FOUND, "文件不存在");
+        }
+        let ext = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !allowed_ext(&ext) {
+            return text(StatusCode::NOT_FOUND, "文件不存在");
+        }
+        let body = match tokio::fs::read(&canonical).await {
+            Ok(b) => b,
+            Err(_) => return text(StatusCode::NOT_FOUND, "文件不存在"),
+        };
+        (body, ext)
     };
     // GET /：index.html 注入 token meta（Windows 路径大小写不敏感）。
     if rel.is_empty() || rel.eq_ignore_ascii_case("index.html") {
         let mut html = String::from_utf8_lossy(&body).into_owned();
-        let meta = format!(
+        let mut meta = format!(
             "<meta name=\"shisui-serve-token\" content=\"{}\">",
             cfg.token
         );
+        if cfg.presence.is_some() {
+            meta.push_str("<meta name=\"shisui-serve-presence\" content=\"1\"><script src=\"/serve-presence.js\" defer></script>");
+        }
         html = match html.find("</head>") {
             Some(idx) => {
                 let mut out = String::with_capacity(html.len() + meta.len());
@@ -195,7 +360,7 @@ async fn static_file(cfg: &ServeConfig, path: &str) -> Response<Full<Bytes>> {
         .header(CONTENT_TYPE, mime_for(&ext))
         .header(CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
-        .body(Full::new(Bytes::from(body)))
+        .body(Full::new(Bytes::from(body)).boxed())
         .unwrap()
 }
 
@@ -221,8 +386,8 @@ fn origin_ok(cfg: &ServeConfig, origin: Option<&str>) -> bool {
 /// 100 Continue；客户端尚未发送请求体，直接关闭即可。
 fn early_reject(
     req: Request<Incoming>,
-    mut response: Response<Full<Bytes>>,
-) -> Response<Full<Bytes>> {
+    mut response: Response<ServeBody>,
+) -> Response<ServeBody> {
     let expects_continue = req
         .headers()
         .get(EXPECT)
@@ -274,7 +439,7 @@ fn single_utf8_header(
 async fn handle(
     req: Request<Incoming>,
     cfg: Arc<ServeConfig>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
+) -> Result<Response<ServeBody>, hyper::Error> {
     let Ok(host) = single_utf8_header(req.headers(), HOST) else {
         return Ok(early_reject(req, text(StatusCode::FORBIDDEN, "来源被拒绝")));
     };
@@ -293,6 +458,26 @@ async fn handle(
             req,
             text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
         ));
+    }
+    if path == "/api/serve-presence" {
+        if req.method() != Method::GET {
+            return Ok(early_reject(
+                req,
+                text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
+            ));
+        }
+        let token = req
+            .headers()
+            .get(TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_eq(token, &cfg.token) {
+            return Ok(early_reject(req, text(StatusCode::UNAUTHORIZED, "未授权")));
+        }
+        if cfg.presence.is_none() {
+            return Ok(early_reject(req, text(StatusCode::NOT_FOUND, "未找到")));
+        }
+        return Ok(presence_response(&cfg));
     }
     if path.starts_with("/api/") {
         if req.method() != Method::POST || path != "/api/invoke" {
@@ -406,6 +591,40 @@ async fn handle(
     Ok(static_file(&cfg, &path).await)
 }
 
+/// SSE presence 流：响应体存活即浏览器页面存活；客户端关闭后下一次心跳写失败，
+/// 响应体被 drop，PresenceGuard 归还计数。仅 `--serve-web` 配置了 presence。
+fn presence_response(cfg: &Arc<ServeConfig>) -> Response<ServeBody> {
+    let presence = cfg.presence.as_ref().expect("presence route requires presence");
+    let guard = presence.connect();
+    let heartbeat = presence.heartbeat_interval();
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(heartbeat);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if tx
+                .send(Ok(Frame::data(Bytes::from_static(b": ping\n\n"))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let stream = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|item| (item, (rx, guard)))
+    });
+    with_security_headers(Response::builder())
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header(CONNECTION, "keep-alive")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(StreamBody::new(stream).boxed())
+        .unwrap()
+}
+
 /// 连接计数守卫：连接结束（正常、报错或 panic）时归还名额。
 struct ConnectionGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -418,7 +637,20 @@ impl Drop for ConnectionGuard {
 pub async fn serve(listener: TcpListener, cfg: Arc<ServeConfig>) {
     let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
-        let (stream, peer) = match listener.accept().await {
+        // 网页模式：最后一个 presence 连接断开的宽限期结束后退出 accept 循环。
+        // 普通 --serve 没有 presence，行为与之前一致（永久监听直到进程被停止）。
+        let accepted = if let Some(presence) = cfg.presence.as_ref() {
+            if presence.should_exit_at(Instant::now()) {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(50), listener.accept()).await {
+                Ok(result) => result,
+                Err(_) => continue,
+            }
+        } else {
+            listener.accept().await
+        };
+        let (stream, peer) = match accepted {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("serve accept 失败：{e}");
@@ -785,6 +1017,54 @@ struct ServeArgs {
     open: bool,
 }
 
+#[derive(Debug)]
+struct WebServeArgs {
+    port: u16,
+    open: bool,
+}
+
+/// `--serve-web` 是独立的本机网页版入口：默认真实用户数据目录与内嵌前端资源，
+/// 不接受 --data-dir / --web-dir 绕过隔离或资源边界；默认自动打开浏览器。
+fn parse_web_args(raw: &[String]) -> Result<WebServeArgs, String> {
+    if !raw.iter().skip(1).any(|a| a == "--serve-web") {
+        return Err("缺少 --serve-web".to_string());
+    }
+    let mut port = 0u16;
+    let mut open = true;
+    let mut i = 1;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--serve-web" => i += 1,
+            "--open" => {
+                open = true;
+                i += 1;
+            }
+            "--no-open" => {
+                open = false;
+                i += 1;
+            }
+            "--port" => {
+                let value = raw.get(i + 1).ok_or("--port 缺少参数")?;
+                port = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("--port 无效：{value}"))?;
+                i += 2;
+            }
+            "--data-dir" => {
+                return Err(
+                    "--serve-web 不接受 --data-dir：固定使用真实用户数据目录 %APPDATA%\\ashare-quant"
+                        .to_string(),
+                )
+            }
+            "--web-dir" => {
+                return Err("--serve-web 使用内嵌前端资源，不接受 --web-dir".to_string())
+            }
+            other => return Err(format!("--serve-web 未知参数：{other}")),
+        }
+    }
+    Ok(WebServeArgs { port, open })
+}
+
 fn parse_args(raw: &[String]) -> Result<ServeArgs, String> {
     let mut port = 0u16;
     let mut web_dir = std::env::current_dir()
@@ -833,6 +1113,55 @@ fn open_browser(url: &str) {
     }
 }
 
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBoxW(
+        hwnd: *mut std::ffi::c_void,
+        text: *const u16,
+        caption: *const u16,
+        utype: u32,
+    ) -> i32;
+}
+
+/// 无控制台 release exe 的原生错误提示（不依赖 PowerShell/终端窗口）。
+#[cfg(windows)]
+pub fn show_native_error(title: &str, message: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let message = wide(message);
+    let title = wide(title);
+    // MB_OK | MB_ICONERROR：错误图标与单个确定按钮。
+    const MB_OK_ICONERROR: u32 = 0x0000_0010;
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_native_error(title: &str, message: &str) {
+    eprintln!("{title}：{message}");
+}
+
+/// 网页版启动失败：始终写 stderr；正常桌面启动显示原生 MessageBox。
+/// 自动化进程可用 SHISUI_SERVE_WEB_NO_DIALOG=1 跳过模态框以免测试挂起。
+pub fn report_web_error(message: &str) {
+    eprintln!("--serve-web 启动失败：{message}");
+    if std::env::var_os("SHISUI_SERVE_WEB_NO_DIALOG").is_none() {
+        show_native_error("拾穗 · 网页版启动失败", message);
+    }
+}
+
 /// P1-01：serve 必须使用隔离数据目录，禁止省略或指向真实桌面 APPDATA；
 /// 并对数据目录加跨进程单实例锁，拒绝与另一个 `--serve` 实例并发写同一份数据。
 fn resolve_data_dir(
@@ -865,6 +1194,44 @@ fn resolve_data_dir(
     Ok((dir, lock))
 }
 
+/// `--serve-web` 固定使用真实用户数据目录，并复用与桌面版相同的单写者锁。
+/// 不接受外部 data-dir：隔离目录仍只能走普通 `--serve --data-dir`。
+pub fn resolve_web_data_dir(
+    real_app: &Path,
+) -> Result<(PathBuf, crate::core::store::ServeDataDirLock), String> {
+    let dir = crate::core::store::normalize_path_for_compare(real_app);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建真实用户数据目录失败：{e}"))?;
+    let canonical = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("canonicalize 真实用户数据目录失败：{e}"))?;
+    let lock = crate::core::store::acquire_serve_data_dir_lock(&canonical).map_err(|e| {
+        if e.starts_with("SERVE_DATA_DIR_IN_USE") {
+            "桌面版拾穗正在运行，请先退出后再打开网页版（若已有网页版窗口，请先关闭全部网页版页面）。"
+                .to_string()
+        } else {
+            e
+        }
+    })?;
+    Ok((canonical, lock))
+}
+
+/// 桌面壳启动时获取同一把数据目录锁并全程持有；被网页版占用时给出明确提示。
+pub fn acquire_desktop_data_dir_lock(
+    real_app: &Path,
+) -> Result<(PathBuf, crate::core::store::ServeDataDirLock), String> {
+    let dir = crate::core::store::normalize_path_for_compare(real_app);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建桌面数据目录失败：{e}"))?;
+    let canonical = std::fs::canonicalize(&dir)
+        .map_err(|e| format!("canonicalize 桌面数据目录失败：{e}"))?;
+    let lock = crate::core::store::acquire_serve_data_dir_lock(&canonical).map_err(|e| {
+        if e.starts_with("SERVE_DATA_DIR_IN_USE") {
+            "网页版拾穗正在运行，请先关闭浏览器中的网页版页面后再打开桌面版。".to_string()
+        } else {
+            e
+        }
+    })?;
+    Ok((canonical, lock))
+}
+
 /// 命令行入口：解析参数、设置数据目录、绑定 127.0.0.1、进入服务循环。
 pub fn run_from_args(raw: &[String]) -> Result<(), String> {
     let args = parse_args(raw)?;
@@ -894,6 +1261,51 @@ pub fn run_from_args(raw: &[String]) -> Result<(), String> {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let cfg = Arc::new(ServeConfig {
             web_dir,
+            embedded_assets: None,
+            presence: None,
+            token,
+            port,
+            max_connections: 64,
+            header_read_timeout: std::time::Duration::from_secs(10),
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        println!("SHISUI_SERVE_READY {url}");
+        if args.open {
+            open_browser(&url);
+        }
+        serve(listener, cfg).await;
+        Ok::<(), String>(())
+    })
+}
+
+/// 网页版模式入口：真实用户数据目录 + 同一把单写者锁 + 内嵌前端 + presence 自动退出。
+pub fn run_web_from_args(raw: &[String]) -> Result<(), String> {
+    let args = parse_web_args(raw)?;
+    let (data_dir, _data_dir_lock) =
+        resolve_web_data_dir(&crate::core::store::default_app_data_dir())?;
+    let _ = data_dir; // 锁持有到 serve 退出；真实数据目录由默认解析保持一致
+    let assets = TauriEmbeddedAssets::new()?;
+    validate_web_assets(&assets)?;
+    let assets: Arc<dyn EmbeddedAssetSource> = Arc::new(assets);
+    let _ = crate::core::db::maybe_seed_db_at(&crate::core::store::data_dir());
+    let token = random_token()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建 tokio 运行时失败：{e}"))?;
+    rt.block_on(async move {
+        let listener = TcpListener::bind(("127.0.0.1", args.port))
+            .await
+            .map_err(|e| format!("绑定 127.0.0.1:{} 失败：{e}", args.port))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let presence = Arc::new(ServePresence::new(
+            WEB_PRESENCE_GRACE,
+            WEB_PRESENCE_HEARTBEAT,
+        ));
+        let cfg = Arc::new(ServeConfig {
+            web_dir: PathBuf::new(),
+            embedded_assets: Some(assets),
+            presence: Some(presence),
             token,
             port,
             max_connections: 64,
@@ -1004,6 +1416,8 @@ mod tests {
         .expect("src 目录");
         let cfg = Arc::new(ServeConfig {
             web_dir,
+            embedded_assets: None,
+            presence: None,
             token: random_token().expect("测试 token"),
             port: addr.port(),
             max_connections,
@@ -1588,5 +2002,203 @@ Host: 127.0.0.1
         let mut bad = hyper::HeaderMap::new();
         bad.insert(ORIGIN, hyper::header::HeaderValue::from_bytes(b"http://127.0.0.1/\xff").unwrap());
         assert_eq!(single_utf8_header(&bad, ORIGIN), Err(()), "非 UTF-8 Origin 不得 fail-open 为 None");
+    }
+
+    fn web_args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn serve_web_args_default_to_random_port_open_and_reject_overrides() {
+        let parsed = parse_web_args(&web_args(&["Shisui.exe", "--serve-web"])).unwrap();
+        assert_eq!(parsed.port, 0);
+        assert!(parsed.open, "网页版默认应自动打开浏览器");
+
+        let parsed = parse_web_args(&web_args(&[
+            "Shisui.exe",
+            "--serve-web",
+            "--port",
+            "4321",
+            "--no-open",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.port, 4321);
+        assert!(!parsed.open);
+
+        for bad in [
+            vec!["Shisui.exe", "--serve-web", "--data-dir", "C:\\tmp\\iso"],
+            vec!["Shisui.exe", "--serve-web", "--web-dir", "C:\\tmp\\src"],
+            vec!["Shisui.exe", "--serve-web", "--serve"],
+        ] {
+            let owned: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            let err = parse_web_args(&owned).unwrap_err();
+            assert!(
+                err.contains("--data-dir") || err.contains("--web-dir") || err.contains("--serve"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 普通 --serve 的参数语义保持不变。
+        let manual = parse_args(&web_args(&[
+            "Shisui.exe",
+            "--serve",
+            "--port",
+            "0",
+            "--data-dir",
+            "C:\\tmp\\isolated",
+        ]))
+        .unwrap();
+        assert_eq!(manual.data_dir, Some(PathBuf::from("C:\\tmp\\isolated")));
+    }
+
+    #[test]
+    fn web_and_desktop_data_dir_locks_are_mutually_exclusive() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("serve-web-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real-appdata");
+
+        let (dir, web_lock) = resolve_web_data_dir(&real).expect("网页版首次加锁应成功");
+        assert_eq!(dir, real.canonicalize().unwrap());
+        let err = resolve_web_data_dir(&real).expect_err("网页版已占用时必须拒绝第二个网页版");
+        assert!(
+            err.contains("桌面版拾穗正在运行，请先退出后再打开网页版"),
+            "err={err}"
+        );
+        let err = acquire_desktop_data_dir_lock(&real)
+            .expect_err("网页版占用时桌面版必须拒绝并发写");
+        assert!(
+            err.contains("网页版拾穗正在运行，请先关闭浏览器中的网页版页面后再打开桌面版"),
+            "err={err}"
+        );
+        drop(web_lock);
+
+        let (_dir, desktop_lock) =
+            acquire_desktop_data_dir_lock(&real).expect("网页版退出后桌面版应可加锁");
+        let err = resolve_web_data_dir(&real).expect_err("桌面版占用时网页版必须拒绝");
+        assert!(
+            err.contains("桌面版拾穗正在运行，请先退出后再打开网页版"),
+            "err={err}"
+        );
+        drop(desktop_lock);
+        let (_dir, lock_again) = resolve_web_data_dir(&real).expect("桌面版退出后网页版应可再次启动");
+        drop(lock_again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn presence_state_tracks_tabs_reconnect_grace_and_single_shutdown() {
+        let grace = Duration::from_millis(200);
+        let p = Arc::new(ServePresence::new(grace, Duration::from_millis(50)));
+        assert!(!p.should_exit_at(Instant::now() + Duration::from_secs(60)), "从未连接页面不应退出");
+
+        let first = p.connect();
+        let second = p.connect();
+        assert_eq!(p.active(), 2);
+        drop(first);
+        assert_eq!(p.active(), 1);
+        assert!(!p.should_exit_at(Instant::now() + Duration::from_secs(5)), "仍有一个标签页时不得退出");
+
+        drop(second);
+        assert_eq!(p.active(), 0);
+        let zero = Instant::now();
+        assert!(!p.should_exit_at(zero + Duration::from_millis(50)), "宽限期内不应退出");
+        let reconnected = p.connect();
+        assert_eq!(p.active(), 1);
+        assert!(!p.should_exit_at(zero + Duration::from_secs(5)), "宽限期内重连必须取消退出");
+
+        drop(reconnected);
+        let zero2 = Instant::now();
+        assert!(!p.should_exit_at(zero2 + Duration::from_millis(50)));
+        assert!(p.should_exit_at(zero2 + Duration::from_millis(300)), "最后连接断开且超过宽限应退出");
+        assert!(!p.should_exit_at(zero2 + Duration::from_secs(10)), "退出只能触发一次");
+        let late = p.connect();
+        assert_eq!(p.active(), 0, "已请求退出后不再接受活跃计数");
+        drop(late);
+    }
+
+    struct MapAssets {
+        files: std::collections::HashMap<String, Vec<u8>>,
+    }
+
+    impl EmbeddedAssetSource for MapAssets {
+        fn get(&self, path: &str) -> Option<Vec<u8>> {
+            self.files.get(path).cloned()
+        }
+    }
+
+    fn web_test_cfg(files: std::collections::HashMap<String, Vec<u8>>, presence: bool) -> Arc<ServeConfig> {
+        Arc::new(ServeConfig {
+            web_dir: PathBuf::new(),
+            embedded_assets: Some(Arc::new(MapAssets { files })),
+            presence: presence.then(|| Arc::new(ServePresence::new(Duration::from_millis(100), Duration::from_millis(50)))),
+            token: "test-token".to_string(),
+            port: 1,
+            max_connections: 8,
+            header_read_timeout: Duration::from_secs(5),
+        })
+    }
+
+    fn asset_fixture() -> std::collections::HashMap<String, Vec<u8>> {
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            b"<!doctype html><html><head><title>x</title></head><body>ok</body></html>".to_vec(),
+        );
+        files.insert("serve-presence.js".to_string(), b"/* presence */".to_vec());
+        files.insert("app.js".to_string(), b"window.x=1;".to_vec());
+        files.insert("secret.html".to_string(), b"secret".to_vec());
+        files.insert("evil.exe".to_string(), b"MZ".to_vec());
+        files
+    }
+
+    #[test]
+    fn embedded_assets_are_served_with_security_headers_token_and_presence_only_in_web_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cfg = web_test_cfg(asset_fixture(), true);
+        let response = rt.block_on(static_file(&cfg, "/"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("content-security-policy").is_some());
+        let body = rt.block_on(response.into_body().collect()).unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("shisui-serve-token\" content=\"test-token\""), "token meta 应注入：{html}");
+        assert!(html.contains("name=\"shisui-serve-presence\""), "网页模式应注入 presence meta：{html}");
+        assert!(html.contains("src=\"/serve-presence.js\""), "网页模式应注入 presence 脚本：{html}");
+        assert!(!html.contains("http://") && !html.contains("token="), "token 不得出现在 URL 中：{html}");
+
+        let manual = web_test_cfg(asset_fixture(), false);
+        let response = rt.block_on(static_file(&manual, "/"));
+        let body = rt.block_on(response.into_body().collect()).unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("shisui-serve-token"), "普通 serve 仍注入 token");
+        assert!(!html.contains("serve-presence" ), "普通 serve 不得启用 presence：{html}");
+
+        let script = rt.block_on(static_file(&cfg, "/app.js"));
+        assert_eq!(script.status(), StatusCode::OK);
+        assert_eq!(script.headers().get(CONTENT_TYPE).unwrap(), "text/javascript; charset=utf-8");
+        for bad in [
+            "/../secret.html",
+            "/%2e%2e/secret.html",
+            "/sub/../../secret.html",
+            "/evil.exe",
+            "/missing.html",
+            "/app.js%5c..%5csecret.html",
+        ] {
+            let response = rt.block_on(static_file(&cfg, bad));
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {bad} 必须拒绝");
+        }
+    }
+
+    #[test]
+    fn validate_web_assets_requires_index_and_presence_script() {
+        let mut files = std::collections::HashMap::new();
+        let err = validate_web_assets(&MapAssets { files: std::collections::HashMap::new() }).unwrap_err();
+        assert!(err.contains("WEB_ASSETS_MISSING_INDEX"), "{err}");
+        files.insert("index.html".to_string(), b"<html></html>".to_vec());
+        let err = validate_web_assets(&MapAssets { files: files.clone() }).unwrap_err();
+        assert!(err.contains("WEB_ASSETS_MISSING_PRESENCE_SCRIPT"), "{err}");
+        files.insert("serve-presence.js".to_string(), b"/* ok */".to_vec());
+        validate_web_assets(&MapAssets { files }).unwrap();
     }
 }

@@ -216,6 +216,7 @@ enum HeadlessInvocation {
     VersionInfo(String),
     CompassWalkforward,
     Serve,
+    ServeWeb,
     SyncIncremental,
     SyncResearch,
     ImportConstituentsMissingPath,
@@ -244,6 +245,10 @@ fn classify_headless_args(argv: &[String]) -> HeadlessInvocation {
         return HeadlessInvocation::CompassWalkforward;
     }
     // --serve：本机 HTTP 服务（P1a），不初始化 WebView/托盘。
+    // --serve-web：网页版启动入口，优先级在普通 --serve 之前。
+    if has_mode_flag(argv, "--serve-web") {
+        return HeadlessInvocation::ServeWeb;
+    }
     if has_mode_flag(argv, "--serve") {
         return HeadlessInvocation::Serve;
     }
@@ -392,6 +397,13 @@ pub fn run_if_headless(argv: &[String]) -> Option<i32> {
                 Some(0)
             }
         }
+        HeadlessInvocation::ServeWeb => match serve::run_web_from_args(argv) {
+            Ok(()) => Some(0),
+            Err(e) => {
+                serve::report_web_error(&e);
+                Some(1)
+            }
+        },
         HeadlessInvocation::SyncIncremental => match run_sync_incremental(argv) {
             Ok(rep) => {
                 if rep.ok {
@@ -502,6 +514,22 @@ mod tests {
                 "--quota-test",
                 "--serve",
             ])),
+            HeadlessInvocation::Serve
+        );
+    }
+
+    #[test]
+    fn serve_web_is_classified_before_serve() {
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--serve-web"])),
+            HeadlessInvocation::ServeWeb
+        );
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--serve", "--serve-web"])),
+            HeadlessInvocation::ServeWeb
+        );
+        assert_eq!(
+            classify_headless_args(&args(&["Shisui.exe", "--serve"])),
             HeadlessInvocation::Serve
         );
     }

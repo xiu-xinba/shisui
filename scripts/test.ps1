@@ -39,7 +39,8 @@ $nodeCheckFiles = @(
     "src\web-fixtures.js",
     "src\web-import-model.js",
     "src\update-ui.js",
-    "src\layout-model.js"
+    "src\layout-model.js",
+    "src\serve-presence.js"
 )
 $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
@@ -51,7 +52,8 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\layout-model.test.js"),
     (Join-Path $repoRoot "tests\bridge.test.js"),
     (Join-Path $repoRoot "tests\update-ui.test.js"),
-    (Join-Path $repoRoot "tests\contract-sync.test.js")
+    (Join-Path $repoRoot "tests\contract-sync.test.js"),
+    (Join-Path $repoRoot "tests\serve-presence.test.js")
 )
 
 function Stop-WithError([string]$Message) {
@@ -219,6 +221,9 @@ try {
         Write-Step "运行入口冒烟（scripts/smoke_release.ps1）"
         & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\smoke_release.ps1") -ExePath $smokeExe
         Assert-LastExit "smoke_release.ps1"
+        Write-Step "运行网页版入口真实进程测试（scripts/test_serve_web.ps1）"
+        & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\test_serve_web.ps1") -ExePath $smokeExe -TestDesktopConflict
+        Assert-LastExit "test_serve_web.ps1"
     }
 
     Write-Host ""
