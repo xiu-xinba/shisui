@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [1.5.7.9] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复桌面端全部 12 个投顾 Tauri IPC 参数名 `snake_case` 缺失报错、修复超宽屏全屏下投顾设置子页签居中错位，并将「私人投顾」拆分为侧边栏独立工作台、恢复「每日研判」为全宽 AI 研报阅读工作台。
+
+### Fixed
+
+- **桌面端投顾 Tauri IPC 参数契约修复**：为 `main.rs` 中 `install_advisor_engine`、`import_advisor_engine_local`、`uninstall_advisor_engine` 与 `commands.rs` 中 9 个多词参数投顾命令（新增 `wrapper_snake!` 宏）统一声明 `#[tauri::command(rename_all = "snake_case")]`，彻底修复点击「一键校验安装」等操作报 `missing required key engineId` 的桌面 IPC 参数不匹配错误，并在 `tests/contract-sync.test.js` 新增静态回归门禁。
+- **超宽屏全屏设置子页签错位修复**：将 `.cc-subtabs` 的简写 `margin: 0 0 18px` 改为 `margin-top: 0; margin-bottom: 18px`，不再覆盖 `.settings-panel > * { margin-inline: auto }`，修复 `2560×1440` 等超宽屏全屏下子页签贴左、标题与卡片居中错位的问题；修复点击引擎药丸跳转设置页时参数传字符串未落到「投顾引擎与画像」分区的问题。
+
+### Changed
+
+- **「私人投顾」独立工作台与「每日研判」净化**：在左侧工作台导航新增独立顶级入口 **「私人投顾」**（`#tab-advisor`，采用类 VS Code Agent 的左侧 276px 会话轨 + 右侧全高居中对话主区与固定底部输入框，≤980px 自动收口为顶部会话条）；**「每日研判」**（`#tab-report`）移除右侧追问栏，回归纯净全宽的 AI 研报生成与阅读工作台，并在阅读器工具栏提供「前往私人投顾追问」快捷跳转（自动携带当前研报日期作为上下文）。
+
 ## [1.5.7.8] - 2026-12-25
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：落地全界面排版深度审查修复（5 项 P1 + 7 项 P2），补齐海外观察/沪深300/上证50 证据表格与列表排版、修复侧栏折叠 ECharts 错位与每日研判追问卡视口溢出。
