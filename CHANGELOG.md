@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.5.7.12] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode v2.6.7 执行投顾/每日研判时未注入拾穗 AI 接口档案导致误用免费模型配额报错（`provider.free-limit` 429），修复 JSONL 错误在 `step_start` 处被截断的问题，并升级常驻服务对接至 OpenCode v2 原生鉴权协议。
+
+### Fixed
+
+- **OpenCode 同步拾穗 AI 档案与模型路由**：`build_opencode_runtime_config` 在 `shisui_profile` 模式下将当前激活的拾穗 AI 接口档案映射为 `provider.shisui`（`@ai-sdk/openai-compatible`，API Key 仅通过 `{env:SHISUI_PROVIDER_API_KEY}` 引用，绝不将明文密钥写入配置）并显式传入 `-m shisui/<model>`，彻底解决 OpenCode 误走内置免费模型触发 `Free usage limit reached (429)` 的问题；若尚未配置接口档案则提前给出明确中文引导。
+- **OpenCode v2 常驻服务鉴权与沙箱隔离**：`ensure_opencode_server` 为本地 `opencode serve` 生成每次启动独立的随机密码（`OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD`），并通过 `opencode run --server`（失败自动回退 `--standalone`）加 `NO_PROXY=127.0.0.1,localhost` 与 `--archived --auto` 连接，避免旧版 HTTP `/session` 405 与全局后台服务串用。
+- **CLI JSONL 错误提取防截断**：新增 `extract_error_from_cli_output`，精准提取 OpenCode / OMP JSONL 中 `type == "error"` 的状态码、错误类型与完整信息，不再被前序 `step_start` 行占满 300 字符而截断；且当 stdout 仅含 JSONL 事件而无正文时，绝不再把原始 JSONL 误当正文输出。
+
 ## [1.5.7.11] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：为投顾 CLI 一键校验安装增加实时可视化下载安装进度卡（五步阶段条 + 实时进度条 + 百分比 + 已下载/总大小 + 下载速度）。

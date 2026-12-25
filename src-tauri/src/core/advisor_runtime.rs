@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::core::advisor_profile::{AdvisorConfig, EngineUserPref, PLUGIN_JS_SOURCE};
-use crate::core::{ai_providers, store};
+use crate::core::{ai_endpoint, ai_providers, store};
 
 const MAX_ENGINE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const GITHUB_API_UA: &str = "Shisui-Advisor/1.5";
@@ -398,6 +398,7 @@ struct ManagedServer {
     child: Child,
     _job: JobObjectGuard,
     base_url: String,
+    server_password: String,
     binary_path: PathBuf,
     workspace_dir: PathBuf,
     allow_web_search: bool,
@@ -479,6 +480,75 @@ pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) 
         },
         "plugin": [plugin_uri]
     })
+}
+
+/// 构造 OpenCode 运行时配置（沙箱权限 + 插件 + 可选的拾穗 AI 接口档案映射）。
+///
+/// 当 `credential_mode != "engine_native"`（默认 `"shisui_profile"`）时，
+/// 把当前激活的拾穗 AI 接口档案注入为 OpenCode 自定义 OpenAI 兼容 provider `shisui`，
+/// API Key 仅通过 `{env:SHISUI_PROVIDER_API_KEY}` 引用，绝不将明文密钥写入配置文件或 JSON 字符串。
+pub fn build_opencode_runtime_config(
+    plugin_dir: &Path,
+    allow_web_search: bool,
+    pref: &EngineUserPref,
+    provider: &ai_providers::Provider,
+) -> Result<(serde_json::Value, Option<String>), String> {
+    let mut cfg = build_opencode_sandbox_config(plugin_dir, allow_web_search);
+    let mode = pref.credential_mode.trim();
+    if mode == "engine_native" || mode == "cli_own" {
+        return Ok((cfg, None));
+    }
+
+    let raw_base = provider.base_url.trim();
+    let model_id = provider.model.trim();
+    if raw_base.is_empty() || model_id.is_empty() {
+        return Err(
+            "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请先前往「设置 → AI 模型与额度」填写接口地址、模型与 API Key，或在「设置 → 投顾引擎与画像」切换为「复用 CLI 原生登录」。"
+                .to_string(),
+        );
+    }
+    let has_key = !provider.api_key.trim().is_empty();
+    let validated_base = ai_endpoint::validate_ai_target(raw_base, has_key)?;
+    let model_spec = format!("shisui/{model_id}");
+    let display_name = if provider.name.trim().is_empty() {
+        "Shisui Profile"
+    } else {
+        provider.name.trim()
+    };
+    let mut options = serde_json::Map::new();
+    options.insert(
+        "baseURL".to_string(),
+        serde_json::Value::String(validated_base),
+    );
+    if has_key {
+        options.insert(
+            "apiKey".to_string(),
+            serde_json::Value::String("{env:SHISUI_PROVIDER_API_KEY}".to_string()),
+        );
+    }
+    let mut models = serde_json::Map::new();
+    models.insert(
+        model_id.to_string(),
+        serde_json::json!({ "name": model_id }),
+    );
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(model_spec.clone()),
+        );
+        obj.insert(
+            "provider".to_string(),
+            serde_json::json!({
+                "shisui": {
+                    "name": display_name,
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": options,
+                    "models": models
+                }
+            }),
+        );
+    }
+    Ok((cfg, Some(model_spec)))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1576,7 +1646,14 @@ pub fn restart_managed_server(
     stop_managed_server(id.as_str());
     if id == AdvisorEngineId::OpenCode {
         let workspace = data_dir.join("advisor_sessions").join("daemon");
-        let _ = ensure_opencode_server(data_dir, cfg, &workspace, cfg.allow_web_search);
+        let provider = ai_providers::active_or_default();
+        let _ = ensure_opencode_server(
+            data_dir,
+            cfg,
+            &workspace,
+            cfg.allow_web_search,
+            &provider,
+        );
     }
     probe_all_engines(data_dir, cfg)
         .into_iter()
@@ -1603,11 +1680,43 @@ fn loopback_agent() -> ureq::Agent {
         .build()
 }
 
-fn opencode_config_fingerprint(sandbox_json: &str, pref: &EngineUserPref) -> String {
-    let provider = ai_providers::active_or_default();
+fn random_hex_token(bytes_len: usize) -> String {
+    let mut buf = vec![0u8; bytes_len.max(16)];
+    let _ = getrandom::getrandom(&mut buf);
+    let mut out = String::with_capacity(buf.len() * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn no_proxy_with_loopback() -> String {
+    let existing = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let mut parts: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for host in ["127.0.0.1", "localhost"] {
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
+            parts.push(host.to_string());
+        }
+    }
+    parts.join(",")
+}
+
+fn opencode_config_fingerprint(
+    runtime_json: &str,
+    pref: &EngineUserPref,
+    provider: &ai_providers::Provider,
+) -> String {
     let raw = format!(
         "{}|{}|{}|{}|{}",
-        sandbox_json,
+        runtime_json,
         pref.credential_mode,
         provider.base_url.trim(),
         provider.model.trim(),
@@ -1627,13 +1736,19 @@ fn pick_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Vec<String> {
+fn apply_credential_env_for(
+    cmd: &mut Command,
+    pref: &EngineUserPref,
+    provider: &ai_providers::Provider,
+) -> Vec<String> {
     let mut secrets = Vec::new();
-    if pref.credential_mode == "shisui_profile" {
-        let provider = ai_providers::active_or_default();
-        if !provider.api_key.trim().is_empty() {
-            cmd.env("OPENAI_API_KEY", provider.api_key.trim());
-            secrets.push(provider.api_key.trim().to_string());
+    let mode = pref.credential_mode.trim();
+    if mode != "engine_native" && mode != "cli_own" {
+        let key = provider.api_key.trim();
+        if !key.is_empty() {
+            cmd.env("SHISUI_PROVIDER_API_KEY", key);
+            cmd.env("OPENAI_API_KEY", key);
+            secrets.push(key.to_string());
         }
         if !provider.base_url.trim().is_empty() {
             cmd.env("OPENAI_BASE_URL", provider.base_url.trim());
@@ -1645,20 +1760,27 @@ fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Vec<String>
     secrets
 }
 
+fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Vec<String> {
+    let provider = ai_providers::active_or_default();
+    apply_credential_env_for(cmd, pref, &provider)
+}
+
 fn ensure_opencode_server(
     data_dir: &Path,
     cfg: &AdvisorConfig,
     workspace_dir: &Path,
     allow_web_search: bool,
-) -> Result<String, String> {
+    provider: &ai_providers::Provider,
+) -> Result<(String, String), String> {
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
         .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → 投顾引擎与画像」一键安装或切换内置接口".to_string())?;
     let plugin_dir = sync_shisui_plugin(workspace_dir)?;
-    let sandbox_cfg = build_opencode_sandbox_config(&plugin_dir, allow_web_search);
-    let sandbox_json = serde_json::to_string(&sandbox_cfg)
-        .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
-    let fingerprint = opencode_config_fingerprint(&sandbox_json, &pref);
+    let (runtime_cfg, _) =
+        build_opencode_runtime_config(&plugin_dir, allow_web_search, &pref, provider)?;
+    let runtime_json = serde_json::to_string(&runtime_cfg)
+        .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
+    let fingerprint = opencode_config_fingerprint(&runtime_json, &pref, provider);
 
     {
         let mut reg = server_registry()
@@ -1672,7 +1794,7 @@ fn ensure_opencode_server(
                 && existing.workspace_dir == workspace_dir
                 && existing.config_fingerprint == fingerprint
             {
-                return Ok(existing.base_url.clone());
+                return Ok((existing.base_url.clone(), existing.server_password.clone()));
             }
             let _ = existing.child.kill();
             let _ = existing.child.wait();
@@ -1682,16 +1804,19 @@ fn ensure_opencode_server(
 
     let port = pick_ephemeral_port()?;
     let base_url = format!("http://127.0.0.1:{port}");
+    let server_password = random_hex_token(16);
     let daemon_context_file = workspace_dir.join("current_context.json");
     let mut cmd = Command::new(&exe);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
         .current_dir(workspace_dir)
-        .env("OPENCODE_CONFIG_CONTENT", &sandbox_json)
+        .env("OPENCODE_CONFIG_CONTENT", &runtime_json)
+        .env("OPENCODE_PASSWORD", &server_password)
+        .env("OPENCODE_SERVER_PASSWORD", &server_password)
         .env("SHISUI_ADVISOR_CONTEXT_FILE", &daemon_context_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _secrets = apply_credential_env(&mut cmd, &pref);
+    let _secrets = apply_credential_env_for(&mut cmd, &pref, provider);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1703,7 +1828,7 @@ fn ensure_opencode_server(
         .map_err(|e| format!("启动 OpenCode 常驻服务失败：{e}"))?;
     job.assign_child(&child)?;
 
-    // 等待本地 /global/health 就绪（最多 6 秒，绕过系统代理）
+    // 等待本地端口就绪（最多 6 秒，绕过系统代理）
     let deadline = Instant::now() + Duration::from_secs(6);
     let health_url = format!("{base_url}/global/health");
     let agent = loopback_agent();
@@ -1727,7 +1852,7 @@ fn ensure_opencode_server(
     if !healthy {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("OpenCode serve 健康检查未就绪，将回退单次执行模式".to_string());
+        return Err("OpenCode serve 健康检查未就绪，将回退独立执行模式".to_string());
     }
 
     let mut reg = server_registry()
@@ -1739,13 +1864,14 @@ fn ensure_opencode_server(
             child,
             _job: job,
             base_url: base_url.clone(),
+            server_password: server_password.clone(),
             binary_path: exe,
             workspace_dir: workspace_dir.to_path_buf(),
             allow_web_search,
             config_fingerprint: fingerprint,
         },
     );
-    Ok(base_url)
+    Ok((base_url, server_password))
 }
 
 fn wait_child_with_cancel(
@@ -1803,17 +1929,22 @@ fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
     }
     let mut parts = Vec::new();
     let mut ext_sid: Option<String> = None;
+    let mut saw_json_event = false;
     for line in trimmed.lines() {
         let l = line.trim();
         if !l.starts_with('{') {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+            if val.get("type").is_some() {
+                saw_json_event = true;
+            }
             if ext_sid.is_none() {
                 ext_sid = val
                     .get("sessionID")
                     .or_else(|| val.get("session_id"))
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
             }
             if let Some(txt) = val
@@ -1832,7 +1963,106 @@ fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
     if !parts.is_empty() {
         return (parts.join(""), ext_sid);
     }
+    if saw_json_event {
+        return (String::new(), ext_sid);
+    }
     (trimmed.to_string(), ext_sid)
+}
+
+/// 从 CLI JSONL（stdout）或 stderr 中提取完整、可读的错误摘要，避免在 `step_start` 后被硬截断。
+pub fn extract_error_from_cli_output(stdout: &str, stderr: &str) -> Option<String> {
+    let mut extracted: Option<String> = None;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(l) else {
+            continue;
+        };
+        let is_err = val.get("type").and_then(|v| v.as_str()) == Some("error")
+            || val.get("error").is_some();
+        if !is_err {
+            continue;
+        }
+        let err_type = val
+            .pointer("/error/type")
+            .or_else(|| val.pointer("/error/name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let status = val
+            .pointer("/error/status")
+            .or_else(|| val.pointer("/error/data/statusCode"))
+            .and_then(|v| v.as_u64());
+        let mut msg = val
+            .pointer("/error/message")
+            .or_else(|| val.pointer("/error/data/message"))
+            .or_else(|| val.get("error").and_then(|e| e.as_str().map(|_| e)))
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if msg.is_none() {
+            if let Some(body) = val
+                .pointer("/error/response/body")
+                .and_then(|v| v.as_str())
+            {
+                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(body) {
+                    msg = inner
+                        .pointer("/error/message")
+                        .or_else(|| inner.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+        if let Some(m) = msg {
+            let mut formatted = String::new();
+            if let Some(st) = status {
+                formatted.push_str(&format!("[HTTP {st}] "));
+            }
+            if let Some(ty) = err_type {
+                if ty != "unknown" && !m.contains(ty) {
+                    formatted.push_str(&format!("{ty}: "));
+                }
+            }
+            formatted.push_str(&m);
+            if err_type == Some("provider.free-limit")
+                || m.contains("Free usage limit reached")
+            {
+                formatted.push_str(
+                    "（OpenCode 免费模型额度已耗尽：请确认已使用「同步拾穗档案」并配置可用的 AI 模型，或在 CLI 中登录自有模型接口）",
+                );
+            }
+            extracted = Some(formatted);
+        }
+    }
+    if extracted.is_some() {
+        return extracted;
+    }
+    let err_trim = stderr.trim();
+    if !err_trim.is_empty() {
+        return Some(err_trim.chars().take(500).collect());
+    }
+    let fallback_line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.contains("\"type\":\"step_start\""));
+    fallback_line.map(|l| l.chars().take(500).collect())
+}
+
+fn is_opencode_daemon_connect_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("econnrefused")
+        || lower.contains("connection refused")
+        || lower.contains("failed to connect")
+        || lower.contains("requires a password")
+        || lower.contains("unable to connect")
+        || lower.contains("unexpected eof")
 }
 
 fn build_combined_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
@@ -1861,6 +2091,62 @@ fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
     ))
 }
 
+struct OpenCodeExecParams<'a> {
+    exe: &'a Path,
+    working_dir: &'a Path,
+    context_path: &'a Path,
+    runtime_json: &'a str,
+    pref: &'a EngineUserPref,
+    provider: &'a ai_providers::Provider,
+    model_spec: Option<&'a str>,
+    server_conn: Option<(&'a str, &'a str)>,
+    ext_session_id: Option<&'a str>,
+    prompt: &'a str,
+    timeout: Duration,
+    cancel: &'a AtomicBool,
+}
+
+fn exec_opencode_cli_once(p: &OpenCodeExecParams<'_>) -> Result<(bool, String, String), String> {
+    let mut cmd = Command::new(p.exe);
+    cmd.arg("run");
+    let mut secrets = apply_credential_env_for(&mut cmd, p.pref, p.provider);
+    if let Some((base_url, password)) = p.server_conn {
+        cmd.args(["--server", base_url]);
+        cmd.env("OPENCODE_PASSWORD", password)
+            .env("OPENCODE_SERVER_PASSWORD", password);
+        let no_proxy = no_proxy_with_loopback();
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+        secrets.push(password.to_string());
+    } else {
+        cmd.arg("--standalone");
+    }
+    cmd.args(["--archived", "--auto", "--format", "json"]);
+    if let Some(m) = p.model_spec {
+        cmd.args(["-m", m]);
+    }
+    if let Some(ext) = p.ext_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--session", ext]);
+    }
+    cmd.arg(p.prompt)
+        .current_dir(p.working_dir)
+        .env("OPENCODE_CONFIG_CONTENT", p.runtime_json)
+        .env("SHISUI_ADVISOR_CONTEXT_FILE", p.context_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 OpenCode CLI 失败：{e}"))?;
+    job.assign_child(&child)?;
+    wait_child_with_cancel(child, p.cancel, p.timeout, &secrets)
+}
+
 fn run_opencode_turn(
     data_dir: &Path,
     cfg: &AdvisorConfig,
@@ -1872,8 +2158,11 @@ fn run_opencode_turn(
         .ok_or_else(|| "未检测到 OpenCode CLI，请先安装或切换至「内置 AI 接口」".to_string())?;
     std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
     let plugin_dir = sync_shisui_plugin(&req.session_dir)?;
-    let sandbox_cfg = build_opencode_sandbox_config(&plugin_dir, req.allow_web_search);
-    let sandbox_json = serde_json::to_string(&sandbox_cfg)
+    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
+    let provider = ai_providers::active_or_default();
+    let (runtime_cfg, model_spec) =
+        build_opencode_runtime_config(&plugin_dir, req.allow_web_search, &pref, &provider)?;
+    let runtime_json = serde_json::to_string(&runtime_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
 
     let mode_label = match req.mode {
@@ -1887,36 +2176,55 @@ fn run_opencode_turn(
         format!("OpenCode 只读沙箱正在生成{mode_label}…"),
     ));
 
-    // 优先尝试常驻 opencode serve；若用户已取消则立即终止，绝不回退启动第二次执行。
+    let prompt = build_cli_arg_prompt(req)?;
+    let timeout = Duration::from_secs(req.timeout_secs.max(30));
+
+    // 优先通过常驻 opencode serve（原生 v2 客户端协议 + 一次性随机密码）快速复用；
+    // 仅当常驻服务不可达时回退 --standalone，若模型接口本身报错则直接呈现，绝不重复调用。
     let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
+    let mut run_output: Option<(bool, String, String)> = None;
     if !cancel.load(Ordering::Relaxed) {
         if let Ok(_turn_guard) = daemon_turn_lock().lock() {
             if let Ok(ctx_bytes) = std::fs::read(&req.context_path) {
                 let _ = std::fs::create_dir_all(&daemon_ws);
                 let _ = store::write_atomic(&daemon_ws.join("current_context.json"), &ctx_bytes);
             }
-            if let Ok(base_url) =
-                ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search)
+            if let Ok((base_url, server_pw)) =
+                ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search, &provider)
             {
-                match try_opencode_http_turn(&base_url, req, cancel) {
-                    Ok((text, ext_sid)) if !text.trim().is_empty() => {
-                        emit(AdvisorStreamEvent::Delta {
-                            run_id: req.run_id.clone(),
-                            session_id: req.session_id.clone(),
-                            text: text.clone(),
-                        });
-                        return Ok(AdvisorRunResult {
-                            text,
-                            engine_id: "opencode".to_string(),
-                            degraded: false,
-                            degraded_reason: None,
-                            external_session_id: ext_sid,
-                        });
+                let daemon_ctx = daemon_ws.join("current_context.json");
+                match exec_opencode_cli_once(&OpenCodeExecParams {
+                    exe: &exe,
+                    working_dir: &daemon_ws,
+                    context_path: &daemon_ctx,
+                    runtime_json: &runtime_json,
+                    pref: &pref,
+                    provider: &provider,
+                    model_spec: model_spec.as_deref(),
+                    server_conn: Some((&base_url, &server_pw)),
+                    ext_session_id: req.external_session_id.as_deref(),
+                    prompt: &prompt,
+                    timeout,
+                    cancel,
+                }) {
+                    Ok((true, stdout, stderr)) => {
+                        run_output = Some((true, stdout, stderr));
                     }
-                    Err(_) if cancel.load(Ordering::Relaxed) => {
-                        return Err("已取消本次投顾生成".to_string());
+                    Ok((false, stdout, stderr)) => {
+                        let parsed = extract_error_from_cli_output(&stdout, &stderr)
+                            .unwrap_or_default();
+                        if is_opencode_daemon_connect_error(&parsed) {
+                            stop_managed_server("opencode");
+                        } else {
+                            run_output = Some((false, stdout, stderr));
+                        }
                     }
-                    _ => {}
+                    Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(e);
+                        }
+                        stop_managed_server("opencode");
+                    }
                 }
             }
         }
@@ -1925,55 +2233,34 @@ fn run_opencode_turn(
         return Err("已取消本次投顾生成".to_string());
     }
 
-    let prompt = build_cli_arg_prompt(req)?;
-    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
-    let mut cmd = Command::new(&exe);
-    cmd.args(["run", "--format", "json"]);
-    if let Some(ext) = req
-        .external_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.args(["--session", ext]);
-    }
-    cmd.arg(&prompt)
-        .current_dir(&req.session_dir)
-        .env("OPENCODE_CONFIG_CONTENT", &sandbox_json)
-        .env("SHISUI_ADVISOR_CONTEXT_FILE", &req.context_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let secrets = apply_credential_env(&mut cmd, &pref);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let job = JobObjectGuard::new()?;
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 OpenCode CLI 失败：{e}"))?;
-    job.assign_child(&child)?;
+    let (ok, stdout, stderr) = match run_output {
+        Some(res) => res,
+        None => exec_opencode_cli_once(&OpenCodeExecParams {
+            exe: &exe,
+            working_dir: &req.session_dir,
+            context_path: &req.context_path,
+            runtime_json: &runtime_json,
+            pref: &pref,
+            provider: &provider,
+            model_spec: model_spec.as_deref(),
+            server_conn: None,
+            ext_session_id: req.external_session_id.as_deref(),
+            prompt: &prompt,
+            timeout,
+            cancel,
+        })?,
+    };
 
-    let (ok, stdout, stderr) = wait_child_with_cancel(
-        child,
-        cancel,
-        Duration::from_secs(req.timeout_secs.max(30)),
-        &secrets,
-    )?;
     if !ok {
-        return Err(format!(
-            "OpenCode 执行失败：{}",
-            if stderr.trim().is_empty() {
-                stdout.chars().take(300).collect::<String>()
-            } else {
-                stderr.chars().take(300).collect::<String>()
-            }
-        ));
+        let detail = extract_error_from_cli_output(&stdout, &stderr)
+            .unwrap_or_else(|| "子进程返回非零退出码".to_string());
+        return Err(format!("OpenCode 执行失败：{detail}"));
     }
     let (text, ext_sid) = extract_text_from_cli_output(&stdout);
     if text.trim().is_empty() {
+        if let Some(detail) = extract_error_from_cli_output(&stdout, &stderr) {
+            return Err(format!("OpenCode 执行失败：{detail}"));
+        }
         return Err("OpenCode 返回内容为空，请检查模型凭据配置".to_string());
     }
     emit(AdvisorStreamEvent::Delta {
@@ -1988,62 +2275,6 @@ fn run_opencode_turn(
         degraded_reason: None,
         external_session_id: ext_sid.or_else(|| req.external_session_id.clone()),
     })
-}
-
-fn try_opencode_http_turn(
-    base_url: &str,
-    req: &AdvisorRunRequest,
-    cancel: &AtomicBool,
-) -> Result<(String, Option<String>), String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("已取消".to_string());
-    }
-    let agent = loopback_agent();
-    let sid = match req
-        .external_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(existing) => existing.to_string(),
-        None => {
-            let resp = agent
-                .post(&format!("{base_url}/session"))
-                .timeout(Duration::from_secs(10))
-                .send_json(serde_json::json!({ "title": "Shisui Advisor" }))
-                .map_err(|e| format!("创建 OpenCode 会话失败：{e}"))?;
-            let val: serde_json::Value = resp
-                .into_json()
-                .map_err(|e| format!("解析 OpenCode 会话响应失败：{e}"))?;
-            val.get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "OpenCode 会话响应缺少 id".to_string())?
-                .to_string()
-        }
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err("已取消".to_string());
-    }
-    let prompt = build_combined_prompt(req)?;
-    let resp = agent
-        .post(&format!("{base_url}/session/{sid}/message"))
-        .timeout(Duration::from_secs(req.timeout_secs.max(30)))
-        .send_json(serde_json::json!({
-            "parts": [{ "type": "text", "text": prompt }]
-        }))
-        .map_err(|e| format!("发送 OpenCode 消息失败：{e}"))?;
-    let val: serde_json::Value = resp
-        .into_json()
-        .map_err(|e| format!("解析 OpenCode 消息响应失败：{e}"))?;
-    let mut text_parts = Vec::new();
-    if let Some(parts) = val.get("parts").and_then(|v| v.as_array()) {
-        for p in parts {
-            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                text_parts.push(t.to_string());
-            }
-        }
-    }
-    Ok((text_parts.join(""), Some(sid)))
 }
 
 fn run_omp_turn(
@@ -2087,17 +2318,15 @@ fn run_omp_turn(
         &secrets,
     )?;
     if !ok {
-        return Err(format!(
-            "OMP 执行失败：{}",
-            if stderr.trim().is_empty() {
-                stdout.chars().take(300).collect::<String>()
-            } else {
-                stderr.chars().take(300).collect::<String>()
-            }
-        ));
+        let detail = extract_error_from_cli_output(&stdout, &stderr)
+            .unwrap_or_else(|| "子进程返回非零退出码".to_string());
+        return Err(format!("OMP 执行失败：{detail}"));
     }
     let (text, ext_sid) = extract_text_from_cli_output(&stdout);
     if text.trim().is_empty() {
+        if let Some(detail) = extract_error_from_cli_output(&stdout, &stderr) {
+            return Err(format!("OMP 执行失败：{detail}"));
+        }
         return Err("OMP 返回内容为空".to_string());
     }
     emit(AdvisorStreamEvent::Delta {
@@ -2630,5 +2859,106 @@ mod tests {
         updated.engines.get_mut("opencode").unwrap().credential_mode = "engine_native".to_string();
         let saved = crate::core::advisor_profile::save_advisor_config_at(&tmp.0, &updated).unwrap();
         assert_eq!(saved.engines.get("opencode").unwrap().credential_mode, "engine_native");
+    }
+
+    #[test]
+    fn opencode_runtime_config_maps_shisui_profile_and_never_embeds_raw_api_key() {
+        let plugin_dir = Path::new("C:\\sandbox\\.shisui-plugin");
+        let pref = EngineUserPref {
+            credential_mode: "shisui_profile".to_string(),
+            ..Default::default()
+        };
+        let secret = "sk-never-put-in-json-config-987654";
+        let provider = ai_providers::Provider {
+            id: "p1".to_string(),
+            name: "DeepSeek".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: secret.to_string(),
+            model: "deepseek-chat".to_string(),
+            updated_at: String::new(),
+        };
+        let (cfg, model_spec) =
+            build_opencode_runtime_config(plugin_dir, true, &pref, &provider).expect("valid profile");
+        assert_eq!(model_spec.as_deref(), Some("shisui/deepseek-chat"));
+        assert_eq!(cfg["model"], "shisui/deepseek-chat");
+        assert_eq!(cfg["provider"]["shisui"]["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(
+            cfg["provider"]["shisui"]["options"]["baseURL"],
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            cfg["provider"]["shisui"]["options"]["apiKey"],
+            "{env:SHISUI_PROVIDER_API_KEY}"
+        );
+        assert_eq!(
+            cfg["provider"]["shisui"]["models"]["deepseek-chat"]["name"],
+            "deepseek-chat"
+        );
+        assert_eq!(cfg["permission"]["bash"], "deny");
+        assert_eq!(cfg["permission"]["edit"], "deny");
+        assert_eq!(cfg["permission"]["write"], "deny");
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            !serialized.contains(secret),
+            "OPENCODE_CONFIG_CONTENT 不得包含明文 API Key"
+        );
+
+        // 缺少配置时必须给出明确的中文引导
+        let empty_provider = ai_providers::Provider::default();
+        let err = build_opencode_runtime_config(plugin_dir, true, &pref, &empty_provider)
+            .unwrap_err();
+        assert!(err.contains("设置 → AI 模型与额度"), "应引导配置模型：{err}");
+
+        // SSRF / 非 HTTPS 带 Key 地址必须被拦截
+        let bad_provider = ai_providers::Provider {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: secret.to_string(),
+            model: "test".to_string(),
+            ..Default::default()
+        };
+        assert!(build_opencode_runtime_config(plugin_dir, false, &pref, &bad_provider).is_err());
+
+        // engine_native 模式不覆盖 provider/model
+        let native_pref = EngineUserPref {
+            credential_mode: "engine_native".to_string(),
+            ..Default::default()
+        };
+        let (native_cfg, native_model) =
+            build_opencode_runtime_config(plugin_dir, false, &native_pref, &empty_provider)
+                .expect("native mode should not require shisui profile");
+        assert_eq!(native_model, None);
+        assert!(native_cfg.get("provider").is_none());
+        assert!(native_cfg.get("model").is_none());
+    }
+
+    #[test]
+    fn extract_error_and_text_handle_opencode_jsonl_errors_without_truncation() {
+        let jsonl = concat!(
+            r#"{"type":"step_start","timestamp":1798217835622,"sessionID":"ses_abc","part":{"id":"prt_1","type":"step-start"}}"#,
+            "\n",
+            r#"{"type":"error","timestamp":1798217835636,"sessionID":"ses_abc","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429}}"#
+        );
+        let err = extract_error_from_cli_output(jsonl, "").expect("must parse error event");
+        assert!(err.contains("[HTTP 429]"), "应包含状态码：{err}");
+        assert!(err.contains("Free usage limit reached"), "应保留完整错误：{err}");
+        assert!(err.contains("同步拾穗档案"), "免费额度报错应给出排查提示：{err}");
+        assert!(!err.contains("step_start"), "不应把 step_start 原文拼进错误：{err}");
+
+        // 若纯 JSONL 事件里没有任何 text part，不能把原始 JSONL 当作正文返回
+        let (text, sid) = extract_text_from_cli_output(jsonl);
+        assert!(text.is_empty(), "仅有 step_start+error 时不应返回原始 JSONL：{text}");
+        assert_eq!(sid.as_deref(), Some("ses_abc"));
+
+        // 正常文本事件应提取正文
+        let ok_jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_ok","part":{"type":"step-start"}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_ok","part":{"type":"text","text":"今日估值处于中低位。"}}"#,
+            "\n",
+            r#"{"type":"step_finish","sessionID":"ses_ok","part":{"type":"step-finish","reason":"stop"}}"#
+        );
+        let (ok_text, ok_sid) = extract_text_from_cli_output(ok_jsonl);
+        assert_eq!(ok_text, "今日估值处于中低位。");
+        assert_eq!(ok_sid.as_deref(), Some("ses_ok"));
     }
 }
