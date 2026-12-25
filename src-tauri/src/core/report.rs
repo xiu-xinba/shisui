@@ -436,14 +436,10 @@ pub fn read_daily_report(id: Option<String>) -> Result<DailyReportDoc, String> {
 }
 
 /// 每日深度研报与原始客观底账之间的稳定锚点。
-#[allow(dead_code)]
 pub const REPORT_FACTS_ANCHOR: &str = "<!-- shisui-facts-anchor -->";
-#[allow(dead_code)]
 const REPORT_META_PREFIX: &str = "<!-- shisui-report-meta: ";
-#[allow(dead_code)]
 const REPORT_META_SUFFIX: &str = " -->";
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportMeta {
     pub engine_id: String,
@@ -462,7 +458,6 @@ pub struct ReportMeta {
 }
 
 /// 强制校验并补齐投顾免责声明与风格边界声明。
-#[allow(dead_code)]
 pub fn ensure_advisor_disclaimer(md: &str, style_id: &str) -> String {
     let trimmed = md.trim_end();
     let has_invest_notice =
@@ -483,7 +478,6 @@ pub fn ensure_advisor_disclaimer(md: &str, style_id: &str) -> String {
 }
 
 /// 将 AI 深度研报段与客观底账通过稳定锚点合入单份 Markdown 文件。
-#[allow(dead_code)]
 pub fn compose_advisor_daily_report(
     meta: &ReportMeta,
     ai_body: &str,
@@ -500,7 +494,6 @@ pub fn compose_advisor_daily_report(
 }
 
 /// 拆分单份研报 Markdown：返回 `(meta, ai_body, facts_md)`；无锚点的旧版报告完整归为 `facts_md`。
-#[allow(dead_code)]
 pub fn split_report_sections(content: &str) -> (Option<ReportMeta>, Option<String>, String) {
     let Some(anchor_pos) = content.find(REPORT_FACTS_ANCHOR) else {
         return (None, None, content.to_string());
@@ -534,7 +527,6 @@ pub fn split_report_sections(content: &str) -> (Option<ReportMeta>, Option<Strin
 }
 
 /// 纯函数日期锚定：周末/节假日/盘中未收盘时自动锚定 `snap_core_date` 并标记 `based_on_latest_trading_day = true`。
-#[allow(dead_code)]
 pub fn resolve_manual_report_date_for(
     snap_core_date: &str,
     requested_id: Option<&str>,
@@ -562,7 +554,6 @@ pub fn resolve_manual_report_date_for(
     Ok((core_fmt, based_on_latest))
 }
 
-#[allow(dead_code)]
 pub fn resolve_manual_report_date(
     snap_core_date: &str,
     requested_id: Option<&str>,
@@ -574,7 +565,6 @@ pub fn resolve_manual_report_date(
     resolve_manual_report_date_for(snap_core_date, requested_id, now_cst.date_naive(), after_close)
 }
 
-#[allow(dead_code)]
 pub fn generate_facts_markdown_for_snapshot(
     target_date: &str,
     snap: &MarketSnapshot,
@@ -593,7 +583,6 @@ pub fn generate_facts_markdown_for_snapshot(
     .map_err(|e| format!("{e:#}"))
 }
 
-#[allow(dead_code)]
 pub fn write_report_files_in(dir: &Path, target: &str, md: &str) -> Result<PathBuf, String> {
     write_report_files(dir, target, md).map_err(|e| format!("{e:#}"))
 }

@@ -21,6 +21,11 @@
     prefs: "shisui.web.prefs.v1",
     discipline: "shisui.web.discipline.v1",
     providers: "shisui.web.providers.v1",
+    advisorConfig: "shisui.web.advisor.config.v1",
+    advisorStyles: "shisui.web.advisor.styles.v1",
+    advisorSessions: "shisui.web.advisor.sessions.v1",
+    advisorMessages: "shisui.web.advisor.messages.v1",
+    advisorReports: "shisui.web.advisor.reports.v1",
   };
   const DISCIPLINE_FIELDS = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"];
   const CLOSE_ACTIONS = ["ask", "exit", "tray"];
@@ -618,6 +623,10 @@
     pick_image: "截图 OCR 仅桌面版可用",
     run_ocr: "截图 OCR 仅桌面版可用",
     read_ocr_preview: "截图预览仅桌面版可用",
+    install_advisor_engine: "CLI 引擎在线安装仅桌面版可用",
+    import_advisor_engine_local: "离线安装包导入仅桌面版可用",
+    uninstall_advisor_engine: "卸载受管 CLI 引擎仅桌面版可用",
+    pick_advisor_engine_file: "本地 CLI 文件选择仅桌面版可用",
     exit_app: "网页预览不能退出程序",
     hide_to_tray: "网页预览没有系统托盘",
     get_pack_status: "网页预览不读写本机 Pack",
@@ -808,9 +817,367 @@
     };
   }
 
+  const DEMO_BUILTIN_STYLES = [
+    {
+      id: "lidaxiao-value",
+      name: "李大霄书籍稳健价值风",
+      description: "估值锚、股债性价比、大众情绪逆向、核心宽基与稳健心态纪律",
+      builtin: true,
+      body: "以公开书籍稳健价值框架解读估值、股债性价比与逆向纪律；不代表李大霄本人观点，不构成投资建议。",
+    },
+    {
+      id: "beginner-mentor",
+      name: "新手白话启蒙风",
+      description: "大白话翻译当日市场变化、自动解释专业术语、提前点出新手情绪坑",
+      builtin: true,
+      body: "用通俗大白话解释当日市场与持仓结构，每个术语都附带一句话例子。",
+    },
+    {
+      id: "balanced-defense",
+      name: "均衡防守与配置风",
+      description: "聚焦组合回撤控制、资产相关性分散、股债再平衡与纪律边界",
+      builtin: true,
+      body: "优先看集中度、相关性重叠与最坏情境下的回撤承受能力。",
+    },
+    {
+      id: "macro-cycle",
+      name: "宏观政策与景气追踪风",
+      description: "结合宏观数据、政策表态、海外利率与板块景气周期",
+      builtin: true,
+      body: "先看利率与汇率约束，再看国内政策节奏与行业景气度。",
+    },
+  ];
+
+  function demoDefaultAdvisorConfig() {
+    return {
+      default_engine_id: "opencode",
+      default_style_id: "lidaxiao-value",
+      share_absolute_amounts: false,
+      allow_web_search: true,
+      scheduled_task_use_advisor: false,
+      profile: {
+        experience_level: "beginner",
+        risk_tolerance: "balanced",
+        horizon: "long_term",
+        notes: "",
+      },
+      engines: {
+        opencode: {
+          custom_path: null,
+          custom_args_template: null,
+          credential_mode: "shisui_profile",
+          external_cli_risk_accepted: false,
+        },
+        omp: {
+          custom_path: null,
+          custom_args_template: null,
+          credential_mode: "shisui_profile",
+          external_cli_risk_accepted: false,
+        },
+        custom_cli: {
+          custom_path: null,
+          custom_args_template: "--profile headless {prompt_file}",
+          credential_mode: "shisui_profile",
+          external_cli_risk_accepted: false,
+        },
+        builtin_api: {
+          custom_path: null,
+          custom_args_template: null,
+          credential_mode: "shisui_profile",
+          external_cli_risk_accepted: true,
+        },
+      },
+    };
+  }
+
+  function demoAdvisorConfig() {
+    const saved = readJson(KEYS.advisorConfig, null);
+    if (!saved || typeof saved !== "object") return demoDefaultAdvisorConfig();
+    return Object.assign(demoDefaultAdvisorConfig(), saved);
+  }
+
+  function demoSaveAdvisorConfig(args) {
+    const cfg = args && args.config && typeof args.config === "object"
+      ? Object.assign(demoDefaultAdvisorConfig(), args.config)
+      : demoAdvisorConfig();
+    writeJson(KEYS.advisorConfig, cfg);
+    return cfg;
+  }
+
+  function demoAdvisorStyles() {
+    const custom = readJson(KEYS.advisorStyles, []);
+    return [...DEMO_BUILTIN_STYLES, ...(Array.isArray(custom) ? custom : [])];
+  }
+
+  function demoSaveAdvisorStyle(args) {
+    const id = String((args && args.id) || "").trim().toLowerCase();
+    if (!id || DEMO_BUILTIN_STYLES.some((s) => s.id === id)) {
+      throw "非法或内置风格 ID，请使用小写字母/数字/连字符";
+    }
+    const item = {
+      id,
+      name: String((args && args.name) || id).trim(),
+      description: String((args && args.description) || "").trim(),
+      builtin: false,
+      body: String((args && args.body) || "").trim(),
+    };
+    const custom = readJson(KEYS.advisorStyles, []).filter((s) => s.id !== id);
+    custom.push(item);
+    writeJson(KEYS.advisorStyles, custom);
+    return item;
+  }
+
+  function demoDeleteAdvisorStyle(args) {
+    const id = String((args && args.id) || "").trim();
+    const custom = readJson(KEYS.advisorStyles, []).filter((s) => s.id !== id);
+    writeJson(KEYS.advisorStyles, custom);
+    return null;
+  }
+
+  function demoAdvisorEngines() {
+    const cfg = demoAdvisorConfig();
+    return [
+      {
+        id: "opencode",
+        name: "OpenCode CLI（默认推荐）",
+        tier: "tier1",
+        recommended: true,
+        install_state: "not_installed",
+        source_kind: "none",
+        binary_path: null,
+        version: null,
+        active: cfg.default_engine_id === "opencode",
+        server_running: false,
+        supports_auto_install: true,
+        requires_risk_confirm: false,
+        risk_accepted: false,
+        credential_mode: (cfg.engines.opencode && cfg.engines.opencode.credential_mode) || "shisui_profile",
+        notes: "网页演示模式：在桌面版可一键校验下载官方 OpenCode 并以只读沙箱运行。",
+      },
+      {
+        id: "omp",
+        name: "OMP (oh-my-pi)",
+        tier: "tier2",
+        recommended: false,
+        install_state: "not_installed",
+        source_kind: "none",
+        binary_path: null,
+        version: null,
+        active: cfg.default_engine_id === "omp",
+        server_running: false,
+        supports_auto_install: true,
+        requires_risk_confirm: true,
+        risk_accepted: Boolean(cfg.engines.omp && cfg.engines.omp.external_cli_risk_accepted),
+        credential_mode: (cfg.engines.omp && cfg.engines.omp.credential_mode) || "shisui_profile",
+        notes: "网页演示模式：桌面版支持一键安装与外部 CLI 风险确认。",
+      },
+      {
+        id: "custom_cli",
+        name: "自定义 CLI（含 DSH 预设）",
+        tier: "tier2",
+        recommended: false,
+        install_state: "not_installed",
+        source_kind: "none",
+        binary_path: null,
+        version: null,
+        active: cfg.default_engine_id === "custom_cli",
+        server_running: false,
+        supports_auto_install: false,
+        requires_risk_confirm: true,
+        risk_accepted: Boolean(cfg.engines.custom_cli && cfg.engines.custom_cli.external_cli_risk_accepted),
+        credential_mode: (cfg.engines.custom_cli && cfg.engines.custom_cli.credential_mode) || "shisui_profile",
+        notes: "网页演示模式：桌面版可指定本地 CLI 路径与 DSH 无头参数模板。",
+      },
+      {
+        id: "builtin_api",
+        name: "内置 AI 接口（免装 CLI）",
+        tier: "builtin",
+        recommended: false,
+        install_state: "ready",
+        source_kind: "builtin",
+        binary_path: null,
+        version: "demo-advisor",
+        active: cfg.default_engine_id === "builtin_api",
+        server_running: false,
+        supports_auto_install: false,
+        requires_risk_confirm: false,
+        risk_accepted: true,
+        credential_mode: "shisui_profile",
+        notes: "网页演示模式内置示例响应，不发起外网请求。",
+      },
+    ];
+  }
+
+  function demoAdvisorReportBody(date, styleName, styleId) {
+    const extraNotice = styleId === "lidaxiao-value"
+      ? "本分析仅参考公开书籍方法论框架，**不代表李大霄本人观点**。"
+      : "";
+    return [
+      `# ${date} 私人投顾深度研报（${styleName} · 网页演示）`,
+      "",
+      "## 一、今日市场主线与大白话解读",
+      "- 今日沪深300温和整理、量能处于常态区间，市场并未进入情绪过热阶段，属于典型的“核心资产慢变量消化期”。",
+      "- **估值与股债性价比**：与当前无风险利率相比，核心宽基仍具备中长期配置安全边际，不宜因单日小幅波动而频繁折腾。",
+      "",
+      "## 二、结合你持仓结构的体检",
+      "- 当前演示组合宽基占比稳健，但需留意同类大盘风格重叠度；已按隐私默认仅按持仓比例分析，未外发绝对金额。",
+      "",
+      "## 三、你可能没注意到的风险与反方视角",
+      "- **盲区 1（隐性相关性）**：表面持有多只 ETF，实则底层权重集中于同一批金融与消费龙头，回调时同步性会高于直觉。",
+      "- **盲区 2（情绪纪律考验）**：当前看似平静，但若连续 3 日缩量阴跌，最容易在底部区域动摇原定余钱定投计划。",
+      "- **反方推演**：如果后续海外利率再度走高或盈利增速低于预期，估值修复周期可能拉长至 2–3 个季度，请提前核对现金流安全垫。",
+      "",
+      `> **风险与边界声明**：${extraNotice} 以上内容由拾穗网页演示生成，仅供研究与自我检视参考，**不构成投资建议**。`,
+    ].join("\n");
+  }
+
+  function demoGenerateAdvisorDailyReport(args) {
+    const cfg = demoAdvisorConfig();
+    const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
+    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "builtin_api");
+    const styles = demoAdvisorStyles();
+    const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
+    const baseDocs = demoDailyReportDocs();
+    const reqId = String((args && (args.date_id || args.dateId)) || "").trim().replace(/-/g, "");
+    const targetDoc = baseDocs.find((d) => d.id === reqId) || baseDocs[0];
+    const anchor = "<!-- shisui-facts-anchor -->";
+    const factsMd = targetDoc.content.includes(anchor)
+      ? targetDoc.content.split(anchor)[1].replace(/^\r?\n/, "")
+      : targetDoc.content;
+    const sessionId = `demo-rep-${Date.now()}`;
+    const meta = {
+      engine_id: engineId,
+      style_id: style.id,
+      style_name: style.name,
+      session_id: sessionId,
+      core_date: targetDoc.date,
+      generated_at: new Date().toISOString(),
+      degraded: false,
+      degraded_reason: null,
+      based_on_latest_trading_day: true,
+    };
+    const aiBody = demoAdvisorReportBody(targetDoc.date, style.name, style.id);
+    const composed = `<!-- shisui-report-meta: ${JSON.stringify(meta)} -->\n${aiBody}\n\n${anchor}\n${factsMd}`;
+    const overrides = readJson(KEYS.advisorReports, {});
+    overrides[targetDoc.id] = composed;
+    writeJson(KEYS.advisorReports, overrides);
+    const sessions = readJson(KEYS.advisorSessions, []);
+    sessions.unshift({
+      id: sessionId,
+      kind: "daily_report",
+      report_date: targetDoc.date,
+      engine_id: engineId,
+      style_id: style.id,
+      external_session_id: null,
+      title: `${targetDoc.date} 深度研报 · ${style.name}`,
+      created_at: meta.generated_at,
+      updated_at: meta.generated_at,
+    });
+    writeJson(KEYS.advisorSessions, sessions.slice(0, 30));
+    const doc = {
+      ...targetDoc,
+      size_bytes: composed.length,
+      updated_at: `${targetDoc.date} 16:15`,
+      content: composed,
+    };
+    return { doc, meta, session_id: sessionId, run_id: `demo-run-${Date.now()}` };
+  }
+
+  function demoListAdvisorSessions() {
+    const sessions = readJson(KEYS.advisorSessions, []);
+    return Array.isArray(sessions) ? sessions : [];
+  }
+
+  function demoGetAdvisorSessionMessages(args) {
+    const sid = String((args && (args.session_id || args.sessionId)) || "").trim();
+    const map = readJson(KEYS.advisorMessages, {});
+    return Array.isArray(map[sid]) ? map[sid] : [];
+  }
+
+  function demoSendAdvisorMessage(args) {
+    const content = String((args && args.content) || "").trim();
+    if (!content) throw "追问内容不能为空";
+    const cfg = demoAdvisorConfig();
+    const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
+    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "builtin_api");
+    const styles = demoAdvisorStyles();
+    const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
+    const sessions = demoListAdvisorSessions();
+    let sid = String((args && (args.session_id || args.sessionId)) || "").trim();
+    let session = sessions.find((s) => s.id === sid);
+    const now = new Date().toISOString();
+    if (!session) {
+      sid = `demo-chat-${Date.now()}`;
+      session = {
+        id: sid,
+        kind: "chat",
+        report_date: (args && (args.report_date || args.reportDate)) || null,
+        engine_id: engineId,
+        style_id: style.id,
+        external_session_id: null,
+        title: content.slice(0, 24),
+        created_at: now,
+        updated_at: now,
+      };
+      sessions.unshift(session);
+    } else {
+      session.updated_at = now;
+    }
+    writeJson(KEYS.advisorSessions, sessions.slice(0, 30));
+    const map = readJson(KEYS.advisorMessages, {});
+    const list = Array.isArray(map[sid]) ? map[sid] : [];
+    const userMsg = {
+      id: `u-${Date.now()}`,
+      session_id: sid,
+      role: "user",
+      content,
+      meta_json: null,
+      created_at: now,
+    };
+    const replyText = [
+      `收到你的问题（当前风格：**${style.name}** · 网页演示响应）：`,
+      "",
+      `- **直接回应**：针对「${content.slice(0, 48)}」，先看仓位纪律与估值安全边际，而不是短期涨跌噪音。`,
+      "- **容易忽略的视角**：请核对这笔决定是否满足「闲钱投资、不用杠杆、买得懂、承受得住回撤」四条底线。",
+      "",
+      "> **风险与边界声明**：以上为网页演示模拟回复，不代表任何个人观点，**不构成投资建议**。桌面版与本地服务模式会接入真实 OpenCode / CLI 投顾引擎。",
+    ].join("\n");
+    const assistantMsg = {
+      id: `a-${Date.now() + 1}`,
+      session_id: sid,
+      role: "assistant",
+      content: replyText,
+      meta_json: JSON.stringify({ engine_id: engineId, style_id: style.id, degraded: false }),
+      created_at: new Date(Date.now() + 10).toISOString(),
+    };
+    list.push(userMsg, assistantMsg);
+    map[sid] = list;
+    writeJson(KEYS.advisorMessages, map);
+    return {
+      session,
+      user_message: userMsg,
+      assistant_message: assistantMsg,
+      run_id: `demo-chat-run-${Date.now()}`,
+      engine_id: engineId,
+      degraded: false,
+      degraded_reason: null,
+    };
+  }
+
+  function demoDeleteAdvisorSession(args) {
+    const sid = String((args && (args.session_id || args.sessionId)) || "").trim();
+    const sessions = demoListAdvisorSessions().filter((s) => s.id !== sid);
+    writeJson(KEYS.advisorSessions, sessions);
+    const map = readJson(KEYS.advisorMessages, {});
+    delete map[sid];
+    writeJson(KEYS.advisorMessages, map);
+    return null;
+  }
+
   function demoDailyReportDocs() {
+    const overrides = readJson(KEYS.advisorReports, {});
     const mk = (id, date, temp, band, hs300) => {
-      const content = [
+      const baseFacts = [
         `# 拾穗 · 每日研判 ${date}（网页演示）`,
         "",
         "> 网页预览使用演示报告，不读取本机磁盘；桌面版与本地服务模式直接读取已生成的真实每日研判报告，需要时可导出为 Markdown 文件。",
@@ -829,6 +1196,7 @@
         "- 本工具只陈述结构化证据与缺口，不提供任何交易建议。",
         "- 点击上方「导出文件…」可将当前报告保存为 `.md` 文件。",
       ].join("\n");
+      const content = overrides && typeof overrides[id] === "string" ? overrides[id] : baseFacts;
       return {
         id,
         date,
@@ -914,6 +1282,32 @@
     get_overseas_research: () => demoOverseasResearch(),
     list_daily_reports: () => demoListDailyReports(),
     read_daily_report: (args) => demoReadDailyReport(args),
+    get_advisor_config: () => demoAdvisorConfig(),
+    save_advisor_config: (args) => demoSaveAdvisorConfig(args),
+    list_advisor_styles: () => demoAdvisorStyles(),
+    save_advisor_style: (args) => demoSaveAdvisorStyle(args),
+    delete_advisor_style: (args) => demoDeleteAdvisorStyle(args),
+    list_advisor_engines: () => demoAdvisorEngines(),
+    check_advisor_engine_update: (args) => ({
+      engine_id: String((args && (args.engine_id || args.engineId)) || "opencode"),
+      current_version: null,
+      latest_version: "demo-latest",
+      has_update: false,
+      release_url: null,
+      asset_name: null,
+      checksum_available: true,
+    }),
+    stop_advisor_engine: () => null,
+    restart_advisor_engine: (args) => {
+      const id = String((args && (args.engine_id || args.engineId)) || "opencode");
+      return demoAdvisorEngines().find((e) => e.id === id) || demoAdvisorEngines()[0];
+    },
+    generate_advisor_daily_report: (args) => demoGenerateAdvisorDailyReport(args),
+    list_advisor_sessions: () => demoListAdvisorSessions(),
+    get_advisor_session_messages: (args) => demoGetAdvisorSessionMessages(args),
+    send_advisor_message: (args) => demoSendAdvisorMessage(args),
+    cancel_advisor_run: () => false,
+    delete_advisor_session: (args) => demoDeleteAdvisorSession(args),
     dev_ocr_test: () => null,
   };
 

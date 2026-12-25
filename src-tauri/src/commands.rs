@@ -228,6 +228,199 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
                 .map_err(|e| format!("DAILY_REPORT_READ_THREAD_FAILED: {e}"))?;
             out(result?)
         }
+        "get_advisor_config" => {
+            let result = tokio::task::spawn_blocking(|| {
+                crate::core::advisor_profile::load_advisor_config_at(&crate::core::store::data_dir())
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_CONFIG_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "save_advisor_config" => {
+            let config: crate::core::advisor_profile::AdvisorConfig =
+                req(&args, &["config"], "config")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::save_advisor_config_at(
+                    &crate::core::store::data_dir(),
+                    &config,
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_CONFIG_SAVE_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "list_advisor_styles" => {
+            let result = tokio::task::spawn_blocking(|| {
+                crate::core::advisor_profile::list_styles_at(&crate::core::store::data_dir())
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_STYLES_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "save_advisor_style" => {
+            let id: String = req(&args, &["id"], "id")?;
+            let name: String = req(&args, &["name"], "name")?;
+            let description: String =
+                opt(&args, &["description"], "description")?.unwrap_or_default();
+            let body: String = req(&args, &["body"], "body")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::save_custom_style_at(
+                    &crate::core::store::data_dir(),
+                    &id,
+                    &name,
+                    &description,
+                    &body,
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_STYLE_SAVE_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "delete_advisor_style" => {
+            let id: String = req(&args, &["id"], "id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::delete_custom_style_at(
+                    &crate::core::store::data_dir(),
+                    &id,
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_STYLE_DELETE_THREAD_FAILED: {e}"))?;
+            result?;
+            Ok(Value::Null)
+        }
+        "list_advisor_engines" => {
+            let result = tokio::task::spawn_blocking(|| {
+                let dir = crate::core::store::data_dir();
+                let cfg = crate::core::advisor_profile::load_advisor_config_at(&dir)?;
+                Ok::<_, String>(crate::core::advisor_runtime::probe_all_engines(&dir, &cfg))
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_ENGINES_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "check_advisor_engine_update" => {
+            let engine_id: String = req(&args, &["engine_id", "engineId"], "engine_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                let dir = crate::core::store::data_dir();
+                let cfg = crate::core::advisor_profile::load_advisor_config_at(&dir)?;
+                let current_ver = crate::core::advisor_runtime::probe_all_engines(&dir, &cfg)
+                    .into_iter()
+                    .find(|e| e.id == engine_id)
+                    .and_then(|e| e.version);
+                crate::core::advisor_runtime::check_engine_release(
+                    &engine_id,
+                    current_ver.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_UPDATE_CHECK_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "stop_advisor_engine" => {
+            let engine_id: String = req(&args, &["engine_id", "engineId"], "engine_id")?;
+            tokio::task::spawn_blocking(move || {
+                crate::core::advisor_runtime::stop_managed_server(&engine_id);
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_STOP_THREAD_FAILED: {e}"))?;
+            Ok(Value::Null)
+        }
+        "restart_advisor_engine" => {
+            let engine_id: String = req(&args, &["engine_id", "engineId"], "engine_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                let dir = crate::core::store::data_dir();
+                let cfg = crate::core::advisor_profile::load_advisor_config_at(&dir)?;
+                crate::core::advisor_runtime::restart_managed_server(&dir, &cfg, &engine_id)
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_RESTART_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "generate_advisor_daily_report" => {
+            let date_id: Option<String> = opt(&args, &["date_id", "dateId"], "date_id")?;
+            let engine_id: Option<String> = opt(&args, &["engine_id", "engineId"], "engine_id")?;
+            let style_id: Option<String> = opt(&args, &["style_id", "styleId"], "style_id")?;
+            let run_id: Option<String> = opt(&args, &["run_id", "runId"], "run_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_session::generate_advisor_daily_report_blocking(
+                    &crate::core::store::data_dir(),
+                    date_id.as_deref(),
+                    engine_id.as_deref(),
+                    style_id.as_deref(),
+                    run_id.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_REPORT_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "list_advisor_sessions" => {
+            let report_date: Option<String> =
+                opt(&args, &["report_date", "reportDate"], "report_date")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::list_sessions_at(
+                    &crate::core::store::data_dir(),
+                    report_date.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_SESSIONS_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "get_advisor_session_messages" => {
+            let session_id: String = req(&args, &["session_id", "sessionId"], "session_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::list_messages_at(
+                    &crate::core::store::data_dir(),
+                    &session_id,
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_MESSAGES_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "send_advisor_message" => {
+            let session_id: Option<String> =
+                opt(&args, &["session_id", "sessionId"], "session_id")?;
+            let report_date: Option<String> =
+                opt(&args, &["report_date", "reportDate"], "report_date")?;
+            let engine_id: Option<String> = opt(&args, &["engine_id", "engineId"], "engine_id")?;
+            let style_id: Option<String> = opt(&args, &["style_id", "styleId"], "style_id")?;
+            let content: String = req(&args, &["content"], "content")?;
+            let run_id: Option<String> = opt(&args, &["run_id", "runId"], "run_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_session::send_advisor_message_blocking(
+                    &crate::core::store::data_dir(),
+                    session_id.as_deref(),
+                    report_date.as_deref(),
+                    engine_id.as_deref(),
+                    style_id.as_deref(),
+                    &content,
+                    run_id.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_CHAT_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
+        "cancel_advisor_run" => {
+            let run_id: String = req(&args, &["run_id", "runId"], "run_id")?;
+            out(crate::core::advisor_session::cancel_advisor_run(&run_id))
+        }
+        "delete_advisor_session" => {
+            let session_id: String = req(&args, &["session_id", "sessionId"], "session_id")?;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::core::advisor_profile::delete_session_at(
+                    &crate::core::store::data_dir(),
+                    &session_id,
+                )
+            })
+            .await
+            .map_err(|e| format!("ADVISOR_SESSION_DELETE_THREAD_FAILED: {e}"))?;
+            result?;
+            Ok(Value::Null)
+        }
         "set_daily_task" => {
             let enabled: bool = req(&args, &["enabled"], "enabled")?;
             out(crate::set_daily_task(enabled).await?)
@@ -251,7 +444,9 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         | "import_research_bundle" | "parse_financial_text" | "save_financial_report"
         | "prepare_update" | "install_update" | "exit_app" | "hide_to_tray"
         | "preview_sse50_financials_csv" | "import_sse50_financials_csv"
-        | "export_daily_report" => {
+        | "export_daily_report" | "install_advisor_engine"
+        | "import_advisor_engine_local" | "uninstall_advisor_engine"
+        | "pick_advisor_engine_file" => {
             unsupported(cmd)
         }
         other => Err(format!("未知命令：{other}")),
@@ -326,6 +521,35 @@ wrapper!(check_update);
 wrapper!(run_report_now);
 wrapper!(list_daily_reports);
 wrapper!(read_daily_report, id: Option<String>);
+wrapper!(get_advisor_config);
+wrapper!(save_advisor_config, config: crate::core::advisor_profile::AdvisorConfig);
+wrapper!(list_advisor_styles);
+wrapper!(save_advisor_style, id: String, name: String, description: Option<String>, body: String);
+wrapper!(delete_advisor_style, id: String);
+wrapper!(list_advisor_engines);
+wrapper!(check_advisor_engine_update, engine_id: String);
+wrapper!(stop_advisor_engine, engine_id: String);
+wrapper!(restart_advisor_engine, engine_id: String);
+wrapper!(
+    generate_advisor_daily_report,
+    date_id: Option<String>,
+    engine_id: Option<String>,
+    style_id: Option<String>,
+    run_id: Option<String>
+);
+wrapper!(list_advisor_sessions, report_date: Option<String>);
+wrapper!(get_advisor_session_messages, session_id: String);
+wrapper!(
+    send_advisor_message,
+    session_id: Option<String>,
+    report_date: Option<String>,
+    engine_id: Option<String>,
+    style_id: Option<String>,
+    content: String,
+    run_id: Option<String>
+);
+wrapper!(cancel_advisor_run, run_id: String);
+wrapper!(delete_advisor_session, session_id: String);
 wrapper!(set_daily_task, enabled: bool);
 wrapper!(open_folder, kind: String);
 wrapper!(reveal_report, path: String);

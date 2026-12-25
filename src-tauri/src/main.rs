@@ -1575,6 +1575,73 @@ async fn export_daily_report(
     .map_err(|e| format!("导出报告线程异常退出：{e}"))?
 }
 
+/// 桌面端原生文件选择：选取离线 CLI 安装包（.zip）或可执行文件（.exe），并登记到本会话授权白名单。
+#[tauri::command]
+async fn pick_advisor_engine_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("CLI 安装包或可执行文件", &["zip", "exe"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = picked
+            .into_path()
+            .map_err(|e| format!("读取所选文件路径失败：{e}"))?;
+        let canonical = register_picked_path(&path)?;
+        Ok(Some(canonical.display().to_string()))
+    })
+    .await
+    .map_err(|e| format!("选择文件线程异常退出：{e}"))?
+}
+
+/// 桌面端专有：从官方 GitHub Releases 校验 SHA-256 并自动安装受管 CLI 引擎。
+#[tauri::command]
+async fn install_advisor_engine(
+    engine_id: String,
+) -> Result<core::advisor_runtime::EngineStatusView, String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = core::store::data_dir();
+        core::advisor_runtime::install_engine_online(
+            &dir,
+            &engine_id,
+            core::advisor_session::publish_stream_event,
+        )
+    })
+    .await
+    .map_err(|e| format!("安装引擎线程异常退出：{e}"))?
+}
+
+/// 桌面端专有：离线导入已通过对话框授权的本地 .zip / .exe 到受管引擎目录。
+#[tauri::command]
+async fn import_advisor_engine_local(
+    engine_id: String,
+    source_path: String,
+    user_confirmed: bool,
+) -> Result<core::advisor_runtime::EngineStatusView, String> {
+    let authorized = require_picked_path(&source_path)?;
+    tokio::task::spawn_blocking(move || {
+        let dir = core::store::data_dir();
+        core::advisor_runtime::import_engine_local(&dir, &engine_id, &authorized, user_confirmed)
+    })
+    .await
+    .map_err(|e| format!("离线导入引擎线程异常退出：{e}"))?
+}
+
+/// 桌面端专有：卸载受管目录内的 CLI 引擎（不动系统 PATH 与用户数据）。
+#[tauri::command]
+async fn uninstall_advisor_engine(engine_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = core::store::data_dir();
+        core::advisor_runtime::uninstall_managed_engine(&dir, &engine_id)
+    })
+    .await
+    .map_err(|e| format!("卸载引擎线程异常退出：{e}"))?
+}
+
 /// 计划任务开关进行中标记：防止连续点击重复提交 schtasks（进程等待较慢）。
 static TASK_OP_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1775,7 +1842,12 @@ fn main() {
         .plugin(desktop_data_dir_lock_plugin())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            use tauri::Manager;
+            use tauri::{Emitter, Manager};
+            // 桥接投顾流式事件到桌面端 WebView。
+            let stream_handle = app.handle().clone();
+            core::advisor_session::register_tauri_stream_bridge(Box::new(move |ev| {
+                let _ = stream_handle.emit("advisor-stream", ev);
+            }));
             // Phase 2：SQLite 冷启动空库自动播种（存在基础 Pack 时一次性导入）。
             let _ = core::db::maybe_seed_db_at(&core::store::data_dir());
             // P1-02：启动只清更旧预览；至少保留最近两份，避免旧批次/当前选择被提前删除。
@@ -1888,6 +1960,25 @@ fn main() {
             commands::list_daily_reports,
             commands::read_daily_report,
             export_daily_report,
+            commands::get_advisor_config,
+            commands::save_advisor_config,
+            commands::list_advisor_styles,
+            commands::save_advisor_style,
+            commands::delete_advisor_style,
+            commands::list_advisor_engines,
+            commands::check_advisor_engine_update,
+            commands::stop_advisor_engine,
+            commands::restart_advisor_engine,
+            commands::generate_advisor_daily_report,
+            commands::list_advisor_sessions,
+            commands::get_advisor_session_messages,
+            commands::send_advisor_message,
+            commands::cancel_advisor_run,
+            commands::delete_advisor_session,
+            pick_advisor_engine_file,
+            install_advisor_engine,
+            import_advisor_engine_local,
+            uninstall_advisor_engine,
             commands::set_daily_task,
             commands::open_folder,
             commands::reveal_report,
@@ -1918,7 +2009,11 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    app.run(|_app_handle, _event| {});
+    app.run(|_app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            core::advisor_runtime::stop_managed_server("opencode");
+        }
+    });
 }
 
 

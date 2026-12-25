@@ -1396,11 +1396,15 @@ fn run_opencode_turn(
     let sandbox_json = serde_json::to_string(&sandbox_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
 
+    let mode_label = match req.mode {
+        AdvisorRunMode::DailyReport => "每日深度研报",
+        AdvisorRunMode::Chat => "私人投顾追问",
+    };
     emit(AdvisorStreamEvent::Stage {
         run_id: req.run_id.clone(),
         session_id: req.session_id.clone(),
         stage: "thinking".to_string(),
-        label: "OpenCode 只读沙箱正在结合持仓与市场证据分析…".to_string(),
+        label: format!("OpenCode 只读沙箱正在生成{mode_label}…"),
     });
 
     // 优先尝试常驻 opencode serve；若不可用则自动回退 `opencode run --format json`。

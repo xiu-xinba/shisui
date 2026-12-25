@@ -461,6 +461,23 @@ async fn handle(
             text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
         ));
     }
+    if path == "/api/advisor-stream" {
+        if req.method() != Method::GET {
+            return Ok(early_reject(
+                req,
+                text(StatusCode::METHOD_NOT_ALLOWED, "不支持的请求方法"),
+            ));
+        }
+        let token = req
+            .headers()
+            .get(TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_eq(token, &cfg.token) {
+            return Ok(early_reject(req, text(StatusCode::UNAUTHORIZED, "未授权")));
+        }
+        return Ok(advisor_stream_response());
+    }
     if path == "/api/serve-presence" {
         if req.method() != Method::GET {
             return Ok(early_reject(
@@ -571,6 +588,10 @@ async fn handle(
                 | "check_update"
                 | "prepare_update"
                 | "install_update"
+                | "install_advisor_engine"
+                | "import_advisor_engine_local"
+                | "uninstall_advisor_engine"
+                | "pick_advisor_engine_file"
         ) {
             Err(format!("--serve 模式暂不支持：{cmd}"))
         } else if has_external_pack_dir {
@@ -591,6 +612,51 @@ async fn handle(
         ));
     }
     Ok(static_file(&cfg, &path).await)
+}
+
+/// 投顾流式 SSE 通道：经 token/Host/Origin 校验后订阅进程内投顾事件广播。
+fn advisor_stream_response() -> Response<ServeBody> {
+    let mut rx = crate::core::advisor_session::subscribe_stream();
+    let (tx, stream_rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(Frame::data(Bytes::from_static(b": connected\n\n"))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+                Err(_) => {
+                    if tx.send(Ok(Frame::data(Bytes::from_static(b": ping\n\n")))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Ok(ev)) => {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        let chunk = format!("event: advisor\ndata: {json}\n\n");
+                        if tx.send(Ok(Frame::data(Bytes::from(chunk)))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            }
+        }
+    });
+    let stream = stream::unfold(stream_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    with_security_headers(Response::builder())
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("X-Accel-Buffering", "no")
+        .body(StreamBody::new(stream).boxed())
+        .unwrap()
 }
 
 /// SSE presence 流：响应体存活即浏览器页面存活；客户端关闭后下一次心跳写失败，
@@ -2205,5 +2271,69 @@ Host: 127.0.0.1
         assert!(err.contains("WEB_ASSETS_MISSING_PRESENCE_SCRIPT"), "{err}");
         files.insert("serve-presence.js".to_string(), b"/* ok */".to_vec());
         validate_web_assets(&MapAssets { files }).unwrap();
+    }
+
+    #[test]
+    fn advisor_stream_requires_valid_token_and_origin() {
+        use std::io::{Read as _, Write as _};
+        let (cfg, addr) = start_server();
+        let (status_no_tok, _) = raw_request(addr, "GET", "/api/advisor-stream", &[], None, None);
+        assert_eq!(status_no_tok, 401, "无 token 必须 401");
+
+        let (status_bad_origin, _) = raw_request(
+            addr,
+            "GET",
+            "/api/advisor-stream",
+            &[
+                (TOKEN_HEADER, &cfg.token),
+                ("Origin", "https://evil.example"),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(status_bad_origin, 403, "非法 Origin 必须 403");
+
+        // 合法 token + 合法 Origin 返回 200 text/event-stream（只读响应头后立即断开）
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req_raw = format!(
+            "GET /api/advisor-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            TOKEN_HEADER,
+            cfg.token
+        );
+        stream.write_all(req_raw.as_bytes()).unwrap();
+        let mut buf = [0u8; 1024];
+        let n = stream.read(&mut buf).unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.contains("200 OK"), "合法流连接应返回 200：{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("text/event-stream"),
+            "响应类型应为 text/event-stream：{head}"
+        );
+    }
+
+    #[test]
+    fn serve_blocks_desktop_only_advisor_install_commands() {
+        let (cfg, addr) = start_server();
+        for cmd in [
+            "install_advisor_engine",
+            "import_advisor_engine_local",
+            "uninstall_advisor_engine",
+            "pick_advisor_engine_file",
+        ] {
+            let (status, body) = invoke(addr, &cfg, cmd, serde_json::json!({}));
+            assert_eq!(status, 200, "cmd={cmd}");
+            let value: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+            assert_eq!(value["ok"], false, "serve 必须拒绝 {cmd}: {body}");
+            let err = value["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains("暂不支持"),
+                "serve 拒绝 {cmd} 应返回不支持提示，而非未知命令：{body}"
+            );
+        }
     }
 }
