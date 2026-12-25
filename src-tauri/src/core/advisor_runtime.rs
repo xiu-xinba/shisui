@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::core::advisor_profile::{AdvisorConfig, EngineUserPref, PLUGIN_JS_SOURCE};
 use crate::core::{ai_providers, store};
 
-const MAX_ENGINE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ENGINE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const GITHUB_API_UA: &str = "Shisui-Advisor/1.5";
 const MANAGED_RUNTIMES_DIR: &str = "runtimes";
 
@@ -525,7 +525,7 @@ pub fn extract_verified_zip_binary(
         }
         let clean = validate_zip_entry_name(&raw_name)?;
         if entry.size() > MAX_ENGINE_DOWNLOAD_BYTES {
-            return Err(format!("压缩包条目超过 256MB 安全上限：{raw_name}"));
+            return Err(format!("压缩包条目超过 512MB 安全上限：{raw_name}"));
         }
         if matched_idx.is_none() {
             if let Some(fname) = clean.file_name().and_then(|s| s.to_str()) {
@@ -557,7 +557,7 @@ pub fn extract_verified_zip_binary(
         .read_to_end(&mut out_bytes)
         .map_err(|e| format!("解压可执行文件失败：{e}"))?;
     if out_bytes.len() as u64 > MAX_ENGINE_DOWNLOAD_BYTES {
-        return Err("解压后的可执行文件超过 256MB 安全上限".to_string());
+        return Err("解压后的可执行文件超过 512MB 安全上限".to_string());
     }
     let staged_path = stage_dir.join(format!("{matched_name}.staging.exe"));
     store::write_atomic(&staged_path, &out_bytes)
@@ -915,20 +915,151 @@ pub fn validate_github_release_url(raw: &str) -> Result<String, String> {
 
 fn github_release_agent() -> ureq::Agent {
     // 域名已由 ALLOWED_GITHUB_RELEASE_HOSTS 严格锁定；关闭自动重定向由代码逐跳校验，
-    // 同时允许本机代理 / TUN fake-ip 环境正常工作。
-    ureq::AgentBuilder::new().redirects(0).build()
+    // 采用连接/单次读超时而非整请求硬超时，避免 131MB–388MB 官方安装包下载中途误判超时。
+    let mut builder = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_write(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60));
+    let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(raw) = env_proxy {
+        if let Ok(proxy) = ureq::Proxy::new(&raw) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build()
 }
 
-fn fetch_latest_github_release(id: AdvisorEngineId) -> Result<GhRelease, String> {
-    let repo = id
-        .github_repo()
-        .ok_or_else(|| format!("引擎 {} 不支持在线自动安装", id.as_str()))?;
+fn github_host_of(url: &str) -> String {
+    url.strip_prefix("https://")
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("github.com")
+        .to_ascii_lowercase()
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    let candidate = if loc.starts_with('/') {
+        let host = github_host_of(current);
+        format!("https://{host}{loc}")
+    } else {
+        loc.to_string()
+    };
+    validate_github_release_url(&candidate)
+}
+
+fn parse_github_release_tag_from_location(repo: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    let expected_prefix = format!("/{repo}/releases/tag/");
+    let path_part = if let Some(rest) = loc.strip_prefix("https://github.com") {
+        rest
+    } else if loc.starts_with('/') {
+        loc
+    } else {
+        return None;
+    };
+    let tail = path_part.strip_prefix(&expected_prefix)?;
+    let tag = tail.split(['/', '?', '#']).next()?.trim();
+    if tag.is_empty()
+        || tag.contains("..")
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+fn parse_expanded_assets_html(repo: &str, tag: &str, html: &str) -> Vec<GhAsset> {
+    let prefix = format!("/{repo}/releases/download/{tag}/");
+    let mut seen = std::collections::HashSet::new();
+    let mut assets = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(&prefix) {
+        rest = &rest[pos + prefix.len()..];
+        let end = rest
+            .find(['"', '\'', '?', '#', '<', '>', ' ', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let name = rest[..end].trim();
+        rest = &rest[end..];
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            assets.push(GhAsset {
+                name: name.to_string(),
+                browser_download_url: format!("https://github.com{prefix}{name}"),
+                size: 0,
+            });
+        }
+    }
+    assets
+}
+
+fn fetch_latest_github_release_via_web(repo: &str) -> Result<GhRelease, String> {
+    let latest_url = validate_github_release_url(&format!(
+        "https://github.com/{repo}/releases/latest"
+    ))?;
+    let agent = github_release_agent();
+    let resp = match agent
+        .get(&latest_url)
+        .set("User-Agent", GITHUB_API_UA)
+        .set("Accept", "text/html")
+        .timeout(Duration::from_secs(20))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("github.com 发布重定向返回 HTTP {code}"));
+        }
+        Err(e) => return Err(format!("访问 github.com 官方发布失败：{e}")),
+    };
+    let location = resp
+        .header("Location")
+        .ok_or_else(|| "github.com/releases/latest 响应缺少 Location 重定向".to_string())?;
+    let tag = parse_github_release_tag_from_location(repo, location)
+        .ok_or_else(|| format!("无法从官方发布重定向解析版本号：{location}"))?;
+
+    let expanded_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let html_bytes = download_github_release_bytes(&expanded_url, 4 * 1024 * 1024, false)?;
+    let html = String::from_utf8_lossy(&html_bytes);
+    let assets = parse_expanded_assets_html(repo, &tag, &html);
+    if assets.is_empty() {
+        return Err(format!("未能从 {tag} 官方发布页解析出附件列表"));
+    }
+    Ok(GhRelease {
+        html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        tag_name: tag,
+        assets,
+    })
+}
+
+fn fetch_latest_github_release_via_api(repo: &str) -> Result<GhRelease, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let bytes = download_github_release_bytes(&url, 4 * 1024 * 1024, true)?;
     let body = String::from_utf8(bytes)
         .map_err(|_| "GitHub 发布信息不是有效的 UTF-8 响应".to_string())?;
     serde_json::from_str::<GhRelease>(&body)
         .map_err(|e| format!("解析 GitHub 发布 JSON 失败：{e}"))
+}
+
+fn fetch_latest_github_release(id: AdvisorEngineId) -> Result<GhRelease, String> {
+    let repo = id
+        .github_repo()
+        .ok_or_else(|| format!("引擎 {} 不支持在线自动安装", id.as_str()))?;
+    // 优先走 github.com 官方发布页 302 + expanded_assets，完全绕过 api.github.com 60次/小时匿名 IP 限流（HTTP 403）。
+    match fetch_latest_github_release_via_web(repo) {
+        Ok(rel) => Ok(rel),
+        Err(web_err) => fetch_latest_github_release_via_api(repo).map_err(|api_err| {
+            format!("获取官方发布失败（Web：{web_err}；API：{api_err}）")
+        }),
+    }
 }
 
 fn pick_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
@@ -1012,18 +1143,23 @@ fn download_github_release_bytes(
     let mut current = validate_github_release_url(url)?;
     let agent = github_release_agent();
     for hop in 0..=5 {
-        let mut req = agent
-            .get(&current)
-            .set("User-Agent", GITHUB_API_UA)
-            .timeout(Duration::from_secs(if is_api_json { 20 } else { 120 }));
+        let mut req = agent.get(&current).set("User-Agent", GITHUB_API_UA);
         if is_api_json {
-            req = req.set("Accept", "application/vnd.github+json");
+            req = req
+                .set("Accept", "application/vnd.github+json")
+                .timeout(Duration::from_secs(20));
         }
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r,
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(format!("GitHub 下载返回 HTTP {code}"));
+            Err(ureq::Error::Status(code, r)) => {
+                let host = github_host_of(&current);
+                let rate_hint = if code == 403 && r.header("x-ratelimit-remaining") == Some("0") {
+                    "（GitHub API 匿名 IP 频率受限）"
+                } else {
+                    ""
+                };
+                return Err(format!("GitHub ({host}) 下载返回 HTTP {code}{rate_hint}"));
             }
             Err(e) => return Err(format!("访问 GitHub 官方发布失败（请检查网络或代理）：{e}")),
         };
@@ -1035,7 +1171,7 @@ fn download_github_release_bytes(
             let location = resp
                 .header("Location")
                 .ok_or_else(|| "GitHub 下载重定向缺少 Location".to_string())?;
-            current = validate_github_release_url(location)?;
+            current = resolve_redirect_url(&current, location)?;
             continue;
         }
         if !(200..300).contains(&status) {
@@ -1135,7 +1271,7 @@ pub fn install_engine_online(
     let asset = pick_windows_asset(&rel.assets)
         .ok_or_else(|| format!("官方最新 Release ({}) 未找到 Windows x64 安装包", rel.tag_name))?;
     if asset.size > MAX_ENGINE_DOWNLOAD_BYTES {
-        return Err("官方安装包体积超过 256MB 安全上限".to_string());
+        return Err("官方安装包体积超过 512MB 安全上限".to_string());
     }
     let checksum_asset = pick_checksum_asset(&rel.assets, &asset.name).ok_or_else(|| {
         format!(
@@ -2245,6 +2381,65 @@ mod tests {
                 .expect("large stdout must drain cleanly without pipe deadlock");
         assert!(ok, "helper should exit 0");
         assert!(stdout.len() >= 150_000, "应完整读回 150KB 输出，实际 {}", stdout.len());
+    }
+
+    #[test]
+    fn web_release_tag_and_expanded_assets_parser_works_without_api_quota() {
+        assert_eq!(
+            parse_github_release_tag_from_location(
+                "anomalyco/opencode",
+                "https://github.com/anomalyco/opencode/releases/tag/v2.6.7"
+            )
+            .as_deref(),
+            Some("v2.6.7")
+        );
+        assert_eq!(
+            parse_github_release_tag_from_location(
+                "anomalyco/opencode",
+                "/anomalyco/opencode/releases/tag/v2.6.7"
+            )
+            .as_deref(),
+            Some("v2.6.7")
+        );
+        assert_eq!(
+            parse_github_release_tag_from_location(
+                "anomalyco/opencode",
+                "https://github.com/other/repo/releases/tag/v1.0.0"
+            ),
+            None
+        );
+
+        let html = r#"
+            <a href="/anomalyco/opencode/releases/download/v2.6.7/opencode-desktop-win-x64.exe">desktop</a>
+            <a href="/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64-baseline.zip">baseline</a>
+            <a href="/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip">win</a>
+            <a href="/anomalyco/opencode/releases/download/v2.6.7/SHA256SUMS">sums</a>
+            <a href="/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip">dup</a>
+        "#;
+        let assets = parse_expanded_assets_html("anomalyco/opencode", "v2.6.7", html);
+        assert_eq!(assets.len(), 4);
+        let picked = pick_windows_asset(&assets).expect("must pick non-baseline windows x64 zip");
+        assert_eq!(picked.name, "opencode-windows-x64.zip");
+        assert_eq!(
+            picked.browser_download_url,
+            "https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip"
+        );
+        let cs = pick_checksum_asset(&assets, &picked.name).expect("must pick SHA256SUMS");
+        assert_eq!(cs.name, "SHA256SUMS");
+    }
+
+    #[test]
+    #[ignore = "live network check against github.com releases"]
+    fn live_github_web_release_and_checksum_download() {
+        let rel = fetch_latest_github_release(AdvisorEngineId::OpenCode).expect("fetch opencode release");
+        let asset = pick_windows_asset(&rel.assets).expect("windows x64 asset");
+        let cs = pick_checksum_asset(&rel.assets, &asset.name).expect("checksum asset");
+        let cs_bytes = download_github_release_bytes(&cs.browser_download_url, 2 * 1024 * 1024, false)
+            .expect("download SHA256SUMS via ureq");
+        let cs_text = String::from_utf8_lossy(&cs_bytes);
+        let expected = parse_expected_sha256(&cs_text, &asset.name, false).expect("exact sha256 match");
+        assert_eq!(expected.len(), 64);
+        eprintln!("LIVE_OPENCODE_OK tag={} asset={} sha256={}", rel.tag_name, asset.name, expected);
     }
 
     #[test]
