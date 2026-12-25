@@ -240,10 +240,10 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             let config: crate::core::advisor_profile::AdvisorConfig =
                 req(&args, &["config"], "config")?;
             let result = tokio::task::spawn_blocking(move || {
-                crate::core::advisor_profile::save_advisor_config_at(
-                    &crate::core::store::data_dir(),
-                    &config,
-                )
+                let dir = crate::core::store::data_dir();
+                let existing = crate::core::advisor_profile::load_advisor_config_at(&dir)?;
+                crate::validate_advisor_custom_paths(&existing, &config)?;
+                crate::core::advisor_profile::save_advisor_config_at(&dir, &config)
             })
             .await
             .map_err(|e| format!("ADVISOR_CONFIG_SAVE_THREAD_FAILED: {e}"))?;

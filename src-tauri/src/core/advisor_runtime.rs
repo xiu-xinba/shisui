@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::core::advisor_profile::{AdvisorConfig, EngineUserPref, PLUGIN_JS_SOURCE};
-use crate::core::{ai_endpoint, ai_providers, store};
+use crate::core::{ai_providers, store};
 
 const MAX_ENGINE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const GITHUB_API_UA: &str = "Shisui-Advisor/1.5";
@@ -373,9 +373,15 @@ struct ManagedServer {
     binary_path: PathBuf,
     workspace_dir: PathBuf,
     allow_web_search: bool,
+    config_fingerprint: String,
 }
 
 static MANAGED_SERVERS: OnceLock<Mutex<HashMap<String, ManagedServer>>> = OnceLock::new();
+static DAEMON_TURN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn daemon_turn_lock() -> &'static Mutex<()> {
+    DAEMON_TURN_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn server_registry() -> &'static Mutex<HashMap<String, ManagedServer>> {
     MANAGED_SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -408,13 +414,30 @@ pub fn stop_managed_server(engine_id: &str) {
 
 // ---------- 安全辅助：OpenCode 只读沙箱、SHA-256 + Zip Slip 校验、凭据脱敏 ----------
 
+fn percent_encode_file_uri_path(path_norm: &str) -> String {
+    let mut out = String::with_capacity(path_norm.len() + 16);
+    for (idx, b) in path_norm.bytes().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (b == b':' && idx == 1);
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) -> serde_json::Value {
     let plugin_file = plugin_dir.join("plugin.js");
     let plugin_norm = plugin_file.to_string_lossy().replace('\\', "/");
-    let plugin_uri = if plugin_norm.starts_with('/') {
-        format!("file://{plugin_norm}")
+    let encoded = percent_encode_file_uri_path(&plugin_norm);
+    let plugin_uri = if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{plugin_norm}")
+        format!("file:///{encoded}")
     };
     let web_perm = if allow_web_search { "allow" } else { "deny" };
     serde_json::json!({
@@ -597,6 +620,31 @@ fn find_in_system_path(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    reader: Option<R>,
+    max_bytes: u64,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = reader {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remain = (max_bytes as usize).saturating_sub(buf.len());
+                        if remain > 0 {
+                            buf.extend_from_slice(&chunk[..n.min(remain)]);
+                        }
+                        // 超出上限后继续排空管道，避免子进程阻塞在 WriteFile。
+                    }
+                }
+            }
+        }
+        buf
+    })
+}
+
 fn probe_binary_version(exe: &Path) -> Result<String, String> {
     if !exe.is_file() {
         return Err("可执行文件不存在".to_string());
@@ -618,29 +666,38 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
     if let Some(ref j) = job {
         let _ = j.assign_child(&child);
     }
+    let out_handle = spawn_bounded_pipe_reader(child.stdout.take(), 256 * 1024);
+    let err_handle = spawn_bounded_pipe_reader(child.stderr.take(), 256 * 1024);
     let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err("检测 CLI 版本超时（>8s）".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("等待版本检测失败：{e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("等待版本检测失败：{e}"));
+            }
         }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("读取版本输出失败：{e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    };
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     let combined = if !stdout.is_empty() { stdout } else { stderr };
-    if !out.status.success() && combined.is_empty() {
-        return Err(format!("CLI --version 退出码异常：{:?}", out.status.code()));
+    if !status.success() && combined.is_empty() {
+        return Err(format!("CLI --version 退出码异常：{:?}", status.code()));
     }
     let first_line = combined
         .lines()
@@ -825,21 +882,51 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
+const ALLOWED_GITHUB_RELEASE_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+pub fn validate_github_release_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("官方发布下载地址为空或包含控制字符".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "官方发布下载仅允许 HTTPS 地址".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("官方发布下载地址主机段无效".to_string());
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_GITHUB_RELEASE_HOSTS.contains(&host.as_str()) {
+        return Err(format!("拒绝从非官方 GitHub 发布域名下载：{host}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn github_release_agent() -> ureq::Agent {
+    // 域名已由 ALLOWED_GITHUB_RELEASE_HOSTS 严格锁定；关闭自动重定向由代码逐跳校验，
+    // 同时允许本机代理 / TUN fake-ip 环境正常工作。
+    ureq::AgentBuilder::new().redirects(0).build()
+}
+
 fn fetch_latest_github_release(id: AdvisorEngineId) -> Result<GhRelease, String> {
     let repo = id
         .github_repo()
         .ok_or_else(|| format!("引擎 {} 不支持在线自动安装", id.as_str()))?;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let agent = ai_endpoint::safe_agent();
-    let resp = agent
-        .get(&url)
-        .set("User-Agent", GITHUB_API_UA)
-        .set("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(20))
-        .call()
-        .map_err(|e| format!("查询 GitHub 官方发布失败（请检查网络或代理）：{e}"))?;
-    let body = crate::core::data::read_body_limited_str(resp.into_reader(), 4 * 1024 * 1024)
-        .map_err(|e| format!("读取 GitHub 发布信息失败：{e:#}"))?;
+    let bytes = download_github_release_bytes(&url, 4 * 1024 * 1024, true)?;
+    let body = String::from_utf8(bytes)
+        .map_err(|_| "GitHub 发布信息不是有效的 UTF-8 响应".to_string())?;
     serde_json::from_str::<GhRelease>(&body)
         .map_err(|e| format!("解析 GitHub 发布 JSON 失败：{e}"))
 }
@@ -878,47 +965,93 @@ fn pick_checksum_asset<'a>(assets: &'a [GhAsset], target_name: &str) -> Option<&
         })
 }
 
-fn parse_expected_sha256(checksum_text: &str, asset_name: &str) -> Option<String> {
-    let target = asset_name.to_ascii_lowercase();
+fn parse_expected_sha256(
+    checksum_text: &str,
+    asset_name: &str,
+    is_single_file_sha: bool,
+) -> Option<String> {
+    let target = asset_name.trim().to_ascii_lowercase();
     for line in checksum_text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
         let Some(first) = parts.next() else {
             continue;
         };
-        let rest = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         let clean_first = first.trim().to_ascii_lowercase();
-        if clean_first.len() == 64
-            && clean_first.bytes().all(|b| b.is_ascii_hexdigit())
-            && (rest.is_empty() || rest.contains(&target))
-        {
+        if clean_first.len() != 64 || !clean_first.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest_tokens: Vec<&str> = parts.collect();
+        if rest_tokens.is_empty() {
+            if is_single_file_sha {
+                return Some(clean_first);
+            }
+            continue;
+        }
+        let file_token = rest_tokens
+            .join(" ")
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if file_token == target {
             return Some(clean_first);
         }
     }
     None
 }
 
-fn download_bytes_safe(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let target = ai_endpoint::validate_ai_target(url, true)?;
-    let agent = ai_endpoint::safe_agent();
-    let resp = agent
-        .get(&target)
-        .set("User-Agent", GITHUB_API_UA)
-        .timeout(Duration::from_secs(120))
-        .call()
-        .map_err(|e| format!("下载官方安装包失败：{e}"))?;
-    let mut out = Vec::new();
-    resp.into_reader()
-        .take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("读取下载流失败：{e}"))?;
-    if out.len() as u64 > max_bytes {
-        return Err("下载文件超过 256MB 安全上限，已中止".to_string());
+fn download_github_release_bytes(
+    url: &str,
+    max_bytes: u64,
+    is_api_json: bool,
+) -> Result<Vec<u8>, String> {
+    let mut current = validate_github_release_url(url)?;
+    let agent = github_release_agent();
+    for hop in 0..=5 {
+        let mut req = agent
+            .get(&current)
+            .set("User-Agent", GITHUB_API_UA)
+            .timeout(Duration::from_secs(if is_api_json { 20 } else { 120 }));
+        if is_api_json {
+            req = req.set("Accept", "application/vnd.github+json");
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("GitHub 下载返回 HTTP {code}"));
+            }
+            Err(e) => return Err(format!("访问 GitHub 官方发布失败（请检查网络或代理）：{e}")),
+        };
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            if hop == 5 {
+                return Err("GitHub 发布下载重定向次数过多".to_string());
+            }
+            let location = resp
+                .header("Location")
+                .ok_or_else(|| "GitHub 下载重定向缺少 Location".to_string())?;
+            current = validate_github_release_url(location)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("GitHub 下载返回非 2xx 状态码：HTTP {status}"));
+        }
+        let mut out = Vec::new();
+        resp.into_reader()
+            .take(max_bytes + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("读取下载流失败：{e}"))?;
+        if out.len() as u64 > max_bytes {
+            return Err("下载文件超过安全体积上限，已中止".to_string());
+        }
+        return Ok(out);
     }
-    Ok(out)
+    Err("GitHub 发布下载重定向次数过多".to_string())
 }
 
 pub fn check_engine_release(
@@ -1017,11 +1150,16 @@ pub fn install_engine_online(
         stage: "verify_checksum".to_string(),
         label: format!("正在获取官方校验清单 {}…", checksum_asset.name),
     });
-    let cs_bytes = download_bytes_safe(&checksum_asset.browser_download_url, 2 * 1024 * 1024)?;
+    let cs_bytes =
+        download_github_release_bytes(&checksum_asset.browser_download_url, 2 * 1024 * 1024, false)?;
     let cs_text = String::from_utf8_lossy(&cs_bytes);
-    let expected_sha = parse_expected_sha256(&cs_text, &asset.name).ok_or_else(|| {
+    let is_single_sha = checksum_asset
+        .name
+        .to_ascii_lowercase()
+        .ends_with(".sha256");
+    let expected_sha = parse_expected_sha256(&cs_text, &asset.name, is_single_sha).ok_or_else(|| {
         format!(
-            "官方校验清单 {} 中未匹配到 {} 的 SHA-256，已拒绝安装",
+            "官方校验清单 {} 中未精确匹配到 {} 的 SHA-256，已拒绝安装",
             checksum_asset.name, asset.name
         )
     })?;
@@ -1032,7 +1170,11 @@ pub fn install_engine_online(
         stage: "download".to_string(),
         label: format!("正在下载 {} ({})…", asset.name, rel.tag_name),
     });
-    let pkg_bytes = download_bytes_safe(&asset.browser_download_url, MAX_ENGINE_DOWNLOAD_BYTES)?;
+    let pkg_bytes = download_github_release_bytes(
+        &asset.browser_download_url,
+        MAX_ENGINE_DOWNLOAD_BYTES,
+        false,
+    )?;
 
     emit(AdvisorStreamEvent::Stage {
         run_id: run_id.clone(),
@@ -1158,12 +1300,33 @@ pub fn restart_managed_server(
 // ---------- OpenCode 插件同步与常驻/单次调用 ----------
 
 fn sync_shisui_plugin(workspace_dir: &Path) -> Result<PathBuf, String> {
-    let plugin_dir = workspace_dir.join(".opencode").join("plugins");
+    // 放入 .shisui-plugin 而非 .opencode/plugins，避免被 OpenCode 目录自动发现与配置数组重复加载。
+    let plugin_dir = workspace_dir.join(".shisui-plugin");
     std::fs::create_dir_all(&plugin_dir).map_err(|e| format!("创建 OpenCode 插件目录失败：{e}"))?;
     let plugin_js = plugin_dir.join("plugin.js");
     store::write_atomic(&plugin_js, PLUGIN_JS_SOURCE.as_bytes())
         .map_err(|e| format!("同步 shisui-advisor 插件失败：{e:#}"))?;
     Ok(plugin_dir)
+}
+
+fn loopback_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .build()
+}
+
+fn opencode_config_fingerprint(sandbox_json: &str, pref: &EngineUserPref) -> String {
+    let provider = ai_providers::active_or_default();
+    let raw = format!(
+        "{}|{}|{}|{}|{}",
+        sandbox_json,
+        pref.credential_mode,
+        provider.base_url.trim(),
+        provider.model.trim(),
+        sha256_hex(provider.api_key.trim().as_bytes())
+    );
+    sha256_hex(raw.as_bytes())
 }
 
 fn pick_ephemeral_port() -> Result<u16, String> {
@@ -1207,6 +1370,8 @@ fn ensure_opencode_server(
     let sandbox_cfg = build_opencode_sandbox_config(&plugin_dir, allow_web_search);
     let sandbox_json = serde_json::to_string(&sandbox_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
+    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
+    let fingerprint = opencode_config_fingerprint(&sandbox_json, &pref);
 
     {
         let mut reg = server_registry()
@@ -1218,6 +1383,7 @@ fn ensure_opencode_server(
                 && existing.binary_path == exe
                 && existing.allow_web_search == allow_web_search
                 && existing.workspace_dir == workspace_dir
+                && existing.config_fingerprint == fingerprint
             {
                 return Ok(existing.base_url.clone());
             }
@@ -1229,11 +1395,12 @@ fn ensure_opencode_server(
 
     let port = pick_ephemeral_port()?;
     let base_url = format!("http://127.0.0.1:{port}");
-    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
+    let daemon_context_file = workspace_dir.join("current_context.json");
     let mut cmd = Command::new(&exe);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
         .current_dir(workspace_dir)
         .env("OPENCODE_CONFIG_CONTENT", &sandbox_json)
+        .env("SHISUI_ADVISOR_CONTEXT_FILE", &daemon_context_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1249,15 +1416,17 @@ fn ensure_opencode_server(
         .map_err(|e| format!("启动 OpenCode 常驻服务失败：{e}"))?;
     job.assign_child(&child)?;
 
-    // 等待本地 /global/health 就绪（最多 6 秒）
+    // 等待本地 /global/health 就绪（最多 6 秒，绕过系统代理）
     let deadline = Instant::now() + Duration::from_secs(6);
     let health_url = format!("{base_url}/global/health");
+    let agent = loopback_agent();
     let mut healthy = false;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             break;
         }
-        if let Ok(resp) = ureq::get(&health_url)
+        if let Ok(resp) = agent
+            .get(&health_url)
             .timeout(Duration::from_millis(500))
             .call()
         {
@@ -1286,6 +1455,7 @@ fn ensure_opencode_server(
             binary_path: exe,
             workspace_dir: workspace_dir.to_path_buf(),
             allow_web_search,
+            config_fingerprint: fingerprint,
         },
     );
     Ok(base_url)
@@ -1297,37 +1467,46 @@ fn wait_child_with_cancel(
     timeout: Duration,
     secrets: &[String],
 ) -> Result<(bool, String, String), String> {
+    // 立即并发排空 stdout/stderr，避免 Windows 匿名管道满（~64KB）导致子进程死锁。
+    let out_handle = spawn_bounded_pipe_reader(child.stdout.take(), 8 * 1024 * 1024);
+    let err_handle = spawn_bounded_pipe_reader(child.stderr.take(), 2 * 1024 * 1024);
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err("已取消本次投顾生成".to_string());
         }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err(format!("投顾 CLI 执行超时（超过 {} 秒）", timeout.as_secs()));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
                 let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
                 return Err(redact_secrets(&format!("等待 CLI 进程失败：{e}"), &secret_refs));
             }
         }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("读取 CLI 输出失败：{e}"))?;
+    };
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let stdout = redact_secrets(&String::from_utf8_lossy(&out.stdout), &secret_refs);
-    let stderr = redact_secrets(&String::from_utf8_lossy(&out.stderr), &secret_refs);
-    Ok((out.status.success(), stdout, stderr))
+    let stdout = redact_secrets(&String::from_utf8_lossy(&stdout_bytes), &secret_refs);
+    let stderr = redact_secrets(&String::from_utf8_lossy(&stderr_bytes), &secret_refs);
+    Ok((status.success(), stdout, stderr))
 }
 
 fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
@@ -1381,6 +1560,20 @@ fn build_combined_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
     ))
 }
 
+fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
+    // 完整提示词写入隔离 prompt.md，命令行参数严格控制在 10,000 字符以内，彻底避免 Windows CreateProcessW error 206。
+    let full = build_combined_prompt(req)?;
+    let _ = store::write_atomic(&req.session_dir.join("prompt.md"), full.as_bytes());
+    let ctx_snippet = std::fs::read_to_string(&req.context_path).unwrap_or_default();
+    let ctx_short: String = ctx_snippet.chars().take(5_500).collect();
+    let sys_short: String = req.system_instructions.trim().chars().take(2_400).collect();
+    let user_short: String = req.user_prompt.trim().chars().take(1_600).collect();
+    Ok(format!(
+        "{sys_short}\n\n## 当前上下文摘录（完整结构化数据请调用 shisui_* 工具或读取 {}）\n```json\n{ctx_short}\n```\n\n## 用户请求\n{user_short}",
+        req.context_path.display()
+    ))
+}
+
 fn run_opencode_turn(
     data_dir: &Path,
     cfg: &AdvisorConfig,
@@ -1407,28 +1600,45 @@ fn run_opencode_turn(
         label: format!("OpenCode 只读沙箱正在生成{mode_label}…"),
     });
 
-    // 优先尝试常驻 opencode serve；若不可用则自动回退 `opencode run --format json`。
+    // 优先尝试常驻 opencode serve；若用户已取消则立即终止，绝不回退启动第二次执行。
     let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
-    if let Ok(base_url) = ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search) {
-        if let Ok((text, ext_sid)) = try_opencode_http_turn(&base_url, req, cancel) {
-            if !text.trim().is_empty() {
-                emit(AdvisorStreamEvent::Delta {
-                    run_id: req.run_id.clone(),
-                    session_id: req.session_id.clone(),
-                    text: text.clone(),
-                });
-                return Ok(AdvisorRunResult {
-                    text,
-                    engine_id: "opencode".to_string(),
-                    degraded: false,
-                    degraded_reason: None,
-                    external_session_id: ext_sid,
-                });
+    if !cancel.load(Ordering::Relaxed) {
+        if let Ok(_turn_guard) = daemon_turn_lock().lock() {
+            if let Ok(ctx_bytes) = std::fs::read(&req.context_path) {
+                let _ = std::fs::create_dir_all(&daemon_ws);
+                let _ = store::write_atomic(&daemon_ws.join("current_context.json"), &ctx_bytes);
+            }
+            if let Ok(base_url) =
+                ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search)
+            {
+                match try_opencode_http_turn(&base_url, req, cancel) {
+                    Ok((text, ext_sid)) if !text.trim().is_empty() => {
+                        emit(AdvisorStreamEvent::Delta {
+                            run_id: req.run_id.clone(),
+                            session_id: req.session_id.clone(),
+                            text: text.clone(),
+                        });
+                        return Ok(AdvisorRunResult {
+                            text,
+                            engine_id: "opencode".to_string(),
+                            degraded: false,
+                            degraded_reason: None,
+                            external_session_id: ext_sid,
+                        });
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return Err("已取消本次投顾生成".to_string());
+                    }
+                    _ => {}
+                }
             }
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消本次投顾生成".to_string());
+    }
 
-    let prompt = build_combined_prompt(req)?;
+    let prompt = build_cli_arg_prompt(req)?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
     let mut cmd = Command::new(&exe);
     cmd.args(["run", "--format", "json"]);
@@ -1501,6 +1711,7 @@ fn try_opencode_http_turn(
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".to_string());
     }
+    let agent = loopback_agent();
     let sid = match req
         .external_session_id
         .as_deref()
@@ -1509,7 +1720,8 @@ fn try_opencode_http_turn(
     {
         Some(existing) => existing.to_string(),
         None => {
-            let resp = ureq::post(&format!("{base_url}/session"))
+            let resp = agent
+                .post(&format!("{base_url}/session"))
                 .timeout(Duration::from_secs(10))
                 .send_json(serde_json::json!({ "title": "Shisui Advisor" }))
                 .map_err(|e| format!("创建 OpenCode 会话失败：{e}"))?;
@@ -1522,8 +1734,12 @@ fn try_opencode_http_turn(
                 .to_string()
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".to_string());
+    }
     let prompt = build_combined_prompt(req)?;
-    let resp = ureq::post(&format!("{base_url}/session/{sid}/message"))
+    let resp = agent
+        .post(&format!("{base_url}/session/{sid}/message"))
         .timeout(Duration::from_secs(req.timeout_secs.max(30)))
         .send_json(serde_json::json!({
             "parts": [{ "type": "text", "text": prompt }]
@@ -1559,7 +1775,7 @@ fn run_omp_turn(
         stage: "thinking".to_string(),
         label: "OMP 正在隔离会话目录内执行深度研判…".to_string(),
     });
-    let prompt = build_combined_prompt(req)?;
+    let prompt = build_cli_arg_prompt(req)?;
     let pref = cfg.engines.get("omp").cloned().unwrap_or_default();
     let mut cmd = Command::new(&exe);
     cmd.args(["--print", "--mode", "json", &prompt])
@@ -1955,5 +2171,91 @@ mod tests {
         let clean = redact_secrets(&raw, &[secret]);
         assert!(!clean.contains(secret), "错误文案不得泄露 Key 原文：{clean}");
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn github_release_url_validator_allows_signed_query_and_blocks_untrusted_hosts() {
+        assert!(validate_github_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc"
+        )
+        .is_ok());
+        assert!(validate_github_release_url("https://api.github.com/repos/anomalyco/opencode/releases/latest").is_ok());
+        assert!(validate_github_release_url("http://github.com/a/b").is_err());
+        assert!(validate_github_release_url("https://evil.example/opencode.zip").is_err());
+        assert!(validate_github_release_url("https://127.0.0.1/opencode.zip").is_err());
+    }
+
+    #[test]
+    fn parse_expected_sha256_requires_exact_asset_name_in_multi_entry_manifest() {
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let manifest = format!("{h1}  opencode-windows-x64.zip.sha256\n{h2} *opencode-windows-x64.zip\n");
+        assert_eq!(
+            parse_expected_sha256(&manifest, "opencode-windows-x64.zip", false).as_deref(),
+            Some(h2)
+        );
+        // 单文件 .sha256 才允许无文件名裸哈希
+        assert_eq!(
+            parse_expected_sha256(h1, "opencode-windows-x64.zip", true).as_deref(),
+            Some(h1)
+        );
+        assert_eq!(
+            parse_expected_sha256(h1, "opencode-windows-x64.zip", false),
+            None
+        );
+    }
+
+    #[test]
+    fn opencode_sandbox_config_percent_encodes_spaces_and_unicode_plugin_paths() {
+        let plugin_dir = Path::new("C:\\Users\\Alice Smith\\拾穗\\.shisui-plugin");
+        let cfg = build_opencode_sandbox_config(plugin_dir, false);
+        let uri = cfg["plugin"][0].as_str().expect("plugin uri");
+        assert!(uri.starts_with("file:///C:/Users/Alice%20Smith/"), "空格必须 percent-encode：{uri}");
+        assert!(!uri.contains(' '), "URI 不得包含裸空格：{uri}");
+        assert!(!uri.contains("拾穗"), "非 ASCII 路径必须 percent-encode：{uri}");
+    }
+
+    #[test]
+    fn wait_child_with_cancel_drains_large_stdout_without_deadlocking() {
+        if std::env::var_os("SHISUI_TEST_EMIT_LARGE_STDOUT").is_some() {
+            let chunk = "A".repeat(150_000);
+            println!("{chunk}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "core::advisor_runtime::tests::wait_child_with_cancel_drains_large_stdout_without_deadlocking",
+            "--nocapture",
+        ])
+        .env("SHISUI_TEST_EMIT_LARGE_STDOUT", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().expect("spawn self helper");
+        let cancel = AtomicBool::new(false);
+        let (ok, stdout, _stderr) =
+            wait_child_with_cancel(child, &cancel, Duration::from_secs(10), &[])
+                .expect("large stdout must drain cleanly without pipe deadlock");
+        assert!(ok, "helper should exit 0");
+        assert!(stdout.len() >= 150_000, "应完整读回 150KB 输出，实际 {}", stdout.len());
+    }
+
+    #[test]
+    fn canonical_credential_mode_injects_env_and_roundtrips() {
+        let tmp = Scratch::new("cred-mode");
+        let cfg = crate::core::advisor_profile::load_advisor_config_at(&tmp.0).unwrap();
+        let pref = cfg.engines.get("opencode").expect("opencode pref");
+        assert_eq!(pref.credential_mode, "shisui_profile");
+        let mut updated = cfg.clone();
+        updated.engines.get_mut("opencode").unwrap().credential_mode = "engine_native".to_string();
+        let saved = crate::core::advisor_profile::save_advisor_config_at(&tmp.0, &updated).unwrap();
+        assert_eq!(saved.engines.get("opencode").unwrap().credential_mode, "engine_native");
     }
 }

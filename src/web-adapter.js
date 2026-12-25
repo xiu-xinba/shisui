@@ -856,9 +856,9 @@
       allow_web_search: true,
       scheduled_task_use_advisor: false,
       profile: {
-        experience_level: "beginner",
-        risk_tolerance: "balanced",
-        horizon: "long_term",
+        experience: "beginner",
+        risk_tolerance: "steady",
+        horizon: "long",
         notes: "",
       },
       engines: {

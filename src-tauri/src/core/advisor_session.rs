@@ -13,19 +13,20 @@ use crate::core::advisor_context::{
     AdvisorContextInput,
 };
 use crate::core::advisor_profile::{
-    append_message_at, create_session_at, get_session_at, list_messages_at,
+    append_message_at, create_session_at, delete_session_at, get_session_at, list_messages_at,
     load_advisor_config_at, resolve_style_at, update_session_external_id_at, AdvisorConfig,
     AdvisorMessageRow, AdvisorSessionRow, BLINDSPOT_AUDIT_PROMPT, DAILY_REPORT_PROMPT,
 };
 use crate::core::advisor_runtime::{
-    run_advisor_turn, AdvisorRunMode, AdvisorRunRequest, AdvisorRunResult, AdvisorStreamEvent,
+    run_advisor_turn, AdvisorEngineId, AdvisorRunMode, AdvisorRunRequest, AdvisorRunResult,
+    AdvisorStreamEvent,
 };
 use crate::core::report::{
     compose_advisor_daily_report, ensure_advisor_disclaimer, generate_facts_markdown_for_snapshot,
     read_daily_report_in, resolve_manual_report_date, split_report_sections, write_report_files_in,
     DailyReportDoc, ReportMeta,
 };
-use crate::core::{app_prefs, data, store};
+use crate::core::{app_prefs, data, signals, store};
 
 type StreamBridge = Box<dyn Fn(&AdvisorStreamEvent) + Send + Sync>;
 
@@ -179,6 +180,22 @@ fn build_system_instructions(style_name: &str, style_body: &str, mode: AdvisorRu
     }
 }
 
+fn compute_tech_views_best_effort(holdings: &[store::Holding]) -> Vec<signals::TechView> {
+    let mut views = Vec::new();
+    for h in holdings.iter().take(20) {
+        let Some(symbol) = store::sina_symbol(&h.code) else {
+            continue;
+        };
+        if let Ok(cached) = data::sina_kline(&symbol, 250) {
+            let closes: Vec<f64> = cached.value.iter().map(|p| p.close).collect();
+            if let Ok(tv) = signals::technical_observations(&h.code, &h.name, &closes) {
+                views.push(tv);
+            }
+        }
+    }
+    views
+}
+
 pub fn generate_advisor_daily_report_blocking(
     data_dir: &Path,
     date_id: Option<&str>,
@@ -191,6 +208,12 @@ pub fn generate_advisor_daily_report_blocking(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| next_run_id("rep"));
+    // 入口即注册取消守卫，确保拉取行情/底账阶段点击取消也能及时生效。
+    let cancel = register_active_run(&rid);
+    let _run_guard = ActiveRunGuard {
+        run_id: rid.clone(),
+    };
+
     let cfg = load_advisor_config_at(data_dir)?;
     let eff_engine = engine_id
         .map(str::trim)
@@ -211,7 +234,16 @@ pub fn generate_advisor_daily_report_blocking(
     });
 
     let snap = data::fetch_market(false).map_err(|e| format!("拉取行情快照失败：{e:#}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消本次深度研报生成".to_string());
+    }
     let (target_date, based_on_latest) = resolve_manual_report_date(&snap.core_date, date_id)?;
+    if !snap.core_date.trim().is_empty() && target_date != snap.core_date.trim() {
+        return Err(format!(
+            "所选日期 {target_date} 早于当前最新行情日 {}，为防止混入跨日快照已拒绝覆盖；请直接点击「生成深度研报」基于最新交易日生成",
+            snap.core_date
+        ));
+    }
     let _date_guard = acquire_report_date_lock(&target_date)?;
 
     let reports_dir = data_dir.join("reports");
@@ -222,10 +254,14 @@ pub fn generate_advisor_daily_report_blocking(
         }
         Err(_) => generate_facts_markdown_for_snapshot(&target_date, &snap, data_dir)?,
     };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消本次深度研报生成".to_string());
+    }
 
     let holdings = store::load_holdings().unwrap_or_default();
     let codes: Vec<String> = holdings.iter().map(|h| h.code.clone()).collect();
     let quotes = data::holding_quotes(&codes, false);
+    let tech_views = compute_tech_views_best_effort(&holdings);
     let history = collect_recent_history_briefs(&reports_dir, 5);
 
     let session = create_session_at(
@@ -242,7 +278,7 @@ pub fn generate_advisor_daily_report_blocking(
         snap: Some(&snap),
         holdings: &holdings,
         quotes: &quotes,
-        tech_views: &[],
+        tech_views: &tech_views,
         discipline: app_prefs::discipline(),
         config: &cfg,
         style: &style,
@@ -250,10 +286,6 @@ pub fn generate_advisor_daily_report_blocking(
     });
     let context_path = write_session_context_atomic(&session_dir, &packet)?;
 
-    let cancel = register_active_run(&rid);
-    let _run_guard = ActiveRunGuard {
-        run_id: rid.clone(),
-    };
     let req = AdvisorRunRequest {
         run_id: rid.clone(),
         session_id: Some(session.id.clone()),
@@ -275,7 +307,13 @@ pub fn generate_advisor_daily_report_blocking(
         timeout_secs: 180,
     };
 
-    let run_res = run_advisor_turn(data_dir, &cfg, req, cancel, publish_stream_event)?;
+    let run_res = match run_advisor_turn(data_dir, &cfg, req, cancel, publish_stream_event) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = delete_session_at(data_dir, &session.id);
+            return Err(e);
+        }
+    };
     if let Some(ref ext) = run_res.external_session_id {
         let _ = update_session_external_id_at(data_dir, &session.id, Some(ext));
     }
@@ -311,7 +349,7 @@ pub fn generate_advisor_daily_report_blocking(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn send_advisor_message_with_runner<F>(
+fn send_advisor_message_inner<F>(
     data_dir: &Path,
     session_id: Option<&str>,
     report_date: Option<&str>,
@@ -319,6 +357,8 @@ pub fn send_advisor_message_with_runner<F>(
     style_id: Option<&str>,
     content: &str,
     run_id: Option<&str>,
+    snap: Option<&data::MarketSnapshot>,
+    tech_views: &[signals::TechView],
     runner: F,
 ) -> Result<SendAdvisorMessageResult, String>
 where
@@ -340,49 +380,49 @@ where
         .unwrap_or_else(|| next_run_id("chat"));
     let cfg = load_advisor_config_at(data_dir)?;
 
-    let session = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sid) => match get_session_at(data_dir, sid)? {
-            Some(found) => found,
-            None => {
-                let eff_engine = engine_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(cfg.default_engine_id.as_str());
-                let eff_style = style_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(cfg.default_style_id.as_str());
-                let title: String = question.chars().take(24).collect();
-                create_session_at(data_dir, report_date, eff_engine, eff_style, &title)?
-            }
-        },
-        None => {
-            let eff_engine = engine_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cfg.default_engine_id.as_str());
-            let eff_style = style_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cfg.default_style_id.as_str());
-            let title: String = question.chars().take(24).collect();
-            create_session_at(data_dir, report_date, eff_engine, eff_style, &title)?
-        }
+    let existing_session = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => get_session_at(data_dir, sid)?,
+        None => None,
     };
-
     let eff_engine = engine_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(session.engine_id.as_str())
+        .or_else(|| existing_session.as_ref().map(|s| s.engine_id.as_str()))
+        .unwrap_or(cfg.default_engine_id.as_str())
         .to_string();
     let eff_style_id = style_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(session.style_id.as_str());
+        .or_else(|| existing_session.as_ref().map(|s| s.style_id.as_str()))
+        .unwrap_or(cfg.default_style_id.as_str());
     let style = resolve_style_at(data_dir, eff_style_id)?;
 
+    // 在创建会话/落盘消息前先校验二级外部 CLI 风险确认，避免产生孤儿会话。
+    if let Ok(eid) = AdvisorEngineId::parse(&eff_engine) {
+        if matches!(eid, AdvisorEngineId::Omp | AdvisorEngineId::CustomCli)
+            && !cfg
+                .engines
+                .get(eid.as_str())
+                .map(|p| p.external_cli_risk_accepted)
+                .unwrap_or(false)
+        {
+            return Err(format!(
+                "ADVISOR_RISK_CONFIRM_REQUIRED: 引擎 {} 为外部 CLI，请在「设置 → 投顾引擎与画像」确认外部 CLI 风险提示后再启用",
+                eid.as_str()
+            ));
+        }
+    }
+
+    let created_new = existing_session.is_none();
+    let session = match existing_session {
+        Some(found) => found,
+        None => {
+            let title: String = question.chars().take(24).collect();
+            create_session_at(data_dir, report_date, &eff_engine, &style.id, &title)?
+        }
+    };
+
     let prev_messages = list_messages_at(data_dir, &session.id)?;
-    let user_message = append_message_at(data_dir, &session.id, "user", question, None)?;
 
     let mut prompt_with_history = String::new();
     let recent: Vec<&AdvisorMessageRow> = prev_messages
@@ -414,10 +454,10 @@ where
     let history = collect_recent_history_briefs(&data_dir.join("reports"), 5);
     let packet = build_advisor_context(AdvisorContextInput {
         report_date: report_date.or(session.report_date.as_deref()),
-        snap: None,
+        snap,
         holdings: &holdings,
         quotes: &quotes,
-        tech_views: &[],
+        tech_views,
         discipline: app_prefs::discipline(),
         config: &cfg,
         style: &style,
@@ -448,10 +488,19 @@ where
         timeout_secs: 150,
     };
 
-    let run_res = runner(data_dir, &cfg, req, cancel)?;
+    let run_res = match runner(data_dir, &cfg, req, cancel) {
+        Ok(res) => res,
+        Err(e) => {
+            if created_new {
+                let _ = delete_session_at(data_dir, &session.id);
+            }
+            return Err(e);
+        }
+    };
     if let Some(ref ext) = run_res.external_session_id {
         let _ = update_session_external_id_at(data_dir, &session.id, Some(ext));
     }
+    let user_message = append_message_at(data_dir, &session.id, "user", question, None)?;
     let guarded_reply = ensure_advisor_disclaimer(&run_res.text, &style.id);
     let meta_json = serde_json::json!({
         "engine_id": run_res.engine_id,
@@ -480,6 +529,40 @@ where
     })
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn send_advisor_message_with_runner<F>(
+    data_dir: &Path,
+    session_id: Option<&str>,
+    report_date: Option<&str>,
+    engine_id: Option<&str>,
+    style_id: Option<&str>,
+    content: &str,
+    run_id: Option<&str>,
+    runner: F,
+) -> Result<SendAdvisorMessageResult, String>
+where
+    F: FnOnce(
+        &Path,
+        &AdvisorConfig,
+        AdvisorRunRequest,
+        Arc<AtomicBool>,
+    ) -> Result<AdvisorRunResult, String>,
+{
+    send_advisor_message_inner(
+        data_dir,
+        session_id,
+        report_date,
+        engine_id,
+        style_id,
+        content,
+        run_id,
+        None,
+        &[],
+        runner,
+    )
+}
+
 pub fn send_advisor_message_blocking(
     data_dir: &Path,
     session_id: Option<&str>,
@@ -489,7 +572,10 @@ pub fn send_advisor_message_blocking(
     content: &str,
     run_id: Option<&str>,
 ) -> Result<SendAdvisorMessageResult, String> {
-    send_advisor_message_with_runner(
+    let snap = data::fetch_market(false).ok();
+    let holdings = store::load_holdings().unwrap_or_default();
+    let tech_views = compute_tech_views_best_effort(&holdings);
+    send_advisor_message_inner(
         data_dir,
         session_id,
         report_date,
@@ -497,6 +583,8 @@ pub fn send_advisor_message_blocking(
         style_id,
         content,
         run_id,
+        snap.as_ref(),
+        &tech_views,
         |dir, cfg, req, cancel| run_advisor_turn(dir, cfg, req, cancel, publish_stream_event),
     )
 }
@@ -573,5 +661,24 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         finish_active_run("run-cancel-1");
         assert!(!cancel_advisor_run("run-cancel-1"));
+    }
+
+    #[test]
+    fn failed_chat_runner_does_not_leave_orphan_session_or_user_message() {
+        let tmp = Scratch::new("chat-no-orphan");
+        let err = send_advisor_message_with_runner(
+            &tmp.0,
+            None,
+            None,
+            Some("builtin_api"),
+            Some("lidaxiao-value"),
+            "这次会失败",
+            Some("run-fail-1"),
+            |_dir, _cfg, _req, _cancel| Err("模拟失败".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("模拟失败"));
+        let sessions = crate::core::advisor_profile::list_sessions_at(&tmp.0, None).unwrap();
+        assert!(sessions.is_empty(), "失败的新建会话不应留下孤儿会话：{sessions:?}");
     }
 }

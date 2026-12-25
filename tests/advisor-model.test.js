@@ -103,3 +103,10 @@ test("engineBadgeModel distinguishes desktop and serve-web runtime capabilities"
   assert.equal(serveModel.canInstall, false);
   assert.match(serveModel.desktopOnlyInstallHint, /桌面版/);
 });
+
+test("quickAskPrompts uses canonical InvestorProfile.experience field", () => {
+  const beginner = AM.quickAskPrompts({ experience: "beginner" }, "2026-12-25");
+  const expert = AM.quickAskPrompts({ experience: "experienced" }, "2026-12-25");
+  assert.match(beginner[1].prompt, /完全新手能听懂的大白话/);
+  assert.doesNotMatch(expert[1].prompt, /完全新手能听懂的大白话/);
+});

@@ -6962,7 +6962,7 @@ function wireAdvisorWorkbench() {
     setReportMsg("正在结合客观底账与您的画像生成深度研报…", "settings-status");
     try {
       const res = await inv("generate_advisor_daily_report", {
-        date_id: state.reportViewer.selectedId || null,
+        date_id: null,
         engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
         style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
         run_id: runId,
@@ -6976,6 +6976,12 @@ function wireAdvisorWorkbench() {
       }
       await loadDailyReportList(res && res.doc ? res.doc.id : "");
       await ensureAdvisorMetaLoaded(true);
+      const sessSel = $("#advisor-session-select");
+      if (sessSel && adv.sessions.length) {
+        sessSel.innerHTML = adv.sessions
+          .map((s) => `<option value="${esc(s.id)}"${s.id === adv.activeSessionId ? " selected" : ""}>${esc(s.title)}</option>`)
+          .join("");
+      }
       setReportMsg("深度研报已生成并保留原始客观底账（可随时切换「纯底账」核对）。", "settings-status ok");
     } catch (e) {
       adv.reportStream = AM.reduceStreamState(adv.reportStream, { kind: "error", run_id: runId, message: String(e) });
@@ -7048,7 +7054,8 @@ function wireAdvisorWorkbench() {
     if (sendBtn) setBusyButton(sendBtn, true);
     if (cancelBtn) cancelBtn.hidden = false;
     if (input) input.value = "";
-    // 乐观展示本轮用户消息
+    const prevMessages = adv.messages.slice();
+    // 乐观展示本轮用户消息；失败时回滚并还原输入草稿，避免残留孤儿消息。
     adv.messages = [...adv.messages, { role: "user", content: text, created_at: new Date().toISOString() }];
     refreshAdvisorChatMessagesReadOnly();
     refreshAdvisorChatStreamSlot();
@@ -7081,6 +7088,9 @@ function wireAdvisorWorkbench() {
       }
       refreshAdvisorChatMessagesReadOnly();
     } catch (e) {
+      adv.messages = prevMessages;
+      refreshAdvisorChatMessagesReadOnly();
+      if (input && input.isConnected && !input.value) input.value = text;
       adv.chatStream = AM.reduceStreamState(adv.chatStream, { kind: "error", run_id: runId, message: String(e) });
       refreshAdvisorChatStreamSlot();
       setChatMsg(`发送失败：${e}`, "settings-status err");
@@ -7198,8 +7208,8 @@ function advisorEnginesCardsHtml() {
           </select>
         </label>
         ${riskNeeded ? `<label class="advisor-check-row">
-          <input type="checkbox" data-eng-risk="${esc(eng.id)}"${pref.external_cli_risk_accepted ? " checked" : ""}>
-          <span>我理解该外部 CLI 的能力边界，确认在隔离会话目录内运行</span>
+          <input type="checkbox" data-eng-risk="${esc(eng.id)}"${pref.external_cli_risk_accepted ? " checked" : ""}${IS_TAURI ? "" : " disabled"}>
+          <span>我理解该外部 CLI 的能力边界，确认在隔离会话目录内运行${IS_TAURI ? "" : "（请在桌面版确认）"}</span>
         </label>` : ""}
         ${eng.id === "custom_cli" ? `<div class="advisor-custom-cli-box">
           <div class="advisor-custom-row">
@@ -7207,9 +7217,9 @@ function advisorEnginesCardsHtml() {
             <button type="button" class="btn btn-ghost btn-sm" data-eng-action="pick_custom" data-eng-id="custom_cli"${badge.canPickCustom ? "" : ' aria-disabled="true"'}>选择文件…</button>
           </div>
           <div class="advisor-custom-row">
-            <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="参数模板（支持 {context_file} / {prompt_file}）">
-            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli">填入 DSH 预设</button>
-            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli">保存模板</button>
+            <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="参数模板（支持 {context_file} / {prompt_file}）"${IS_TAURI ? "" : " readonly"}>
+            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>填入 DSH 预设</button>
+            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>保存模板</button>
           </div>
         </div>` : ""}
       </div>` : ""}
@@ -7251,10 +7261,13 @@ function renderAdvisorSettingsPanel(panel) {
     share_absolute_amounts: false,
     allow_web_search: true,
     scheduled_task_use_advisor: false,
-    profile: { experience_level: "beginner", risk_tolerance: "balanced", horizon: "long_term", notes: "" },
+    profile: { experience: "beginner", risk_tolerance: "steady", horizon: "long", notes: "" },
     engines: {},
   };
   const prof = cfg.profile || {};
+  const expVal = prof.experience || prof.experience_level || "beginner";
+  const riskVal = prof.risk_tolerance || "steady";
+  const horizonVal = prof.horizon || "long";
   panel.innerHTML = `
     ${settingsPageHead("投顾引擎与画像", "像 CC Switch 一样在软件内管理与切换 OpenCode / OMP / 自定义 CLI 与内置接口，并配置你的投资者画像与顾问风格。", "服务与数据")}
     <div class="settings-stack">
@@ -7268,7 +7281,7 @@ function renderAdvisorSettingsPanel(panel) {
         </div>
         <div id="advisor-install-progress" data-render-readonly>${advisorStreamBannerHtml(adv.installStream)}</div>
         <div class="settings-status" id="advisor-engines-msg" role="status" aria-live="polite"></div>
-        <div id="advisor-engines-slot" data-render-readonly>${advisorEnginesCardsHtml()}</div>
+        <div id="advisor-engines-slot">${advisorEnginesCardsHtml()}</div>
       </section>
 
       <section class="settings-card">
@@ -7283,25 +7296,26 @@ function renderAdvisorSettingsPanel(panel) {
             <label class="field">
               <span>投资经验层级</span>
               <select id="adv-exp">
-                <option value="beginner"${prof.experience_level === "beginner" ? " selected" : ""}>投资新手（偏好大白话与术语翻译）</option>
-                <option value="intermediate"${prof.experience_level === "intermediate" ? " selected" : ""}>进阶投资者（熟悉宽基与估值指标）</option>
-                <option value="experienced"${prof.experience_level === "experienced" ? " selected" : ""}>资深投资者（偏重宏观与组合对冲）</option>
+                <option value="beginner"${expVal === "beginner" ? " selected" : ""}>投资新手（偏好大白话与术语翻译）</option>
+                <option value="intermediate"${expVal === "intermediate" ? " selected" : ""}>进阶投资者（熟悉宽基与估值指标）</option>
+                <option value="experienced"${expVal === "experienced" ? " selected" : ""}>资深投资者（偏重宏观与组合对冲）</option>
               </select>
             </label>
             <label class="field">
               <span>风险承受偏好</span>
               <select id="adv-risk">
-                <option value="conservative"${prof.risk_tolerance === "conservative" ? " selected" : ""}>保守稳健（回撤控制优先）</option>
-                <option value="balanced"${prof.risk_tolerance === "balanced" ? " selected" : ""}>均衡配置（估值与防守并重）</option>
-                <option value="aggressive"${prof.risk_tolerance === "aggressive" ? " selected" : ""}>积极进取（可承受较大波动）</option>
+                <option value="conservative"${riskVal === "conservative" ? " selected" : ""}>保守防御（极度厌恶回撤）</option>
+                <option value="steady"${riskVal === "steady" ? " selected" : ""}>稳健价值（安全边际优先）</option>
+                <option value="balanced"${riskVal === "balanced" ? " selected" : ""}>均衡配置（估值与防守并重）</option>
+                <option value="aggressive"${riskVal === "aggressive" ? " selected" : ""}>积极进取（可承受较大波动）</option>
               </select>
             </label>
             <label class="field">
               <span>计划投资周期</span>
               <select id="adv-horizon">
-                <option value="short_term"${prof.horizon === "short_term" ? " selected" : ""}>短期（1 年以内）</option>
-                <option value="medium_term"${prof.horizon === "medium_term" ? " selected" : ""}>中期（1–3 年）</option>
-                <option value="long_term"${prof.horizon === "long_term" ? " selected" : ""}>长期（3 年以上余钱投资）</option>
+                <option value="short"${horizonVal === "short" ? " selected" : ""}>短期（1 年以内）</option>
+                <option value="medium"${horizonVal === "medium" ? " selected" : ""}>中期（1–3 年）</option>
+                <option value="long"${horizonVal === "long" ? " selected" : ""}>长期（3 年以上余钱投资）</option>
               </select>
             </label>
             <label class="field">
@@ -7549,9 +7563,9 @@ function wireAdvisorSettingsPanel(panel) {
     base.share_absolute_amounts = Boolean($("#adv-share-amounts")?.checked);
     base.scheduled_task_use_advisor = Boolean($("#adv-sched-advisor")?.checked);
     base.profile = {
-      experience_level: String($("#adv-exp")?.value || "beginner"),
-      risk_tolerance: String($("#adv-risk")?.value || "balanced"),
-      horizon: String($("#adv-horizon")?.value || "long_term"),
+      experience: String($("#adv-exp")?.value || "beginner"),
+      risk_tolerance: String($("#adv-risk")?.value || "steady"),
+      horizon: String($("#adv-horizon")?.value || "long"),
       notes: String($("#adv-notes")?.value || "").trim(),
     };
     try {

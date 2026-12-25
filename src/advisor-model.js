@@ -146,7 +146,7 @@
   }
 
   function quickAskPrompts(profile, reportDate) {
-    const exp = String((profile && profile.experience_level) || "beginner");
+    const exp = String((profile && (profile.experience || profile.experience_level)) || "beginner");
     const day = reportDate ? `${reportDate} ` : "最近 ";
     const out = [
       {

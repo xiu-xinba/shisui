@@ -222,4 +222,5 @@ test("Daily Report in-app viewer keeps form toolbar separate from readonly body 
   const wire = topLevelFunction("wireReportPanel");
   assert.match(wire, /inv\("export_daily_report"/);
   assert.match(wire, /downloadDailyReportInBrowser\(/);
+  assert.doesNotMatch(appSource, /id="advisor-engines-slot"[^>]*data-render-readonly/, "含表单控件的引擎卡片区不得标 data-render-readonly");
 });

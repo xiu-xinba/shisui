@@ -1615,6 +1615,38 @@ async fn install_advisor_engine(
     .map_err(|e| format!("安装引擎线程异常退出：{e}"))?
 }
 
+/// 校验新增或修改的自定义 CLI 路径：必须先通过桌面原生文件对话框授权，且拒绝符号链接/UNC/目录。
+pub(crate) fn validate_advisor_custom_paths(
+    existing: &core::advisor_profile::AdvisorConfig,
+    incoming: &core::advisor_profile::AdvisorConfig,
+) -> Result<(), String> {
+    for (id, pref) in &incoming.engines {
+        let new_path = pref
+            .custom_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let old_path = existing
+            .engines
+            .get(id)
+            .and_then(|p| p.custom_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = new_path {
+            if Some(p) != old_path {
+                let raw = Path::new(p);
+                let meta = std::fs::symlink_metadata(raw)
+                    .map_err(|e| format!("无法访问所选 CLI 路径：{e}"))?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("自定义 CLI 路径不能为符号链接或目录".to_string());
+                }
+                let _ = require_picked_path(p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 桌面端专有：离线导入已通过对话框授权的本地 .zip / .exe 到受管引擎目录。
 #[tauri::command]
 async fn import_advisor_engine_local(
@@ -1622,6 +1654,12 @@ async fn import_advisor_engine_local(
     source_path: String,
     user_confirmed: bool,
 ) -> Result<core::advisor_runtime::EngineStatusView, String> {
+    let raw = Path::new(&source_path);
+    let raw_meta = std::fs::symlink_metadata(raw)
+        .map_err(|e| format!("无法访问所选导入文件：{e}"))?;
+    if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+        return Err("所选导入目标不是常规文件或为符号链接，已拒绝".to_string());
+    }
     let authorized = require_picked_path(&source_path)?;
     tokio::task::spawn_blocking(move || {
         let dir = core::store::data_dir();

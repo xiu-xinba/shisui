@@ -578,6 +578,24 @@ async fn handle(
                 .or_else(|| args.get("packDir"))
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.trim().is_empty());
+        let has_privileged_advisor_mutation = if cmd == "save_advisor_config" {
+            match args.get("config").cloned().and_then(|v| {
+                serde_json::from_value::<crate::core::advisor_profile::AdvisorConfig>(v).ok()
+            }) {
+                Some(incoming) => {
+                    let existing = crate::core::advisor_profile::load_advisor_config_at(
+                        &crate::core::store::data_dir(),
+                    )
+                    .unwrap_or_default();
+                    crate::core::advisor_profile::has_privileged_engine_mutation(
+                        &existing, &incoming,
+                    )
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
         let result = if matches!(
             cmd.as_str(),
             "set_daily_task"
@@ -596,6 +614,8 @@ async fn handle(
             Err(format!("--serve 模式暂不支持：{cmd}"))
         } else if has_external_pack_dir {
             Err("--serve 模式暂不支持：import_pack_to_db 外部目录".to_string())
+        } else if has_privileged_advisor_mutation {
+            Err("--serve 模式暂不支持：修改本地 CLI 路径、参数模板或外部 CLI 风险确认".to_string())
         } else {
             crate::commands::dispatch(&cmd, args).await
         };
@@ -2335,5 +2355,56 @@ Host: 127.0.0.1
                 "serve 拒绝 {cmd} 应返回不支持提示，而非未知命令：{body}"
             );
         }
+    }
+
+    #[test]
+    fn serve_blocks_advisor_config_custom_path_and_risk_injection() {
+        let (cfg, addr) = start_server();
+        let (_, base_body) = invoke(addr, &cfg, "get_advisor_config", serde_json::json!({}));
+        let base_val: serde_json::Value = serde_json::from_str(&base_body).expect("JSON");
+        assert_eq!(base_val["ok"], true, "{base_body}");
+        let mut injected = base_val["data"].clone();
+
+        // 1) 注入 custom_path 必须被拒绝
+        injected["engines"]["custom_cli"]["custom_path"] =
+            serde_json::json!("C:\\Windows\\System32\\cmd.exe");
+        let (_, body1) = invoke(
+            addr,
+            &cfg,
+            "save_advisor_config",
+            serde_json::json!({ "config": injected }),
+        );
+        let v1: serde_json::Value = serde_json::from_str(&body1).expect("JSON");
+        assert_eq!(v1["ok"], false, "serve 不得允许修改 custom_path: {body1}");
+
+        // 2) 注入 external_cli_risk_accepted = true 必须被拒绝
+        let mut injected2 = base_val["data"].clone();
+        injected2["engines"]["omp"]["external_cli_risk_accepted"] = serde_json::json!(true);
+        let (_, body2) = invoke(
+            addr,
+            &cfg,
+            "save_advisor_config",
+            serde_json::json!({ "config": injected2 }),
+        );
+        let v2: serde_json::Value = serde_json::from_str(&body2).expect("JSON");
+        assert_eq!(
+            v2["ok"], false,
+            "serve 不得允许修改 external_cli_risk_accepted: {body2}"
+        );
+
+        // 3) 合法修改投资者画像在 serve 下应放行
+        let mut valid_cfg = base_val["data"].clone();
+        valid_cfg["profile"]["experience"] = serde_json::json!("experienced");
+        valid_cfg["profile"]["horizon"] = serde_json::json!("medium");
+        let (_, body3) = invoke(
+            addr,
+            &cfg,
+            "save_advisor_config",
+            serde_json::json!({ "config": valid_cfg }),
+        );
+        let v3: serde_json::Value = serde_json::from_str(&body3).expect("JSON");
+        assert_eq!(v3["ok"], true, "serve 应允许保存投资者画像：{body3}");
+        assert_eq!(v3["data"]["profile"]["experience"], "experienced");
+        assert_eq!(v3["data"]["profile"]["horizon"], "medium");
     }
 }

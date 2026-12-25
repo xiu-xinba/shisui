@@ -114,7 +114,7 @@ impl Default for AdvisorConfig {
         engines.insert(
             "opencode".to_string(),
             EngineUserPref {
-                credential_mode: "sync_shisui".to_string(),
+                credential_mode: "shisui_profile".to_string(),
                 ..Default::default()
             },
         );
@@ -197,11 +197,58 @@ fn sanitize_config(cfg: &AdvisorConfig) -> AdvisorConfig {
         out.profile.horizon = "long".to_string();
     }
     out.profile.notes = out.profile.notes.chars().take(1200).collect();
-    let oc = out.engines.entry("opencode".to_string()).or_default();
-    if !matches!(oc.credential_mode.as_str(), "sync_shisui" | "cli_own") {
-        oc.credential_mode = "sync_shisui".to_string();
+    out.engines.entry("opencode".to_string()).or_default();
+    for pref in out.engines.values_mut() {
+        pref.credential_mode = match pref.credential_mode.trim() {
+            "shisui_profile" | "sync_shisui" => "shisui_profile".to_string(),
+            "engine_native" | "cli_own" => "engine_native".to_string(),
+            _ => "shisui_profile".to_string(),
+        };
+        if let Some(ref p) = pref.custom_path {
+            let trimmed = p.trim();
+            pref.custom_path = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(ref tpl) = pref.custom_args_template {
+            let trimmed = tpl.trim();
+            pref.custom_args_template = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
     }
     out
+}
+
+/// 检查新配置是否修改了桌面专有安全敏感字段（自定义可执行路径、参数模板或外部 CLI 风险确认）。
+pub fn has_privileged_engine_mutation(
+    existing: &AdvisorConfig,
+    incoming: &AdvisorConfig,
+) -> bool {
+    let clean_existing = sanitize_config(existing);
+    let clean_incoming = sanitize_config(incoming);
+    let mut all_keys = std::collections::BTreeSet::new();
+    for k in clean_existing.engines.keys() {
+        all_keys.insert(k.clone());
+    }
+    for k in clean_incoming.engines.keys() {
+        all_keys.insert(k.clone());
+    }
+    for key in all_keys {
+        let old = clean_existing.engines.get(&key).cloned().unwrap_or_default();
+        let new = clean_incoming.engines.get(&key).cloned().unwrap_or_default();
+        if old.custom_path != new.custom_path
+            || old.custom_args_template != new.custom_args_template
+            || old.external_cli_risk_accepted != new.external_cli_risk_accepted
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn load_advisor_config_at(dir: &Path) -> Result<AdvisorConfig, String> {
