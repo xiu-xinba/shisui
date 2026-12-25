@@ -6756,7 +6756,11 @@ function initAdvisorStreamOnce() {
       refreshAdvisorChatStreamSlot();
     }
     if (ev.run_id && String(ev.run_id).startsWith("install-")) {
-      adv.installStream = AM.reduceStreamState(adv.installStream || AM.createStreamState(ev.run_id), ev);
+      const rid = String(ev.run_id);
+      const base = adv.installStream && adv.installStream.runId === rid
+        ? adv.installStream
+        : AM.createStreamState(rid);
+      adv.installStream = AM.reduceStreamState(base, ev);
       refreshAdvisorInstallProgressSlot();
     }
   });
@@ -6810,6 +6814,23 @@ function advisorStreamBannerHtml(stream) {
     return `<div class="advisor-stream-bar err" role="alert">${esc(stream.error)}</div>`;
   }
   if (!stream.busy) return "";
+  if (String(stream.runId || "").startsWith("install-")) {
+    const pm = AM.formatInstallProgressModel(stream);
+    const barCls = pm.indeterminate ? "update-bar indeterminate" : "update-bar";
+    const fillStyle = pm.indeterminate ? "" : ` style="width:${pm.barWidth}%"`;
+    return `<div class="update-progress-card advisor-install-card" role="status" aria-live="polite">
+      <div class="update-progress-head">
+        <span class="spinner on" aria-hidden="true"></span>
+        <b>${esc(pm.label)}</b>
+        <span class="update-percent">${esc(pm.percentText)}</span>
+      </div>
+      <div class="${barCls}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${pm.indeterminate ? "" : ` aria-valuenow="${pm.barWidth}"`}><i${fillStyle}></i></div>
+      <div class="update-steps">
+        ${pm.steps.map((st, idx) => `<span class="${st.state === "done" ? "done" : st.state === "active" ? "active" : ""}">${st.state === "done" ? "✓ " : `${idx + 1}. `}${esc(st.label)}</span>`).join("")}
+      </div>
+      ${pm.detailText ? `<div class="advisor-install-meta num">${esc(pm.detailText)}</div>` : ""}
+    </div>`;
+  }
   const stage = stream.stageLabel || "正在调用本地投顾引擎…";
   const preview = stream.buffer
     ? `<div class="advisor-stream-preview">${esc(stream.buffer.slice(-320))}</div>`
@@ -7807,10 +7828,25 @@ function wireAdvisorSettingsPanel(panel) {
             "settings-status ok"
           );
         } else if (action === "install") {
-          setEngMsg(`正在校验下载并安装 ${id}…`);
-          await inv("install_advisor_engine", { engine_id: id });
-          await refreshEngines();
-          setEngMsg(`${id} 安装并自检完成。`, "settings-status ok");
+          const rid = `install-${id}`;
+          adv.installStream = AM.reduceStreamState(AM.createStreamState(rid), {
+            kind: "stage",
+            run_id: rid,
+            stage: "fetch_release",
+            label: `正在连接 ${id} 官方发布源…`,
+          });
+          refreshAdvisorInstallProgressSlot();
+          setEngMsg("");
+          try {
+            await inv("install_advisor_engine", { engine_id: id });
+            adv.installStream = null;
+            await refreshEngines();
+            setEngMsg(`${id} 安装并自检完成。`, "settings-status ok");
+          } catch (installErr) {
+            adv.installStream = null;
+            refreshAdvisorInstallProgressSlot();
+            throw installErr;
+          }
         } else if (action === "import_local") {
           const picked = await inv("pick_advisor_engine_file");
           if (!picked) {

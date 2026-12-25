@@ -1501,6 +1501,16 @@ ol.update-steps-bar li[data-state="done"] { color: var(--label-2); }
   white-space: pre-wrap;
   word-break: break-word;
 }
+.advisor-install-card {
+  padding: 16px 20px;
+}
+.advisor-install-card .update-steps { margin-bottom: 0; }
+.advisor-install-meta {
+  margin-top: 10px;
+  color: var(--label-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums lining-nums;
+}
 
 .advisor-report-meta-strip {
   display: flex;

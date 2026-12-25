@@ -226,12 +226,12 @@ pub fn generate_advisor_daily_report_blocking(
         .unwrap_or(cfg.default_style_id.as_str());
     let style = resolve_style_at(data_dir, eff_style_id)?;
 
-    publish_stream_event(AdvisorStreamEvent::Stage {
-        run_id: rid.clone(),
-        session_id: None,
-        stage: "fetch_facts".to_string(),
-        label: "正在核验最新收盘行情与客观持仓底账…".to_string(),
-    });
+    publish_stream_event(AdvisorStreamEvent::stage(
+        rid.clone(),
+        None,
+        "fetch_facts",
+        "正在核验最新收盘行情与客观持仓底账…",
+    ));
 
     let snap = data::fetch_market(false).map_err(|e| format!("拉取行情快照失败：{e:#}"))?;
     if cancel.load(Ordering::Relaxed) {

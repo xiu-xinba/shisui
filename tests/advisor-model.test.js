@@ -110,3 +110,38 @@ test("quickAskPrompts uses canonical InvestorProfile.experience field", () => {
   assert.match(beginner[1].prompt, /完全新手能听懂的大白话/);
   assert.doesNotMatch(expert[1].prompt, /完全新手能听懂的大白话/);
 });
+
+test("formatInstallProgressModel computes 5-step states, determinate percent and MB/s readout", () => {
+  let s = AM.createStreamState("install-opencode");
+  s = AM.reduceStreamState(s, {
+    kind: "stage",
+    run_id: "install-opencode",
+    stage: "download",
+    label: "正在下载 opencode-windows-x64.zip (v2.6.7)…",
+    percent: 42,
+    downloaded_bytes: 55 * 1024 * 1024,
+    total_bytes: 131 * 1024 * 1024,
+    speed_bps: 6.4 * 1024 * 1024,
+  });
+  const pm = AM.formatInstallProgressModel(s);
+  assert.equal(pm.indeterminate, false);
+  assert.equal(pm.percent, 42);
+  assert.equal(pm.percentText, "42%");
+  assert.equal(pm.barWidth, 42);
+  assert.equal(pm.detailText, "55.0 MB / 131.0 MB · 6.4 MB/s");
+  assert.deepEqual(
+    pm.steps.map((x) => x.state),
+    ["done", "done", "active", "pending", "pending"]
+  );
+
+  const s0 = AM.reduceStreamState(AM.createStreamState("install-opencode"), {
+    kind: "stage",
+    run_id: "install-opencode",
+    stage: "fetch_release",
+    label: "正在查询官方发布…",
+  });
+  const pm0 = AM.formatInstallProgressModel(s0);
+  assert.equal(pm0.indeterminate, true);
+  assert.equal(pm0.percentText, "进行中…");
+  assert.equal(pm0.steps[0].state, "active");
+});

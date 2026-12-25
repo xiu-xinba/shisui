@@ -53,6 +53,10 @@
       busy: Boolean(runId),
       stage: "",
       stageLabel: "",
+      percent: null,
+      downloadedBytes: null,
+      totalBytes: null,
+      speedBps: null,
       buffer: "",
       toolNotes: [],
       degraded: false,
@@ -69,11 +73,27 @@
     }
     const kind = String(event.kind || "");
     if (kind === "stage") {
+      const pct = typeof event.percent === "number" && Number.isFinite(event.percent)
+        ? Math.max(0, Math.min(100, Math.round(event.percent)))
+        : null;
+      const dl = typeof event.downloaded_bytes === "number" && Number.isFinite(event.downloaded_bytes)
+        ? Math.max(0, event.downloaded_bytes)
+        : null;
+      const tot = typeof event.total_bytes === "number" && Number.isFinite(event.total_bytes) && event.total_bytes > 0
+        ? event.total_bytes
+        : null;
+      const spd = typeof event.speed_bps === "number" && Number.isFinite(event.speed_bps) && event.speed_bps > 0
+        ? event.speed_bps
+        : null;
       return {
         ...base,
         busy: true,
         stage: String(event.stage || ""),
         stageLabel: String(event.label || ""),
+        percent: pct,
+        downloadedBytes: dl,
+        totalBytes: tot,
+        speedBps: spd,
         error: "",
       };
     }
@@ -192,11 +212,66 @@
     </article>`;
   }
 
+  const INSTALL_STAGES = Object.freeze([
+    Object.freeze({ id: "fetch_release", label: "查询官方发布" }),
+    Object.freeze({ id: "verify_checksum", label: "获取校验清单" }),
+    Object.freeze({ id: "download", label: "下载安装包" }),
+    Object.freeze({ id: "extract", label: "校验并解压" }),
+    Object.freeze({ id: "verify", label: "自检与落盘" }),
+  ]);
+
+  function formatTransferSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${Math.round(n)} B`;
+  }
+
+  function formatInstallProgressModel(stream) {
+    const s = stream || {};
+    const stageId = String(s.stage || "fetch_release");
+    const activeIdx = INSTALL_STAGES.findIndex((st) => st.id === stageId);
+    const resolvedIdx = activeIdx >= 0 ? activeIdx : 0;
+    const steps = INSTALL_STAGES.map((st, idx) => ({
+      id: st.id,
+      label: st.label,
+      state: idx < resolvedIdx ? "done" : idx === resolvedIdx ? "active" : "pending",
+    }));
+    const hasDeterminatePct = typeof s.percent === "number" && Number.isFinite(s.percent);
+    const percent = hasDeterminatePct ? Math.max(0, Math.min(100, Math.round(s.percent))) : null;
+    const indeterminate = !hasDeterminatePct || stageId === "fetch_release" || stageId === "verify_checksum";
+
+    const parts = [];
+    if (typeof s.downloadedBytes === "number" && s.downloadedBytes >= 0) {
+      if (typeof s.totalBytes === "number" && s.totalBytes > 0) {
+        parts.push(`${formatTransferSize(s.downloadedBytes)} / ${formatTransferSize(s.totalBytes)}`);
+      } else if (s.downloadedBytes > 0) {
+        parts.push(`已下载 ${formatTransferSize(s.downloadedBytes)}`);
+      }
+    }
+    if (typeof s.speedBps === "number" && s.speedBps > 0) {
+      parts.push(`${formatTransferSize(s.speedBps)}/s`);
+    }
+    return {
+      stage: stageId,
+      label: s.stageLabel || "正在连接官方发布源…",
+      steps,
+      percent,
+      percentText: percent !== null && !indeterminate ? `${percent}%` : "进行中…",
+      indeterminate,
+      barWidth: percent !== null && !indeterminate ? percent : 35,
+      detailText: parts.join(" · "),
+    };
+  }
+
   return {
     REPORT_FACTS_ANCHOR,
+    INSTALL_STAGES,
     splitDailyReportAnchor,
     createStreamState,
     reduceStreamState,
+    formatInstallProgressModel,
     engineBadgeModel,
     quickAskPrompts,
     buildAdvisorMessageHtml,

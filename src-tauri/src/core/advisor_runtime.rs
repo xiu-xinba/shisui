@@ -147,6 +147,14 @@ pub enum AdvisorStreamEvent {
         session_id: Option<String>,
         stage: String,
         label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        downloaded_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed_bps: Option<u64>,
     },
     Delta {
         run_id: String,
@@ -178,6 +186,26 @@ pub enum AdvisorStreamEvent {
         session_id: Option<String>,
         message: String,
     },
+}
+
+impl AdvisorStreamEvent {
+    pub fn stage(
+        run_id: impl Into<String>,
+        session_id: Option<String>,
+        stage: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Self {
+        Self::Stage {
+            run_id: run_id.into(),
+            session_id,
+            stage: stage.into(),
+            label: label.into(),
+            percent: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1135,10 +1163,78 @@ fn parse_expected_sha256(
     None
 }
 
+fn read_bounded_with_progress<R: std::io::Read>(
+    mut reader: R,
+    total_bytes: Option<u64>,
+    max_bytes: u64,
+    mut on_progress: impl FnMut(u64, Option<u64>, Option<u8>, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 65_536];
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_pct: Option<u8> = None;
+    let mut downloaded: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取下载流失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > max_bytes {
+            return Err("下载文件超过安全体积上限，已中止".to_string());
+        }
+        out.extend_from_slice(&buf[..n]);
+
+        let pct = total_bytes.and_then(|tot| {
+            if tot == 0 {
+                None
+            } else {
+                Some(((downloaded.saturating_mul(100)) / tot).min(100) as u8)
+            }
+        });
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let speed_bps = if elapsed_ms >= 200 {
+            Some(downloaded.saturating_mul(1000) / elapsed_ms.max(1))
+        } else {
+            None
+        };
+        let due = last_emit.elapsed() >= Duration::from_millis(220)
+            || (pct.is_some() && pct != last_pct && last_emit.elapsed() >= Duration::from_millis(80));
+        if due {
+            on_progress(downloaded, total_bytes, pct, speed_bps);
+            last_emit = Instant::now();
+            last_pct = pct;
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let speed_bps = if elapsed_ms > 0 {
+        Some(downloaded.saturating_mul(1000) / elapsed_ms.max(1))
+    } else {
+        None
+    };
+    let final_pct = total_bytes.filter(|t| *t > 0).map(|_| 100u8);
+    on_progress(downloaded, total_bytes.or(Some(downloaded)), final_pct, speed_bps);
+    Ok(out)
+}
+
 fn download_github_release_bytes(
     url: &str,
     max_bytes: u64,
     is_api_json: bool,
+) -> Result<Vec<u8>, String> {
+    download_github_release_bytes_with_progress(url, max_bytes, is_api_json, |_, _, _, _| {})
+}
+
+fn download_github_release_bytes_with_progress(
+    url: &str,
+    max_bytes: u64,
+    is_api_json: bool,
+    on_progress: impl FnMut(u64, Option<u64>, Option<u8>, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     let mut current = validate_github_release_url(url)?;
     let agent = github_release_agent();
@@ -1177,15 +1273,16 @@ fn download_github_release_bytes(
         if !(200..300).contains(&status) {
             return Err(format!("GitHub 下载返回非 2xx 状态码：HTTP {status}"));
         }
-        let mut out = Vec::new();
-        resp.into_reader()
-            .take(max_bytes + 1)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("读取下载流失败：{e}"))?;
-        if out.len() as u64 > max_bytes {
-            return Err("下载文件超过安全体积上限，已中止".to_string());
+        let total_bytes = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0);
+        if let Some(tot) = total_bytes {
+            if tot > max_bytes {
+                return Err("下载文件超过安全体积上限，已中止".to_string());
+            }
         }
-        return Ok(out);
+        return read_bounded_with_progress(resp.into_reader(), total_bytes, max_bytes, on_progress);
     }
     Err("GitHub 发布下载重定向次数过多".to_string())
 }
@@ -1260,97 +1357,155 @@ pub fn install_engine_online(
 ) -> Result<EngineStatusView, String> {
     let id = AdvisorEngineId::parse(engine_id)?;
     let run_id = format!("install-{}", id.as_str());
-    emit(AdvisorStreamEvent::Stage {
-        run_id: run_id.clone(),
-        session_id: None,
-        stage: "fetch_release".to_string(),
-        label: format!("正在查询 {} 官方 GitHub Release…", id.display_name()),
-    });
+    let run_result = (|| -> Result<EngineStatusView, String> {
+        emit(AdvisorStreamEvent::stage(
+            run_id.clone(),
+            None,
+            "fetch_release",
+            format!("正在查询 {} 官方 GitHub Release…", id.display_name()),
+        ));
 
-    let rel = fetch_latest_github_release(id)?;
-    let asset = pick_windows_asset(&rel.assets)
-        .ok_or_else(|| format!("官方最新 Release ({}) 未找到 Windows x64 安装包", rel.tag_name))?;
-    if asset.size > MAX_ENGINE_DOWNLOAD_BYTES {
-        return Err("官方安装包体积超过 512MB 安全上限".to_string());
-    }
-    let checksum_asset = pick_checksum_asset(&rel.assets, &asset.name).ok_or_else(|| {
-        format!(
-            "官方 Release ({}) 缺少 SHA-256 校验清单，出于安全策略已拒绝自动安装；请改用「离线导入本地包」",
-            rel.tag_name
-        )
-    })?;
-
-    emit(AdvisorStreamEvent::Stage {
-        run_id: run_id.clone(),
-        session_id: None,
-        stage: "verify_checksum".to_string(),
-        label: format!("正在获取官方校验清单 {}…", checksum_asset.name),
-    });
-    let cs_bytes =
-        download_github_release_bytes(&checksum_asset.browser_download_url, 2 * 1024 * 1024, false)?;
-    let cs_text = String::from_utf8_lossy(&cs_bytes);
-    let is_single_sha = checksum_asset
-        .name
-        .to_ascii_lowercase()
-        .ends_with(".sha256");
-    let expected_sha = parse_expected_sha256(&cs_text, &asset.name, is_single_sha).ok_or_else(|| {
-        format!(
-            "官方校验清单 {} 中未精确匹配到 {} 的 SHA-256，已拒绝安装",
-            checksum_asset.name, asset.name
-        )
-    })?;
-
-    emit(AdvisorStreamEvent::Stage {
-        run_id: run_id.clone(),
-        session_id: None,
-        stage: "download".to_string(),
-        label: format!("正在下载 {} ({})…", asset.name, rel.tag_name),
-    });
-    let pkg_bytes = download_github_release_bytes(
-        &asset.browser_download_url,
-        MAX_ENGINE_DOWNLOAD_BYTES,
-        false,
-    )?;
-
-    emit(AdvisorStreamEvent::Stage {
-        run_id: run_id.clone(),
-        session_id: None,
-        stage: "extract".to_string(),
-        label: "正在校验 SHA-256 并解压验证可执行文件…".to_string(),
-    });
-    let stage_dir = managed_engine_dir(data_dir, id).join("staging");
-    let staged = if asset.name.to_ascii_lowercase().ends_with(".zip") {
-        extract_verified_zip_binary(
-            &pkg_bytes,
-            Some(&expected_sha),
-            id.candidate_exe_names(),
-            &stage_dir,
-        )?
-    } else {
-        let actual = sha256_hex(&pkg_bytes);
-        if actual != expected_sha {
-            return Err(format!(
-                "安装包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual}）"
-            ));
+        let rel = fetch_latest_github_release(id)?;
+        let asset = pick_windows_asset(&rel.assets).ok_or_else(|| {
+            format!(
+                "官方最新 Release ({}) 未找到 Windows x64 安装包",
+                rel.tag_name
+            )
+        })?;
+        if asset.size > MAX_ENGINE_DOWNLOAD_BYTES {
+            return Err("官方安装包体积超过 512MB 安全上限".to_string());
         }
-        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
-        let target = stage_dir.join(format!("{}.staging.exe", id.as_str()));
-        store::write_atomic(&target, &pkg_bytes)
-            .map_err(|e| format!("写入暂存可执行文件失败：{e:#}"))?;
-        target
-    };
+        let checksum_asset = pick_checksum_asset(&rel.assets, &asset.name).ok_or_else(|| {
+            format!(
+                "官方 Release ({}) 缺少 SHA-256 校验清单，出于安全策略已拒绝自动安装；请改用「离线导入本地包」",
+                rel.tag_name
+            )
+        })?;
 
-    let status = finalize_staged_binary(data_dir, id, &staged, &format!("github:{}", rel.tag_name))?;
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    emit(AdvisorStreamEvent::Done {
-        run_id,
-        session_id: None,
-        text: format!("{} 安装完成", id.display_name()),
-        degraded: false,
-        degraded_reason: None,
-        external_session_id: None,
-    });
-    Ok(status)
+        emit(AdvisorStreamEvent::stage(
+            run_id.clone(),
+            None,
+            "verify_checksum",
+            format!("正在获取官方校验清单 {}…", checksum_asset.name),
+        ));
+        let cs_bytes = download_github_release_bytes(
+            &checksum_asset.browser_download_url,
+            2 * 1024 * 1024,
+            false,
+        )?;
+        let cs_text = String::from_utf8_lossy(&cs_bytes);
+        let is_single_sha = checksum_asset
+            .name
+            .to_ascii_lowercase()
+            .ends_with(".sha256");
+        let expected_sha = parse_expected_sha256(&cs_text, &asset.name, is_single_sha).ok_or_else(
+            || {
+                format!(
+                    "官方校验清单 {} 中未精确匹配到 {} 的 SHA-256，已拒绝安装",
+                    checksum_asset.name, asset.name
+                )
+            },
+        )?;
+
+        let dl_label = format!("正在下载 {} ({})…", asset.name, rel.tag_name);
+        emit(AdvisorStreamEvent::Stage {
+            run_id: run_id.clone(),
+            session_id: None,
+            stage: "download".to_string(),
+            label: dl_label.clone(),
+            percent: Some(0),
+            downloaded_bytes: Some(0),
+            total_bytes: if asset.size > 0 { Some(asset.size) } else { None },
+            speed_bps: None,
+        });
+        let pkg_bytes = download_github_release_bytes_with_progress(
+            &asset.browser_download_url,
+            MAX_ENGINE_DOWNLOAD_BYTES,
+            false,
+            |downloaded, total, percent, speed_bps| {
+                emit(AdvisorStreamEvent::Stage {
+                    run_id: run_id.clone(),
+                    session_id: None,
+                    stage: "download".to_string(),
+                    label: dl_label.clone(),
+                    percent,
+                    downloaded_bytes: Some(downloaded),
+                    total_bytes: total,
+                    speed_bps,
+                });
+            },
+        )?;
+
+        emit(AdvisorStreamEvent::Stage {
+            run_id: run_id.clone(),
+            session_id: None,
+            stage: "extract".to_string(),
+            label: "正在校验 SHA-256 并解压安装可执行文件…".to_string(),
+            percent: Some(100),
+            downloaded_bytes: Some(pkg_bytes.len() as u64),
+            total_bytes: Some(pkg_bytes.len() as u64),
+            speed_bps: None,
+        });
+        let stage_dir = managed_engine_dir(data_dir, id).join("staging");
+        let staged = if asset.name.to_ascii_lowercase().ends_with(".zip") {
+            extract_verified_zip_binary(
+                &pkg_bytes,
+                Some(&expected_sha),
+                id.candidate_exe_names(),
+                &stage_dir,
+            )?
+        } else {
+            let actual = sha256_hex(&pkg_bytes);
+            if actual != expected_sha {
+                return Err(format!(
+                    "安装包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual}）"
+                ));
+            }
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("创建暂存目录失败：{e}"))?;
+            let target = stage_dir.join(format!("{}.staging.exe", id.as_str()));
+            store::write_atomic(&target, &pkg_bytes)
+                .map_err(|e| format!("写入暂存可执行文件失败：{e:#}"))?;
+            target
+        };
+
+        emit(AdvisorStreamEvent::Stage {
+            run_id: run_id.clone(),
+            session_id: None,
+            stage: "verify".to_string(),
+            label: "正在执行版本自检并写入托管目录…".to_string(),
+            percent: Some(100),
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
+        });
+        let status =
+            finalize_staged_binary(data_dir, id, &staged, &format!("github:{}", rel.tag_name))?;
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        Ok(status)
+    })();
+
+    match run_result {
+        Ok(status) => {
+            emit(AdvisorStreamEvent::Done {
+                run_id,
+                session_id: None,
+                text: format!("{} 安装完成", id.display_name()),
+                degraded: false,
+                degraded_reason: None,
+                external_session_id: None,
+            });
+            Ok(status)
+        }
+        Err(err) => {
+            emit(AdvisorStreamEvent::Error {
+                run_id,
+                session_id: None,
+                message: err.clone(),
+            });
+            Err(err)
+        }
+    }
 }
 
 pub fn import_engine_local(
@@ -1375,7 +1530,7 @@ pub fn import_engine_local(
         return Err("所选导入目标不是常规文件或为符号链接，已拒绝".to_string());
     }
     if meta.len() > MAX_ENGINE_DOWNLOAD_BYTES {
-        return Err("所选文件超过 256MB 安全上限".to_string());
+        return Err("所选文件超过 512MB 安全上限".to_string());
     }
 
     let bytes = std::fs::read(source_path).map_err(|e| format!("读取本地安装包失败：{e}"))?;
@@ -1729,12 +1884,12 @@ fn run_opencode_turn(
         AdvisorRunMode::DailyReport => "每日深度研报",
         AdvisorRunMode::Chat => "私人投顾追问",
     };
-    emit(AdvisorStreamEvent::Stage {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        stage: "thinking".to_string(),
-        label: format!("OpenCode 只读沙箱正在生成{mode_label}…"),
-    });
+    emit(AdvisorStreamEvent::stage(
+        req.run_id.clone(),
+        req.session_id.clone(),
+        "thinking",
+        format!("OpenCode 只读沙箱正在生成{mode_label}…"),
+    ));
 
     // 优先尝试常驻 opencode serve；若用户已取消则立即终止，绝不回退启动第二次执行。
     let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
@@ -1905,12 +2060,12 @@ fn run_omp_turn(
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::Omp)
         .ok_or_else(|| "未检测到 OMP CLI，请先在设置页安装或导入本地包".to_string())?;
     std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
-    emit(AdvisorStreamEvent::Stage {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        stage: "thinking".to_string(),
-        label: "OMP 正在隔离会话目录内执行深度研判…".to_string(),
-    });
+    emit(AdvisorStreamEvent::stage(
+        req.run_id.clone(),
+        req.session_id.clone(),
+        "thinking",
+        "OMP 正在隔离会话目录内执行深度研判…",
+    ));
     let prompt = build_cli_arg_prompt(req)?;
     let pref = cfg.engines.get("omp").cloned().unwrap_or_default();
     let mut cmd = Command::new(&exe);
@@ -1978,12 +2133,12 @@ fn run_custom_cli_turn(
     store::write_atomic(&prompt_file, prompt.as_bytes())
         .map_err(|e| format!("写入提示词临时文件失败：{e:#}"))?;
 
-    emit(AdvisorStreamEvent::Stage {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        stage: "thinking".to_string(),
-        label: "自定义 CLI 正在隔离会话目录内生成分析…".to_string(),
-    });
+    emit(AdvisorStreamEvent::stage(
+        req.run_id.clone(),
+        req.session_id.clone(),
+        "thinking",
+        "自定义 CLI 正在隔离会话目录内生成分析…",
+    ));
 
     let pref = cfg.engines.get("custom_cli").cloned().unwrap_or_default();
     let template = pref
@@ -2065,12 +2220,12 @@ fn run_builtin_api_turn(
     if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
         return Err("内置 AI 接口未配置，请先前往「设置 → AI 模型与额度」填写接口地址与模型".to_string());
     }
-    emit(AdvisorStreamEvent::Stage {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        stage: "thinking".to_string(),
-        label: format!("内置 AI 接口（{}）正在生成投顾分析…", provider.model),
-    });
+    emit(AdvisorStreamEvent::stage(
+        req.run_id.clone(),
+        req.session_id.clone(),
+        "thinking",
+        format!("内置 AI 接口（{}）正在生成投顾分析…", provider.model),
+    ));
     let prompt = build_combined_prompt(req)?;
     let raw = crate::ai_request(
         &prompt,
@@ -2440,6 +2595,33 @@ mod tests {
         let expected = parse_expected_sha256(&cs_text, &asset.name, false).expect("exact sha256 match");
         assert_eq!(expected.len(), 64);
         eprintln!("LIVE_OPENCODE_OK tag={} asset={} sha256={}", rel.tag_name, asset.name, expected);
+    }
+
+    #[test]
+    fn streaming_reader_reports_monotonic_progress_and_enforces_limit() {
+        let data = vec![b'x'; 200_000];
+        let mut events = Vec::new();
+        let out = read_bounded_with_progress(
+            Cursor::new(&data),
+            Some(data.len() as u64),
+            250_000,
+            |dl, tot, pct, _spd| events.push((dl, tot, pct)),
+        )
+        .expect("should read full buffer");
+        assert_eq!(out.len(), 200_000);
+        let last = events.last().copied().expect("must emit completion progress");
+        assert_eq!(last.0, 200_000);
+        assert_eq!(last.1, Some(200_000));
+        assert_eq!(last.2, Some(100));
+
+        let err = read_bounded_with_progress(
+            Cursor::new(&data),
+            Some(data.len() as u64),
+            100_000,
+            |_, _, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("安全体积上限"), "{err}");
     }
 
     #[test]
