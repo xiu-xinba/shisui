@@ -302,18 +302,37 @@ fn resolve_agent_dir(data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn load_skill_markdown(data_dir: &Path, skill_name: &str) -> String {
-    if let Some(dir) = resolve_agent_dir(data_dir) {
-        let candidate = dir.join("skills").join(skill_name).join("SKILL.md");
-        if let Ok(text) = read_text_bounded(&candidate, 512 * 1024) {
-            return text;
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    else {
+        return trimmed;
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "---" {
+            return rest[offset..].trim_start();
         }
     }
-    match skill_name {
+    trimmed
+}
+
+fn load_skill_markdown(data_dir: &Path, skill_name: &str) -> String {
+    let raw = if let Some(dir) = resolve_agent_dir(data_dir) {
+        let candidate = dir.join("skills").join(skill_name).join("SKILL.md");
+        read_text_bounded(&candidate, 512 * 1024).ok()
+    } else {
+        None
+    };
+    let full = raw.unwrap_or_else(|| match skill_name {
         "daily-report" => EMBED_SKILL_DAILY.to_string(),
         "blindspot-audit" => EMBED_SKILL_BLINDSPOT.to_string(),
         _ => EMBED_SKILL_CHAT.to_string(),
-    }
+    });
+    strip_frontmatter(&full).to_string()
 }
 
 fn load_builtin_style_body(data_dir: &Path, id: &str) -> String {

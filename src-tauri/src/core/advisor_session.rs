@@ -166,21 +166,35 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+fn strip_markdown_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    else {
+        return trimmed;
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "---" {
+            return rest[offset..].trim_start();
+        }
+    }
+    trimmed
+}
+
 fn build_system_instructions(style_name: &str, style_body: &str, mode: AdvisorRunMode) -> String {
+    let daily_body = strip_markdown_frontmatter(DAILY_REPORT_PROMPT).trim();
+    let blindspot_body = strip_markdown_frontmatter(BLINDSPOT_AUDIT_PROMPT).trim();
+    let style_clean = strip_markdown_frontmatter(style_body).trim();
     match mode {
         AdvisorRunMode::DailyReport => format!(
-            "{}\n\n{}\n\n## 当前顾问风格：{}\n{}",
-            DAILY_REPORT_PROMPT.trim(),
-            BLINDSPOT_AUDIT_PROMPT.trim(),
-            style_name,
-            style_body.trim()
+            "{daily_body}\n\n{blindspot_body}\n\n## 当前顾问风格：{style_name}\n{style_clean}"
         ),
         AdvisorRunMode::Chat => format!(
             "你是「拾穗」本地私人证券分析师与投资顾问。请紧扣 context.json 中的客观持仓比例、市场事实与投资者画像回答用户追问；\
-既有规则指标（温度/PE分位/技术观察）仅作 advisory_only 参考；不得编造未提供的数据，回答末尾保持理性边界提示（不构成投资建议）。\n\n{}\n\n## 当前顾问风格：{}\n{}",
-            BLINDSPOT_AUDIT_PROMPT.trim(),
-            style_name,
-            style_body.trim()
+既有规则指标（温度/PE分位/技术观察）仅作 advisory_only 参考；不得编造未提供的数据，回答末尾保持理性边界提示（不构成投资建议）。\n\n{blindspot_body}\n\n## 当前顾问风格：{style_name}\n{style_clean}"
         ),
     }
 }
@@ -589,6 +603,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn build_system_instructions_strips_skill_yaml_frontmatter_so_cli_never_sees_leading_dashes() {
+        let sys = build_system_instructions("李大霄风", "---\nname: x\n---\n# 正文", AdvisorRunMode::DailyReport);
+        assert!(
+            !sys.trim_start().starts_with('-'),
+            "系统指令不得以连字符开头，否则会被外部 CLI 误判为 flag：{sys}"
+        );
+        assert!(sys.contains("# 拾穗每日深度研报生成规范"));
+        assert!(!sys.contains("name: shisui-daily-report"));
     }
 
     #[test]

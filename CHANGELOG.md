@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.5.7.14] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode 执行每日研报时因 `SKILL.md` 开头 YAML frontmatter `---` 被 CLI 参数解析器误判为 `Unrecognized flag: ---` 的问题。
+
+### Fixed
+
+- **剥离技能 YAML Frontmatter 与位置参数防 `-` 守卫**：`advisor_session::build_system_instructions` 与 `shisui-cli` `prompts/get` 在拼装提示词前自动剥离 `SKILL.md` 顶部 `--- ... ---` 元数据块；同时在 `advisor_runtime::build_cli_arg_prompt` 增加防连字符开头守卫，确保传给外部 CLI 的位置参数绝不会被误解析为命令行 flag。
+
 ## [1.5.7.13] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：落地参考 Open Design 的「薄桌面工作台 + 独立 Agent 能力层 + CLI/桌面双向调用」架构——单安装包随附原生 `shisui-cli.exe`（标准 stdio MCP Server）与热可编辑的独立 `agent/` 技能包，桌面端默认委托 OpenCode + `shisui-cli mcp`，同时移除内置聊天工作台与 `builtin_api` 通道。

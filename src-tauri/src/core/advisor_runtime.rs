@@ -2211,10 +2211,16 @@ fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
     let ctx_short: String = ctx_snippet.chars().take(5_500).collect();
     let sys_short: String = req.system_instructions.trim().chars().take(2_400).collect();
     let user_short: String = req.user_prompt.trim().chars().take(1_600).collect();
-    Ok(format!(
+    let combined = format!(
         "{sys_short}\n\n## 当前上下文摘录（完整结构化数据请调用 shisui_* 工具或读取 {}）\n```json\n{ctx_short}\n```\n\n## 用户请求\n{user_short}",
         req.context_path.display()
-    ))
+    );
+    // 绝不让传给外部 CLI 的位置参数以 `-` 开头，防止任何 CLI 解析器将其误判为 flag（如 YAML frontmatter `---`）。
+    if combined.trim_start().starts_with('-') {
+        Ok(format!("请按以下投顾规范执行：\n\n{}", combined.trim_start()))
+    } else {
+        Ok(combined)
+    }
 }
 
 struct OpenCodeExecParams<'a> {
@@ -3081,5 +3087,25 @@ mod tests {
         let (ok_text, ok_sid) = extract_text_from_cli_output(ok_jsonl);
         assert_eq!(ok_text, "今日估值处于中低位。");
         assert_eq!(ok_sid.as_deref(), Some("ses_ok"));
+
+        // CLI 位置参数绝对不能以 `-` 开头
+        let tmp = Scratch::new("dash-prompt");
+        let ctx_p = tmp.0.join("ctx.json");
+        std::fs::write(&ctx_p, "{}").unwrap();
+        let req = AdvisorRunRequest {
+            run_id: "r-dash".to_string(),
+            session_id: None,
+            engine_id: "opencode".to_string(),
+            mode: AdvisorRunMode::DailyReport,
+            user_prompt: "生成研报".to_string(),
+            system_instructions: "---\nname: test\n---\n# 标题".to_string(),
+            context_path: ctx_p,
+            session_dir: tmp.0.clone(),
+            external_session_id: None,
+            allow_web_search: false,
+            timeout_secs: 30,
+        };
+        let arg = build_cli_arg_prompt(&req).unwrap();
+        assert!(!arg.trim_start().starts_with('-'), "位置参数不得以 - 开头：{arg}");
     }
 }
