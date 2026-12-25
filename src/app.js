@@ -577,12 +577,11 @@ function setSideDate() {
   const d = new Date(iso + "T00:00:00");
   const valid = Number.isFinite(d.getTime()) && /^\d{4}-\d{2}-\d{2}$/.test(iso) &&
     d.getDate() === Number(iso.slice(8));
-  const week = valid ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()] : "未获取";
   const y = $("#side-date-year"), day = $("#side-date-day"), mon = $("#side-date-month"), w = $("#side-date-week");
-  if (y) y.textContent = valid ? String(d.getFullYear()) : "行情日期";
-  if (day) day.textContent = valid ? String(d.getDate()).padStart(2, "0") : "—";
+  if (y) y.textContent = valid ? String(d.getFullYear()) + "年" : "行情日期";
   if (mon) mon.textContent = valid ? (d.getMonth() + 1) + "月" : "";
-  if (w) w.textContent = week;
+  if (day) day.textContent = valid ? String(d.getDate()).padStart(2, "0") + "日" : "";
+  if (w) w.textContent = valid ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()] : "未获取";
 }
 
 function setStatus() {
