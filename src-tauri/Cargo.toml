@@ -35,6 +35,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = "0.25"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray"] }
 calamine = "0.38.0"
+zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
 # --serve 本机 HTTP（P1a）：与 Tauri 共用同一进程；均为 lock 内已缓存版本。
 hyper = { version = "1.12", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

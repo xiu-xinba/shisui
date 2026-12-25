@@ -1,0 +1,1955 @@
+//! CC Switch 式多 CLI 引擎管理器、官方校验安装器、Win32 Job Object 托管与投顾运行时适配器。
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read as _};
+use std::net::TcpListener;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::core::advisor_profile::{AdvisorConfig, EngineUserPref, PLUGIN_JS_SOURCE};
+use crate::core::{ai_endpoint, ai_providers, store};
+
+const MAX_ENGINE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const GITHUB_API_UA: &str = "Shisui-Advisor/1.5";
+const MANAGED_RUNTIMES_DIR: &str = "runtimes";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorEngineId {
+    OpenCode,
+    Omp,
+    CustomCli,
+    BuiltinApi,
+}
+
+impl AdvisorEngineId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+            Self::Omp => "omp",
+            Self::CustomCli => "custom_cli",
+            Self::BuiltinApi => "builtin_api",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "opencode" => Ok(Self::OpenCode),
+            "omp" => Ok(Self::Omp),
+            "custom_cli" => Ok(Self::CustomCli),
+            "builtin_api" => Ok(Self::BuiltinApi),
+            other => Err(format!("未知投顾引擎 ID：{other}")),
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode CLI（默认推荐）",
+            Self::Omp => "OMP (oh-my-pi)",
+            Self::CustomCli => "自定义 CLI（含 DSH 预设）",
+            Self::BuiltinApi => "内置 AI 接口（免装 CLI）",
+        }
+    }
+
+    fn tier_label(self) -> &'static str {
+        match self {
+            Self::OpenCode => "tier1",
+            Self::Omp | Self::CustomCli => "tier2",
+            Self::BuiltinApi => "builtin",
+        }
+    }
+
+    fn github_repo(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCode => Some("anomalyco/opencode"),
+            Self::Omp => Some("can1357/oh-my-pi"),
+            Self::CustomCli | Self::BuiltinApi => None,
+        }
+    }
+
+    fn managed_exe_name(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCode => Some("opencode.exe"),
+            Self::Omp => Some("omp.exe"),
+            Self::CustomCli | Self::BuiltinApi => None,
+        }
+    }
+
+    fn candidate_exe_names(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenCode => &["opencode.exe", "opencode-windows-x64.exe"],
+            Self::Omp => &["omp.exe", "omp-windows-x64.exe"],
+            Self::CustomCli | Self::BuiltinApi => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineInstallState {
+    Ready,
+    NotInstalled,
+    SystemDetected,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineStatusView {
+    pub id: String,
+    pub name: String,
+    pub tier: String,
+    pub recommended: bool,
+    pub install_state: EngineInstallState,
+    pub source_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub active: bool,
+    pub server_running: bool,
+    pub supports_auto_install: bool,
+    pub requires_risk_confirm: bool,
+    pub risk_accepted: bool,
+    pub credential_mode: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineUpdateInfo {
+    pub engine_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_name: Option<String>,
+    pub checksum_available: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdvisorStreamEvent {
+    Stage {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        stage: String,
+        label: String,
+    },
+    Delta {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        text: String,
+    },
+    ToolUse {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        tool: String,
+        summary: String,
+    },
+    Done {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        text: String,
+        degraded: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        degraded_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        external_session_id: Option<String>,
+    },
+    Error {
+        run_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvisorRunMode {
+    DailyReport,
+    Chat,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdvisorRunRequest {
+    pub run_id: String,
+    pub session_id: Option<String>,
+    pub engine_id: String,
+    pub mode: AdvisorRunMode,
+    pub user_prompt: String,
+    pub system_instructions: String,
+    pub context_path: PathBuf,
+    pub session_dir: PathBuf,
+    pub external_session_id: Option<String>,
+    pub allow_web_search: bool,
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdvisorRunResult {
+    pub text: String,
+    pub engine_id: String,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+}
+
+// ---------- Win32 Job Object 托管（保证主进程退出或丢弃守卫时彻底终止常驻/单次子进程树） ----------
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            h_job: isize,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    pub struct Guard {
+        handle: isize,
+    }
+
+    unsafe impl Send for Guard {}
+    unsafe impl Sync for Guard {}
+
+    impl Guard {
+        pub fn new() -> Result<Self, String> {
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle == 0 {
+                return Err(format!(
+                    "创建 Win32 Job Object 失败：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(format!("配置 Win32 Job Object 失败：{err}"));
+            }
+            Ok(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &std::process::Child) -> Result<(), String> {
+            let h_proc = child.as_raw_handle() as isize;
+            let ok = unsafe { AssignProcessToJobObject(self.handle, h_proc) };
+            if ok == 0 {
+                return Err(format!(
+                    "绑定子进程到 Job Object 失败：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = 0;
+            }
+        }
+    }
+}
+
+pub struct JobObjectGuard {
+    #[cfg(windows)]
+    inner: win_job::Guard,
+}
+
+impl JobObjectGuard {
+    pub fn new() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win_job::Guard::new()?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    pub fn assign_child(&self, child: &Child) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.inner.assign_child(child)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Ok(())
+        }
+    }
+}
+
+// ---------- 常驻服务端注册表 ----------
+
+struct ManagedServer {
+    child: Child,
+    _job: JobObjectGuard,
+    base_url: String,
+    binary_path: PathBuf,
+    workspace_dir: PathBuf,
+    allow_web_search: bool,
+}
+
+static MANAGED_SERVERS: OnceLock<Mutex<HashMap<String, ManagedServer>>> = OnceLock::new();
+
+fn server_registry() -> &'static Mutex<HashMap<String, ManagedServer>> {
+    MANAGED_SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_server_running(engine_id: &str) -> bool {
+    let Ok(mut map) = server_registry().lock() else {
+        return false;
+    };
+    if let Some(srv) = map.get_mut(engine_id) {
+        match srv.child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                map.remove(engine_id);
+            }
+        }
+    }
+    false
+}
+
+pub fn stop_managed_server(engine_id: &str) {
+    if let Ok(mut map) = server_registry().lock() {
+        if let Some(mut srv) = map.remove(engine_id) {
+            let _ = srv.child.kill();
+            let _ = srv.child.wait();
+            // srv._job 在作用域结束时 drop，确保整个子进程树退出。
+        }
+    }
+}
+
+// ---------- 安全辅助：OpenCode 只读沙箱、SHA-256 + Zip Slip 校验、凭据脱敏 ----------
+
+pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) -> serde_json::Value {
+    let plugin_file = plugin_dir.join("plugin.js");
+    let plugin_norm = plugin_file.to_string_lossy().replace('\\', "/");
+    let plugin_uri = if plugin_norm.starts_with('/') {
+        format!("file://{plugin_norm}")
+    } else {
+        format!("file:///{plugin_norm}")
+    };
+    let web_perm = if allow_web_search { "allow" } else { "deny" };
+    serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "permission": {
+            "bash": "deny",
+            "edit": "deny",
+            "write": "deny",
+            "websearch": web_perm,
+            "webfetch": web_perm
+        },
+        "plugin": [plugin_uri]
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn validate_zip_entry_name(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err("压缩包内含非法控制字符文件名，已拒绝解压".to_string());
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.contains(':') {
+        return Err(format!("压缩包路径越界（禁止绝对路径或盘符）：{name}"));
+    }
+    let normalized = name.replace('\\', "/");
+    let path = Path::new(&normalized);
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("压缩包路径越界（检测到 Zip Slip）：{name}"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("压缩包条目路径为空".to_string());
+    }
+    Ok(clean)
+}
+
+pub fn extract_verified_zip_binary(
+    zip_bytes: &[u8],
+    expected_sha256: Option<&str>,
+    target_exe_names: &[&str],
+    stage_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(expected) = expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        let actual = sha256_hex(zip_bytes);
+        if expected_norm.len() != 64 || actual != expected_norm {
+            return Err(format!(
+                "安装包 SHA-256 校验失败（期望 {expected_norm}，实际 {actual}），已拒绝安装"
+            ));
+        }
+    }
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("解析 ZIP 安装包失败：{e}"))?;
+
+    // 第一遍：全量检查所有条目，拦截任何 Zip Slip 或异常大文件后再落盘。
+    let mut matched_idx: Option<(usize, String)> = None;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("读取 ZIP 条目文件名失败：{e}"))?
+            .into_owned();
+        if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            validate_zip_entry_name(raw_name.trim_end_matches(['/', '\\']))?;
+            continue;
+        }
+        let clean = validate_zip_entry_name(&raw_name)?;
+        if entry.size() > MAX_ENGINE_DOWNLOAD_BYTES {
+            return Err(format!("压缩包条目超过 256MB 安全上限：{raw_name}"));
+        }
+        if matched_idx.is_none() {
+            if let Some(fname) = clean.file_name().and_then(|s| s.to_str()) {
+                let lower = fname.to_ascii_lowercase();
+                if target_exe_names.iter().any(|t| t.eq_ignore_ascii_case(&lower))
+                    || (target_exe_names.is_empty() && lower.ends_with(".exe"))
+                {
+                    matched_idx = Some((idx, fname.to_string()));
+                }
+            }
+        }
+    }
+
+    let (idx, matched_name) = matched_idx.ok_or_else(|| {
+        format!(
+            "压缩包中未找到预期的可执行文件（期望：{}）",
+            target_exe_names.join(" / ")
+        )
+    })?;
+
+    std::fs::create_dir_all(stage_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| format!("打开目标可执行文件条目失败：{e}"))?;
+    let mut out_bytes = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_ENGINE_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut out_bytes)
+        .map_err(|e| format!("解压可执行文件失败：{e}"))?;
+    if out_bytes.len() as u64 > MAX_ENGINE_DOWNLOAD_BYTES {
+        return Err("解压后的可执行文件超过 256MB 安全上限".to_string());
+    }
+    let staged_path = stage_dir.join(format!("{matched_name}.staging.exe"));
+    store::write_atomic(&staged_path, &out_bytes)
+        .map_err(|e| format!("写入暂存可执行文件失败：{e:#}"))?;
+    Ok(staged_path)
+}
+
+pub fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
+    let mut out = msg.to_string();
+    for secret in secrets {
+        let s = secret.trim();
+        if s.len() >= 4 {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    // 防御性脱敏形如 "Bearer xxx" 的片段
+    let lower = out.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let start = pos + 7;
+        let end = out[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .map(|rel| start + rel)
+            .unwrap_or(out.len());
+        if end > start && &out[start..end] != "[REDACTED]" {
+            out.replace_range(start..end, "[REDACTED]");
+        }
+    }
+    out
+}
+
+// ---------- 引擎目录、探测与版本检查 ----------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ManagedRuntimeMeta {
+    version: Option<String>,
+    source: String,
+    installed_at: String,
+    sha256: String,
+}
+
+fn managed_engine_dir(data_dir: &Path, id: AdvisorEngineId) -> PathBuf {
+    data_dir.join(MANAGED_RUNTIMES_DIR).join(id.as_str())
+}
+
+fn managed_binary_path(data_dir: &Path, id: AdvisorEngineId) -> Option<PathBuf> {
+    let exe = id.managed_exe_name()?;
+    Some(managed_engine_dir(data_dir, id).join(exe))
+}
+
+fn find_in_system_path(candidates: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn probe_binary_version(exe: &Path) -> Result<String, String> {
+    if !exe.is_file() {
+        return Err("可执行文件不存在".to_string());
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new().ok();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {} --version 失败：{e}", exe.display()))?;
+    if let Some(ref j) = job {
+        let _ = j.assign_child(&child);
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("检测 CLI 版本超时（>8s）".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("等待版本检测失败：{e}")),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("读取版本输出失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let combined = if !stdout.is_empty() { stdout } else { stderr };
+    if !out.status.success() && combined.is_empty() {
+        return Err(format!("CLI --version 退出码异常：{:?}", out.status.code()));
+    }
+    let first_line = combined
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("unknown")
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    Ok(first_line)
+}
+
+fn resolve_engine_binary(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    id: AdvisorEngineId,
+) -> Option<(PathBuf, &'static str)> {
+    let pref = cfg.engines.get(id.as_str());
+    if let Some(custom) = pref
+        .and_then(|p| p.custom_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some((p, "custom"));
+        }
+    }
+    if let Some(managed) = managed_binary_path(data_dir, id) {
+        if managed.is_file() {
+            return Some((managed, "managed"));
+        }
+    }
+    if let Some(sys) = find_in_system_path(id.candidate_exe_names()) {
+        return Some((sys, "system"));
+    }
+    None
+}
+
+fn read_managed_meta(data_dir: &Path, id: AdvisorEngineId) -> Option<ManagedRuntimeMeta> {
+    let text = std::fs::read_to_string(managed_engine_dir(data_dir, id).join("meta.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStatusView> {
+    let active_id = cfg.default_engine_id.trim();
+    let all = [
+        AdvisorEngineId::OpenCode,
+        AdvisorEngineId::Omp,
+        AdvisorEngineId::CustomCli,
+        AdvisorEngineId::BuiltinApi,
+    ];
+    let mut out = Vec::with_capacity(all.len());
+    for id in all {
+        let pref = cfg.engines.get(id.as_str()).cloned().unwrap_or_default();
+        let active = active_id.eq_ignore_ascii_case(id.as_str());
+        if id == AdvisorEngineId::BuiltinApi {
+            let provider = ai_providers::active_or_default();
+            let ready = !provider.base_url.trim().is_empty() && !provider.model.trim().is_empty();
+            out.push(EngineStatusView {
+                id: id.as_str().to_string(),
+                name: id.display_name().to_string(),
+                tier: id.tier_label().to_string(),
+                recommended: false,
+                install_state: if ready {
+                    EngineInstallState::Ready
+                } else {
+                    EngineInstallState::NotInstalled
+                },
+                source_kind: "builtin".to_string(),
+                binary_path: None,
+                version: if provider.model.trim().is_empty() {
+                    None
+                } else {
+                    Some(provider.model)
+                },
+                active,
+                server_running: false,
+                supports_auto_install: false,
+                requires_risk_confirm: false,
+                risk_accepted: true,
+                credential_mode: "shisui_profile".to_string(),
+                notes: if ready {
+                    "零安装兜底：直接复用拾穗「AI 模型与额度」档案生成单步研报与追问。".to_string()
+                } else {
+                    "请先在「设置 → AI 模型与额度」配置接口地址与模型。".to_string()
+                },
+            });
+            continue;
+        }
+
+        let resolved = resolve_engine_binary(data_dir, cfg, id);
+        let meta = read_managed_meta(data_dir, id);
+        let (install_state, source_kind, binary_path, version, notes) = match resolved {
+            Some((path, kind)) => {
+                let ver = if kind == "managed" {
+                    meta.as_ref()
+                        .and_then(|m| m.version.clone())
+                        .or_else(|| probe_binary_version(&path).ok())
+                } else {
+                    probe_binary_version(&path).ok()
+                };
+                let state = if kind == "system" {
+                    EngineInstallState::SystemDetected
+                } else {
+                    EngineInstallState::Ready
+                };
+                let note = match id {
+                    AdvisorEngineId::OpenCode => {
+                        "Tier-1 强制只读沙箱（bash/edit/write=deny），自动挂载 shisui-advisor 插件。".to_string()
+                    }
+                    AdvisorEngineId::Omp => {
+                        "Tier-2 外部 CLI：启用前需勾选外部 CLI 风险确认，在隔离会话目录运行。".to_string()
+                    }
+                    AdvisorEngineId::CustomCli => {
+                        "支持自定义本地 Agent CLI（可一键填入 DSH 无头参数预设）。".to_string()
+                    }
+                    AdvisorEngineId::BuiltinApi => String::new(),
+                };
+                (
+                    state,
+                    kind.to_string(),
+                    Some(path.display().to_string()),
+                    ver,
+                    note,
+                )
+            }
+            None => (
+                EngineInstallState::NotInstalled,
+                "none".to_string(),
+                None,
+                None,
+                match id {
+                    AdvisorEngineId::OpenCode => {
+                        "未安装：可一键从官方 GitHub Releases 校验安装，或离线导入本地压缩包/可执行文件。".to_string()
+                    }
+                    AdvisorEngineId::Omp => {
+                        "未安装：可一键下载官方校验包或导入本地 omp.exe。".to_string()
+                    }
+                    AdvisorEngineId::CustomCli => {
+                        "请先通过桌面版选择本地 CLI 可执行路径，并配置参数模板。".to_string()
+                    }
+                    AdvisorEngineId::BuiltinApi => String::new(),
+                },
+            ),
+        };
+
+        out.push(EngineStatusView {
+            id: id.as_str().to_string(),
+            name: id.display_name().to_string(),
+            tier: id.tier_label().to_string(),
+            recommended: id == AdvisorEngineId::OpenCode,
+            install_state,
+            source_kind,
+            binary_path,
+            version,
+            active,
+            server_running: is_server_running(id.as_str()),
+            supports_auto_install: id.github_repo().is_some(),
+            requires_risk_confirm: matches!(id, AdvisorEngineId::Omp | AdvisorEngineId::CustomCli),
+            risk_accepted: pref.external_cli_risk_accepted,
+            credential_mode: pref.credential_mode,
+            notes,
+        });
+    }
+    out
+}
+
+// ---------- GitHub Release 查询、在线校验安装与本地离线导入 ----------
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+    assets: Vec<GhAsset>,
+}
+
+fn fetch_latest_github_release(id: AdvisorEngineId) -> Result<GhRelease, String> {
+    let repo = id
+        .github_repo()
+        .ok_or_else(|| format!("引擎 {} 不支持在线自动安装", id.as_str()))?;
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let agent = ai_endpoint::safe_agent();
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", GITHUB_API_UA)
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20))
+        .call()
+        .map_err(|e| format!("查询 GitHub 官方发布失败（请检查网络或代理）：{e}"))?;
+    let body = crate::core::data::read_body_limited_str(resp.into_reader(), 4 * 1024 * 1024)
+        .map_err(|e| format!("读取 GitHub 发布信息失败：{e:#}"))?;
+    serde_json::from_str::<GhRelease>(&body)
+        .map_err(|e| format!("解析 GitHub 发布 JSON 失败：{e}"))
+}
+
+fn pick_windows_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            (l.contains("windows") || l.contains("win32") || l.contains("win64"))
+                && (l.contains("x64") || l.contains("amd64") || l.contains("x86_64"))
+                && (l.ends_with(".zip") || l.ends_with(".exe"))
+                && !l.contains("baseline")
+                && !l.contains("musl")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                (l.contains("windows") || l.contains("win"))
+                    && (l.ends_with(".zip") || l.ends_with(".exe"))
+                    && !l.contains("arm64")
+            })
+        })
+}
+
+fn pick_checksum_asset<'a>(assets: &'a [GhAsset], target_name: &str) -> Option<&'a GhAsset> {
+    let specific = format!("{}.sha256", target_name.to_ascii_lowercase());
+    assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase() == specific)
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let l = a.name.to_ascii_lowercase();
+                l.contains("checksum") || l.contains("sha256sum") || l == "sha256.txt"
+            })
+        })
+}
+
+fn parse_expected_sha256(checksum_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.to_ascii_lowercase();
+    for line in checksum_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let rest = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        let clean_first = first.trim().to_ascii_lowercase();
+        if clean_first.len() == 64
+            && clean_first.bytes().all(|b| b.is_ascii_hexdigit())
+            && (rest.is_empty() || rest.contains(&target))
+        {
+            return Some(clean_first);
+        }
+    }
+    None
+}
+
+fn download_bytes_safe(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let target = ai_endpoint::validate_ai_target(url, true)?;
+    let agent = ai_endpoint::safe_agent();
+    let resp = agent
+        .get(&target)
+        .set("User-Agent", GITHUB_API_UA)
+        .timeout(Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("下载官方安装包失败：{e}"))?;
+    let mut out = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("读取下载流失败：{e}"))?;
+    if out.len() as u64 > max_bytes {
+        return Err("下载文件超过 256MB 安全上限，已中止".to_string());
+    }
+    Ok(out)
+}
+
+pub fn check_engine_release(
+    engine_id: &str,
+    current_version: Option<&str>,
+) -> Result<EngineUpdateInfo, String> {
+    let id = AdvisorEngineId::parse(engine_id)?;
+    let rel = fetch_latest_github_release(id)?;
+    let asset = pick_windows_asset(&rel.assets);
+    let checksum = asset.and_then(|a| pick_checksum_asset(&rel.assets, &a.name));
+    let latest = rel.tag_name.trim().to_string();
+    let has_update = match current_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cur) => !cur.contains(latest.trim_start_matches('v')),
+        None => true,
+    };
+    Ok(EngineUpdateInfo {
+        engine_id: id.as_str().to_string(),
+        current_version: current_version.map(str::to_string),
+        latest_version: Some(latest),
+        has_update,
+        release_url: Some(rel.html_url),
+        asset_name: asset.map(|a| a.name.clone()),
+        checksum_available: checksum.is_some(),
+    })
+}
+
+fn finalize_staged_binary(
+    data_dir: &Path,
+    id: AdvisorEngineId,
+    staged: &Path,
+    source_label: &str,
+) -> Result<EngineStatusView, String> {
+    let version = probe_binary_version(staged).map_err(|e| {
+        let _ = std::fs::remove_file(staged);
+        format!("新安装的可执行文件自检失败（已保留旧版本）：{e}")
+    })?;
+    let final_exe = managed_binary_path(data_dir, id)
+        .ok_or_else(|| format!("引擎 {} 不支持托管安装目录", id.as_str()))?;
+    let engine_dir = managed_engine_dir(data_dir, id);
+    std::fs::create_dir_all(&engine_dir).map_err(|e| format!("创建引擎目录失败：{e}"))?;
+
+    stop_managed_server(id.as_str());
+    let bytes = std::fs::read(staged).map_err(|e| format!("读取暂存可执行文件失败：{e}"))?;
+    let hash = sha256_hex(&bytes);
+    store::write_atomic(&final_exe, &bytes)
+        .map_err(|e| format!("原子安装可执行文件失败：{e:#}"))?;
+    let _ = std::fs::remove_file(staged);
+
+    let meta = ManagedRuntimeMeta {
+        version: Some(version),
+        source: source_label.to_string(),
+        installed_at: chrono::Utc::now().to_rfc3339(),
+        sha256: hash,
+    };
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化引擎元数据失败：{e}"))?;
+    let _ = store::write_atomic(&engine_dir.join("meta.json"), &meta_bytes);
+
+    let cfg = crate::core::advisor_profile::load_advisor_config_at(data_dir).unwrap_or_default();
+    probe_all_engines(data_dir, &cfg)
+        .into_iter()
+        .find(|e| e.id == id.as_str())
+        .ok_or_else(|| "安装后刷新引擎状态失败".to_string())
+}
+
+pub fn install_engine_online(
+    data_dir: &Path,
+    engine_id: &str,
+    emit: impl Fn(AdvisorStreamEvent),
+) -> Result<EngineStatusView, String> {
+    let id = AdvisorEngineId::parse(engine_id)?;
+    let run_id = format!("install-{}", id.as_str());
+    emit(AdvisorStreamEvent::Stage {
+        run_id: run_id.clone(),
+        session_id: None,
+        stage: "fetch_release".to_string(),
+        label: format!("正在查询 {} 官方 GitHub Release…", id.display_name()),
+    });
+
+    let rel = fetch_latest_github_release(id)?;
+    let asset = pick_windows_asset(&rel.assets)
+        .ok_or_else(|| format!("官方最新 Release ({}) 未找到 Windows x64 安装包", rel.tag_name))?;
+    if asset.size > MAX_ENGINE_DOWNLOAD_BYTES {
+        return Err("官方安装包体积超过 256MB 安全上限".to_string());
+    }
+    let checksum_asset = pick_checksum_asset(&rel.assets, &asset.name).ok_or_else(|| {
+        format!(
+            "官方 Release ({}) 缺少 SHA-256 校验清单，出于安全策略已拒绝自动安装；请改用「离线导入本地包」",
+            rel.tag_name
+        )
+    })?;
+
+    emit(AdvisorStreamEvent::Stage {
+        run_id: run_id.clone(),
+        session_id: None,
+        stage: "verify_checksum".to_string(),
+        label: format!("正在获取官方校验清单 {}…", checksum_asset.name),
+    });
+    let cs_bytes = download_bytes_safe(&checksum_asset.browser_download_url, 2 * 1024 * 1024)?;
+    let cs_text = String::from_utf8_lossy(&cs_bytes);
+    let expected_sha = parse_expected_sha256(&cs_text, &asset.name).ok_or_else(|| {
+        format!(
+            "官方校验清单 {} 中未匹配到 {} 的 SHA-256，已拒绝安装",
+            checksum_asset.name, asset.name
+        )
+    })?;
+
+    emit(AdvisorStreamEvent::Stage {
+        run_id: run_id.clone(),
+        session_id: None,
+        stage: "download".to_string(),
+        label: format!("正在下载 {} ({})…", asset.name, rel.tag_name),
+    });
+    let pkg_bytes = download_bytes_safe(&asset.browser_download_url, MAX_ENGINE_DOWNLOAD_BYTES)?;
+
+    emit(AdvisorStreamEvent::Stage {
+        run_id: run_id.clone(),
+        session_id: None,
+        stage: "extract".to_string(),
+        label: "正在校验 SHA-256 并解压验证可执行文件…".to_string(),
+    });
+    let stage_dir = managed_engine_dir(data_dir, id).join("staging");
+    let staged = if asset.name.to_ascii_lowercase().ends_with(".zip") {
+        extract_verified_zip_binary(
+            &pkg_bytes,
+            Some(&expected_sha),
+            id.candidate_exe_names(),
+            &stage_dir,
+        )?
+    } else {
+        let actual = sha256_hex(&pkg_bytes);
+        if actual != expected_sha {
+            return Err(format!(
+                "安装包 SHA-256 校验失败（期望 {expected_sha}，实际 {actual}）"
+            ));
+        }
+        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+        let target = stage_dir.join(format!("{}.staging.exe", id.as_str()));
+        store::write_atomic(&target, &pkg_bytes)
+            .map_err(|e| format!("写入暂存可执行文件失败：{e:#}"))?;
+        target
+    };
+
+    let status = finalize_staged_binary(data_dir, id, &staged, &format!("github:{}", rel.tag_name))?;
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    emit(AdvisorStreamEvent::Done {
+        run_id,
+        session_id: None,
+        text: format!("{} 安装完成", id.display_name()),
+        degraded: false,
+        degraded_reason: None,
+        external_session_id: None,
+    });
+    Ok(status)
+}
+
+pub fn import_engine_local(
+    data_dir: &Path,
+    engine_id: &str,
+    source_path: &Path,
+    user_confirmed: bool,
+) -> Result<EngineStatusView, String> {
+    if !user_confirmed {
+        return Err("离线导入需要您明确确认该安装包来源可信后才能继续".to_string());
+    }
+    let id = AdvisorEngineId::parse(engine_id)?;
+    if id.managed_exe_name().is_none() {
+        return Err(format!("引擎 {} 不支持离线导入托管，请直接配置自定义路径", id.as_str()));
+    }
+    if store::is_disallowed_local_path(source_path, source_path.to_str()) {
+        return Err("拒绝从网络共享或设备路径（UNC）导入可执行文件".to_string());
+    }
+    let meta = std::fs::symlink_metadata(source_path)
+        .map_err(|e| format!("无法访问所选文件：{e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("所选导入目标不是常规文件或为符号链接，已拒绝".to_string());
+    }
+    if meta.len() > MAX_ENGINE_DOWNLOAD_BYTES {
+        return Err("所选文件超过 256MB 安全上限".to_string());
+    }
+
+    let bytes = std::fs::read(source_path).map_err(|e| format!("读取本地安装包失败：{e}"))?;
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stage_dir = managed_engine_dir(data_dir, id).join("staging");
+    let staged = match ext.as_str() {
+        "zip" => extract_verified_zip_binary(&bytes, None, id.candidate_exe_names(), &stage_dir)?,
+        "exe" => {
+            std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+            let p = stage_dir.join(format!("{}.staging.exe", id.as_str()));
+            store::write_atomic(&p, &bytes).map_err(|e| format!("写入暂存可执行文件失败：{e:#}"))?;
+            p
+        }
+        other => {
+            return Err(format!("仅支持导入 .zip 或 .exe 文件（当前：.{other}）"));
+        }
+    };
+
+    let status = finalize_staged_binary(data_dir, id, &staged, "local_import")?;
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    Ok(status)
+}
+
+pub fn uninstall_managed_engine(data_dir: &Path, engine_id: &str) -> Result<(), String> {
+    let id = AdvisorEngineId::parse(engine_id)?;
+    if id.managed_exe_name().is_none() {
+        return Err(format!("引擎 {} 无受管安装目录可卸载", id.as_str()));
+    }
+    stop_managed_server(id.as_str());
+    let dir = managed_engine_dir(data_dir, id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("清理受管引擎目录失败：{e}"))?;
+    }
+    Ok(())
+}
+
+pub fn restart_managed_server(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    engine_id: &str,
+) -> Result<EngineStatusView, String> {
+    let id = AdvisorEngineId::parse(engine_id)?;
+    stop_managed_server(id.as_str());
+    if id == AdvisorEngineId::OpenCode {
+        let workspace = data_dir.join("advisor_sessions").join("daemon");
+        let _ = ensure_opencode_server(data_dir, cfg, &workspace, cfg.allow_web_search);
+    }
+    probe_all_engines(data_dir, cfg)
+        .into_iter()
+        .find(|e| e.id == id.as_str())
+        .ok_or_else(|| "无法刷新引擎状态".to_string())
+}
+
+// ---------- OpenCode 插件同步与常驻/单次调用 ----------
+
+fn sync_shisui_plugin(workspace_dir: &Path) -> Result<PathBuf, String> {
+    let plugin_dir = workspace_dir.join(".opencode").join("plugins");
+    std::fs::create_dir_all(&plugin_dir).map_err(|e| format!("创建 OpenCode 插件目录失败：{e}"))?;
+    let plugin_js = plugin_dir.join("plugin.js");
+    store::write_atomic(&plugin_js, PLUGIN_JS_SOURCE.as_bytes())
+        .map_err(|e| format!("同步 shisui-advisor 插件失败：{e:#}"))?;
+    Ok(plugin_dir)
+}
+
+fn pick_ephemeral_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("分配本地环回端口失败：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地端口失败：{e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if pref.credential_mode == "shisui_profile" {
+        let provider = ai_providers::active_or_default();
+        if !provider.api_key.trim().is_empty() {
+            cmd.env("OPENAI_API_KEY", provider.api_key.trim());
+            secrets.push(provider.api_key.trim().to_string());
+        }
+        if !provider.base_url.trim().is_empty() {
+            cmd.env("OPENAI_BASE_URL", provider.base_url.trim());
+        }
+        if !provider.model.trim().is_empty() {
+            cmd.env("SHISUI_ADVISOR_MODEL", provider.model.trim());
+        }
+    }
+    secrets
+}
+
+fn ensure_opencode_server(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    workspace_dir: &Path,
+    allow_web_search: bool,
+) -> Result<String, String> {
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
+        .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → 投顾引擎与画像」一键安装或切换内置接口".to_string())?;
+    let plugin_dir = sync_shisui_plugin(workspace_dir)?;
+    let sandbox_cfg = build_opencode_sandbox_config(&plugin_dir, allow_web_search);
+    let sandbox_json = serde_json::to_string(&sandbox_cfg)
+        .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
+
+    {
+        let mut reg = server_registry()
+            .lock()
+            .map_err(|_| "引擎服务锁已损坏".to_string())?;
+        if let Some(existing) = reg.get_mut("opencode") {
+            let alive = matches!(existing.child.try_wait(), Ok(None));
+            if alive
+                && existing.binary_path == exe
+                && existing.allow_web_search == allow_web_search
+                && existing.workspace_dir == workspace_dir
+            {
+                return Ok(existing.base_url.clone());
+            }
+            let _ = existing.child.kill();
+            let _ = existing.child.wait();
+            reg.remove("opencode");
+        }
+    }
+
+    let port = pick_ephemeral_port()?;
+    let base_url = format!("http://127.0.0.1:{port}");
+    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
+    let mut cmd = Command::new(&exe);
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
+        .current_dir(workspace_dir)
+        .env("OPENCODE_CONFIG_CONTENT", &sandbox_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _secrets = apply_credential_env(&mut cmd, &pref);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 OpenCode 常驻服务失败：{e}"))?;
+    job.assign_child(&child)?;
+
+    // 等待本地 /global/health 就绪（最多 6 秒）
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let health_url = format!("{base_url}/global/health");
+    let mut healthy = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if let Ok(resp) = ureq::get(&health_url)
+            .timeout(Duration::from_millis(500))
+            .call()
+        {
+            if (200..400).contains(&resp.status()) {
+                healthy = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if !healthy {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("OpenCode serve 健康检查未就绪，将回退单次执行模式".to_string());
+    }
+
+    let mut reg = server_registry()
+        .lock()
+        .map_err(|_| "引擎服务锁已损坏".to_string())?;
+    reg.insert(
+        "opencode".to_string(),
+        ManagedServer {
+            child,
+            _job: job,
+            base_url: base_url.clone(),
+            binary_path: exe,
+            workspace_dir: workspace_dir.to_path_buf(),
+            allow_web_search,
+        },
+    );
+    Ok(base_url)
+}
+
+fn wait_child_with_cancel(
+    mut child: Child,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    secrets: &[String],
+) -> Result<(bool, String, String), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("已取消本次投顾生成".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("投顾 CLI 执行超时（超过 {} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                return Err(redact_secrets(&format!("等待 CLI 进程失败：{e}"), &secret_refs));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("读取 CLI 输出失败：{e}"))?;
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let stdout = redact_secrets(&String::from_utf8_lossy(&out.stdout), &secret_refs);
+    let stderr = redact_secrets(&String::from_utf8_lossy(&out.stderr), &secret_refs);
+    Ok((out.status.success(), stdout, stderr))
+}
+
+fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let mut parts = Vec::new();
+    let mut ext_sid: Option<String> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+            if ext_sid.is_none() {
+                ext_sid = val
+                    .get("sessionID")
+                    .or_else(|| val.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            if let Some(txt) = val
+                .pointer("/part/text")
+                .or_else(|| val.pointer("/delta/text"))
+                .or_else(|| val.get("text"))
+                .or_else(|| val.get("content"))
+                .and_then(|v| v.as_str())
+            {
+                if !txt.is_empty() {
+                    parts.push(txt.to_string());
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return (parts.join(""), ext_sid);
+    }
+    (trimmed.to_string(), ext_sid)
+}
+
+fn build_combined_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
+    let ctx_snippet = std::fs::read_to_string(&req.context_path).unwrap_or_default();
+    let ctx_capped: String = ctx_snippet.chars().take(28_000).collect();
+    Ok(format!(
+        "{}\n\n## 当前隔离上下文摘要（完整 JSON 位于 {}）\n```json\n{}\n```\n\n## 用户请求\n{}",
+        req.system_instructions.trim(),
+        req.context_path.display(),
+        ctx_capped,
+        req.user_prompt.trim()
+    ))
+}
+
+fn run_opencode_turn(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    req: &AdvisorRunRequest,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
+) -> Result<AdvisorRunResult, String> {
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
+        .ok_or_else(|| "未检测到 OpenCode CLI，请先安装或切换至「内置 AI 接口」".to_string())?;
+    std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
+    let plugin_dir = sync_shisui_plugin(&req.session_dir)?;
+    let sandbox_cfg = build_opencode_sandbox_config(&plugin_dir, req.allow_web_search);
+    let sandbox_json = serde_json::to_string(&sandbox_cfg)
+        .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
+
+    emit(AdvisorStreamEvent::Stage {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        stage: "thinking".to_string(),
+        label: "OpenCode 只读沙箱正在结合持仓与市场证据分析…".to_string(),
+    });
+
+    // 优先尝试常驻 opencode serve；若不可用则自动回退 `opencode run --format json`。
+    let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
+    if let Ok(base_url) = ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search) {
+        if let Ok((text, ext_sid)) = try_opencode_http_turn(&base_url, req, cancel) {
+            if !text.trim().is_empty() {
+                emit(AdvisorStreamEvent::Delta {
+                    run_id: req.run_id.clone(),
+                    session_id: req.session_id.clone(),
+                    text: text.clone(),
+                });
+                return Ok(AdvisorRunResult {
+                    text,
+                    engine_id: "opencode".to_string(),
+                    degraded: false,
+                    degraded_reason: None,
+                    external_session_id: ext_sid,
+                });
+            }
+        }
+    }
+
+    let prompt = build_combined_prompt(req)?;
+    let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
+    let mut cmd = Command::new(&exe);
+    cmd.args(["run", "--format", "json"]);
+    if let Some(ext) = req
+        .external_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.args(["--session", ext]);
+    }
+    cmd.arg(&prompt)
+        .current_dir(&req.session_dir)
+        .env("OPENCODE_CONFIG_CONTENT", &sandbox_json)
+        .env("SHISUI_ADVISOR_CONTEXT_FILE", &req.context_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let secrets = apply_credential_env(&mut cmd, &pref);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 OpenCode CLI 失败：{e}"))?;
+    job.assign_child(&child)?;
+
+    let (ok, stdout, stderr) = wait_child_with_cancel(
+        child,
+        cancel,
+        Duration::from_secs(req.timeout_secs.max(30)),
+        &secrets,
+    )?;
+    if !ok {
+        return Err(format!(
+            "OpenCode 执行失败：{}",
+            if stderr.trim().is_empty() {
+                stdout.chars().take(300).collect::<String>()
+            } else {
+                stderr.chars().take(300).collect::<String>()
+            }
+        ));
+    }
+    let (text, ext_sid) = extract_text_from_cli_output(&stdout);
+    if text.trim().is_empty() {
+        return Err("OpenCode 返回内容为空，请检查模型凭据配置".to_string());
+    }
+    emit(AdvisorStreamEvent::Delta {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        text: text.clone(),
+    });
+    Ok(AdvisorRunResult {
+        text,
+        engine_id: "opencode".to_string(),
+        degraded: false,
+        degraded_reason: None,
+        external_session_id: ext_sid.or_else(|| req.external_session_id.clone()),
+    })
+}
+
+fn try_opencode_http_turn(
+    base_url: &str,
+    req: &AdvisorRunRequest,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<String>), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".to_string());
+    }
+    let sid = match req
+        .external_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => existing.to_string(),
+        None => {
+            let resp = ureq::post(&format!("{base_url}/session"))
+                .timeout(Duration::from_secs(10))
+                .send_json(serde_json::json!({ "title": "Shisui Advisor" }))
+                .map_err(|e| format!("创建 OpenCode 会话失败：{e}"))?;
+            let val: serde_json::Value = resp
+                .into_json()
+                .map_err(|e| format!("解析 OpenCode 会话响应失败：{e}"))?;
+            val.get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "OpenCode 会话响应缺少 id".to_string())?
+                .to_string()
+        }
+    };
+    let prompt = build_combined_prompt(req)?;
+    let resp = ureq::post(&format!("{base_url}/session/{sid}/message"))
+        .timeout(Duration::from_secs(req.timeout_secs.max(30)))
+        .send_json(serde_json::json!({
+            "parts": [{ "type": "text", "text": prompt }]
+        }))
+        .map_err(|e| format!("发送 OpenCode 消息失败：{e}"))?;
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("解析 OpenCode 消息响应失败：{e}"))?;
+    let mut text_parts = Vec::new();
+    if let Some(parts) = val.get("parts").and_then(|v| v.as_array()) {
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                text_parts.push(t.to_string());
+            }
+        }
+    }
+    Ok((text_parts.join(""), Some(sid)))
+}
+
+fn run_omp_turn(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    req: &AdvisorRunRequest,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
+) -> Result<AdvisorRunResult, String> {
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::Omp)
+        .ok_or_else(|| "未检测到 OMP CLI，请先在设置页安装或导入本地包".to_string())?;
+    std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
+    emit(AdvisorStreamEvent::Stage {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        stage: "thinking".to_string(),
+        label: "OMP 正在隔离会话目录内执行深度研判…".to_string(),
+    });
+    let prompt = build_combined_prompt(req)?;
+    let pref = cfg.engines.get("omp").cloned().unwrap_or_default();
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--print", "--mode", "json", &prompt])
+        .current_dir(&req.session_dir)
+        .env("SHISUI_ADVISOR_CONTEXT_FILE", &req.context_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let secrets = apply_credential_env(&mut cmd, &pref);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let child = cmd.spawn().map_err(|e| format!("启动 OMP 失败：{e}"))?;
+    job.assign_child(&child)?;
+    let (ok, stdout, stderr) = wait_child_with_cancel(
+        child,
+        cancel,
+        Duration::from_secs(req.timeout_secs.max(30)),
+        &secrets,
+    )?;
+    if !ok {
+        return Err(format!(
+            "OMP 执行失败：{}",
+            if stderr.trim().is_empty() {
+                stdout.chars().take(300).collect::<String>()
+            } else {
+                stderr.chars().take(300).collect::<String>()
+            }
+        ));
+    }
+    let (text, ext_sid) = extract_text_from_cli_output(&stdout);
+    if text.trim().is_empty() {
+        return Err("OMP 返回内容为空".to_string());
+    }
+    emit(AdvisorStreamEvent::Delta {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        text: text.clone(),
+    });
+    Ok(AdvisorRunResult {
+        text,
+        engine_id: "omp".to_string(),
+        degraded: false,
+        degraded_reason: None,
+        external_session_id: ext_sid,
+    })
+}
+
+fn run_custom_cli_turn(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    req: &AdvisorRunRequest,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
+) -> Result<AdvisorRunResult, String> {
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::CustomCli)
+        .ok_or_else(|| "尚未配置自定义 CLI 可执行路径".to_string())?;
+    std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
+    let prompt = build_combined_prompt(req)?;
+    let prompt_file = req.session_dir.join("prompt.md");
+    store::write_atomic(&prompt_file, prompt.as_bytes())
+        .map_err(|e| format!("写入提示词临时文件失败：{e:#}"))?;
+
+    emit(AdvisorStreamEvent::Stage {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        stage: "thinking".to_string(),
+        label: "自定义 CLI 正在隔离会话目录内生成分析…".to_string(),
+    });
+
+    let pref = cfg.engines.get("custom_cli").cloned().unwrap_or_default();
+    let template = pref
+        .custom_args_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("--profile headless {prompt_file}");
+    let args: Vec<String> = template
+        .split_whitespace()
+        .map(|tok| {
+            tok.replace("{context_file}", &req.context_path.display().to_string())
+                .replace("{prompt_file}", &prompt_file.display().to_string())
+        })
+        .collect();
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args)
+        .current_dir(&req.session_dir)
+        .env("SHISUI_ADVISOR_CONTEXT_FILE", &req.context_path)
+        .env("SHISUI_ADVISOR_PROMPT_FILE", &prompt_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let secrets = apply_credential_env(&mut cmd, &pref);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动自定义 CLI 失败：{e}"))?;
+    job.assign_child(&child)?;
+    let (ok, stdout, stderr) = wait_child_with_cancel(
+        child,
+        cancel,
+        Duration::from_secs(req.timeout_secs.max(30)),
+        &secrets,
+    )?;
+    if !ok {
+        return Err(format!(
+            "自定义 CLI 执行失败：{}",
+            if stderr.trim().is_empty() {
+                stdout.chars().take(300).collect::<String>()
+            } else {
+                stderr.chars().take(300).collect::<String>()
+            }
+        ));
+    }
+    let (text, ext_sid) = extract_text_from_cli_output(&stdout);
+    if text.trim().is_empty() {
+        return Err("自定义 CLI 返回内容为空".to_string());
+    }
+    emit(AdvisorStreamEvent::Delta {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        text: text.clone(),
+    });
+    Ok(AdvisorRunResult {
+        text,
+        engine_id: "custom_cli".to_string(),
+        degraded: false,
+        degraded_reason: None,
+        external_session_id: ext_sid,
+    })
+}
+
+fn run_builtin_api_turn(
+    req: &AdvisorRunRequest,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
+) -> Result<AdvisorRunResult, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消本次投顾生成".to_string());
+    }
+    let provider = ai_providers::active_or_default();
+    if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
+        return Err("内置 AI 接口未配置，请先前往「设置 → AI 模型与额度」填写接口地址与模型".to_string());
+    }
+    emit(AdvisorStreamEvent::Stage {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        stage: "thinking".to_string(),
+        label: format!("内置 AI 接口（{}）正在生成投顾分析…", provider.model),
+    });
+    let prompt = build_combined_prompt(req)?;
+    let raw = crate::ai_request(
+        &prompt,
+        &provider.base_url,
+        &provider.api_key,
+        &provider.model,
+    )
+    .map_err(|e| redact_secrets(&e, &[&provider.api_key]))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消本次投顾生成".to_string());
+    }
+    emit(AdvisorStreamEvent::Delta {
+        run_id: req.run_id.clone(),
+        session_id: req.session_id.clone(),
+        text: raw.clone(),
+    });
+    Ok(AdvisorRunResult {
+        text: raw,
+        engine_id: "builtin_api".to_string(),
+        degraded: false,
+        degraded_reason: None,
+        external_session_id: None,
+    })
+}
+
+pub fn run_advisor_turn(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+    req: AdvisorRunRequest,
+    cancel: Arc<AtomicBool>,
+    emit: impl Fn(AdvisorStreamEvent) + Send + Sync,
+) -> Result<AdvisorRunResult, String> {
+    let id = AdvisorEngineId::parse(&req.engine_id)?;
+    if matches!(id, AdvisorEngineId::Omp | AdvisorEngineId::CustomCli) {
+        let accepted = cfg
+            .engines
+            .get(id.as_str())
+            .map(|p| p.external_cli_risk_accepted)
+            .unwrap_or(false);
+        if !accepted {
+            return Err(format!(
+                "ADVISOR_RISK_CONFIRM_REQUIRED: 引擎 {} 为外部 CLI，请在「设置 → 投顾引擎与画像」确认外部 CLI 风险提示后再启用",
+                id.as_str()
+            ));
+        }
+    }
+
+    let result = match id {
+        AdvisorEngineId::OpenCode => run_opencode_turn(data_dir, cfg, &req, &cancel, &emit),
+        AdvisorEngineId::Omp => run_omp_turn(data_dir, cfg, &req, &cancel, &emit),
+        AdvisorEngineId::CustomCli => run_custom_cli_turn(data_dir, cfg, &req, &cancel, &emit),
+        AdvisorEngineId::BuiltinApi => run_builtin_api_turn(&req, &cancel, &emit),
+    };
+
+    match &result {
+        Ok(res) => {
+            emit(AdvisorStreamEvent::Done {
+                run_id: req.run_id.clone(),
+                session_id: req.session_id.clone(),
+                text: res.text.clone(),
+                degraded: res.degraded,
+                degraded_reason: res.degraded_reason.clone(),
+                external_session_id: res.external_session_id.clone(),
+            });
+        }
+        Err(msg) => {
+            emit(AdvisorStreamEvent::Error {
+                run_id: req.run_id.clone(),
+                session_id: req.session_id.clone(),
+                message: msg.clone(),
+            });
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/test-tmp")
+                .join(format!("advisor-rt-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn opencode_sandbox_config_hard_denies_bash_edit_write_and_mounts_plugin() {
+        let plugin_dir = Path::new("C:\\sandbox\\.opencode\\plugins");
+        let cfg_web = build_opencode_sandbox_config(plugin_dir, true);
+        assert_eq!(cfg_web["permission"]["bash"], "deny");
+        assert_eq!(cfg_web["permission"]["edit"], "deny");
+        assert_eq!(cfg_web["permission"]["write"], "deny");
+        assert_eq!(cfg_web["permission"]["websearch"], "allow");
+
+        let cfg_offline = build_opencode_sandbox_config(plugin_dir, false);
+        assert_eq!(cfg_offline["permission"]["bash"], "deny");
+        assert_eq!(cfg_offline["permission"]["websearch"], "deny");
+        assert_eq!(cfg_offline["permission"]["webfetch"], "deny");
+        let plugin_list = cfg_offline["plugin"].as_array().expect("plugin array");
+        assert!(plugin_list
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("plugin.js")));
+    }
+
+    #[test]
+    fn checksum_mismatch_and_zip_slip_reject_without_clobbering_existing_binary() {
+        let tmp = Scratch::new("zip-guard");
+        let existing = tmp.0.join("opencode.exe");
+        std::fs::write(&existing, b"EXISTING_GOOD_BINARY").unwrap();
+
+        let good_zip = make_zip(&[("opencode.exe", b"NEW_BINARY")]);
+        let bad_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err = extract_verified_zip_binary(&good_zip, Some(bad_hash), &["opencode.exe"], &tmp.0)
+            .unwrap_err();
+        assert!(err.contains("SHA-256"), "应报校验失败：{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_GOOD_BINARY");
+
+        let slip_zip = make_zip(&[("../escape.exe", b"EVIL"), ("opencode.exe", b"NEW")]);
+        let slip_err =
+            extract_verified_zip_binary(&slip_zip, None, &["opencode.exe"], &tmp.0).unwrap_err();
+        assert!(
+            slip_err.contains("越界") || slip_err.contains("路径"),
+            "应拦截 Zip Slip：{slip_err}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING_GOOD_BINARY");
+    }
+
+    #[test]
+    fn secondary_cli_requires_explicit_risk_acceptance() {
+        let tmp = Scratch::new("risk-gate");
+        let cfg = AdvisorConfig {
+            default_engine_id: "omp".to_string(),
+            ..Default::default()
+        };
+        let req = AdvisorRunRequest {
+            run_id: "r1".to_string(),
+            session_id: None,
+            engine_id: "omp".to_string(),
+            mode: AdvisorRunMode::Chat,
+            user_prompt: "hello".to_string(),
+            system_instructions: "sys".to_string(),
+            context_path: tmp.0.join("context.json"),
+            session_dir: tmp.0.clone(),
+            external_session_id: None,
+            allow_web_search: false,
+            timeout_secs: 10,
+        };
+        let err = run_advisor_turn(&tmp.0, &cfg, req.clone(), Arc::new(AtomicBool::new(false)), |_| {})
+            .unwrap_err();
+        assert!(err.contains("ADVISOR_RISK_CONFIRM_REQUIRED"), "未确认风险应阻断：{err}");
+
+        let custom_req = AdvisorRunRequest {
+            engine_id: "custom_cli".to_string(),
+            ..req
+        };
+        let err2 = run_advisor_turn(&tmp.0, &cfg, custom_req, Arc::new(AtomicBool::new(false)), |_| {})
+            .unwrap_err();
+        assert!(err2.contains("ADVISOR_RISK_CONFIRM_REQUIRED"), "custom_cli 未确认风险应阻断：{err2}");
+    }
+
+    #[test]
+    fn job_object_and_cancel_terminate_stub_child_process() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let job = JobObjectGuard::new().expect("create job object");
+            let mut child = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn ping stub");
+            job.assign_child(&child).expect("assign child to job");
+            assert!(child.try_wait().unwrap().is_none(), "child should still be running");
+            drop(job);
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(
+                child.try_wait().unwrap().is_some(),
+                "dropping JobObjectGuard must terminate assigned child process"
+            );
+
+            // 同样验证 cancel 原子开关能迅速终止运行中的子进程。
+            let child2 = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn ping stub 2");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                cancel_bg.store(true, Ordering::Relaxed);
+            });
+            let err = wait_child_with_cancel(child2, &cancel, Duration::from_secs(10), &[])
+                .unwrap_err();
+            assert!(err.contains("已取消"), "应返回取消错误：{err}");
+        }
+    }
+
+    #[test]
+    fn error_messages_redact_api_key_and_tokens() {
+        let secret = "sk-test-super-secret-99887766";
+        let raw = format!("HTTP 401 Authorization: Bearer {secret} failed for key={secret}");
+        let clean = redact_secrets(&raw, &[secret]);
+        assert!(!clean.contains(secret), "错误文案不得泄露 Key 原文：{clean}");
+        assert!(clean.contains("[REDACTED]"));
+    }
+}

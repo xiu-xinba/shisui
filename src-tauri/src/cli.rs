@@ -81,9 +81,84 @@ fn maybe_enrich_scheduled_report(
     if !cfg.scheduled_task_use_advisor {
         return None;
     }
-    let _ = (report_path, target_date);
-    // Task 5 接通 advisor_runtime 实际调用；此处先返回降级提示占位，保证纯客观底账完好。
-    Some("投顾深度段尚未启用运行时，已保留纯客观底账".to_string())
+    let raw_facts = match std::fs::read_to_string(report_path) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("深度投顾降级（读取底账失败：{e}），已保留客观底账")),
+    };
+    let (_, _, facts_md) = core::report::split_report_sections(&raw_facts);
+    let style = match core::advisor_profile::resolve_style_at(&data_dir, &cfg.default_style_id) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("深度投顾降级（读取风格失败：{e}），已保留客观底账")),
+    };
+    let date_str = target_date.format("%Y-%m-%d").to_string();
+    let holdings = core::store::load_holdings().unwrap_or_default();
+    let codes: Vec<String> = holdings.iter().map(|h| h.code.clone()).collect();
+    let quotes = core::data::holding_quotes(&codes, false);
+    let snap = core::data::fetch_market(false).ok();
+    let history = core::advisor_context::collect_recent_history_briefs(&data_dir.join("reports"), 5);
+    let packet = core::advisor_context::build_advisor_context(
+        core::advisor_context::AdvisorContextInput {
+            report_date: Some(&date_str),
+            snap: snap.as_ref(),
+            holdings: &holdings,
+            quotes: &quotes,
+            tech_views: &[],
+            discipline: core::app_prefs::discipline(),
+            config: &cfg,
+            style: &style,
+            history_briefs: history,
+        },
+    );
+    let session_dir = data_dir
+        .join("advisor_sessions")
+        .join(format!("scheduled-{}", target_date.format("%Y%m%d")));
+    let context_path = match core::advisor_context::write_session_context_atomic(&session_dir, &packet) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("深度投顾降级（写入上下文失败：{e}），已保留客观底账")),
+    };
+    let system_instructions = format!(
+        "{}\n\n{}\n\n## 当前顾问风格：{}\n{}",
+        core::advisor_profile::DAILY_REPORT_PROMPT,
+        core::advisor_profile::BLINDSPOT_AUDIT_PROMPT,
+        style.name,
+        style.body
+    );
+    let req = core::advisor_runtime::AdvisorRunRequest {
+        run_id: format!("sched-{}", target_date.format("%Y%m%d")),
+        session_id: None,
+        engine_id: cfg.default_engine_id.clone(),
+        mode: core::advisor_runtime::AdvisorRunMode::DailyReport,
+        user_prompt: format!("请基于 {date_str} 收盘客观快照，按既定风格生成完整每日深度研报与盲区提示。"),
+        system_instructions,
+        context_path,
+        session_dir,
+        external_session_id: None,
+        allow_web_search: cfg.allow_web_search,
+        timeout_secs: 180,
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    match core::advisor_runtime::run_advisor_turn(&data_dir, &cfg, req, cancel, |_| {}) {
+        Ok(res) => {
+            let meta = core::report::ReportMeta {
+                engine_id: res.engine_id,
+                style_id: style.id,
+                style_name: style.name,
+                session_id: None,
+                core_date: date_str.clone(),
+                generated_at: chrono::Utc::now().to_rfc3339(),
+                degraded: res.degraded,
+                degraded_reason: res.degraded_reason,
+                based_on_latest_trading_day: false,
+            };
+            let composed = core::report::compose_advisor_daily_report(&meta, &res.text, &facts_md);
+            if let Err(e) = core::report::write_report_files_in(&data_dir.join("reports"), &date_str, &composed) {
+                Some(format!("深度投顾写盘失败（{e}），已保留客观底账"))
+            } else {
+                None
+            }
+        }
+        Err(e) => Some(format!("深度投顾降级（{e}），已保留客观底账")),
+    }
 }
 
 /// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。

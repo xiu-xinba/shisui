@@ -2,6 +2,8 @@
 pub mod advisor_context;
 #[allow(dead_code)]
 pub mod advisor_profile;
+#[allow(dead_code)]
+pub mod advisor_runtime;
 pub mod ai_endpoint;
 pub mod ai_models;
 pub mod ai_providers;
