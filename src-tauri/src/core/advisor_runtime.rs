@@ -667,6 +667,14 @@ fn build_opencode_runtime_config_with_mcp(
     }
     let has_key = !provider.api_key.trim().is_empty();
     let validated_base = ai_endpoint::validate_ai_target(raw_base, has_key)?;
+    // OpenCode v2.6.x 内置 websearch 在无头 + 未登录 OpenCode Cloud 模式下会触发交互确认并导致整个运行以 exit 1 中止；
+    // 在 shisui_profile 无头模式下显式禁用内置 websearch（保留 webfetch 与 shisui MCP 工具），彻底避免误中止。
+    if let Some(perm) = cfg.get_mut("permission").and_then(|v| v.as_object_mut()) {
+        perm.insert(
+            "websearch".to_string(),
+            serde_json::Value::String("deny".to_string()),
+        );
+    }
     let model_spec = format!("shisui/{model_id}");
     let display_name = if provider.name.trim().is_empty() {
         "Shisui Profile"
@@ -2444,6 +2452,12 @@ fn is_opencode_daemon_connect_error(msg: &str) -> bool {
         || lower.contains("unexpected eof")
 }
 
+fn is_recoverable_headless_input_cancel(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("cancelled a request for input")
+        || lower.contains("web search cancelled")
+}
+
 fn build_combined_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
     let ctx_snippet = std::fs::read_to_string(&req.context_path).unwrap_or_default();
     let ctx_capped: String = ctx_snippet.chars().take(28_000).collect();
@@ -2765,12 +2779,19 @@ fn run_opencode_turn(
         )?,
     };
 
+    let (text, ext_sid) = extract_text_from_cli_output(&stdout);
+    let mut degraded = false;
+    let mut degraded_reason: Option<String> = None;
     if !ok {
         let detail = extract_error_from_cli_output(&stdout, &stderr)
             .unwrap_or_else(|| "子进程返回非零退出码".to_string());
-        return Err(format!("OpenCode 执行失败：{detail}"));
+        if is_recoverable_headless_input_cancel(&detail) && text.trim().chars().count() >= 40 {
+            degraded = true;
+            degraded_reason = Some("无头模式下已跳过需人工交互确认的工具".to_string());
+        } else {
+            return Err(format!("OpenCode 执行失败：{detail}"));
+        }
     }
-    let (text, ext_sid) = extract_text_from_cli_output(&stdout);
     if text.trim().is_empty() {
         if let Some(detail) = extract_error_from_cli_output(&stdout, &stderr) {
             return Err(format!("OpenCode 执行失败：{detail}"));
@@ -2787,8 +2808,8 @@ fn run_opencode_turn(
     Ok(AdvisorRunResult {
         text,
         engine_id: "opencode".to_string(),
-        degraded: false,
-        degraded_reason: None,
+        degraded,
+        degraded_reason,
         external_session_id: ext_sid.or_else(|| req.external_session_id.clone()),
     })
 }
@@ -3401,6 +3422,11 @@ mod tests {
         assert_eq!(cfg["permission"]["bash"], "deny");
         assert_eq!(cfg["permission"]["edit"], "deny");
         assert_eq!(cfg["permission"]["write"], "deny");
+        assert_eq!(cfg["permission"]["websearch"], "deny");
+        assert_eq!(cfg["permission"]["webfetch"], "allow");
+        assert!(is_recoverable_headless_input_cancel(
+            "Cancelled a request for input this run cannot answer: Web Search"
+        ));
         let serialized = serde_json::to_string(&cfg).unwrap();
         assert!(
             !serialized.contains(secret),

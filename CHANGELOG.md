@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.5.7.17] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode v2.6.7 无头模式下调用内置 `websearch` 触发交互确认导致以 `Cancelled a request for input this run cannot answer: Web Search` 中止的问题。
+
+### Fixed
+
+- **禁用 OpenCode 无头交互式内置 `websearch`**：`shisui_profile` 无头沙箱下将 OpenCode 内置 `websearch` 显式设为 `deny`（保留 `webfetch` 与 `shisui-cli MCP`），避免 OpenCode 弹出无头无法应答的「Web Search」确认请求并强行以 exit 1 丢弃已生成的研报。
+- **已完成正文优雅保留**：若外部 CLI 在完整输出研报正文后仍因跳过交互式工具返回非零退出码，`run_opencode_turn` 保留已完成正文并标注降级说明，不再白白丢弃已生成内容。
+
 ## [1.5.7.16] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：优化 OpenCode 深度研报执行轮次与耗时——完整内嵌本地上下文免重复工具调用、新增批量 MCP 工具 `shisui_get_full_context`、沙箱禁掉无关的 `subagent/glob/grep` 并增加实时轮次/思考 token 进度反馈与 360 秒安全上限。
