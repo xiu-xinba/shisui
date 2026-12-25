@@ -1599,7 +1599,7 @@ async fn pick_advisor_engine_file(app: tauri::AppHandle) -> Result<Option<String
 }
 
 /// 桌面端专有：从官方 GitHub Releases 校验 SHA-256 并自动安装受管 CLI 引擎。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn install_advisor_engine(
     engine_id: String,
 ) -> Result<core::advisor_runtime::EngineStatusView, String> {
@@ -1648,7 +1648,7 @@ pub(crate) fn validate_advisor_custom_paths(
 }
 
 /// 桌面端专有：离线导入已通过对话框授权的本地 .zip / .exe 到受管引擎目录。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn import_advisor_engine_local(
     engine_id: String,
     source_path: String,
@@ -1670,7 +1670,7 @@ async fn import_advisor_engine_local(
 }
 
 /// 桌面端专有：卸载受管目录内的 CLI 引擎（不动系统 PATH 与用户数据）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn uninstall_advisor_engine(engine_id: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let dir = core::store::data_dir();

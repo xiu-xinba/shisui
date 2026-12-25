@@ -514,7 +514,7 @@ function extractDispatchCommandsRaw(commandsText) {
 function extractWrapperCommands(commandsText) {
   const text = stripRustComments(commandsText);
   return uniqueSorted(
-    [...text.matchAll(/wrapper!\(\s*([a-z0-9_]+)/g)].map((m) => m[1])
+    [...text.matchAll(/wrapper(?:_snake)?!\(\s*([a-z0-9_]+)/g)].map((m) => m[1])
   );
 }
 
@@ -757,6 +757,33 @@ test("demo 的 HANDLERS 与 UNSUPPORTED 不重叠，且都是真实命令", () =
     [],
     `demo 引用了不存在的命令：${analysis.errors.demoUnknown.join(", ")}`
   );
+});
+
+test("投顾多词参数 Tauri 命令统一声明 snake_case 契约，避免桌面 IPC 缺失 camelCase 键", () => {
+  const mainText = stripRustComments(read("src-tauri/src/main.rs"));
+  const commandsText = stripRustComments(read("src-tauri/src/commands.rs"));
+  for (const fnName of [
+    "install_advisor_engine",
+    "import_advisor_engine_local",
+    "uninstall_advisor_engine",
+  ]) {
+    const re = new RegExp(`#\\[tauri::command\\(\\s*rename_all\\s*=\\s*"snake_case"\\s*\\)\\]\\s*async\\s+fn\\s+${fnName}\\b`);
+    assert.match(mainText, re, `main.rs ${fnName} 必须声明 #[tauri::command(rename_all = "snake_case")]`);
+  }
+  for (const fnName of [
+    "check_advisor_engine_update",
+    "stop_advisor_engine",
+    "restart_advisor_engine",
+    "generate_advisor_daily_report",
+    "list_advisor_sessions",
+    "get_advisor_session_messages",
+    "send_advisor_message",
+    "cancel_advisor_run",
+    "delete_advisor_session",
+  ]) {
+    const re = new RegExp(`wrapper_snake!\\(\\s*${fnName}\\b`);
+    assert.match(commandsText, re, `commands.rs ${fnName} 必须通过 wrapper_snake! 导出以匹配前端 snake_case 参数`);
+  }
 });
 
 test("dispatch 没有重复的命令分支", () => {

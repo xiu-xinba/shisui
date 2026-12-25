@@ -470,6 +470,24 @@ macro_rules! wrapper {
     };
 }
 
+/// 前端与 `--serve` 统一按 snake_case 传参的 Tauri 包装宏，避免 Tauri 2 默认 camelCase 导致缺失键报错。
+macro_rules! wrapper_snake {
+    ($name:ident $(, $arg:ident : $ty:ty)* $(,)?) => {
+        #[tauri::command(rename_all = "snake_case")]
+        pub async fn $name($($arg: $ty),*) -> Result<serde_json::Value, String> {
+            #[allow(unused_mut)]
+            let mut args = serde_json::Map::new();
+            $(
+                args.insert(
+                    stringify!($arg).to_string(),
+                    serde_json::to_value($arg).map_err(|e| format!("参数序列化失败：{e}"))?,
+                );
+            )*
+            dispatch(stringify!($name), Value::Object(args)).await
+        }
+    };
+}
+
 wrapper!(fetch_market, force: Option<bool>);
 wrapper!(load_holdings);
 wrapper!(save_holdings, holdings: Vec<crate::core::store::Holding>);
@@ -527,19 +545,19 @@ wrapper!(list_advisor_styles);
 wrapper!(save_advisor_style, id: String, name: String, description: Option<String>, body: String);
 wrapper!(delete_advisor_style, id: String);
 wrapper!(list_advisor_engines);
-wrapper!(check_advisor_engine_update, engine_id: String);
-wrapper!(stop_advisor_engine, engine_id: String);
-wrapper!(restart_advisor_engine, engine_id: String);
-wrapper!(
+wrapper_snake!(check_advisor_engine_update, engine_id: String);
+wrapper_snake!(stop_advisor_engine, engine_id: String);
+wrapper_snake!(restart_advisor_engine, engine_id: String);
+wrapper_snake!(
     generate_advisor_daily_report,
     date_id: Option<String>,
     engine_id: Option<String>,
     style_id: Option<String>,
     run_id: Option<String>
 );
-wrapper!(list_advisor_sessions, report_date: Option<String>);
-wrapper!(get_advisor_session_messages, session_id: String);
-wrapper!(
+wrapper_snake!(list_advisor_sessions, report_date: Option<String>);
+wrapper_snake!(get_advisor_session_messages, session_id: String);
+wrapper_snake!(
     send_advisor_message,
     session_id: Option<String>,
     report_date: Option<String>,
@@ -548,8 +566,8 @@ wrapper!(
     content: String,
     run_id: Option<String>
 );
-wrapper!(cancel_advisor_run, run_id: String);
-wrapper!(delete_advisor_session, session_id: String);
+wrapper_snake!(cancel_advisor_run, run_id: String);
+wrapper_snake!(delete_advisor_session, session_id: String);
 wrapper!(set_daily_task, enabled: bool);
 wrapper!(open_folder, kind: String);
 wrapper!(reveal_report, path: String);
