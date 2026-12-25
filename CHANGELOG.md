@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.5.7.15] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复仅开启 Windows 系统代理（如 Clash `127.0.0.1:7897`）而未设置全局 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量时 OpenCode 无法走代理导致 180 秒超时（并二次重试 360 秒）的问题，同时增加 OpenCode 实时流式进展推送与超时诊断输出。
+
+### Fixed
+
+- **自动继承 Windows 系统代理**：通过原生 Win32 注册表 API（零 PowerShell、零额外依赖）读取 `HKCU\...\Internet Settings`（`ProxyEnable` / `ProxyServer`），在未显式设置代理环境变量时自动为 OpenCode / OMP / 自定义 CLI 与 GitHub Release 下载注入 `HTTP_PROXY` / `HTTPS_PROXY`，同时强制 `NO_PROXY=127.0.0.1,localhost` 防止本机常驻服务环回被代理劫持。
+- **消除 360 秒双重超时与交互卡死**：`run_opencode_turn` 在常驻服务超时后立即返回错误不再回退二轮全额超时重试；沙箱权限显式禁用 `question: deny` 防止无头研报生成等待人工问答；每日研报超时上限提升至 240 秒。
+- **实时流式阶段/正文推送与超时诊断**：`wait_child_with_streaming` 逐行读取 OpenCode JSONL 输出并实时向界面推送推理、工具调用与正文增量，若仍发生超时则附带最后一条可读输出或连通性提示。
+
 ## [1.5.7.14] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode 执行每日研报时因 `SKILL.md` 开头 YAML frontmatter `---` 被 CLI 参数解析器误判为 `Unrecognized flag: ---` 的问题。

@@ -323,7 +323,7 @@ pub fn generate_advisor_daily_report_blocking(
         session_dir,
         external_session_id: None,
         allow_web_search: cfg.allow_web_search,
-        timeout_secs: 180,
+        timeout_secs: 240,
     };
 
     let run_res = match run_advisor_turn(data_dir, &cfg, req, cancel, publish_stream_event) {

@@ -1,7 +1,7 @@
 //! CC Switch 式多 CLI 引擎管理器、官方校验安装器、Win32 Job Object 托管与投顾运行时适配器。
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read as _};
+use std::io::{BufRead as _, BufReader, Cursor, Read as _};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -487,6 +487,7 @@ pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) 
             "bash": "deny",
             "edit": "deny",
             "write": "deny",
+            "question": "deny",
             "websearch": web_perm,
             "webfetch": web_perm
         },
@@ -1128,6 +1129,194 @@ pub fn validate_github_release_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// 解析 Windows Internet Settings `ProxyServer` 字符串为标准代理 URL（如 `http://127.0.0.1:7897`）。
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let normalize = |scheme_default: &str, host_port: &str| -> Option<String> {
+        let v = host_port.trim();
+        if v.is_empty() || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        if v.contains("://") {
+            Some(v.to_string())
+        } else {
+            Some(format!("{scheme_default}://{v}"))
+        }
+    };
+    if !trimmed.contains('=') {
+        return normalize("http", trimmed);
+    }
+    let mut https_val = None;
+    let mut http_val = None;
+    let mut socks_val = None;
+    for part in trimmed.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "https" => https_val = normalize("http", v),
+            "http" => http_val = normalize("http", v),
+            "socks" | "socks5" => socks_val = normalize("socks5", v),
+            _ => {}
+        }
+    }
+    https_val.or(http_val).or(socks_val)
+}
+
+#[cfg(windows)]
+fn detect_windows_system_proxy() -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001u32 as isize
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut isize,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: isize) -> u32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let mut hkey: isize = 0;
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey == 0 {
+        return None;
+    }
+
+    let result = (|| {
+        // 1. ProxyEnable 必须为 1
+        let enable_name = wide("ProxyEnable");
+        let mut ty: u32 = 0;
+        let mut dword: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let rc_en = unsafe {
+            RegQueryValueExW(
+                hkey,
+                enable_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                (&mut dword as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        if rc_en != 0 || ty != REG_DWORD || dword == 0 {
+            return None;
+        }
+
+        // 2. 读取 ProxyServer 字符串
+        let srv_name = wide("ProxyServer");
+        let mut srv_ty: u32 = 0;
+        let mut srv_len: u32 = 0;
+        let rc_sz = unsafe {
+            RegQueryValueExW(
+                hkey,
+                srv_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut srv_ty,
+                std::ptr::null_mut(),
+                &mut srv_len,
+            )
+        };
+        if rc_sz != 0
+            || (srv_ty != REG_SZ && srv_ty != REG_EXPAND_SZ)
+            || srv_len == 0
+            || srv_len > 4096
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; srv_len as usize];
+        let rc_val = unsafe {
+            RegQueryValueExW(
+                hkey,
+                srv_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut srv_ty,
+                buf.as_mut_ptr(),
+                &mut srv_len,
+            )
+        };
+        if rc_val != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..(srv_len as usize)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0)
+            .collect();
+        let raw = String::from_utf16_lossy(&u16s);
+        parse_windows_proxy_server(&raw)
+    })();
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn detect_windows_system_proxy() -> Option<String> {
+    None
+}
+
+fn resolve_effective_proxy() -> Option<String> {
+    let env_proxy = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .iter()
+    .find_map(|k| std::env::var(k).ok())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+    env_proxy.or_else(detect_windows_system_proxy)
+}
+
+fn apply_system_proxy_env(cmd: &mut Command) {
+    let no_proxy = no_proxy_with_loopback();
+    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+    let has_env_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+    if !has_env_proxy {
+        if let Some(proxy_url) = detect_windows_system_proxy() {
+            cmd.env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env("https_proxy", &proxy_url);
+        }
+    }
+}
+
 fn github_release_agent() -> ureq::Agent {
     // 域名已由 ALLOWED_GITHUB_RELEASE_HOSTS 严格锁定；关闭自动重定向由代码逐跳校验，
     // 采用连接/单次读超时而非整请求硬超时，避免 131MB–388MB 官方安装包下载中途误判超时。
@@ -1136,12 +1325,7 @@ fn github_release_agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(20))
         .timeout_write(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60));
-    let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(raw) = env_proxy {
+    if let Some(raw) = resolve_effective_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&raw) {
             builder = builder.proxy(proxy);
         }
@@ -1831,13 +2015,15 @@ fn opencode_config_fingerprint(
     pref: &EngineUserPref,
     provider: &ai_providers::Provider,
 ) -> String {
+    let proxy_sig = resolve_effective_proxy().unwrap_or_default();
     let raw = format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         runtime_json,
         pref.credential_mode,
         provider.base_url.trim(),
         provider.model.trim(),
-        sha256_hex(provider.api_key.trim().as_bytes())
+        sha256_hex(provider.api_key.trim().as_bytes()),
+        proxy_sig
     );
     sha256_hex(raw.as_bytes())
 }
@@ -1943,6 +2129,7 @@ fn ensure_opencode_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _secrets = apply_credential_env_for(&mut cmd, &pref, provider);
+    apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2000,52 +2187,115 @@ fn ensure_opencode_server(
     Ok((base_url, server_password))
 }
 
-fn wait_child_with_cancel(
+fn wait_child_with_streaming(
     mut child: Child,
     cancel: &AtomicBool,
     timeout: Duration,
     secrets: &[String],
+    on_stdout_line: &(impl Fn(&str) + Send + Sync),
 ) -> Result<(bool, String, String), String> {
-    // 立即并发排空 stdout/stderr，避免 Windows 匿名管道满（~64KB）导致子进程死锁。
-    let out_handle = spawn_bounded_pipe_reader(child.stdout.take(), 8 * 1024 * 1024);
-    let err_handle = spawn_bounded_pipe_reader(child.stderr.take(), 2 * 1024 * 1024);
+    // 立即并发流式读取 stdout 与 stderr，既避免 Windows 64KB 匿名管道死锁，也能实时推送阶段/工具/正文进展。
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let secret_slice: &[&str] = &secret_refs;
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err("已取消本次投顾生成".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!("投顾 CLI 执行超时（超过 {} 秒）", timeout.as_secs()));
+
+    std::thread::scope(|s| {
+        let out_handle = s.spawn(move || {
+            let mut acc = Vec::new();
+            let Some(pipe) = stdout_pipe else {
+                return acc;
+            };
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if acc.len() < 8 * 1024 * 1024 {
+                            let remain = (8 * 1024 * 1024) - acc.len();
+                            let bytes = line.as_bytes();
+                            acc.extend_from_slice(&bytes[..bytes.len().min(remain)]);
+                        }
+                        let clean = redact_secrets(line.trim(), secret_slice);
+                        if !clean.is_empty() {
+                            on_stdout_line(&clean);
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(80));
             }
-            Err(e) => {
+            acc
+        });
+        let err_handle = spawn_bounded_pipe_reader(stderr_pipe, 2 * 1024 * 1024);
+
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
-                let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                return Err(redact_secrets(&format!("等待 CLI 进程失败：{e}"), &secret_refs));
+                return Err("已取消本次投顾生成".to_string());
             }
-        }
-    };
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
-    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let stdout = redact_secrets(&String::from_utf8_lossy(&stdout_bytes), &secret_refs);
-    let stderr = redact_secrets(&String::from_utf8_lossy(&stderr_bytes), &secret_refs);
-    Ok((status.success(), stdout, stderr))
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let partial_out = redact_secrets(
+                            &String::from_utf8_lossy(&out_handle.join().unwrap_or_default()),
+                            &secret_refs,
+                        );
+                        let partial_err = redact_secrets(
+                            &String::from_utf8_lossy(&err_handle.join().unwrap_or_default()),
+                            &secret_refs,
+                        );
+                        let hint = extract_error_from_cli_output(&partial_out, &partial_err)
+                            .map(|h| format!("（最后输出：{h}）"))
+                            .unwrap_or_else(|| {
+                                if partial_out.trim().is_empty() && partial_err.trim().is_empty() {
+                                    "（未收到任何模型响应，请检查 AI 接口连通性或本机代理设置）"
+                                        .to_string()
+                                } else {
+                                    String::new()
+                                }
+                            });
+                        return Err(format!(
+                            "投顾 CLI 执行超时（超过 {} 秒）{hint}",
+                            timeout.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(redact_secrets(
+                        &format!("等待 CLI 进程失败：{e}"),
+                        &secret_refs,
+                    ));
+                }
+            }
+        };
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        let stdout = redact_secrets(&String::from_utf8_lossy(&stdout_bytes), &secret_refs);
+        let stderr = redact_secrets(&String::from_utf8_lossy(&stderr_bytes), &secret_refs);
+        Ok((status.success(), stdout, stderr))
+    })
+}
+
+fn wait_child_with_cancel(
+    child: Child,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    secrets: &[String],
+) -> Result<(bool, String, String), String> {
+    wait_child_with_streaming(child, cancel, timeout, secrets, &|_| {})
 }
 
 fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
@@ -2238,16 +2488,83 @@ struct OpenCodeExecParams<'a> {
     cancel: &'a AtomicBool,
 }
 
-fn exec_opencode_cli_once(p: &OpenCodeExecParams<'_>) -> Result<(bool, String, String), String> {
+fn emit_opencode_live_line(
+    line: &str,
+    run_id: &str,
+    session_id: Option<&str>,
+    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
+    streamed_text: &AtomicBool,
+) {
+    if !line.starts_with('{') {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let sid = session_id.map(str::to_string);
+    match ev_type {
+        "step_start" => {
+            emit(AdvisorStreamEvent::stage(
+                run_id.to_string(),
+                sid,
+                "thinking",
+                "OpenCode 正在读取证据并组织分析…",
+            ));
+        }
+        "tool_use" => {
+            let tool = val
+                .pointer("/part/tool")
+                .or_else(|| val.get("tool"))
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            emit(AdvisorStreamEvent::stage(
+                run_id.to_string(),
+                sid.clone(),
+                "tool_use",
+                format!("OpenCode 正在调用工具：{tool}…"),
+            ));
+            emit(AdvisorStreamEvent::ToolUse {
+                run_id: run_id.to_string(),
+                session_id: sid,
+                tool: tool.to_string(),
+                summary: "执行中".to_string(),
+            });
+        }
+        "text" => {
+            if let Some(txt) = val
+                .pointer("/part/text")
+                .or_else(|| val.pointer("/delta/text"))
+                .or_else(|| val.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                if !txt.is_empty() {
+                    streamed_text.store(true, Ordering::Relaxed);
+                    emit(AdvisorStreamEvent::Delta {
+                        run_id: run_id.to_string(),
+                        session_id: sid,
+                        text: txt.to_string(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn exec_opencode_cli_once(
+    p: &OpenCodeExecParams<'_>,
+    on_stdout_line: &(impl Fn(&str) + Send + Sync),
+) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new(p.exe);
     cmd.arg("run");
     let mut secrets = apply_credential_env_for(&mut cmd, p.pref, p.provider);
+    apply_system_proxy_env(&mut cmd);
     if let Some((base_url, password)) = p.server_conn {
         cmd.args(["--server", base_url]);
         cmd.env("OPENCODE_PASSWORD", password)
             .env("OPENCODE_SERVER_PASSWORD", password);
-        let no_proxy = no_proxy_with_loopback();
-        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
         secrets.push(password.to_string());
     } else {
         cmd.arg("--standalone");
@@ -2276,7 +2593,7 @@ fn exec_opencode_cli_once(p: &OpenCodeExecParams<'_>) -> Result<(bool, String, S
         .spawn()
         .map_err(|e| format!("启动 OpenCode CLI 失败：{e}"))?;
     job.assign_child(&child)?;
-    wait_child_with_cancel(child, p.cancel, p.timeout, &secrets)
+    wait_child_with_streaming(child, p.cancel, p.timeout, &secrets, on_stdout_line)
 }
 
 fn run_opencode_turn(
@@ -2323,6 +2640,16 @@ fn run_opencode_turn(
     // 优先通过常驻 opencode serve（原生 v2 客户端协议 + 一次性随机密码）快速复用；
     // 仅当常驻服务不可达时回退 --standalone，若模型接口本身报错则直接呈现，绝不重复调用。
     let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
+    let streamed_text = AtomicBool::new(false);
+    let live_cb = |line: &str| {
+        emit_opencode_live_line(
+            line,
+            &req.run_id,
+            req.session_id.as_deref(),
+            emit,
+            &streamed_text,
+        );
+    };
     let mut run_output: Option<(bool, String, String)> = None;
     if !cancel.load(Ordering::Relaxed) {
         if let Ok(_turn_guard) = daemon_turn_lock().lock() {
@@ -2334,20 +2661,23 @@ fn run_opencode_turn(
                 ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search, &provider)
             {
                 let daemon_ctx = daemon_ws.join("current_context.json");
-                match exec_opencode_cli_once(&OpenCodeExecParams {
-                    exe: &exe,
-                    working_dir: &daemon_ws,
-                    context_path: &daemon_ctx,
-                    runtime_json: &runtime_json,
-                    pref: &pref,
-                    provider: &provider,
-                    model_spec: model_spec.as_deref(),
-                    server_conn: Some((&base_url, &server_pw)),
-                    ext_session_id: req.external_session_id.as_deref(),
-                    prompt: &prompt,
-                    timeout,
-                    cancel,
-                }) {
+                match exec_opencode_cli_once(
+                    &OpenCodeExecParams {
+                        exe: &exe,
+                        working_dir: &daemon_ws,
+                        context_path: &daemon_ctx,
+                        runtime_json: &runtime_json,
+                        pref: &pref,
+                        provider: &provider,
+                        model_spec: model_spec.as_deref(),
+                        server_conn: Some((&base_url, &server_pw)),
+                        ext_session_id: req.external_session_id.as_deref(),
+                        prompt: &prompt,
+                        timeout,
+                        cancel,
+                    },
+                    &live_cb,
+                ) {
                     Ok((true, stdout, stderr)) => {
                         run_output = Some((true, stdout, stderr));
                     }
@@ -2361,10 +2691,10 @@ fn run_opencode_turn(
                         }
                     }
                     Err(e) => {
-                        if cancel.load(Ordering::Relaxed) {
+                        stop_managed_server("opencode");
+                        if cancel.load(Ordering::Relaxed) || e.contains("超时") {
                             return Err(e);
                         }
-                        stop_managed_server("opencode");
                     }
                 }
             }
@@ -2376,20 +2706,23 @@ fn run_opencode_turn(
 
     let (ok, stdout, stderr) = match run_output {
         Some(res) => res,
-        None => exec_opencode_cli_once(&OpenCodeExecParams {
-            exe: &exe,
-            working_dir: &req.session_dir,
-            context_path: &req.context_path,
-            runtime_json: &runtime_json,
-            pref: &pref,
-            provider: &provider,
-            model_spec: model_spec.as_deref(),
-            server_conn: None,
-            ext_session_id: req.external_session_id.as_deref(),
-            prompt: &prompt,
-            timeout,
-            cancel,
-        })?,
+        None => exec_opencode_cli_once(
+            &OpenCodeExecParams {
+                exe: &exe,
+                working_dir: &req.session_dir,
+                context_path: &req.context_path,
+                runtime_json: &runtime_json,
+                pref: &pref,
+                provider: &provider,
+                model_spec: model_spec.as_deref(),
+                server_conn: None,
+                ext_session_id: req.external_session_id.as_deref(),
+                prompt: &prompt,
+                timeout,
+                cancel,
+            },
+            &live_cb,
+        )?,
     };
 
     if !ok {
@@ -2404,11 +2737,13 @@ fn run_opencode_turn(
         }
         return Err("OpenCode 返回内容为空，请检查模型凭据配置".to_string());
     }
-    emit(AdvisorStreamEvent::Delta {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        text: text.clone(),
-    });
+    if !streamed_text.load(Ordering::Relaxed) {
+        emit(AdvisorStreamEvent::Delta {
+            run_id: req.run_id.clone(),
+            session_id: req.session_id.clone(),
+            text: text.clone(),
+        });
+    }
     Ok(AdvisorRunResult {
         text,
         engine_id: "opencode".to_string(),
@@ -2444,6 +2779,7 @@ fn run_omp_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let secrets = apply_credential_env(&mut cmd, &pref);
+    apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2530,6 +2866,7 @@ fn run_custom_cli_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let secrets = apply_credential_env(&mut cmd, &pref);
+    apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -3107,5 +3444,27 @@ mod tests {
         };
         let arg = build_cli_arg_prompt(&req).unwrap();
         assert!(!arg.trim_start().starts_with('-'), "位置参数不得以 - 开头：{arg}");
+    }
+
+    #[test]
+    fn windows_proxy_server_parser_handles_bare_host_and_protocol_map() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+        assert_eq!(parse_windows_proxy_server("127.0.0.1:7897\r\nEvil"), None);
     }
 }
