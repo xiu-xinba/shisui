@@ -111,3 +111,25 @@ test("all 4 built-in advisor style packs and prompt templates enforce core rules
   const blindspot = fs.readFileSync(path.join(PLUGIN_DIR, "prompts", "blindspot-audit.md"), "utf8");
   assert.ok(blindspot.trim().length > 80);
 });
+
+test("standalone shisui-agent package ships all skills and 4 built-in styles", () => {
+  const agentDir = path.join(__dirname, "..", "shisui-agent");
+  for (const rel of [
+    "README.md",
+    path.join("skills", "daily-report", "SKILL.md"),
+    path.join("skills", "blindspot-audit", "SKILL.md"),
+    path.join("skills", "advisor-chat", "SKILL.md"),
+    path.join("styles", "lidaxiao-value.md"),
+    path.join("styles", "beginner-mentor.md"),
+    path.join("styles", "balanced-defense.md"),
+    path.join("styles", "macro-cycle.md"),
+  ]) {
+    const full = path.join(agentDir, rel);
+    assert.ok(fs.existsSync(full), `shisui-agent missing ${rel}`);
+    const content = fs.readFileSync(full, "utf8");
+    assert.ok(content.trim().length > 80, `shisui-agent ${rel} must be substantive`);
+  }
+  const dailySkill = fs.readFileSync(path.join(agentDir, "skills", "daily-report", "SKILL.md"), "utf8");
+  assert.match(dailySkill, /shisui_save_daily_report/);
+  assert.match(dailySkill, /不代表李大霄本人观点/);
+});

@@ -10,10 +10,10 @@ Unicode true
   !define PRODUCT_VERSION "1.5.7"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.5.7.12"
+  !define PRODUCT_VERSION4 "1.5.7.13"
 !endif
 !ifndef PRODUCT_VERSION_FULL
-  !define PRODUCT_VERSION_FULL "1.5.7.12"
+  !define PRODUCT_VERSION_FULL "1.5.7.13"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
@@ -487,9 +487,11 @@ Section "主程序（必需）" SecMain
   ClearErrors
   File "${PRODUCT_PAYLOAD_DIR}\${PRODUCT_EXE}"
   File "${PRODUCT_PAYLOAD_DIR}\shisui-setup-helper.exe"
+  File "${PRODUCT_PAYLOAD_DIR}\shisui-cli.exe"
   File "${PRODUCT_PAYLOAD_DIR}\README.txt"
   File "${PRODUCT_PAYLOAD_DIR}\THIRD_PARTY_NOTICES.md"
   File "${PRODUCT_PAYLOAD_DIR}\daily_report.cmd"
+  File /r "${PRODUCT_PAYLOAD_DIR}\agent"
   File /r "${PRODUCT_PAYLOAD_DIR}\assets"
   ; C1：随包第三方许可证资料（正文 + 每 crate 副本 + 清单），缺文件时构建脚本已校验。
   File /r "${PRODUCT_PAYLOAD_DIR}\licenses"

@@ -13,14 +13,18 @@ use crate::core::advisor_context::{
     AdvisorContextInput,
 };
 use crate::core::advisor_profile::{
-    append_message_at, create_session_at, delete_session_at, get_session_at, list_messages_at,
-    load_advisor_config_at, resolve_style_at, update_session_external_id_at, AdvisorConfig,
-    AdvisorMessageRow, AdvisorSessionRow, BLINDSPOT_AUDIT_PROMPT, DAILY_REPORT_PROMPT,
+    append_message_at, create_session_at, delete_session_at, load_advisor_config_at,
+    resolve_style_at, update_session_external_id_at, BLINDSPOT_AUDIT_PROMPT, DAILY_REPORT_PROMPT,
+};
+#[cfg(test)]
+use crate::core::advisor_profile::{
+    get_session_at, list_messages_at, AdvisorConfig, AdvisorMessageRow, AdvisorSessionRow,
 };
 use crate::core::advisor_runtime::{
-    run_advisor_turn, AdvisorEngineId, AdvisorRunMode, AdvisorRunRequest, AdvisorRunResult,
-    AdvisorStreamEvent,
+    run_advisor_turn, AdvisorRunMode, AdvisorRunRequest, AdvisorStreamEvent,
 };
+#[cfg(test)]
+use crate::core::advisor_runtime::{AdvisorEngineId, AdvisorRunResult};
 use crate::core::report::{
     compose_advisor_daily_report, ensure_advisor_disclaimer, generate_facts_markdown_for_snapshot,
     read_daily_report_in, resolve_manual_report_date, split_report_sections, write_report_files_in,
@@ -69,6 +73,7 @@ pub struct GenerateAdvisorReportResult {
     pub run_id: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendAdvisorMessageResult {
     pub session: AdvisorSessionRow,
@@ -348,6 +353,7 @@ pub fn generate_advisor_daily_report_blocking(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn send_advisor_message_inner<F>(
     data_dir: &Path,
@@ -563,32 +569,6 @@ where
     )
 }
 
-pub fn send_advisor_message_blocking(
-    data_dir: &Path,
-    session_id: Option<&str>,
-    report_date: Option<&str>,
-    engine_id: Option<&str>,
-    style_id: Option<&str>,
-    content: &str,
-    run_id: Option<&str>,
-) -> Result<SendAdvisorMessageResult, String> {
-    let snap = data::fetch_market(false).ok();
-    let holdings = store::load_holdings().unwrap_or_default();
-    let tech_views = compute_tech_views_best_effort(&holdings);
-    send_advisor_message_inner(
-        data_dir,
-        session_id,
-        report_date,
-        engine_id,
-        style_id,
-        content,
-        run_id,
-        snap.as_ref(),
-        &tech_views,
-        |dir, cfg, req, cancel| run_advisor_turn(dir, cfg, req, cancel, publish_stream_event),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +609,7 @@ mod tests {
             &tmp.0,
             None,
             Some("2026-12-25"),
-            Some("builtin_api"),
+            Some("opencode"),
             Some("lidaxiao-value"),
             "我这组合回撤风险大吗？",
             Some("run-chat-1"),
@@ -637,7 +617,7 @@ mod tests {
                 assert!(req.context_path.exists());
                 Ok(AdvisorRunResult {
                     text: "核心宽基估值适中，但单一行业偏重，建议关注分散与纪律。".to_string(),
-                    engine_id: "builtin_api".to_string(),
+                    engine_id: "opencode".to_string(),
                     degraded: false,
                     degraded_reason: None,
                     external_session_id: Some("ext-1".to_string()),
@@ -670,7 +650,7 @@ mod tests {
             &tmp.0,
             None,
             None,
-            Some("builtin_api"),
+            Some("opencode"),
             Some("lidaxiao-value"),
             "这次会失败",
             Some("run-fail-1"),

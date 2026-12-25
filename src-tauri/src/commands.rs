@@ -355,71 +355,19 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             .map_err(|e| format!("ADVISOR_REPORT_THREAD_FAILED: {e}"))?;
             out(result?)
         }
-        "list_advisor_sessions" => {
-            let report_date: Option<String> =
-                opt(&args, &["report_date", "reportDate"], "report_date")?;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::core::advisor_profile::list_sessions_at(
+        "get_external_mcp_info" => {
+            let result = tokio::task::spawn_blocking(|| {
+                crate::core::advisor_runtime::get_external_mcp_info(
                     &crate::core::store::data_dir(),
-                    report_date.as_deref(),
                 )
             })
             .await
-            .map_err(|e| format!("ADVISOR_SESSIONS_THREAD_FAILED: {e}"))?;
-            out(result?)
-        }
-        "get_advisor_session_messages" => {
-            let session_id: String = req(&args, &["session_id", "sessionId"], "session_id")?;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::core::advisor_profile::list_messages_at(
-                    &crate::core::store::data_dir(),
-                    &session_id,
-                )
-            })
-            .await
-            .map_err(|e| format!("ADVISOR_MESSAGES_THREAD_FAILED: {e}"))?;
-            out(result?)
-        }
-        "send_advisor_message" => {
-            let session_id: Option<String> =
-                opt(&args, &["session_id", "sessionId"], "session_id")?;
-            let report_date: Option<String> =
-                opt(&args, &["report_date", "reportDate"], "report_date")?;
-            let engine_id: Option<String> = opt(&args, &["engine_id", "engineId"], "engine_id")?;
-            let style_id: Option<String> = opt(&args, &["style_id", "styleId"], "style_id")?;
-            let content: String = req(&args, &["content"], "content")?;
-            let run_id: Option<String> = opt(&args, &["run_id", "runId"], "run_id")?;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::core::advisor_session::send_advisor_message_blocking(
-                    &crate::core::store::data_dir(),
-                    session_id.as_deref(),
-                    report_date.as_deref(),
-                    engine_id.as_deref(),
-                    style_id.as_deref(),
-                    &content,
-                    run_id.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| format!("ADVISOR_CHAT_THREAD_FAILED: {e}"))?;
-            out(result?)
+            .map_err(|e| format!("ADVISOR_MCP_INFO_THREAD_FAILED: {e}"))?;
+            out(result)
         }
         "cancel_advisor_run" => {
             let run_id: String = req(&args, &["run_id", "runId"], "run_id")?;
             out(crate::core::advisor_session::cancel_advisor_run(&run_id))
-        }
-        "delete_advisor_session" => {
-            let session_id: String = req(&args, &["session_id", "sessionId"], "session_id")?;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::core::advisor_profile::delete_session_at(
-                    &crate::core::store::data_dir(),
-                    &session_id,
-                )
-            })
-            .await
-            .map_err(|e| format!("ADVISOR_SESSION_DELETE_THREAD_FAILED: {e}"))?;
-            result?;
-            Ok(Value::Null)
         }
         "set_daily_task" => {
             let enabled: bool = req(&args, &["enabled"], "enabled")?;
@@ -555,19 +503,8 @@ wrapper_snake!(
     style_id: Option<String>,
     run_id: Option<String>
 );
-wrapper_snake!(list_advisor_sessions, report_date: Option<String>);
-wrapper_snake!(get_advisor_session_messages, session_id: String);
-wrapper_snake!(
-    send_advisor_message,
-    session_id: Option<String>,
-    report_date: Option<String>,
-    engine_id: Option<String>,
-    style_id: Option<String>,
-    content: String,
-    run_id: Option<String>
-);
+wrapper!(get_external_mcp_info);
 wrapper_snake!(cancel_advisor_run, run_id: String);
-wrapper_snake!(delete_advisor_session, session_id: String);
 wrapper!(set_daily_task, enabled: bool);
 wrapper!(open_folder, kind: String);
 wrapper!(reveal_report, path: String);

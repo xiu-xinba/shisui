@@ -28,7 +28,6 @@ pub enum AdvisorEngineId {
     OpenCode,
     Omp,
     CustomCli,
-    BuiltinApi,
 }
 
 impl AdvisorEngineId {
@@ -37,7 +36,6 @@ impl AdvisorEngineId {
             Self::OpenCode => "opencode",
             Self::Omp => "omp",
             Self::CustomCli => "custom_cli",
-            Self::BuiltinApi => "builtin_api",
         }
     }
 
@@ -46,7 +44,10 @@ impl AdvisorEngineId {
             "opencode" => Ok(Self::OpenCode),
             "omp" => Ok(Self::Omp),
             "custom_cli" => Ok(Self::CustomCli),
-            "builtin_api" => Ok(Self::BuiltinApi),
+            "builtin_api" => Err(
+                "已移除内置 AI 接口通道，请默认使用 OpenCode CLI（或独立外部 Agent 挂载 shisui-cli mcp）"
+                    .to_string(),
+            ),
             other => Err(format!("未知投顾引擎 ID：{other}")),
         }
     }
@@ -56,7 +57,6 @@ impl AdvisorEngineId {
             Self::OpenCode => "OpenCode CLI（默认推荐）",
             Self::Omp => "OMP (oh-my-pi)",
             Self::CustomCli => "自定义 CLI（含 DSH 预设）",
-            Self::BuiltinApi => "内置 AI 接口（免装 CLI）",
         }
     }
 
@@ -64,7 +64,6 @@ impl AdvisorEngineId {
         match self {
             Self::OpenCode => "tier1",
             Self::Omp | Self::CustomCli => "tier2",
-            Self::BuiltinApi => "builtin",
         }
     }
 
@@ -72,7 +71,7 @@ impl AdvisorEngineId {
         match self {
             Self::OpenCode => Some("anomalyco/opencode"),
             Self::Omp => Some("can1357/oh-my-pi"),
-            Self::CustomCli | Self::BuiltinApi => None,
+            Self::CustomCli => None,
         }
     }
 
@@ -80,7 +79,7 @@ impl AdvisorEngineId {
         match self {
             Self::OpenCode => Some("opencode.exe"),
             Self::Omp => Some("omp.exe"),
-            Self::CustomCli | Self::BuiltinApi => None,
+            Self::CustomCli => None,
         }
     }
 
@@ -88,9 +87,21 @@ impl AdvisorEngineId {
         match self {
             Self::OpenCode => &["opencode.exe", "opencode-windows-x64.exe"],
             Self::Omp => &["omp.exe", "omp-windows-x64.exe"],
-            Self::CustomCli | Self::BuiltinApi => &[],
+            Self::CustomCli => &[],
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalMcpInfo {
+    pub cli_path: String,
+    pub cli_available: bool,
+    pub agent_dir: String,
+    pub data_dir: String,
+    pub opencode_mcp_json: String,
+    pub claude_mcp_json: String,
+    pub generic_mcp_json: String,
+    pub opencode_cli_cmd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +222,7 @@ impl AdvisorStreamEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdvisorRunMode {
     DailyReport,
+    #[allow(dead_code)]
     Chat,
 }
 
@@ -482,18 +494,160 @@ pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) 
     })
 }
 
-/// 构造 OpenCode 运行时配置（沙箱权限 + 插件 + 可选的拾穗 AI 接口档案映射）。
+/// 查找随拾穗同目录安装的独立控制台 CLI/MCP 二进制 `shisui-cli.exe`。
+pub fn resolve_shisui_cli_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("shisui-cli.exe");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            // 开发态：单元测试 exe 位于 target/debug/deps/ 或 target/debug/build/...
+            for anc in dir.ancestors().take(4) {
+                let candidate = anc.join("shisui-cli.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    find_in_system_path(&["shisui-cli.exe"])
+}
+
+/// 查找独立 `shisui-agent` 技能资产目录（用户热覆盖目录优先，其次安装目录 `agent/`，最后开发态 `shisui-agent/`）。
+pub fn resolve_agent_assets_dir(data_dir: &Path) -> PathBuf {
+    let user_agent = data_dir.join("agent");
+    if user_agent.is_dir() {
+        return user_agent;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("agent");
+            if bundled.is_dir() {
+                return bundled;
+            }
+            for anc in dir.ancestors().take(5) {
+                let dev = anc.join("shisui-agent");
+                if dev.is_dir() {
+                    return dev;
+                }
+            }
+        }
+    }
+    user_agent
+}
+
+pub fn get_external_mcp_info(data_dir: &Path) -> ExternalMcpInfo {
+    let resolved_cli = resolve_shisui_cli_binary();
+    let cli_available = resolved_cli.is_some();
+    let cli_path_buf = resolved_cli.unwrap_or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("shisui-cli.exe")))
+            .unwrap_or_else(|| PathBuf::from("shisui-cli.exe"))
+    });
+    let cli_path = cli_path_buf.to_string_lossy().into_owned();
+    let agent_dir = resolve_agent_assets_dir(data_dir)
+        .to_string_lossy()
+        .into_owned();
+    let data_dir_str = data_dir.to_string_lossy().into_owned();
+
+    let opencode_mcp = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "shisui": {
+                "type": "local",
+                "command": [&cli_path, "mcp"],
+                "enabled": true,
+                "environment": {
+                    "SHISUI_DATA_DIR": &data_dir_str
+                }
+            }
+        }
+    });
+    let claude_mcp = serde_json::json!({
+        "mcpServers": {
+            "shisui": {
+                "command": &cli_path,
+                "args": ["mcp"],
+                "env": {
+                    "SHISUI_DATA_DIR": &data_dir_str
+                }
+            }
+        }
+    });
+    let generic_mcp = serde_json::json!({
+        "mcpServers": {
+            "shisui": {
+                "type": "stdio",
+                "command": &cli_path,
+                "args": ["mcp"],
+                "env": {
+                    "SHISUI_DATA_DIR": &data_dir_str
+                }
+            }
+        }
+    });
+
+    ExternalMcpInfo {
+        opencode_cli_cmd: format!("\"{}\" mcp-config --host opencode", cli_path),
+        cli_path,
+        cli_available,
+        agent_dir,
+        data_dir: data_dir_str,
+        opencode_mcp_json: serde_json::to_string_pretty(&opencode_mcp).unwrap_or_default(),
+        claude_mcp_json: serde_json::to_string_pretty(&claude_mcp).unwrap_or_default(),
+        generic_mcp_json: serde_json::to_string_pretty(&generic_mcp).unwrap_or_default(),
+    }
+}
+
+/// 构造 OpenCode 运行时配置（沙箱权限 + MCP 只读工具桥 + 插件 + 可选的拾穗 AI 接口档案映射）。
 ///
 /// 当 `credential_mode != "engine_native"`（默认 `"shisui_profile"`）时，
-/// 把当前激活的拾穗 AI 接口档案注入为 OpenCode 自定义 OpenAI 兼容 provider `shisui`，
+/// 把当前激活的拾穗 AI 接口档案注入为 OpenCode 自定义 OpenAI 兼容 provider `shisui`（开启 `tool_call: true`），
 /// API Key 仅通过 `{env:SHISUI_PROVIDER_API_KEY}` 引用，绝不将明文密钥写入配置文件或 JSON 字符串。
+#[cfg(test)]
 pub fn build_opencode_runtime_config(
     plugin_dir: &Path,
     allow_web_search: bool,
     pref: &EngineUserPref,
     provider: &ai_providers::Provider,
 ) -> Result<(serde_json::Value, Option<String>), String> {
+    build_opencode_runtime_config_with_mcp(plugin_dir, allow_web_search, pref, provider, None)
+}
+
+fn build_opencode_runtime_config_with_mcp(
+    plugin_dir: &Path,
+    allow_web_search: bool,
+    pref: &EngineUserPref,
+    provider: &ai_providers::Provider,
+    mcp_ctx: Option<(&Path, &Path, &Path)>,
+) -> Result<(serde_json::Value, Option<String>), String> {
     let mut cfg = build_opencode_sandbox_config(plugin_dir, allow_web_search);
+    if let Some((cli_exe, data_dir, context_path)) = mcp_ctx {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert(
+                "mcp".to_string(),
+                serde_json::json!({
+                    "shisui": {
+                        "type": "local",
+                        "command": [
+                            cli_exe.to_string_lossy(),
+                            "mcp",
+                            "--readonly",
+                            "--data-dir",
+                            data_dir.to_string_lossy()
+                        ],
+                        "enabled": true,
+                        "environment": {
+                            "SHISUI_ADVISOR_CONTEXT_FILE": context_path.to_string_lossy()
+                        }
+                    }
+                }),
+            );
+        }
+    }
+
     let mode = pref.credential_mode.trim();
     if mode == "engine_native" || mode == "cli_own" {
         return Ok((cfg, None));
@@ -503,7 +657,7 @@ pub fn build_opencode_runtime_config(
     let model_id = provider.model.trim();
     if raw_base.is_empty() || model_id.is_empty() {
         return Err(
-            "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请先前往「设置 → AI 模型与额度」填写接口地址、模型与 API Key，或在「设置 → 投顾引擎与画像」切换为「复用 CLI 原生登录」。"
+            "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请先前往「设置 → AI 模型与额度」填写接口地址、模型与 API Key，或在「设置 → Agent 引擎与画像」切换为「复用 CLI 原生登录」。"
                 .to_string(),
         );
     }
@@ -529,7 +683,7 @@ pub fn build_opencode_runtime_config(
     let mut models = serde_json::Map::new();
     models.insert(
         model_id.to_string(),
-        serde_json::json!({ "name": model_id }),
+        serde_json::json!({ "name": model_id, "tool_call": true }),
     );
     if let Some(obj) = cfg.as_object_mut() {
         obj.insert(
@@ -846,46 +1000,11 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
         AdvisorEngineId::OpenCode,
         AdvisorEngineId::Omp,
         AdvisorEngineId::CustomCli,
-        AdvisorEngineId::BuiltinApi,
     ];
     let mut out = Vec::with_capacity(all.len());
     for id in all {
         let pref = cfg.engines.get(id.as_str()).cloned().unwrap_or_default();
         let active = active_id.eq_ignore_ascii_case(id.as_str());
-        if id == AdvisorEngineId::BuiltinApi {
-            let provider = ai_providers::active_or_default();
-            let ready = !provider.base_url.trim().is_empty() && !provider.model.trim().is_empty();
-            out.push(EngineStatusView {
-                id: id.as_str().to_string(),
-                name: id.display_name().to_string(),
-                tier: id.tier_label().to_string(),
-                recommended: false,
-                install_state: if ready {
-                    EngineInstallState::Ready
-                } else {
-                    EngineInstallState::NotInstalled
-                },
-                source_kind: "builtin".to_string(),
-                binary_path: None,
-                version: if provider.model.trim().is_empty() {
-                    None
-                } else {
-                    Some(provider.model)
-                },
-                active,
-                server_running: false,
-                supports_auto_install: false,
-                requires_risk_confirm: false,
-                risk_accepted: true,
-                credential_mode: "shisui_profile".to_string(),
-                notes: if ready {
-                    "零安装兜底：直接复用拾穗「AI 模型与额度」档案生成单步研报与追问。".to_string()
-                } else {
-                    "请先在「设置 → AI 模型与额度」配置接口地址与模型。".to_string()
-                },
-            });
-            continue;
-        }
 
         let resolved = resolve_engine_binary(data_dir, cfg, id);
         let meta = read_managed_meta(data_dir, id);
@@ -905,7 +1024,7 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
                 };
                 let note = match id {
                     AdvisorEngineId::OpenCode => {
-                        "Tier-1 强制只读沙箱（bash/edit/write=deny），自动挂载 shisui-advisor 插件。".to_string()
+                        "Tier-1 强制只读沙箱（bash/edit/write=deny），自动挂载 shisui-cli MCP 工具桥。".to_string()
                     }
                     AdvisorEngineId::Omp => {
                         "Tier-2 外部 CLI：启用前需勾选外部 CLI 风险确认，在隔离会话目录运行。".to_string()
@@ -913,7 +1032,6 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
                     AdvisorEngineId::CustomCli => {
                         "支持自定义本地 Agent CLI（可一键填入 DSH 无头参数预设）。".to_string()
                     }
-                    AdvisorEngineId::BuiltinApi => String::new(),
                 };
                 (
                     state,
@@ -938,7 +1056,6 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
                     AdvisorEngineId::CustomCli => {
                         "请先通过桌面版选择本地 CLI 可执行路径，并配置参数模板。".to_string()
                     }
-                    AdvisorEngineId::BuiltinApi => String::new(),
                 },
             ),
         };
@@ -1773,11 +1890,21 @@ fn ensure_opencode_server(
     provider: &ai_providers::Provider,
 ) -> Result<(String, String), String> {
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
-        .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → 投顾引擎与画像」一键安装或切换内置接口".to_string())?;
+        .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → Agent 引擎与画像」一键校验安装或配置本机 PATH".to_string())?;
     let plugin_dir = sync_shisui_plugin(workspace_dir)?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
-    let (runtime_cfg, _) =
-        build_opencode_runtime_config(&plugin_dir, allow_web_search, &pref, provider)?;
+    let daemon_context_file = workspace_dir.join("current_context.json");
+    let cli_exe = resolve_shisui_cli_binary();
+    let mcp_ctx = cli_exe
+        .as_deref()
+        .map(|cli| (cli, data_dir, daemon_context_file.as_path()));
+    let (runtime_cfg, _) = build_opencode_runtime_config_with_mcp(
+        &plugin_dir,
+        allow_web_search,
+        &pref,
+        provider,
+        mcp_ctx,
+    )?;
     let runtime_json = serde_json::to_string(&runtime_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
     let fingerprint = opencode_config_fingerprint(&runtime_json, &pref, provider);
@@ -1805,7 +1932,6 @@ fn ensure_opencode_server(
     let port = pick_ephemeral_port()?;
     let base_url = format!("http://127.0.0.1:{port}");
     let server_password = random_hex_token(16);
-    let daemon_context_file = workspace_dir.join("current_context.json");
     let mut cmd = Command::new(&exe);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()])
         .current_dir(workspace_dir)
@@ -2155,13 +2281,22 @@ fn run_opencode_turn(
     emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
 ) -> Result<AdvisorRunResult, String> {
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
-        .ok_or_else(|| "未检测到 OpenCode CLI，请先安装或切换至「内置 AI 接口」".to_string())?;
+        .ok_or_else(|| "未检测到 OpenCode CLI，请先在「设置 → Agent 引擎与画像」一键安装".to_string())?;
     std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
     let plugin_dir = sync_shisui_plugin(&req.session_dir)?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
     let provider = ai_providers::active_or_default();
-    let (runtime_cfg, model_spec) =
-        build_opencode_runtime_config(&plugin_dir, req.allow_web_search, &pref, &provider)?;
+    let cli_exe = resolve_shisui_cli_binary();
+    let mcp_ctx = cli_exe
+        .as_deref()
+        .map(|cli| (cli, data_dir, req.context_path.as_path()));
+    let (runtime_cfg, model_spec) = build_opencode_runtime_config_with_mcp(
+        &plugin_dir,
+        req.allow_web_search,
+        &pref,
+        &provider,
+        mcp_ctx,
+    )?;
     let runtime_json = serde_json::to_string(&runtime_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
 
@@ -2433,49 +2568,6 @@ fn run_custom_cli_turn(
     })
 }
 
-fn run_builtin_api_turn(
-    req: &AdvisorRunRequest,
-    cancel: &AtomicBool,
-    emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
-) -> Result<AdvisorRunResult, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("已取消本次投顾生成".to_string());
-    }
-    let provider = ai_providers::active_or_default();
-    if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
-        return Err("内置 AI 接口未配置，请先前往「设置 → AI 模型与额度」填写接口地址与模型".to_string());
-    }
-    emit(AdvisorStreamEvent::stage(
-        req.run_id.clone(),
-        req.session_id.clone(),
-        "thinking",
-        format!("内置 AI 接口（{}）正在生成投顾分析…", provider.model),
-    ));
-    let prompt = build_combined_prompt(req)?;
-    let raw = crate::ai_request(
-        &prompt,
-        &provider.base_url,
-        &provider.api_key,
-        &provider.model,
-    )
-    .map_err(|e| redact_secrets(&e, &[&provider.api_key]))?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err("已取消本次投顾生成".to_string());
-    }
-    emit(AdvisorStreamEvent::Delta {
-        run_id: req.run_id.clone(),
-        session_id: req.session_id.clone(),
-        text: raw.clone(),
-    });
-    Ok(AdvisorRunResult {
-        text: raw,
-        engine_id: "builtin_api".to_string(),
-        degraded: false,
-        degraded_reason: None,
-        external_session_id: None,
-    })
-}
-
 pub fn run_advisor_turn(
     data_dir: &Path,
     cfg: &AdvisorConfig,
@@ -2492,7 +2584,7 @@ pub fn run_advisor_turn(
             .unwrap_or(false);
         if !accepted {
             return Err(format!(
-                "ADVISOR_RISK_CONFIRM_REQUIRED: 引擎 {} 为外部 CLI，请在「设置 → 投顾引擎与画像」确认外部 CLI 风险提示后再启用",
+                "ADVISOR_RISK_CONFIRM_REQUIRED: 引擎 {} 为外部 CLI，请在「设置 → Agent 引擎与画像」确认外部 CLI 风险提示后再启用",
                 id.as_str()
             ));
         }
@@ -2502,7 +2594,6 @@ pub fn run_advisor_turn(
         AdvisorEngineId::OpenCode => run_opencode_turn(data_dir, cfg, &req, &cancel, &emit),
         AdvisorEngineId::Omp => run_omp_turn(data_dir, cfg, &req, &cancel, &emit),
         AdvisorEngineId::CustomCli => run_custom_cli_turn(data_dir, cfg, &req, &cancel, &emit),
-        AdvisorEngineId::BuiltinApi => run_builtin_api_turn(&req, &cancel, &emit),
     };
 
     match &result {
@@ -2894,6 +2985,36 @@ mod tests {
             cfg["provider"]["shisui"]["models"]["deepseek-chat"]["name"],
             "deepseek-chat"
         );
+        assert_eq!(
+            cfg["provider"]["shisui"]["models"]["deepseek-chat"]["tool_call"],
+            true
+        );
+
+        // 验证挂载 shisui-cli.exe MCP 工具桥
+        let (cfg_mcp, _) = build_opencode_runtime_config_with_mcp(
+            plugin_dir,
+            true,
+            &pref,
+            &provider,
+            Some((
+                Path::new("E:\\Shisui\\shisui-cli.exe"),
+                Path::new("C:\\data"),
+                Path::new("C:\\data\\ctx.json"),
+            )),
+        )
+        .expect("mcp config");
+        assert_eq!(cfg_mcp["mcp"]["shisui"]["type"], "local");
+        assert_eq!(cfg_mcp["mcp"]["shisui"]["enabled"], true);
+        assert_eq!(cfg_mcp["mcp"]["shisui"]["command"][1], "mcp");
+        assert_eq!(cfg_mcp["mcp"]["shisui"]["command"][2], "--readonly");
+
+        // builtin_api 通道已移除
+        assert!(AdvisorEngineId::parse("builtin_api").is_err());
+
+        // 外部 MCP 接入信息完整
+        let mcp_info = get_external_mcp_info(Path::new("C:\\data"));
+        assert!(mcp_info.opencode_mcp_json.contains("\"shisui\""));
+        assert!(mcp_info.claude_mcp_json.contains("\"mcpServers\""));
         assert_eq!(cfg["permission"]["bash"], "deny");
         assert_eq!(cfg["permission"]["edit"], "deny");
         assert_eq!(cfg["permission"]["write"], "deny");

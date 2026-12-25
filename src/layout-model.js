@@ -160,7 +160,7 @@
       label: "服务与数据",
       items: Object.freeze([
         Object.freeze({ key: "ai", label: "AI 模型与额度", desc: "接口档案、模型、额度" }),
-        Object.freeze({ key: "advisor", label: "投顾引擎与画像", desc: "CLI 引擎、投资者画像、风格" }),
+        Object.freeze({ key: "advisor", label: "Agent 引擎与画像", desc: "OpenCode、MCP 双调用、画像与风格" }),
         Object.freeze({ key: "data", label: "数据与本地库", desc: "缓存、Pack、数据健康" }),
       ]),
     }),

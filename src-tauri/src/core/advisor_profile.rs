@@ -171,10 +171,11 @@ struct CustomStyleFile {
 
 fn sanitize_config(cfg: &AdvisorConfig) -> AdvisorConfig {
     let mut out = cfg.clone();
-    if out.default_engine_id.trim().is_empty() {
+    let engine_norm = out.default_engine_id.trim().to_ascii_lowercase();
+    if engine_norm.is_empty() || engine_norm == "builtin_api" {
         out.default_engine_id = DEFAULT_ENGINE_ID.to_string();
     } else {
-        out.default_engine_id = out.default_engine_id.trim().to_ascii_lowercase();
+        out.default_engine_id = engine_norm;
     }
     if out.default_style_id.trim().is_empty() {
         out.default_style_id = DEFAULT_STYLE_ID.to_string();
@@ -310,43 +311,75 @@ pub fn validate_custom_style_id(raw: &str) -> Result<String, String> {
 
 pub const PLUGIN_JS_SOURCE: &str = include_str!("../../../plugins/shisui-advisor/plugin.js");
 pub const DAILY_REPORT_PROMPT: &str =
-    include_str!("../../../plugins/shisui-advisor/prompts/daily-report.md");
+    include_str!("../../../shisui-agent/skills/daily-report/SKILL.md");
 pub const BLINDSPOT_AUDIT_PROMPT: &str =
-    include_str!("../../../plugins/shisui-advisor/prompts/blindspot-audit.md");
+    include_str!("../../../shisui-agent/skills/blindspot-audit/SKILL.md");
 
-fn builtin_styles() -> Vec<AdvisorStyleInfo> {
+fn load_hot_style(dir: &Path, id: &str, fallback: &str) -> String {
+    let candidates = [
+        dir.join("agent").join("styles").join(format!("{id}.md")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("agent").join("styles").join(format!("{id}.md"))))
+            .unwrap_or_default(),
+    ];
+    for c in candidates {
+        if !c.as_os_str().is_empty() && c.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&c) {
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+fn builtin_styles(dir: &Path) -> Vec<AdvisorStyleInfo> {
     vec![
         AdvisorStyleInfo {
             id: "lidaxiao-value".to_string(),
             name: "李大霄书籍稳健价值风".to_string(),
             description: "估值锚、股债性价比、大众情绪逆向、核心宽基与稳健心态纪律".to_string(),
             builtin: true,
-            body: include_str!("../../../plugins/shisui-advisor/styles/lidaxiao-value.md")
-                .to_string(),
+            body: load_hot_style(
+                dir,
+                "lidaxiao-value",
+                include_str!("../../../shisui-agent/styles/lidaxiao-value.md"),
+            ),
         },
         AdvisorStyleInfo {
             id: "beginner-mentor".to_string(),
             name: "新手白话启蒙风".to_string(),
             description: "大白话翻译当日市场变化、自动解释专业术语、提前点出新手情绪坑".to_string(),
             builtin: true,
-            body: include_str!("../../../plugins/shisui-advisor/styles/beginner-mentor.md")
-                .to_string(),
+            body: load_hot_style(
+                dir,
+                "beginner-mentor",
+                include_str!("../../../shisui-agent/styles/beginner-mentor.md"),
+            ),
         },
         AdvisorStyleInfo {
             id: "balanced-defense".to_string(),
             name: "均衡防守与配置风".to_string(),
             description: "聚焦组合回撤控制、资产相关性分散、股债再平衡与纪律边界".to_string(),
             builtin: true,
-            body: include_str!("../../../plugins/shisui-advisor/styles/balanced-defense.md")
-                .to_string(),
+            body: load_hot_style(
+                dir,
+                "balanced-defense",
+                include_str!("../../../shisui-agent/styles/balanced-defense.md"),
+            ),
         },
         AdvisorStyleInfo {
             id: "macro-cycle".to_string(),
             name: "宏观政策与景气追踪风".to_string(),
             description: "结合联网检索的宏观数据、政策表态、海外利率与板块景气周期".to_string(),
             builtin: true,
-            body: include_str!("../../../plugins/shisui-advisor/styles/macro-cycle.md")
-                .to_string(),
+            body: load_hot_style(
+                dir,
+                "macro-cycle",
+                include_str!("../../../shisui-agent/styles/macro-cycle.md"),
+            ),
         },
     ]
 }
@@ -356,7 +389,7 @@ fn custom_styles_dir(dir: &Path) -> PathBuf {
 }
 
 pub fn list_styles_at(dir: &Path) -> Result<Vec<AdvisorStyleInfo>, String> {
-    let mut styles = builtin_styles();
+    let mut styles = builtin_styles(dir);
     let custom_dir = custom_styles_dir(dir);
     if custom_dir.is_dir() {
         let mut custom = Vec::new();
@@ -498,6 +531,7 @@ pub fn create_session_at(
     })
 }
 
+#[allow(dead_code)]
 pub fn get_session_at(dir: &Path, session_id: &str) -> Result<Option<AdvisorSessionRow>, String> {
     let db = ShisuiDb::open_at(dir)?;
     db.conn()
@@ -522,6 +556,7 @@ pub fn get_session_at(dir: &Path, session_id: &str) -> Result<Option<AdvisorSess
         .map_err(|e| format!("读取投顾会话失败：{e}"))
 }
 
+#[allow(dead_code)]
 pub fn list_sessions_at(
     dir: &Path,
     report_date: Option<&str>,
@@ -632,6 +667,7 @@ pub fn append_message_at(
     })
 }
 
+#[allow(dead_code)]
 pub fn list_messages_at(dir: &Path, session_id: &str) -> Result<Vec<AdvisorMessageRow>, String> {
     let db = ShisuiDb::open_at(dir)?;
     let mut stmt = db

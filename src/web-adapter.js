@@ -880,12 +880,6 @@
           credential_mode: "shisui_profile",
           external_cli_risk_accepted: false,
         },
-        builtin_api: {
-          custom_path: null,
-          custom_args_template: null,
-          credential_mode: "shisui_profile",
-          external_cli_risk_accepted: true,
-        },
       },
     };
   }
@@ -988,24 +982,49 @@
         credential_mode: (cfg.engines.custom_cli && cfg.engines.custom_cli.credential_mode) || "shisui_profile",
         notes: "网页演示模式：桌面版可指定本地 CLI 路径与 DSH 无头参数模板。",
       },
-      {
-        id: "builtin_api",
-        name: "内置 AI 接口（免装 CLI）",
-        tier: "builtin",
-        recommended: false,
-        install_state: "ready",
-        source_kind: "builtin",
-        binary_path: null,
-        version: "demo-advisor",
-        active: cfg.default_engine_id === "builtin_api",
-        server_running: false,
-        supports_auto_install: false,
-        requires_risk_confirm: false,
-        risk_accepted: true,
-        credential_mode: "shisui_profile",
-        notes: "网页演示模式内置示例响应，不发起外网请求。",
-      },
     ];
+  }
+
+  function demoExternalMcpInfo() {
+    const cliPath = "E:\\Shisui\\shisui-cli.exe";
+    const dataDir = "%APPDATA%\\ashare-quant";
+    return {
+      cli_path: cliPath,
+      cli_available: true,
+      agent_dir: "E:\\Shisui\\agent",
+      data_dir: dataDir,
+      opencode_mcp_json: JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        mcp: {
+          shisui: {
+            type: "local",
+            command: [cliPath, "mcp"],
+            enabled: true,
+            environment: { SHISUI_DATA_DIR: dataDir },
+          },
+        },
+      }, null, 2),
+      claude_mcp_json: JSON.stringify({
+        mcpServers: {
+          shisui: {
+            command: cliPath,
+            args: ["mcp"],
+            env: { SHISUI_DATA_DIR: dataDir },
+          },
+        },
+      }, null, 2),
+      generic_mcp_json: JSON.stringify({
+        mcpServers: {
+          shisui: {
+            type: "stdio",
+            command: cliPath,
+            args: ["mcp"],
+            env: { SHISUI_DATA_DIR: dataDir },
+          },
+        },
+      }, null, 2),
+      opencode_cli_cmd: `"${cliPath}" mcp-config --host opencode`,
+    };
   }
 
   function demoAdvisorReportBody(date, styleName, styleId) {
@@ -1034,7 +1053,7 @@
   function demoGenerateAdvisorDailyReport(args) {
     const cfg = demoAdvisorConfig();
     const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
-    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "builtin_api");
+    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "opencode");
     const styles = demoAdvisorStyles();
     const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
     const baseDocs = demoDailyReportDocs();
@@ -1099,7 +1118,7 @@
     if (!content) throw "追问内容不能为空";
     const cfg = demoAdvisorConfig();
     const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
-    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "builtin_api");
+    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "opencode");
     const styles = demoAdvisorStyles();
     const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
     const sessions = demoListAdvisorSessions();
@@ -1303,11 +1322,8 @@
       return demoAdvisorEngines().find((e) => e.id === id) || demoAdvisorEngines()[0];
     },
     generate_advisor_daily_report: (args) => demoGenerateAdvisorDailyReport(args),
-    list_advisor_sessions: () => demoListAdvisorSessions(),
-    get_advisor_session_messages: (args) => demoGetAdvisorSessionMessages(args),
-    send_advisor_message: (args) => demoSendAdvisorMessage(args),
+    get_external_mcp_info: () => demoExternalMcpInfo(),
     cancel_advisor_run: () => false,
-    delete_advisor_session: (args) => demoDeleteAdvisorSession(args),
     dev_ocr_test: () => null,
   };
 

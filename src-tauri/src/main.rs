@@ -1791,6 +1791,11 @@ fn open_folder(kind: String) -> Result<(), String> {
     let dir = match kind.as_str() {
         "reports" => data_dir.join("reports"),
         "updates" => data_dir.join("updates"),
+        "agent" => {
+            let p = core::advisor_runtime::resolve_agent_assets_dir(&data_dir);
+            let _ = std::fs::create_dir_all(&p);
+            p
+        }
         _ => data_dir,
     };
     #[cfg(windows)]
@@ -2008,11 +2013,8 @@ fn main() {
             commands::stop_advisor_engine,
             commands::restart_advisor_engine,
             commands::generate_advisor_daily_report,
-            commands::list_advisor_sessions,
-            commands::get_advisor_session_messages,
-            commands::send_advisor_message,
+            commands::get_external_mcp_info,
             commands::cancel_advisor_run,
-            commands::delete_advisor_session,
             pick_advisor_engine_file,
             install_advisor_engine,
             import_advisor_engine_local,

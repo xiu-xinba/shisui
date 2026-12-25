@@ -1531,9 +1531,38 @@ ol.update-steps-bar li[data-state="done"] { color: var(--label-2); }
 
 #advisor-install-progress:empty,
 #advisor-report-stream:empty,
-#advisor-chat-stream:empty,
+#advisor-mcp-msg:empty,
 #report-msg:empty,
 .cc-workspace-body > .settings-status:empty { display: none; }
+
+.cc-mcp-card { margin-top: 16px; }
+.cc-mcp-snippet-row { align-items: flex-start; }
+.cc-mcp-snippet-ctrl {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  width: 100%;
+}
+.cc-mcp-snippet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cc-mcp-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface-2) 65%, var(--bg));
+  color: var(--label);
+  font: 12px/1.55 var(--mono);
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
+}
 
 /* 独立工作台：私人投顾（VS Code Agent 式左会话轨 + 全高沉浸式对话主区） */
 #main .pane#tab-advisor {

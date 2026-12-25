@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [1.5.7.13] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：落地参考 Open Design 的「薄桌面工作台 + 独立 Agent 能力层 + CLI/桌面双向调用」架构——单安装包随附原生 `shisui-cli.exe`（标准 stdio MCP Server）与热可编辑的独立 `agent/` 技能包，桌面端默认委托 OpenCode + `shisui-cli mcp`，同时移除内置聊天工作台与 `builtin_api` 通道。
+
+### Added
+
+- **原生 `shisui-cli.exe`（CLI + 标准 stdio MCP Server）**：随拾穗桌面安装包同目录部署（零 Node/Python 依赖），提供 `mcp`（7 项只读工具 + 1 项保留客观底账锚点的受控研报回写工具 + 3 项标准 Prompt）、`export-context`、`import-report` 与 `mcp-config`，让 OpenCode / Claude Code / Codex / DSH 等外部宿主与拾穗桌面端双向共享同一套脱敏账本与研报目录。
+- **独立 `shisui-agent/` 技能资产包**：将每日深度研报、盲区审计、私人投顾对话规范与 4 套内置风格解耦为独立目录（安装到 `agent/`，并支持 `%APPDATA%\ashare-quant\agent\` 热覆盖，修改提示词与分析方法论无需重装桌面端）。
+- **外部宿主双调用 MCP 接入卡片**：设置页「Agent 引擎与画像」新增 MCP 配置卡，一键切换并复制 OpenCode / Claude Code / 通用 MCP JSON 配置，支持一键打开独立技能目录；「每日研判」支持一键复制外部 Agent 追问上下文提示词。
+
+### Changed
+
+- **桌面端架构瘦身与 OpenCode MCP 联动**：移除侧边栏自建「私人投顾」聊天室页面与 `builtin_api`（通道 1），桌面端专注数据底座、可视化与研报阅读；OpenCode 沙箱运行时自动开启自定义模型 `tool_call: true` 并原生挂载 `shisui-cli.exe mcp --readonly`。
+
 ## [1.5.7.12] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode v2.6.7 执行投顾/每日研判时未注入拾穗 AI 接口档案导致误用免费模型配额报错（`provider.free-limit` 429），修复 JSONL 错误在 `step_start` 处被截断的问题，并升级常驻服务对接至 OpenCode v2 原生鉴权协议。

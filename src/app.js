@@ -155,15 +155,11 @@ const state = {
     config: null,
     styles: [],
     engines: [],
-    sessions: [],
-    activeSessionId: "",
-    messages: [],
+    mcpInfo: null,
+    mcpHostTab: "opencode",
     selectedStyleId: "",
     reportStream: null,
-    chatStream: null,
     installStream: null,
-    mobilePane: "report",
-    attachedReportDate: "",
     engineBusyId: "",
     styleEditingId: "",
     settingsTab: "engines",
@@ -262,7 +258,6 @@ function applyTheme(name, rerender = true) {
   else if (currentPage === "research") renderResearch();
   else if (currentPage === "compass") renderCompass();
   else if (currentPage === "report") renderReportPage();
-  else if (currentPage === "advisor") renderAdvisorPage();
   else if (currentPage === "settings") renderSettings(state.settingsSection);
 }
 
@@ -448,7 +443,6 @@ const PAGE_META = {
   research: { root: "工作台", title: "研判" },
   compass: { root: "工作台", title: "罗盘" },
   report: { root: "工作台", title: "每日研判" },
-  advisor: { root: "工作台", title: "私人投顾" },
   settings: { root: "系统", title: "设置" },
 };
 const SETTINGS_LABELS = Object.fromEntries(
@@ -537,7 +531,6 @@ async function navigate(page, opts = {}) {
   else if (page === "research") renderResearch();
   else if (page === "compass") renderCompass();
   else if (page === "report") renderReportPage();
-  else if (page === "advisor") renderAdvisorPage();
   else if (page === "settings") renderSettings(section);
 
   const pane = $("#tab-" + page);
@@ -6442,7 +6435,7 @@ function reportReaderCardHtml() {
             <button type="button" id="btn-report-mode-facts" class="${mode === "facts" ? "active" : ""}" aria-pressed="${mode === "facts"}">纯底账</button>
             <button type="button" id="btn-report-mode-raw" class="${mode === "raw" ? "active" : ""}" aria-pressed="${mode === "raw"}">原始 Markdown</button>
           </div>
-          <button type="button" class="btn btn-sm" id="btn-ask-advisor-about-report">${icon("sparkle")}前往私人投顾追问</button>
+          <button type="button" class="btn btn-sm" id="btn-copy-external-agent-prompt">${icon("sparkle")}复制外部 Agent 追问提示</button>
           <button type="button" class="btn btn-quiet btn-sm" id="btn-copy-report">复制全文</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-export-report">${icon("external")}${exportLabel}</button>
         </div>
@@ -6751,10 +6744,6 @@ function initAdvisorStreamOnce() {
       adv.reportStream = AM.reduceStreamState(adv.reportStream, ev);
       refreshAdvisorReportStreamSlot();
     }
-    if (adv.chatStream && adv.chatStream.runId && ev.run_id === adv.chatStream.runId) {
-      adv.chatStream = AM.reduceStreamState(adv.chatStream, ev);
-      refreshAdvisorChatStreamSlot();
-    }
     if (ev.run_id && String(ev.run_id).startsWith("install-")) {
       const rid = String(ev.run_id);
       const base = adv.installStream && adv.installStream.runId === rid
@@ -6772,29 +6761,20 @@ async function ensureAdvisorMetaLoaded(force = false) {
   if (adv.loading) return;
   adv.loading = true;
   try {
-    const [config, styles, engines, sessions] = await Promise.all([
+    const [config, styles, engines, mcpInfo] = await Promise.all([
       inv("get_advisor_config"),
       inv("list_advisor_styles"),
       inv("list_advisor_engines"),
-      inv("list_advisor_sessions", {}),
+      inv("get_external_mcp_info").catch(() => null),
     ]);
     adv.config = config || null;
     adv.styles = Array.isArray(styles) ? styles : [];
     adv.engines = Array.isArray(engines) ? engines : [];
-    adv.sessions = Array.isArray(sessions) ? sessions : [];
+    adv.mcpInfo = mcpInfo || null;
     if (!adv.selectedStyleId && config && config.default_style_id) {
       adv.selectedStyleId = config.default_style_id;
     }
     adv.loaded = true;
-    if (adv.sessions.length && !adv.activeSessionId) {
-      adv.activeSessionId = adv.sessions[0].id;
-      try {
-        const msgs = await inv("get_advisor_session_messages", { session_id: adv.activeSessionId });
-        adv.messages = Array.isArray(msgs) ? msgs : [];
-      } catch (e) {
-        adv.messages = [];
-      }
-    }
   } catch (e) {
     // 保持容错，具体面板展示错误
   } finally {
@@ -6847,12 +6827,6 @@ function refreshAdvisorReportStreamSlot() {
   writeReadOnlyHtml(slot, advisorStreamBannerHtml(state.advisor.reportStream));
 }
 
-function refreshAdvisorChatStreamSlot() {
-  const slot = $("#advisor-chat-stream");
-  if (!slot) return;
-  writeReadOnlyHtml(slot, advisorStreamBannerHtml(state.advisor.chatStream));
-}
-
 function refreshAdvisorInstallProgressSlot() {
   const slot = $("#advisor-install-progress");
   if (!slot) return;
@@ -6871,7 +6845,7 @@ function advisorEngineBarHtml() {
   return `
     <div class="advisor-toolbar" id="advisor-report-bar" data-render-form>
       <div class="advisor-toolbar-left">
-        <button type="button" class="advisor-engine-pill tone-${esc(badge.tone)}" id="btn-jump-advisor-settings" title="前往设置切换或安装 CLI 投顾引擎">
+        <button type="button" class="advisor-engine-pill tone-${esc(badge.tone)}" id="btn-jump-advisor-settings" title="前往设置配置 OpenCode / 外部 Agent 引擎与 MCP 接入">
           <span class="advisor-engine-dot" aria-hidden="true"></span>
           <span>${esc(eng ? eng.name : "OpenCode CLI")}</span>
           <span class="advisor-engine-state">${esc(badge.stateLabel)}</span>
@@ -6892,49 +6866,6 @@ function advisorEngineBarHtml() {
     <div id="advisor-report-stream" data-render-readonly>${advisorStreamBannerHtml(adv.reportStream)}</div>`;
 }
 
-function advisorChatMessagesHtml() {
-  const adv = state.advisor;
-  const ctxDate = adv.attachedReportDate || (state.reportViewer.doc && state.reportViewer.doc.date) || "";
-  if (!adv.messages.length) {
-    const prompts = AM.quickAskPrompts(adv.config && adv.config.profile, ctxDate);
-    return `<div class="adv-welcome">
-      <div class="adv-welcome-head">
-        <h2>私人证券分析师已就位</h2>
-        <p>独立投顾工作台：结合您配置的投资者画像、当前行情与脱敏持仓权重，随时追问今日盘面、组合集中度、估值锚与容易忽略的隐性盲区。所有回答仅作分析参考，不构成投资建议。</p>
-      </div>
-      <div class="adv-quick-grid" role="group" aria-label="快捷追问">
-        ${prompts.map((p, idx) => `<button type="button" class="advisor-quick-chip" data-quick-ask="${idx}"><strong>${esc(p.label)}</strong><span>${esc(p.prompt)}</span></button>`).join("")}
-      </div>
-    </div>`;
-  }
-  return adv.messages
-    .map((m) => AM.buildAdvisorMessageHtml(m, esc, (md) => RM.renderDailyReportMarkdown(md)))
-    .join("");
-}
-
-function refreshAdvisorChatMessagesReadOnly() {
-  const box = $("#advisor-chat-messages");
-  if (!box) return;
-  writeReadOnlyHtml(box, advisorChatMessagesHtml());
-  const scroller = $("#adv-thread") || box;
-  scroller.scrollTop = scroller.scrollHeight;
-  wireAdvisorQuickAskButtons();
-}
-
-function wireAdvisorQuickAskButtons() {
-  const adv = state.advisor;
-  const ctxDate = adv.attachedReportDate || (state.reportViewer.doc && state.reportViewer.doc.date) || "";
-  const quickList = AM.quickAskPrompts(adv.config && adv.config.profile, ctxDate);
-  document.querySelectorAll("#tab-advisor [data-quick-ask]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const item = quickList[Number(btn.dataset.quickAsk)];
-      if (item && typeof window.__shisuiSubmitAdvisorChat === "function") {
-        window.__shisuiSubmitAdvisorChat(item.prompt);
-      }
-    });
-  });
-}
-
 function wireReportAdvisorBar() {
   const adv = state.advisor;
   const setReportMsg = (text, cls = "settings-status") => {
@@ -6951,9 +6882,19 @@ function wireReportAdvisorBar() {
   $("#advisor-style-select")?.addEventListener("change", (ev) => {
     adv.selectedStyleId = String(ev.target.value || "lidaxiao-value");
   });
-  $("#btn-ask-advisor-about-report")?.addEventListener("click", () => {
-    adv.attachedReportDate = (state.reportViewer.doc && state.reportViewer.doc.date) || "";
-    navigate("advisor");
+  $("#btn-copy-external-agent-prompt")?.addEventListener("click", async () => {
+    const docDate = (state.reportViewer.doc && state.reportViewer.doc.date) || "最新一期";
+    const promptText = `请先通过 shisui MCP 读取 ${docDate} 研报（shisui_read_report）、我的脱敏持仓（shisui_get_portfolio）、客观行情快照（shisui_get_market_facts）和投资者画像（shisui_get_investor_profile），结合联网最新宏观与行业信息，帮我逐项拆解这份研报里可能忽略的盲区与反方风险。`;
+    try {
+      await navigator.clipboard.writeText(promptText);
+      const exportMsg = $("#report-export-msg");
+      if (exportMsg) {
+        exportMsg.textContent = "已复制追问提示词，可直接粘贴到 OpenCode / Claude Code / Codex / DSH 等外部 Agent 宿主中继续深度追问。";
+        exportMsg.className = "settings-status ok";
+      }
+    } catch (e) {
+      setReportMsg(`复制失败：${e}`, "settings-status err");
+    }
   });
 
   $("#btn-generate-advisor-report")?.addEventListener("click", async () => {
@@ -6962,11 +6903,11 @@ function wireReportAdvisorBar() {
     if (btn && btn.getAttribute("aria-disabled") === "true") return;
     const runId = `rep-ui-${Date.now()}`;
     adv.reportStream = AM.createStreamState(runId);
-    adv.reportStream.stageLabel = "正在启动 AI 研判引擎生成深度研报…";
+    adv.reportStream.stageLabel = "正在通过 OpenCode + shisui MCP 生成深度研报…";
     if (btn) setBusyButton(btn, true);
     if (cancelBtn) cancelBtn.hidden = false;
     refreshAdvisorReportStreamSlot();
-    setReportMsg("正在结合客观底账与您的画像生成深度研报…", "settings-status");
+    setReportMsg("正在委托外部 Agent CLI 结合客观底账与您的画像生成深度研报…", "settings-status");
     try {
       const res = await inv("generate_advisor_daily_report", {
         date_id: null,
@@ -7006,16 +6947,16 @@ function renderReportPage() {
   initAdvisorStreamOnce();
   const adv = state.advisor;
   const reportDescription = IS_DEMO
-    ? "网页预览展示 AI 深度研报与客观底账阅读演示；多轮追问请前往侧边栏「私人投顾」工作台。"
+    ? "网页预览展示由独立 Agent 生成的深度研报与客观底账阅读演示。"
     : IS_SERVE
-      ? "本地服务模式支持 AI 生成深度研报与阅读导出；CLI 安装与定时任务请在桌面版设置，多轮追问请前往「私人投顾」。"
-      : "以 AI 研判引擎结合客观底账生成每日研报并支持应用内阅读与按需导出；多轮追问请前往侧边栏「私人投顾」工作台。";
+      ? "本地服务模式支持查看与导出研报；CLI 安装、MCP 接入与定时任务请在桌面版设置。"
+      : "默认委托本机 OpenCode + shisui-cli MCP 生成每日深度研报并在软件内排版阅读；多轮私人投顾对话可直接在外部 Agent 宿主挂载同一 MCP 进行。";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
     <section class="rs-card advisor-hero-card">
       <div class="rs-card-head">
-        <span class="rs-card-title">AI 研报生成与引擎</span>
-        <span class="rs-card-sub">深度研报保留客观底账锚点 · 既有规则仅作参考</span>
+        <span class="rs-card-title">Agent 研报委托（默认 OpenCode）</span>
+        <span class="rs-card-sub">自动挂载 shisui-cli MCP · 保留客观底账锚点 · 也支持外部 Agent 写回</span>
       </div>
       ${advisorEngineBarHtml()}
       <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -7034,266 +6975,13 @@ function renderReportPage() {
   }
 }
 
-/* ---------- 独立工作台：私人投顾 ---------- */
-
-function renderAdvisorPage() {
-  const pane = $("#tab-advisor");
-  if (!pane) return;
-  initAdvisorStreamOnce();
-  const adv = state.advisor;
-  const eng = activeAdvisorEngine();
-  const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
-  const styles = adv.styles.length ? adv.styles : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }];
-  const selectedStyle = adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value";
-  const activeSession = adv.sessions.find((s) => s.id === adv.activeSessionId) || null;
-  const ctxDate = adv.attachedReportDate || (activeSession && activeSession.report_date) || "";
-  const busy = Boolean(adv.chatStream && adv.chatStream.busy);
-  const shareAmt = Boolean(adv.config && adv.config.share_absolute_amounts);
-
-  const sessionRowsHtml = adv.sessions.length
-    ? adv.sessions.map((s) => {
-        const active = s.id === adv.activeSessionId;
-        return `<div class="adv-session-row${active ? " active" : ""}">
-          <button type="button" class="adv-session-btn" data-adv-pick-session="${esc(s.id)}" aria-current="${active ? "true" : "false"}">
-            <span class="adv-session-title">${esc(s.title)}</span>
-            <span class="adv-session-meta">${esc(s.report_date || (s.updated_at || "").slice(0, 10) || "随时对话")}</span>
-          </button>
-          <button type="button" class="adv-session-del" data-adv-del-session="${esc(s.id)}" title="删除对话" aria-label="删除对话 ${esc(s.title)}">${icon("trash")}</button>
-        </div>`;
-      }).join("")
-    : `<div class="adv-session-empty">暂无历史对话。<br>发送首条追问将自动创建持久化会话。</div>`;
-
-  pane.innerHTML = `
-    <div class="advisor-workbench">
-      <aside class="adv-rail" aria-label="私人投顾对话会话">
-        <div class="adv-rail-head">
-          <h2>私人投顾</h2>
-          <button type="button" class="btn btn-sm" id="btn-new-advisor-session">+ 新对话</button>
-        </div>
-        <div class="adv-session-list" id="advisor-session-list" data-render-readonly>${sessionRowsHtml}</div>
-        <div class="adv-rail-foot" data-render-form>
-          <button type="button" class="advisor-engine-pill tone-${esc(badge.tone)}" id="btn-adv-jump-settings" title="前往「设置 → 投顾引擎与画像」切换或安装 CLI 引擎">
-            <span class="advisor-engine-dot" aria-hidden="true"></span>
-            <span>${esc(advisorShortEngineName(eng || { id: "opencode", name: "OpenCode" }))}</span>
-            <span class="advisor-engine-state">${esc(badge.stateLabel)}</span>
-          </button>
-          <label class="adv-rail-style">
-            <span>顾问风格</span>
-            <select id="advisor-workbench-style" class="report-reader-select" aria-label="选择私人投顾风格">
-              ${styles.map((s) => `<option value="${esc(s.id)}"${s.id === selectedStyle ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
-            </select>
-          </label>
-          <div class="adv-rail-privacy">${shareAmt ? "已开启持仓金额共享（可在设置关闭）" : "默认隐私保护：仅传持仓权重与盈亏百分比，不传绝对金额"}</div>
-        </div>
-      </aside>
-
-      <section class="adv-main" aria-label="私人投顾对话区">
-        <header class="adv-main-head">
-          <div class="adv-main-title-group">
-            <h1>${esc(activeSession ? activeSession.title : "新对话")}</h1>
-            ${IS_DEMO ? `<span class="page-badge">演示数据</span>` : ""}
-            ${ctxDate ? `<span class="adv-context-chip">已关联研报 ${esc(ctxDate)}<button type="button" id="btn-adv-open-report">查看研报</button><button type="button" id="btn-adv-clear-report" aria-label="取消关联研报">×</button></span>` : ""}
-          </div>
-          <div class="adv-main-head-acts">
-            <button type="button" class="btn btn-quiet btn-sm" id="btn-adv-head-settings">引擎与画像设置</button>
-          </div>
-        </header>
-
-        <div class="adv-mobile-bar" data-render-form>
-          <select id="advisor-session-select" class="report-reader-select" aria-label="切换投顾对话会话">
-            <option value="">新对话（随时开聊）</option>
-            ${adv.sessions.map((s) => `<option value="${esc(s.id)}"${s.id === adv.activeSessionId ? " selected" : ""}>${esc(s.title)}</option>`).join("")}
-          </select>
-          <button type="button" class="btn btn-sm" id="btn-mobile-new-session">新对话</button>
-          <button type="button" class="btn btn-sm" id="btn-mobile-del-session"${adv.activeSessionId ? "" : ' aria-disabled="true"'}>删除</button>
-        </div>
-
-        <div class="adv-thread" id="adv-thread">
-          <div class="adv-thread-inner">
-            <div id="advisor-chat-messages" data-render-readonly>${advisorChatMessagesHtml()}</div>
-            <div id="advisor-chat-stream" data-render-readonly>${advisorStreamBannerHtml(adv.chatStream)}</div>
-          </div>
-        </div>
-
-        <div class="adv-composer-wrap">
-          <form class="advisor-chat-form" id="advisor-chat-form" data-render-form>
-            <textarea id="advisor-chat-input" rows="2" placeholder="向私人投顾提问（如：我这组合最容易忽略什么盲区？Enter 发送，Shift+Enter 换行）" aria-label="输入投顾追问"></textarea>
-            <div class="advisor-chat-form-actions">
-              <span class="settings-status" id="advisor-chat-msg" role="status" aria-live="polite"></span>
-              <button type="button" class="btn btn-sm" id="btn-cancel-advisor-chat"${busy ? "" : " hidden"}>停止</button>
-              <button type="submit" class="btn btn-primary btn-sm" id="btn-send-advisor-msg"${busyAttrs(busy)}>发送追问</button>
-            </div>
-          </form>
-        </div>
-      </section>
-    </div>`;
-
-  wireAdvisorPage();
-  if (!adv.loaded) {
-    ensureAdvisorMetaLoaded().then(() => {
-      if (currentPage === "advisor") renderAdvisorPage();
-    });
-  }
-}
-
-function wireAdvisorPage() {
-  const adv = state.advisor;
-  const setChatMsg = (text, cls = "settings-status") => {
-    const el = $("#advisor-chat-msg");
-    if (el && el.isConnected) {
-      el.textContent = text;
-      el.className = cls;
-    }
-  };
-
-  const openSettings = () => navigate("settings", { section: "advisor" });
-  $("#btn-adv-jump-settings")?.addEventListener("click", openSettings);
-  $("#btn-adv-head-settings")?.addEventListener("click", openSettings);
-  $("#advisor-workbench-style")?.addEventListener("change", (ev) => {
-    adv.selectedStyleId = String(ev.target.value || "lidaxiao-value");
-  });
-  $("#btn-adv-open-report")?.addEventListener("click", () => navigate("report"));
-  $("#btn-adv-clear-report")?.addEventListener("click", () => {
-    adv.attachedReportDate = "";
-    renderAdvisorPage();
-  });
-
-  const startNewSession = () => {
-    adv.activeSessionId = "";
-    adv.messages = [];
-    renderAdvisorPage();
-    $("#advisor-chat-input")?.focus();
-  };
-  $("#btn-new-advisor-session")?.addEventListener("click", startNewSession);
-  $("#btn-mobile-new-session")?.addEventListener("click", startNewSession);
-
-  const pickSession = async (sid) => {
-    adv.activeSessionId = sid;
-    if (!sid) {
-      adv.messages = [];
-      renderAdvisorPage();
-      return;
-    }
-    try {
-      const msgs = await inv("get_advisor_session_messages", { session_id: sid });
-      adv.messages = Array.isArray(msgs) ? msgs : [];
-      if (currentPage === "advisor") renderAdvisorPage();
-    } catch (e) {
-      setChatMsg(`读取会话失败：${e}`, "settings-status err");
-    }
-  };
-
-  document.querySelectorAll("[data-adv-pick-session]").forEach((btn) => {
-    btn.addEventListener("click", () => pickSession(btn.dataset.advPickSession || ""));
-  });
-  $("#advisor-session-select")?.addEventListener("change", (ev) => {
-    pickSession(String(ev.target.value || ""));
-  });
-
-  const deleteSession = async (sid) => {
-    if (!sid) return;
-    try {
-      await inv("delete_advisor_session", { session_id: sid });
-      if (adv.activeSessionId === sid) {
-        adv.activeSessionId = "";
-        adv.messages = [];
-      }
-      await ensureAdvisorMetaLoaded(true);
-      if (currentPage === "advisor") renderAdvisorPage();
-    } catch (e) {
-      setChatMsg(`删除会话失败：${e}`, "settings-status err");
-    }
-  };
-  document.querySelectorAll("[data-adv-del-session]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      deleteSession(btn.dataset.advDelSession || "");
-    });
-  });
-  $("#btn-mobile-del-session")?.addEventListener("click", () => {
-    if (adv.activeSessionId) deleteSession(adv.activeSessionId);
-  });
-
-  const submitChat = async (rawText) => {
-    const text = String(rawText || "").trim();
-    if (!text) return;
-    const sendBtn = $("#btn-send-advisor-msg");
-    const cancelBtn = $("#btn-cancel-advisor-chat");
-    const input = $("#advisor-chat-input");
-    if (sendBtn && sendBtn.getAttribute("aria-disabled") === "true") return;
-    const runId = `chat-ui-${Date.now()}`;
-    adv.chatStream = AM.createStreamState(runId);
-    adv.chatStream.stageLabel = "私人投顾正在结合你的画像与持仓分析…";
-    if (sendBtn) setBusyButton(sendBtn, true);
-    if (cancelBtn) cancelBtn.hidden = false;
-    if (input) input.value = "";
-    const prevMessages = adv.messages.slice();
-    adv.messages = [...adv.messages, { role: "user", content: text, created_at: new Date().toISOString() }];
-    refreshAdvisorChatMessagesReadOnly();
-    refreshAdvisorChatStreamSlot();
-    setChatMsg("");
-    try {
-      const res = await inv("send_advisor_message", {
-        session_id: adv.activeSessionId || null,
-        report_date: adv.attachedReportDate || null,
-        engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
-        style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
-        content: text,
-        run_id: runId,
-      });
-      adv.chatStream = AM.reduceStreamState(adv.chatStream, { kind: "done", run_id: runId, text: "" });
-      refreshAdvisorChatStreamSlot();
-      if (res && res.session) {
-        adv.activeSessionId = res.session.id;
-        const msgs = await inv("get_advisor_session_messages", { session_id: res.session.id });
-        adv.messages = Array.isArray(msgs) ? msgs : adv.messages;
-        const sessions = await inv("list_advisor_sessions", {});
-        adv.sessions = Array.isArray(sessions) ? sessions : adv.sessions;
-        if (currentPage === "advisor") renderAdvisorPage();
-        return;
-      }
-      refreshAdvisorChatMessagesReadOnly();
-    } catch (e) {
-      adv.messages = prevMessages;
-      refreshAdvisorChatMessagesReadOnly();
-      if (input && input.isConnected && !input.value) input.value = text;
-      adv.chatStream = AM.reduceStreamState(adv.chatStream, { kind: "error", run_id: runId, message: String(e) });
-      refreshAdvisorChatStreamSlot();
-      setChatMsg(`发送失败：${e}`, "settings-status err");
-    } finally {
-      if (sendBtn && sendBtn.isConnected) setBusyButton(sendBtn, false);
-      if (cancelBtn && cancelBtn.isConnected) cancelBtn.hidden = true;
-    }
-  };
-
-  window.__shisuiSubmitAdvisorChat = submitChat;
-
-  $("#advisor-chat-form")?.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const input = $("#advisor-chat-input");
-    submitChat(input ? input.value : "");
-  });
-  $("#advisor-chat-input")?.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey) {
-      ev.preventDefault();
-      submitChat(ev.currentTarget.value);
-    }
-  });
-  $("#btn-cancel-advisor-chat")?.addEventListener("click", () => {
-    const rid = adv.chatStream && adv.chatStream.runId;
-    if (rid) inv("cancel_advisor_run", { run_id: rid }).catch(() => {});
-  });
-  wireAdvisorQuickAskButtons();
-}
-
-/* ---------- 设置页：投顾引擎与画像（CC Switch 式工作台布局） ---------- */
+/* ---------- 设置页：Agent 引擎与画像（CC Switch + Open Design 双调用工作台） ---------- */
 
 function advisorShortEngineName(eng) {
   const id = String((eng && eng.id) || "");
   if (id === "opencode") return "OpenCode";
   if (id === "omp") return "OMP";
   if (id === "custom_cli") return "自定义 CLI";
-  if (id === "builtin_api") return "内置 AI 接口";
   return (eng && eng.name) || id;
 }
 
@@ -7301,7 +6989,6 @@ function advisorSourceLabel(kind) {
   if (kind === "managed") return "拾穗受管目录";
   if (kind === "system") return "本机系统 PATH";
   if (kind === "custom") return "自定义路径";
-  if (kind === "builtin") return "内置 OpenAI 兼容接口";
   return "尚未安装";
 }
 
@@ -7311,6 +6998,71 @@ function advisorSelectedEngine() {
   if (!engines.length) return null;
   const wanted = adv.selectedEngineId || (adv.config && adv.config.default_engine_id) || "opencode";
   return engines.find((e) => e.id === wanted) || engines[0];
+}
+
+function externalMcpCardHtml() {
+  const adv = state.advisor;
+  const info = adv.mcpInfo;
+  if (!info) return "";
+  const host = ["opencode", "claude", "generic"].includes(adv.mcpHostTab) ? adv.mcpHostTab : "opencode";
+  const snippet = host === "opencode"
+    ? info.opencode_mcp_json
+    : host === "claude"
+      ? info.claude_mcp_json
+      : info.generic_mcp_json;
+  return `
+    <section class="cc-engine-stage cc-mcp-card" aria-label="外部 Agent 宿主双调用 MCP 配置">
+      <header class="cc-stage-head">
+        <div class="cc-stage-title-group">
+          <div class="cc-stage-title-row">
+            <h3>外部宿主双调用（MCP + 独立技能包）</h3>
+            <span class="chip ${info.cli_available ? "chip-ok" : "chip-warn"}">${info.cli_available ? "shisui-cli 已就绪" : "待随正式包部署"}</span>
+          </div>
+          <p class="cc-stage-desc">同一份本地账本与技能资产同时服务于拾穗桌面端和外部终端宿主（OpenCode / Claude Code / Codex / DSH），无需多下载第二套软件。</p>
+        </div>
+        <div class="cc-stage-switch">
+          ${IS_TAURI ? `<button type="button" class="btn btn-quiet btn-sm" id="btn-open-agent-dir">${icon("external")}打开技能目录</button>` : ""}
+        </div>
+      </header>
+      <div class="cc-config-rows">
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>本地 MCP 桥接程序</strong>
+            <span>随拾穗桌面端同目录安装，标准 stdio 协议（零外网监听）</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <code class="cc-path-code" title="${esc(info.cli_path)}">${esc(info.cli_path)}</code>
+          </div>
+        </div>
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>独立技能资产目录</strong>
+            <span>修改 Markdown 技能或风格后立即生效，无需重装拾穗</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <code class="cc-path-code" title="${esc(info.agent_dir)}">${esc(info.agent_dir)}</code>
+          </div>
+        </div>
+        <div class="cc-config-row cc-mcp-snippet-row">
+          <div class="cc-config-label">
+            <strong>外部宿主接入配置</strong>
+            <span>复制到对应宿主配置即可在终端内直接读账本、多轮追问并回写每日研报</span>
+          </div>
+          <div class="cc-config-ctrl cc-mcp-snippet-ctrl">
+            <div class="cc-mcp-snippet-bar">
+              <div class="theme-choice segmented cc-cred-seg" role="tablist" aria-label="选择外部 Agent 宿主格式">
+                <button type="button" role="tab" data-mcp-host="opencode" class="${host === "opencode" ? "active" : ""}" aria-selected="${host === "opencode"}">OpenCode</button>
+                <button type="button" role="tab" data-mcp-host="claude" class="${host === "claude" ? "active" : ""}" aria-selected="${host === "claude"}">Claude Code</button>
+                <button type="button" role="tab" data-mcp-host="generic" class="${host === "generic" ? "active" : ""}" aria-selected="${host === "generic"}">通用 MCP (Codex / DSH)</button>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp-snippet">复制配置 JSON</button>
+            </div>
+            <pre class="cc-mcp-pre" id="cc-mcp-snippet-pre" data-render-readonly>${esc(snippet || "")}</pre>
+            <div class="settings-status" id="advisor-mcp-msg" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+    </section>`;
 }
 
 function advisorEnginesWorkspaceHtml() {
@@ -7329,7 +7081,7 @@ function advisorEnginesWorkspaceHtml() {
 
   const switcherHtml = `
     <div class="cc-switcher-bar">
-      <div class="cc-app-switcher" role="tablist" aria-label="选择要配置的投顾引擎">
+      <div class="cc-app-switcher" role="tablist" aria-label="选择要配置的外部 CLI 引擎">
         ${engines.map((item) => {
           const itemBadge = AM.engineBadgeModel(item, { isDesktop: IS_TAURI });
           const selected = item.id === eng.id;
@@ -7360,9 +7112,6 @@ function advisorEnginesWorkspaceHtml() {
   if (eng.source_kind === "managed") {
     lifecycleBtns.push(`<button type="button" class="btn btn-ghost btn-sm" data-eng-action="uninstall" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canUninstall)}>卸载受管包</button>`);
   }
-  if (eng.id === "builtin_api") {
-    lifecycleBtns.push(`<button type="button" class="btn btn-quiet btn-sm" id="btn-jump-ai-providers">前往「AI 模型与额度」配置档案</button>`);
-  }
 
   return `
     ${switcherHtml}
@@ -7386,10 +7135,10 @@ function advisorEnginesWorkspaceHtml() {
         </div>
       </header>
 
-      ${lifecycleBtns.length || (!IS_TAURI && eng.id !== "builtin_api") ? `
+      ${lifecycleBtns.length || !IS_TAURI ? `
       <div class="cc-lifecycle-bar">
         ${lifecycleBtns.length ? `<div class="cc-lifecycle-actions">${lifecycleBtns.join("")}</div>` : ""}
-        ${!IS_TAURI && eng.id !== "builtin_api" ? `<span class="advisor-desktop-hint">${esc(badge.desktopOnlyInstallHint)}</span>` : ""}
+        ${!IS_TAURI ? `<span class="advisor-desktop-hint">${esc(badge.desktopOnlyInstallHint)}</span>` : ""}
       </div>` : ""}
 
       <div class="cc-config-rows" data-render-form>
@@ -7406,11 +7155,10 @@ function advisorEnginesWorkspaceHtml() {
                 </div>`
               : eng.binary_path
                 ? `<code class="cc-path-code" title="${esc(eng.binary_path)}">${esc(eng.binary_path)}</code>`
-                : `<span class="cc-muted-val">${eng.id === "builtin_api" ? "直接复用拾穗内置 HTTP 客户端，无需外部可执行文件" : "尚未安装，可点击上方「一键校验安装」或「离线导入包…」"}</span>`}
+                : `<span class="cc-muted-val">尚未安装，可点击上方「一键校验安装」或「离线导入包…」</span>`}
           </div>
         </div>
 
-        ${eng.id !== "builtin_api" ? `
         <div class="cc-config-row">
           <div class="cc-config-label">
             <strong>模型凭据来源</strong>
@@ -7422,7 +7170,7 @@ function advisorEnginesWorkspaceHtml() {
               <button type="button" data-eng-cred-btn="engine_native" data-eng-id="${esc(eng.id)}" class="${credMode === "engine_native" ? "active" : ""}" aria-pressed="${credMode === "engine_native"}">复用 CLI 原生登录</button>
             </div>
           </div>
-        </div>` : ""}
+        </div>
 
         ${eng.id === "opencode" ? `
         <div class="cc-config-row">
@@ -7435,7 +7183,7 @@ function advisorEnginesWorkspaceHtml() {
               <span class="chip chip-ok">bash: deny</span>
               <span class="chip chip-ok">edit: deny</span>
               <span class="chip chip-ok">write: deny</span>
-              <span class="chip chip-info">挂载 shisui-advisor 只读插件</span>
+              <span class="chip chip-info">自动挂载 shisui-cli MCP</span>
             </div>
           </div>
         </div>` : ""}
@@ -7469,7 +7217,8 @@ function advisorEnginesWorkspaceHtml() {
           </div>
         </div>` : ""}
       </div>
-    </section>`;
+    </section>
+    ${externalMcpCardHtml()}`;
 }
 
 function advisorProfileWorkspaceHtml(cfg) {
@@ -7648,13 +7397,13 @@ function renderAdvisorSettingsPanel(panel) {
     engines: {},
   };
   const tab = ["engines", "profile", "styles"].includes(adv.settingsTab) ? adv.settingsTab : "engines";
-  const engineCount = (adv.engines || []).length || 4;
+  const engineCount = (adv.engines || []).length || 3;
   const styleCount = (adv.styles || []).length || 4;
 
   panel.innerHTML = `
-    ${settingsPageHead("投顾引擎与画像", "统一管理本地 CLI 投顾引擎、模型凭据同步、投资者画像隐私边界与顾问风格库。", "服务与数据")}
-    <div class="cc-subtabs" role="tablist" aria-label="投顾设置工作区">
-      <button type="button" role="tab" class="cc-subtab${tab === "engines" ? " active" : ""}" data-adv-tab="engines" aria-selected="${tab === "engines"}">CLI 引擎 <span class="cc-tab-count num">${engineCount}</span></button>
+    ${settingsPageHead("Agent 引擎与画像", "默认委托 OpenCode CLI 并通过 shisui-cli MCP 实现桌面端与外部终端双向调用，统一管理投资者画像与风格库。", "服务与数据")}
+    <div class="cc-subtabs" role="tablist" aria-label="Agent 设置工作区">
+      <button type="button" role="tab" class="cc-subtab${tab === "engines" ? " active" : ""}" data-adv-tab="engines" aria-selected="${tab === "engines"}">CLI 引擎与 MCP <span class="cc-tab-count num">${engineCount}</span></button>
       <button type="button" role="tab" class="cc-subtab${tab === "profile" ? " active" : ""}" data-adv-tab="profile" aria-selected="${tab === "profile"}">投资者画像与隐私</button>
       <button type="button" role="tab" class="cc-subtab${tab === "styles" ? " active" : ""}" data-adv-tab="styles" aria-selected="${tab === "styles"}">顾问风格库 <span class="cc-tab-count num">${styleCount}</span></button>
     </div>
@@ -7727,15 +7476,48 @@ function wireAdvisorSettingsPanel(panel) {
     });
   });
 
-  $("#btn-jump-ai-providers")?.addEventListener("click", () => {
-    selectSettingsSection("ai");
+  panel.querySelectorAll("[data-mcp-host]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.mcpHost;
+      if (next && next !== adv.mcpHostTab) {
+        adv.mcpHostTab = next;
+        renderAdvisorSettingsPanel(panel);
+      }
+    });
+  });
+
+  $("#btn-copy-mcp-snippet")?.addEventListener("click", async () => {
+    const pre = $("#cc-mcp-snippet-pre");
+    const msg = $("#advisor-mcp-msg");
+    if (!pre) return;
+    try {
+      await navigator.clipboard.writeText(pre.textContent || "");
+      if (msg) {
+        msg.textContent = "已复制 MCP 配置 JSON，粘贴到外部 Agent 宿主配置文件后重启即可连接拾穗账本。";
+        msg.className = "settings-status ok";
+      }
+    } catch (e) {
+      if (msg) {
+        msg.textContent = `复制失败：${e}`;
+        msg.className = "settings-status err";
+      }
+    }
+  });
+
+  $("#btn-open-agent-dir")?.addEventListener("click", () => {
+    inv("open_folder", { kind: "agent" }).catch((e) => setEngMsg(`打开技能目录失败：${e}`, "settings-status err"));
   });
 
   const refreshEngines = async () => {
     try {
-      const [cfg, engines] = await Promise.all([inv("get_advisor_config"), inv("list_advisor_engines")]);
+      const [cfg, engines, mcpInfo] = await Promise.all([
+        inv("get_advisor_config"),
+        inv("list_advisor_engines"),
+        inv("get_external_mcp_info").catch(() => null),
+      ]);
       adv.config = cfg;
       adv.engines = Array.isArray(engines) ? engines : [];
+      adv.mcpInfo = mcpInfo || adv.mcpInfo;
       if (currentPage === "settings" && state.settingsSection === "advisor") {
         renderAdvisorSettingsPanel(panel);
       }

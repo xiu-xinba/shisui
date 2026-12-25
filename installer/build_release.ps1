@@ -20,6 +20,8 @@ $srcTauri = Join-Path $root "src-tauri"
 $updatePubKey = Join-Path $srcTauri "update_signing_pub.hex"
 $targetExe = Join-Path $srcTauri "target\release\shisui.exe"
 $targetHelper = Join-Path $srcTauri "target\release\shisui-setup-helper.exe"
+$targetCli = Join-Path $srcTauri "target\release\shisui-cli.exe"
+$agentSource = Join-Path $root "shisui-agent"
 $ocrSource = Join-Path $root "assets\ocr"
 $noticesSource = Join-Path $root "THIRD_PARTY_NOTICES.md"
 $licensesSource = Join-Path $root "licenses"
@@ -102,10 +104,11 @@ try {
 
     $readmeSource = Join-Path $installerDir "payload\README.txt"
     $dailySource = Join-Path $installerDir "payload\daily_report.cmd"
-    foreach ($path in @($readmeSource, $dailySource, $noticesSource, $licensesSource, $targetHelper, $makensis)) {
+    foreach ($path in @($readmeSource, $dailySource, $noticesSource, $licensesSource, $targetHelper, $targetCli, $makensis)) {
         if (-not (Test-Path -LiteralPath $path)) { throw "缺少发布所需文件：$path" }
     }
     if (-not (Test-Path -LiteralPath $ocrSource -PathType Container)) { throw "缺少 OCR 资产目录：$ocrSource" }
+    if (-not (Test-Path -LiteralPath $agentSource -PathType Container)) { throw "缺少独立 Agent 技能资产目录：$agentSource" }
     if (-not (Test-Path -LiteralPath $licensesSource -PathType Container)) { throw "缺少 licenses 目录：$licensesSource" }
 
     Remove-InsideDist $stageDir "staging"
@@ -116,11 +119,15 @@ try {
 
     Copy-Item -LiteralPath $targetExe -Destination (Join-Path $stageDir "Shisui.exe") -Force
     Copy-Item -LiteralPath $targetHelper -Destination (Join-Path $stageDir "shisui-setup-helper.exe") -Force
+    Copy-Item -LiteralPath $targetCli -Destination (Join-Path $stageDir "shisui-cli.exe") -Force
+    Copy-Item -LiteralPath $agentSource -Destination (Join-Path $stageDir "agent") -Recurse -Force
     $targetHash = Get-Sha256 $targetExe
     $helperHash = Get-Sha256 $targetHelper
+    $cliHash = Get-Sha256 $targetCli
     $payloadHash = Get-Sha256 (Join-Path $stageDir "Shisui.exe")
     if ($targetHash -ne $payloadHash) { throw "dist exe 与 target/release exe 哈希不一致" }
     if ($helperHash -ne (Get-Sha256 (Join-Path $stageDir "shisui-setup-helper.exe"))) { throw "原生 helper 与 target/release helper 哈希不一致" }
+    if ($cliHash -ne (Get-Sha256 (Join-Path $stageDir "shisui-cli.exe"))) { throw "独立 CLI/MCP 与 target/release shisui-cli.exe 哈希不一致" }
 
     $ocrDest = Join-Path $stageDir "assets\ocr"
     Copy-Item -LiteralPath $ocrSource -Destination $ocrDest -Recurse -Force
@@ -356,6 +363,9 @@ try {
     $archiveHelper = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File -Filter "shisui-setup-helper.exe" | Select-Object -First 1
     if (-not $archiveHelper) { throw "安装包归档内未找到 shisui-setup-helper.exe" }
     if ((Get-Sha256 $archiveHelper.FullName) -ne $helperHash) { throw "安装包内嵌原生 helper 与 payload 不一致" }
+    $archiveCli = Get-ChildItem -LiteralPath $archiveCheckDir -Recurse -File -Filter "shisui-cli.exe" | Select-Object -First 1
+    if (-not $archiveCli) { throw "安装包归档内未找到 shisui-cli.exe" }
+    if ((Get-Sha256 $archiveCli.FullName) -ne $cliHash) { throw "安装包内嵌 shisui-cli.exe 与 payload 不一致" }
     foreach ($rel in $installedFiles) {
         $src = Join-Path $stageDir $rel
         $found = Join-Path $archiveCheckDir $rel
@@ -384,10 +394,10 @@ try {
     if ($archiveDirs.Count -ne $sortedDirs.Count -or -not $archiveDirSet.SetEquals([string[]]$sortedDirs)) {
         throw "归档 .shisui-dirs 与 payload install-dirs.txt 集合不一致（archive=$($archiveDirs.Count) expected=$($sortedDirs.Count)）"
     }
-    foreach ($reqFile in @("Shisui.exe", "shisui-setup-helper.exe", "THIRD_PARTY_NOTICES.md")) {
+    foreach ($reqFile in @("Shisui.exe", "shisui-setup-helper.exe", "shisui-cli.exe", "THIRD_PARTY_NOTICES.md")) {
         if (-not $archiveFileSet.Contains($reqFile)) { throw "归档 .shisui-files 缺少必需项：$reqFile" }
     }
-    foreach ($reqDir in @("assets", "licenses")) {
+    foreach ($reqDir in @("agent", "assets", "licenses")) {
         if (-not $archiveDirSet.Contains($reqDir)) { throw "归档 .shisui-dirs 缺少必需项：$reqDir" }
     }
     $lastFile = $archiveFiles[-1]
@@ -421,6 +431,7 @@ try {
         target_exe_sha256 = $targetHash
         payload_exe_sha256 = $payloadHash
         helper_exe_sha256 = $helperHash
+        cli_exe_sha256 = $cliHash
         setup_name = (Split-Path -Leaf $setupPath)
         sha256 = $tempSetupHash
         setup_size = $tempSetupSize

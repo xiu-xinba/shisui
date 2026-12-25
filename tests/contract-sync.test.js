@@ -775,11 +775,7 @@ test("投顾多词参数 Tauri 命令统一声明 snake_case 契约，避免桌�
     "stop_advisor_engine",
     "restart_advisor_engine",
     "generate_advisor_daily_report",
-    "list_advisor_sessions",
-    "get_advisor_session_messages",
-    "send_advisor_message",
     "cancel_advisor_run",
-    "delete_advisor_session",
   ]) {
     const re = new RegExp(`wrapper_snake!\\(\\s*${fnName}\\b`);
     assert.match(commandsText, re, `commands.rs ${fnName} 必须通过 wrapper_snake! 导出以匹配前端 snake_case 参数`);
