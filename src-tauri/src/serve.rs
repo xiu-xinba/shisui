@@ -341,7 +341,9 @@ async fn static_file(cfg: &ServeConfig, path: &str) -> Response<ServeBody> {
             cfg.token
         );
         if cfg.presence.is_some() {
-            meta.push_str("<meta name=\"shisui-serve-presence\" content=\"1\"><script src=\"/serve-presence.js\" defer></script>");
+            // 不启用 defer：bridge.js 在 body 末尾加载时会先读取并删除 token meta；
+            // presence 必须在它之前同步执行并捕获 token，否则真实浏览器中永不连接、服务无法自动退出。
+            meta.push_str("<meta name=\"shisui-serve-presence\" content=\"1\"><script src=\"/serve-presence.js\"></script>");
         }
         html = match html.find("</head>") {
             Some(idx) => {
@@ -2144,7 +2146,7 @@ Host: 127.0.0.1
         let mut files = std::collections::HashMap::new();
         files.insert(
             "index.html".to_string(),
-            b"<!doctype html><html><head><title>x</title></head><body>ok</body></html>".to_vec(),
+            b"<!doctype html><html><head><title>x</title></head><body>ok<script src=\"bridge.js\"></script></body></html>".to_vec(),
         );
         files.insert("serve-presence.js".to_string(), b"/* presence */".to_vec());
         files.insert("app.js".to_string(), b"window.x=1;".to_vec());
@@ -2164,7 +2166,10 @@ Host: 127.0.0.1
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains("shisui-serve-token\" content=\"test-token\""), "token meta 应注入：{html}");
         assert!(html.contains("name=\"shisui-serve-presence\""), "网页模式应注入 presence meta：{html}");
-        assert!(html.contains("src=\"/serve-presence.js\""), "网页模式应注入 presence 脚本：{html}");
+        assert!(html.contains("<script src=\"/serve-presence.js\"></script>"), "网页模式应注入同步 presence 脚本（不能 defer）：{html}");
+        let presence_pos = html.find("serve-presence.js").expect("presence script position");
+        let bridge_pos = html.find("bridge.js").expect("bridge script position");
+        assert!(presence_pos < bridge_pos, "presence 必须先于 bridge.js 执行：{html}");
         assert!(!html.contains("http://") && !html.contains("token="), "token 不得出现在 URL 中：{html}");
 
         let manual = web_test_cfg(asset_fixture(), false);
