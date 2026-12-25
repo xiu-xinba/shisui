@@ -1189,13 +1189,9 @@ fn read_bounded_with_progress<R: std::io::Read>(
         }
         out.extend_from_slice(&buf[..n]);
 
-        let pct = total_bytes.and_then(|tot| {
-            if tot == 0 {
-                None
-            } else {
-                Some(((downloaded.saturating_mul(100)) / tot).min(100) as u8)
-            }
-        });
+        let pct = total_bytes
+            .and_then(|tot| downloaded.saturating_mul(100).checked_div(tot))
+            .map(|p| p.min(100) as u8);
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let speed_bps = if elapsed_ms >= 200 {
             Some(downloaded.saturating_mul(1000) / elapsed_ms.max(1))
