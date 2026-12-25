@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [1.5.7.6] - 2026-12-25
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：落地拾穗私人投顾与多 CLI Agent 接入（M1），新增 CC Switch 式多引擎管理、独立只读插件 `shisui-advisor`、4 套顾问风格库及每日研判双核工作台。
+
+### Added
+
+- **多 CLI 投顾引擎管理（设置 →「投顾引擎与画像」）**：默认推荐 **OpenCode**（强制只读沙箱 `bash/edit/write=deny` + 独立插件 + Win32 Job Object 托管），同时支持 **OMP (`oh-my-pi`)**、**自定义 CLI（内置 DSH 无头预设）** 及零安装 **内置 AI 接口** 兜底；桌面端支持官方 GitHub Releases HTTPS 白名单 + 官方 SHA-256 校验 + Zip Slip 防护的一键安装/升级，以及离线本地 `.zip`/`.exe` 导入与卸载。
+- **独立可复用插件 `plugins/shisui-advisor/` 与 4 套内置风格库**：内置「李大霄书籍稳健价值风（默认）」「新手白话启蒙风」「均衡防守与配置风」「宏观政策与景气追踪风」及自定义 Markdown 风格库，强制附带「你可能没注意到的风险与反方视角」与合规免责声明；既有本地规则明确标注 `advisory_only`。
+- **每日研判双核工作台**：宽屏（≥1280px）左侧 62% 研报阅读（通过 `<!-- shisui-facts-anchor -->` 锚点在「深度研报 / 纯底账 / 原始 Markdown」间无损切换）+ 右侧 38% 持久化多轮私人投顾追问（周末/无研报时亦可随时开聊），窄屏（<1280px）切换为顶部双页签；新增受 token/Host/Origin 鉴权的 `GET /api/advisor-stream` SSE 与 Tauri `advisor-stream` 流式通道。
+- **SQLite Schema v4 与默认隐私脱敏**：自动备份 `shisui.db.pre-v4.bak` 后幂等迁移新增 `advisor_config` / `advisor_sessions` / `advisor_messages`；默认仅向 AI 传递持仓比例与盈亏百分比，绝不外发持仓份额与具体金额（用户可在设置中显式开启）；`--serve-web` 硬拦截桌面专有安装命令与 `save_advisor_config` 敏感路径/模板/风险确认注入。
+
 ## [1.5.7.5] - 2026-12-25
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复桌面单写者锁前置时机与网页版多标签 HTTP/1.1 连接池耗尽风险，并重设全局四角色字体体系。
