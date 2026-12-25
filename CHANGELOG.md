@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [1.5.7.5] - 2026-12-25
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复桌面单写者锁前置时机与网页版多标签 HTTP/1.1 连接池耗尽风险，并重设全局四角色字体体系。
+
+### Fixed
+
+- **桌面版数据目录单写者锁前置**：将 `.serve.lock` 获取改由独立 Tauri 插件在 `tauri_plugin_single_instance` 之后、窗口/WebView2 与 `.setup()` 之前执行，避免 `--serve-web` 运行期间启动桌面版提前触发 DB 播种、预览清理、建窗闪现或托盘残留；`scripts/test_serve_web.ps1 -TestDesktopConflict` 新增 `.setup()` 隔离探针断言并在退出后自动清理临时测试目录。
+- **网页版多标签 presence 连接池防耗尽**：`src/serve-presence.js` 启动时立即提取字符串 token 副本，并通过 Web Locks（`ifAvailable` 探测 + leader 接管）协调同浏览器配置多标签稳态共享 1 条 SSE presence 流，防止 6+ 标签页占满 HTTP/1.1 同源并发连接槽导致 `/api/invoke` 卡死；新增 2 项 Node 回归测试。
+- **文档与报告整理**：同步 `DESIGN.md` 的字体体系、侧栏日期、设置导航宽度及研判 5 页签描述；对 1.5.7.2/1.5.7.3/serve-web 验收报告中的本机路径做脱敏。
+
+### Changed
+
+- **全局四角色字体体系重设**：重构 `src/styles.css`、`src/layout.css`、`src/research.css`、`src/quota.css` 与 `src/app.js` ECharts 令牌——标题与标的衬线（`--serif`）优先启用思源宋体可变字体（`Source Han Serif SC` / `Noto Serif SC`，淘汰点阵 `SimSun` 与伪粗体 `STSong`）并采用中文正微字距；正文界面（`--sans`）优先思源黑体可变字体（`Noto Sans SC`）与 `Segoe UI Variable Text` 统一字重过渡并按深/浅主题微调光晕字距与光学字重；金融数值（`--num`）统一使用表格体等宽数字；代码/路径/日志收敛至 `--mono`。
+
 ## [1.5.7.4] - 2026-12-25
 
 > 四段小步修复（不升三段号、不打 tag，直推本地签名更新源）：侧栏日期统一字体，展开改为常规「年月日 周几」行，折叠态移除 19px 大号日号。
