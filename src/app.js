@@ -165,6 +165,9 @@ const state = {
     mobilePane: "report",
     engineBusyId: "",
     styleEditingId: "",
+    settingsTab: "engines",
+    selectedEngineId: "",
+    selectedStyleKey: "",
     streamSubscribed: false,
   },
   detailCode: null,
@@ -7166,90 +7169,352 @@ function renderReportPage() {
   }
 }
 
-/* ---------- 设置页：投顾引擎与画像（CC Switch 式多 CLI 管理） ---------- */
+/* ---------- 设置页：投顾引擎与画像（CC Switch 式工作台布局） ---------- */
 
-function advisorEnginesCardsHtml() {
+function advisorShortEngineName(eng) {
+  const id = String((eng && eng.id) || "");
+  if (id === "opencode") return "OpenCode";
+  if (id === "omp") return "OMP";
+  if (id === "custom_cli") return "自定义 CLI";
+  if (id === "builtin_api") return "内置 AI 接口";
+  return (eng && eng.name) || id;
+}
+
+function advisorSourceLabel(kind) {
+  if (kind === "managed") return "拾穗受管目录";
+  if (kind === "system") return "本机系统 PATH";
+  if (kind === "custom") return "自定义路径";
+  if (kind === "builtin") return "内置 OpenAI 兼容接口";
+  return "尚未安装";
+}
+
+function advisorSelectedEngine() {
+  const adv = state.advisor;
+  const engines = adv.engines || [];
+  if (!engines.length) return null;
+  const wanted = adv.selectedEngineId || (adv.config && adv.config.default_engine_id) || "opencode";
+  return engines.find((e) => e.id === wanted) || engines[0];
+}
+
+function advisorEnginesWorkspaceHtml() {
   const adv = state.advisor;
   const engines = adv.engines || [];
   if (!engines.length) {
-    return `<div class="settings-status">正在探测本机与受管 CLI 引擎…</div>`;
+    return `<div class="cc-stage-empty"><span class="spinner on" aria-hidden="true"></span> 正在探测本机与受管 CLI 引擎…</div>`;
   }
   const cfg = adv.config || {};
-  return `<div class="advisor-engine-grid">${engines.map((eng) => {
-    const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
-    const pref = (cfg.engines && cfg.engines[eng.id]) || {};
-    const busy = adv.engineBusyId === eng.id;
-    const riskNeeded = eng.requires_risk_confirm;
-    return `<article class="advisor-engine-card${eng.active ? " active" : ""}" data-engine-card="${esc(eng.id)}">
-      <div class="advisor-engine-head">
-        <div>
-          <h4>${esc(eng.name)}</h4>
-          <p class="advisor-engine-meta">
-            <span class="chip chip-${esc(badge.tone)}">${esc(badge.stateLabel)}</span>
-            ${eng.recommended ? `<span class="chip chip-info">默认推荐</span>` : ""}
-            ${eng.active ? `<span class="chip chip-ok">当前默认</span>` : ""}
-            ${eng.version ? `<span class="num">${esc(eng.version)}</span>` : ""}
-          </p>
-        </div>
-        <div class="advisor-engine-primary-act">
-          ${eng.active
-            ? `<span class="settings-status ok">使用中</span>`
-            : `<button type="button" class="btn btn-quiet btn-sm" data-eng-action="activate" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>设为默认</button>`}
-        </div>
+  const eng = advisorSelectedEngine();
+  const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
+  const pref = (cfg.engines && cfg.engines[eng.id]) || {};
+  const busy = adv.engineBusyId === eng.id;
+  const riskNeeded = eng.requires_risk_confirm;
+  const credMode = pref.credential_mode === "engine_native" ? "engine_native" : "shisui_profile";
+
+  const switcherHtml = `
+    <div class="cc-switcher-bar">
+      <div class="cc-app-switcher" role="tablist" aria-label="选择要配置的投顾引擎">
+        ${engines.map((item) => {
+          const itemBadge = AM.engineBadgeModel(item, { isDesktop: IS_TAURI });
+          const selected = item.id === eng.id;
+          return `<button type="button" role="tab" class="cc-app-pill${selected ? " selected" : ""}${item.active ? " is-active" : ""}" data-select-engine="${esc(item.id)}" aria-selected="${selected}">
+            <span class="cc-app-pill-top">
+              <span class="advisor-engine-dot tone-${esc(itemBadge.tone)}" aria-hidden="true"></span>
+              <span class="cc-app-pill-name">${esc(advisorShortEngineName(item))}</span>
+              ${item.active ? `<span class="cc-active-dot-label">默认</span>` : (item.recommended ? `<span class="cc-rec-label">推荐</span>` : "")}
+            </span>
+            <span class="cc-app-pill-sub">${esc(item.version || itemBadge.stateLabel)}</span>
+          </button>`;
+        }).join("")}
       </div>
-      <p class="desc">${esc(eng.notes)}</p>
-      ${eng.binary_path ? `<div class="advisor-engine-path" title="${esc(eng.binary_path)}">路径：<code>${esc(eng.binary_path)}</code></div>` : ""}
-      ${eng.id !== "builtin_api" ? `<div class="advisor-engine-opts" data-render-form>
-        <label class="advisor-inline-field">
-          <span>凭据来源</span>
-          <select data-eng-cred="${esc(eng.id)}">
-            <option value="shisui_profile"${pref.credential_mode !== "engine_native" ? " selected" : ""}>同步拾穗「AI 模型与额度」</option>
-            <option value="engine_native"${pref.credential_mode === "engine_native" ? " selected" : ""}>复用本机 CLI 原生登录</option>
-          </select>
-        </label>
-        ${riskNeeded ? `<label class="advisor-check-row">
-          <input type="checkbox" data-eng-risk="${esc(eng.id)}"${pref.external_cli_risk_accepted ? " checked" : ""}${IS_TAURI ? "" : " disabled"}>
-          <span>我理解该外部 CLI 的能力边界，确认在隔离会话目录内运行${IS_TAURI ? "" : "（请在桌面版确认）"}</span>
-        </label>` : ""}
-        ${eng.id === "custom_cli" ? `<div class="advisor-custom-cli-box">
-          <div class="advisor-custom-row">
-            <input type="text" data-custom-cli-path value="${esc(pref.custom_path || "")}" placeholder="桌面版选择本地 CLI 可执行路径" readonly>
-            <button type="button" class="btn btn-ghost btn-sm" data-eng-action="pick_custom" data-eng-id="custom_cli"${badge.canPickCustom ? "" : ' aria-disabled="true"'}>选择文件…</button>
+      <button type="button" class="btn btn-quiet btn-sm cc-probe-btn" id="btn-refresh-advisor-engines">${icon("refresh")}重新探测</button>
+    </div>`;
+
+  const lifecycleBtns = [];
+  if (eng.supports_auto_install) {
+    lifecycleBtns.push(`<button type="button" class="btn btn-primary btn-sm" data-eng-action="install" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canInstall)}>${eng.source_kind === "managed" ? "校验升级" : "一键校验安装"}</button>`);
+    lifecycleBtns.push(`<button type="button" class="btn btn-ghost btn-sm" data-eng-action="check_update" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>检查更新</button>`);
+  }
+  if (eng.id === "opencode" || eng.id === "omp") {
+    lifecycleBtns.push(`<button type="button" class="btn btn-ghost btn-sm" data-eng-action="import_local" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canImport)}>离线导入包…</button>`);
+  }
+  if (eng.id === "opencode" && eng.install_state !== "not_installed") {
+    lifecycleBtns.push(`<button type="button" class="btn btn-quiet btn-sm" data-eng-action="restart" data-eng-id="opencode"${busyAttrs(busy)}>重启常驻服务</button>`);
+  }
+  if (eng.source_kind === "managed") {
+    lifecycleBtns.push(`<button type="button" class="btn btn-ghost btn-sm" data-eng-action="uninstall" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canUninstall)}>卸载受管包</button>`);
+  }
+  if (eng.id === "builtin_api") {
+    lifecycleBtns.push(`<button type="button" class="btn btn-quiet btn-sm" id="btn-jump-ai-providers">前往「AI 模型与额度」配置档案</button>`);
+  }
+
+  return `
+    ${switcherHtml}
+    <div id="advisor-install-progress" data-render-readonly>${advisorStreamBannerHtml(adv.installStream)}</div>
+    <div class="settings-status" id="advisor-engines-msg" role="status" aria-live="polite"></div>
+
+    <section class="cc-engine-stage" data-engine-card="${esc(eng.id)}">
+      <header class="cc-stage-head">
+        <div class="cc-stage-title-group">
+          <div class="cc-stage-title-row">
+            <h3>${esc(eng.name)}</h3>
+            <span class="chip chip-${esc(badge.tone)}">${esc(badge.stateLabel)}</span>
+            ${eng.version ? `<span class="cc-stage-ver num">${esc(eng.version)}</span>` : ""}
           </div>
-          <div class="advisor-custom-row">
-            <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="参数模板（支持 {context_file} / {prompt_file}）"${IS_TAURI ? "" : " readonly"}>
-            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>填入 DSH 预设</button>
-            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>保存模板</button>
-          </div>
-        </div>` : ""}
-      </div>` : ""}
-      <div class="advisor-engine-actions">
-        ${eng.supports_auto_install ? `<button type="button" class="btn btn-primary btn-sm" data-eng-action="install" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canInstall)}>${eng.source_kind === "managed" ? "校验升级" : "一键安装"}</button>` : ""}
-        ${eng.supports_auto_install ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="check_update" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>检查更新</button>` : ""}
-        ${(eng.id === "opencode" || eng.id === "omp") ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="import_local" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canImport)}>离线导入…</button>` : ""}
-        ${eng.id === "opencode" && eng.install_state !== "not_installed" ? `<button type="button" class="btn btn-quiet btn-sm" data-eng-action="restart" data-eng-id="opencode"${busyAttrs(busy)}>重启服务</button>` : ""}
-        ${eng.source_kind === "managed" ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="uninstall" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canUninstall)}>卸载受管包</button>` : ""}
+          <p class="cc-stage-desc">${esc(eng.notes)}</p>
+        </div>
+        <div class="cc-stage-switch">
+          ${eng.active
+            ? `<span class="cc-active-indicator"><span class="advisor-engine-dot tone-ok" aria-hidden="true"></span>当前默认引擎</span>`
+            : `<button type="button" class="btn btn-primary btn-sm" data-eng-action="activate" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>切换为默认引擎</button>`}
+        </div>
+      </header>
+
+      <div class="cc-lifecycle-bar">
+        <div class="cc-lifecycle-actions">${lifecycleBtns.join("")}</div>
         ${!IS_TAURI && eng.id !== "builtin_api" ? `<span class="advisor-desktop-hint">${esc(badge.desktopOnlyInstallHint)}</span>` : ""}
       </div>
-    </article>`;
-  }).join("")}</div>`;
+
+      <div class="cc-config-rows" data-render-form>
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>安装来源与路径</strong>
+            <span>${esc(advisorSourceLabel(eng.source_kind))}</span>
+          </div>
+          <div class="cc-config-ctrl">
+            ${eng.id === "custom_cli"
+              ? `<div class="advisor-custom-row">
+                  <input type="text" data-custom-cli-path value="${esc(pref.custom_path || "")}" placeholder="桌面版选择本地 CLI 可执行路径（如 dsh.exe）" readonly>
+                  <button type="button" class="btn btn-ghost btn-sm" data-eng-action="pick_custom" data-eng-id="custom_cli"${badge.canPickCustom ? "" : ' aria-disabled="true"'}>选择文件…</button>
+                </div>`
+              : eng.binary_path
+                ? `<code class="cc-path-code" title="${esc(eng.binary_path)}">${esc(eng.binary_path)}</code>`
+                : `<span class="cc-muted-val">${eng.id === "builtin_api" ? "直接复用拾穗内置 HTTP 客户端，无需外部可执行文件" : "尚未安装，可点击上方「一键校验安装」或「离线导入包…」"}</span>`}
+          </div>
+        </div>
+
+        ${eng.id !== "builtin_api" ? `
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>模型凭据来源</strong>
+            <span>切换 API Key 同步方式；不修改您本机全局 CLI 配置文件</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <div class="theme-choice segmented cc-cred-seg" role="group" aria-label="模型凭据来源">
+              <button type="button" data-eng-cred-btn="shisui_profile" data-eng-id="${esc(eng.id)}" class="${credMode === "shisui_profile" ? "active" : ""}" aria-pressed="${credMode === "shisui_profile"}">同步拾穗档案</button>
+              <button type="button" data-eng-cred-btn="engine_native" data-eng-id="${esc(eng.id)}" class="${credMode === "engine_native" ? "active" : ""}" aria-pressed="${credMode === "engine_native"}">复用 CLI 原生登录</button>
+            </div>
+          </div>
+        </div>` : ""}
+
+        ${eng.id === "opencode" ? `
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>只读沙箱策略</strong>
+            <span>Tier-1 强制隔离，启动时由环境变量注入</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <div class="cc-sandbox-tags">
+              <span class="chip chip-ok">bash: deny</span>
+              <span class="chip chip-ok">edit: deny</span>
+              <span class="chip chip-ok">write: deny</span>
+              <span class="chip chip-info">挂载 shisui-advisor 只读插件</span>
+            </div>
+          </div>
+        </div>` : ""}
+
+        ${riskNeeded ? `
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>外部 CLI 风险确认</strong>
+            <span>二级外部工具需在桌面端显式确认边界后才允许执行</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <label class="advisor-check-row">
+              <input type="checkbox" data-eng-risk="${esc(eng.id)}"${pref.external_cli_risk_accepted ? " checked" : ""}${IS_TAURI ? "" : " disabled"}>
+              <span>我理解该外部 CLI 的能力边界，确认仅在隔离会话目录内运行${IS_TAURI ? "" : "（请在桌面版确认）"}</span>
+            </label>
+          </div>
+        </div>` : ""}
+
+        ${eng.id === "custom_cli" ? `
+        <div class="cc-config-row">
+          <div class="cc-config-label">
+            <strong>调用参数模板</strong>
+            <span>支持 <code>{context_file}</code> 与 <code>{prompt_file}</code> 占位符</span>
+          </div>
+          <div class="cc-config-ctrl">
+            <div class="advisor-custom-row">
+              <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="--profile headless {prompt_file}"${IS_TAURI ? "" : " readonly"}>
+              <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>填入 DSH 预设</button>
+              <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>保存模板</button>
+            </div>
+          </div>
+        </div>` : ""}
+      </div>
+    </section>`;
 }
 
-function advisorStylesListHtml() {
-  const styles = state.advisor.styles || [];
-  if (!styles.length) return `<div class="settings-status">正在加载风格库…</div>`;
-  return `<div class="advisor-style-grid">${styles.map((s) => `
-    <article class="advisor-style-card">
-      <div class="advisor-style-head">
-        <strong>${esc(s.name)}</strong>
-        <span class="chip ${s.builtin ? "chip-muted" : "chip-info"}">${s.builtin ? "内置" : "自定义"}</span>
+function advisorProfileWorkspaceHtml(cfg) {
+  const adv = state.advisor;
+  const prof = cfg.profile || {};
+  const expVal = prof.experience || prof.experience_level || "beginner";
+  const riskVal = prof.risk_tolerance || "steady";
+  const horizonVal = prof.horizon || "long";
+  return `
+    <section class="settings-card cc-profile-stage">
+      <form id="advisor-profile-form" class="advisor-profile-form" data-render-form>
+        <div class="settings-card-head">
+          <div>
+            <h3>投资者画像</h3>
+            <p class="desc">用于让每日深度研报与私人投顾贴合您的投资经验、回撤容忍度与持有周期。</p>
+          </div>
+        </div>
+        <div class="settings-grid">
+          <label class="field">
+            <span>投资经验层级</span>
+            <select id="adv-exp">
+              <option value="beginner"${expVal === "beginner" ? " selected" : ""}>投资新手（偏好大白话与术语翻译）</option>
+              <option value="intermediate"${expVal === "intermediate" ? " selected" : ""}>进阶投资者（熟悉宽基与估值指标）</option>
+              <option value="experienced"${expVal === "experienced" ? " selected" : ""}>资深投资者（偏重宏观与组合对冲）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>风险承受偏好</span>
+            <select id="adv-risk">
+              <option value="conservative"${riskVal === "conservative" ? " selected" : ""}>保守防御（极度厌恶回撤）</option>
+              <option value="steady"${riskVal === "steady" ? " selected" : ""}>稳健价值（安全边际优先）</option>
+              <option value="balanced"${riskVal === "balanced" ? " selected" : ""}>均衡配置（估值与防守并重）</option>
+              <option value="aggressive"${riskVal === "aggressive" ? " selected" : ""}>积极进取（可承受较大波动）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>计划投资周期</span>
+            <select id="adv-horizon">
+              <option value="short"${horizonVal === "short" ? " selected" : ""}>短期（1 年以内）</option>
+              <option value="medium"${horizonVal === "medium" ? " selected" : ""}>中期（1–3 年）</option>
+              <option value="long"${horizonVal === "long" ? " selected" : ""}>长期（3 年以上余钱投资）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>默认顾问风格</span>
+            <select id="adv-default-style">
+              ${(adv.styles.length ? adv.styles : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }]).map((s) => `<option value="${esc(s.id)}"${s.id === cfg.default_style_id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <label class="field" style="margin-top:14px">
+          <span>个人补充说明（可选）</span>
+          <textarea id="adv-notes" rows="2" placeholder="例如：仅用 3 年以上闲钱定投，单次回撤超过 15% 会焦虑，希望多提醒组合隐性重叠。">${esc(prof.notes || "")}</textarea>
+        </label>
+
+        <div class="cc-privacy-section">
+          <h4>隐私脱敏与自动化边界</h4>
+          <div class="cc-toggle-list">
+            <label class="cc-toggle-item">
+              <input type="checkbox" id="adv-web-search"${cfg.allow_web_search ? " checked" : ""}>
+              <span><strong>允许 CLI 引擎联网检索催化信息</strong><em>需本机代理可用；无网或检索失败时诚实注明，不编造消息。</em></span>
+            </label>
+            <label class="cc-toggle-item">
+              <input type="checkbox" id="adv-share-amounts"${cfg.share_absolute_amounts ? " checked" : ""}>
+              <span><strong>允许传递具体持仓份额与金额</strong><em>默认关闭：仅向 AI 提供持仓权重与盈亏百分比，保护真实资产规模隐私。</em></span>
+            </label>
+            <label class="cc-toggle-item">
+              <input type="checkbox" id="adv-sched-advisor"${cfg.scheduled_task_use_advisor ? " checked" : ""}>
+              <span><strong>每日 16:10 定时任务自动附加深度研报</strong><em>默认关闭；开启后若超时或失败将自动优雅降级，完好保留纯客观底账。</em></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-actions" style="margin-top:16px">
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-save-advisor-profile">保存画像与偏好</button>
+          <span class="settings-status" id="advisor-profile-msg" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+    </section>`;
+}
+
+function advisorStylesWorkspaceHtml(cfg) {
+  const adv = state.advisor;
+  const styles = adv.styles || [];
+  if (!styles.length) {
+    return `<div class="cc-stage-empty"><span class="spinner on" aria-hidden="true"></span> 正在加载顾问风格库…</div>`;
+  }
+  const isNew = adv.selectedStyleKey === "__new__";
+  const selected = isNew
+    ? null
+    : (styles.find((s) => s.id === adv.selectedStyleKey) || styles.find((s) => s.id === cfg.default_style_id) || styles[0]);
+  const isDefault = selected && selected.id === cfg.default_style_id;
+
+  const listHtml = `
+    <div class="cc-style-rail">
+      <button type="button" class="btn btn-quiet btn-sm cc-new-style-btn${isNew ? " active" : ""}" id="btn-new-advisor-style">+ 新建自定义风格</button>
+      <div class="cc-style-list" role="listbox" aria-label="顾问风格列表">
+        ${styles.map((s) => {
+          const active = !isNew && selected && s.id === selected.id;
+          return `<button type="button" role="option" class="cc-style-item${active ? " active" : ""}" data-select-style="${esc(s.id)}" aria-selected="${active}">
+            <span class="cc-style-item-head">
+              <strong>${esc(s.name)}</strong>
+              <span class="chip ${s.builtin ? "chip-muted" : "chip-info"}">${s.builtin ? "内置" : "自定义"}</span>
+            </span>
+            <span class="cc-style-item-desc">${esc(s.description || "自定义投资顾问风格")}</span>
+          </button>`;
+        }).join("")}
       </div>
-      <p class="desc">${esc(s.description || "自定义投资顾问风格")}</p>
-      <div class="advisor-style-actions">
-        <button type="button" class="btn btn-quiet btn-sm" data-style-edit="${esc(s.id)}">${s.builtin ? "查看说明" : "编辑"}</button>
-        ${s.builtin ? "" : `<button type="button" class="btn btn-ghost btn-sm" data-style-delete="${esc(s.id)}">删除</button>`}
-      </div>
-    </article>`).join("")}</div>`;
+    </div>`;
+
+  const detailHtml = selected && selected.builtin
+    ? `<div class="cc-style-detail">
+        <header class="cc-style-detail-head">
+          <div>
+            <h3>${esc(selected.name)}</h3>
+            <p class="desc">${esc(selected.description)}</p>
+          </div>
+          <div class="cc-style-detail-acts">
+            ${isDefault
+              ? `<span class="cc-active-indicator"><span class="advisor-engine-dot tone-ok" aria-hidden="true"></span>当前默认风格</span>`
+              : `<button type="button" class="btn btn-quiet btn-sm" data-style-set-default="${esc(selected.id)}">设为默认</button>`}
+            <button type="button" class="btn btn-primary btn-sm" data-style-clone="${esc(selected.id)}">复制为自定义风格</button>
+          </div>
+        </header>
+        <div class="cc-style-preview" data-render-readonly><pre class="cc-style-body-pre">${esc(selected.body || "")}</pre></div>
+        <div class="settings-status" id="advisor-style-msg" role="status" aria-live="polite"></div>
+      </div>`
+    : `<form id="advisor-style-form" class="cc-style-detail" data-render-form>
+        <header class="cc-style-detail-head">
+          <div>
+            <h3>${isNew ? "新建自定义风格" : `编辑自定义风格 · ${esc(selected ? selected.name : "")}`}</h3>
+            <p class="desc">使用 Markdown 描述您希望私人投顾遵循的分析框架、语气、侧重点与必查盲区。</p>
+          </div>
+          ${!isNew && selected ? `<div class="cc-style-detail-acts">
+            ${isDefault ? `<span class="cc-active-indicator"><span class="advisor-engine-dot tone-ok" aria-hidden="true"></span>当前默认</span>` : `<button type="button" class="btn btn-quiet btn-sm" data-style-set-default="${esc(selected.id)}">设为默认</button>`}
+            <button type="button" class="btn btn-ghost btn-sm" data-style-delete="${esc(selected.id)}">删除风格</button>
+          </div>` : ""}
+        </header>
+        <div class="settings-grid">
+          <label class="field">
+            <span>风格 ID（小写字母/数字/连字符）</span>
+            <input type="text" id="adv-style-id" value="${esc(selected ? selected.id : "")}" placeholder="例如：my-dividend-focus"${!isNew && selected ? " readonly" : ""}>
+          </label>
+          <label class="field">
+            <span>风格名称</span>
+            <input type="text" id="adv-style-name" value="${esc(selected ? selected.name : "")}" placeholder="例如：红利现金流防守风">
+          </label>
+        </div>
+        <label class="field" style="margin-top:10px">
+          <span>一句话简介</span>
+          <input type="text" id="adv-style-desc" value="${esc(selected ? selected.description : "")}" placeholder="说明适用场景与核心关注点">
+        </label>
+        <label class="field" style="margin-top:10px">
+          <span>风格指令正文（Markdown）</span>
+          <textarea id="adv-style-body" rows="7" placeholder="描述分析顺序、语气与必查盲区…">${esc(selected ? selected.body : "")}</textarea>
+        </label>
+        <div class="setting-actions" style="margin-top:12px">
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-save-advisor-style">保存自定义风格</button>
+          <span class="settings-status" id="advisor-style-msg" role="status" aria-live="polite"></span>
+        </div>
+      </form>`;
+
+  return `<section class="settings-card cc-style-master-detail">${listHtml}${detailHtml}</section>`;
 }
 
 function renderAdvisorSettingsPanel(panel) {
@@ -7264,126 +7529,23 @@ function renderAdvisorSettingsPanel(panel) {
     profile: { experience: "beginner", risk_tolerance: "steady", horizon: "long", notes: "" },
     engines: {},
   };
-  const prof = cfg.profile || {};
-  const expVal = prof.experience || prof.experience_level || "beginner";
-  const riskVal = prof.risk_tolerance || "steady";
-  const horizonVal = prof.horizon || "long";
+  const tab = ["engines", "profile", "styles"].includes(adv.settingsTab) ? adv.settingsTab : "engines";
+  const engineCount = (adv.engines || []).length || 4;
+  const styleCount = (adv.styles || []).length || 4;
+
   panel.innerHTML = `
-    ${settingsPageHead("投顾引擎与画像", "像 CC Switch 一样在软件内管理与切换 OpenCode / OMP / 自定义 CLI 与内置接口，并配置你的投资者画像与顾问风格。", "服务与数据")}
-    <div class="settings-stack">
-      <section class="settings-card">
-        <div class="settings-card-head">
-          <div>
-            <h3>CLI 投顾引擎管理</h3>
-            <p class="desc">默认推荐 OpenCode（强制只读沙箱 bash/edit/write=deny，挂载 shisui-advisor 插件）；未安装 CLI 时可随时切至「内置 AI 接口」零安装兜底。</p>
-          </div>
-          <button type="button" class="btn btn-quiet btn-sm" id="btn-refresh-advisor-engines">重新探测</button>
-        </div>
-        <div id="advisor-install-progress" data-render-readonly>${advisorStreamBannerHtml(adv.installStream)}</div>
-        <div class="settings-status" id="advisor-engines-msg" role="status" aria-live="polite"></div>
-        <div id="advisor-engines-slot">${advisorEnginesCardsHtml()}</div>
-      </section>
-
-      <section class="settings-card">
-        <div class="settings-card-head">
-          <div>
-            <h3>投资者画像与隐私边界</h3>
-            <p class="desc">用于让每日深度研报与私人投顾贴合你的经验、风险偏好与持有周期；默认严格脱敏，绝不外发持仓份额与具体金额。</p>
-          </div>
-        </div>
-        <form id="advisor-profile-form" class="advisor-profile-form" data-render-form>
-          <div class="settings-grid">
-            <label class="field">
-              <span>投资经验层级</span>
-              <select id="adv-exp">
-                <option value="beginner"${expVal === "beginner" ? " selected" : ""}>投资新手（偏好大白话与术语翻译）</option>
-                <option value="intermediate"${expVal === "intermediate" ? " selected" : ""}>进阶投资者（熟悉宽基与估值指标）</option>
-                <option value="experienced"${expVal === "experienced" ? " selected" : ""}>资深投资者（偏重宏观与组合对冲）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>风险承受偏好</span>
-              <select id="adv-risk">
-                <option value="conservative"${riskVal === "conservative" ? " selected" : ""}>保守防御（极度厌恶回撤）</option>
-                <option value="steady"${riskVal === "steady" ? " selected" : ""}>稳健价值（安全边际优先）</option>
-                <option value="balanced"${riskVal === "balanced" ? " selected" : ""}>均衡配置（估值与防守并重）</option>
-                <option value="aggressive"${riskVal === "aggressive" ? " selected" : ""}>积极进取（可承受较大波动）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>计划投资周期</span>
-              <select id="adv-horizon">
-                <option value="short"${horizonVal === "short" ? " selected" : ""}>短期（1 年以内）</option>
-                <option value="medium"${horizonVal === "medium" ? " selected" : ""}>中期（1–3 年）</option>
-                <option value="long"${horizonVal === "long" ? " selected" : ""}>长期（3 年以上余钱投资）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>默认顾问风格</span>
-              <select id="adv-default-style">
-                ${(adv.styles.length ? adv.styles : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }]).map((s) => `<option value="${esc(s.id)}"${s.id === cfg.default_style_id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
-              </select>
-            </label>
-          </div>
-          <label class="field" style="margin-top:12px">
-            <span>个人补充说明（可选，例如最大可承受回撤、每月定投节奏、关注领域）</span>
-            <textarea id="adv-notes" rows="2" placeholder="例如：仅用 3 年以上闲钱定投，单次回撤超过 15% 会焦虑，希望多提醒组合隐性重叠。">${esc(prof.notes || "")}</textarea>
-          </label>
-          <div class="advisor-toggles">
-            <label class="advisor-check-row">
-              <input type="checkbox" id="adv-web-search"${cfg.allow_web_search ? " checked" : ""}>
-              <span>允许 CLI 引擎联网检索今日新闻与政策催化（需本机代理可用；无网时诚实注明未检索）</span>
-            </label>
-            <label class="advisor-check-row">
-              <input type="checkbox" id="adv-share-amounts"${cfg.share_absolute_amounts ? " checked" : ""}>
-              <span>允许向 AI 传递具体持仓份额与金额（默认关闭，仅传持仓比例与盈亏百分比）</span>
-            </label>
-            <label class="advisor-check-row">
-              <input type="checkbox" id="adv-sched-advisor"${cfg.scheduled_task_use_advisor ? " checked" : ""}>
-              <span>每日 16:10 定时任务自动附加投顾深度研报（默认关闭；超时或失败自动保留纯客观底账）</span>
-            </label>
-          </div>
-          <div class="setting-actions" style="margin-top:14px">
-            <button type="submit" class="btn btn-primary btn-sm" id="btn-save-advisor-profile">保存画像与偏好</button>
-            <span class="settings-status" id="advisor-profile-msg" role="status" aria-live="polite"></span>
-          </div>
-        </form>
-      </section>
-
-      <section class="settings-card">
-        <div class="settings-card-head">
-          <div>
-            <h3>顾问风格库</h3>
-            <p class="desc">内置 4 套结构化风格包，并支持自定义 Markdown 风格（内置风格不可覆盖）。</p>
-          </div>
-        </div>
-        <div id="advisor-styles-slot" data-render-readonly>${advisorStylesListHtml()}</div>
-        <form id="advisor-style-form" class="advisor-style-form" data-render-form>
-          <h4 id="advisor-style-form-title">新建 / 编辑自定义风格</h4>
-          <div class="settings-grid">
-            <label class="field">
-              <span>风格 ID（小写字母/数字/连字符）</span>
-              <input type="text" id="adv-style-id" placeholder="例如：my-dividend-focus">
-            </label>
-            <label class="field">
-              <span>风格名称</span>
-              <input type="text" id="adv-style-name" placeholder="例如：红利现金流防守风">
-            </label>
-          </div>
-          <label class="field" style="margin-top:10px">
-            <span>简介</span>
-            <input type="text" id="adv-style-desc" placeholder="一句话说明适用场景">
-          </label>
-          <label class="field" style="margin-top:10px">
-            <span>风格指令正文（Markdown）</span>
-            <textarea id="adv-style-body" rows="4" placeholder="描述你希望投顾遵循的分析顺序、语气、侧重点与必查盲区…"></textarea>
-          </label>
-          <div class="setting-actions" style="margin-top:12px">
-            <button type="submit" class="btn btn-quiet btn-sm" id="btn-save-advisor-style">保存自定义风格</button>
-            <span class="settings-status" id="advisor-style-msg" role="status" aria-live="polite"></span>
-          </div>
-        </form>
-      </section>
+    ${settingsPageHead("投顾引擎与画像", "统一管理本地 CLI 投顾引擎、模型凭据同步、投资者画像隐私边界与顾问风格库。", "服务与数据")}
+    <div class="cc-subtabs" role="tablist" aria-label="投顾设置工作区">
+      <button type="button" role="tab" class="cc-subtab${tab === "engines" ? " active" : ""}" data-adv-tab="engines" aria-selected="${tab === "engines"}">CLI 引擎 <span class="cc-tab-count num">${engineCount}</span></button>
+      <button type="button" role="tab" class="cc-subtab${tab === "profile" ? " active" : ""}" data-adv-tab="profile" aria-selected="${tab === "profile"}">投资者画像与隐私</button>
+      <button type="button" role="tab" class="cc-subtab${tab === "styles" ? " active" : ""}" data-adv-tab="styles" aria-selected="${tab === "styles"}">顾问风格库 <span class="cc-tab-count num">${styleCount}</span></button>
+    </div>
+    <div id="advisor-engines-slot" class="cc-workspace-body">
+      ${tab === "engines"
+        ? advisorEnginesWorkspaceHtml()
+        : tab === "profile"
+          ? advisorProfileWorkspaceHtml(cfg)
+          : advisorStylesWorkspaceHtml(cfg)}
     </div>`;
 
   wireAdvisorSettingsPanel(panel);
@@ -7411,6 +7573,46 @@ function wireAdvisorSettingsPanel(panel) {
     if (el && el.isConnected) { el.textContent = text; el.className = cls; }
   };
 
+  // 顶部三工作区页签切换 + 键盘方向键导航
+  const tabBtns = [...panel.querySelectorAll("[data-adv-tab]")];
+  tabBtns.forEach((btn, idx) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.advTab;
+      if (next && next !== adv.settingsTab) {
+        adv.settingsTab = next;
+        renderAdvisorSettingsPanel(panel);
+      }
+    });
+    btn.addEventListener("keydown", (ev) => {
+      let targetIdx = -1;
+      if (ev.key === "ArrowRight") targetIdx = (idx + 1) % tabBtns.length;
+      else if (ev.key === "ArrowLeft") targetIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+      else if (ev.key === "Home") targetIdx = 0;
+      else if (ev.key === "End") targetIdx = tabBtns.length - 1;
+      if (targetIdx >= 0) {
+        ev.preventDefault();
+        adv.settingsTab = tabBtns[targetIdx].dataset.advTab;
+        renderAdvisorSettingsPanel(panel);
+        panel.querySelector(`[data-adv-tab="${adv.settingsTab}"]`)?.focus();
+      }
+    });
+  });
+
+  // AppSwitcher 引擎切换
+  panel.querySelectorAll("[data-select-engine]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.selectEngine;
+      if (id && id !== adv.selectedEngineId) {
+        adv.selectedEngineId = id;
+        renderAdvisorSettingsPanel(panel);
+      }
+    });
+  });
+
+  $("#btn-jump-ai-providers")?.addEventListener("click", () => {
+    selectSettingsSection("ai");
+  });
+
   const refreshEngines = async () => {
     try {
       const [cfg, engines] = await Promise.all([inv("get_advisor_config"), inv("list_advisor_engines")]);
@@ -7426,14 +7628,17 @@ function wireAdvisorSettingsPanel(panel) {
 
   $("#btn-refresh-advisor-engines")?.addEventListener("click", refreshEngines);
 
-  panel.querySelectorAll("[data-eng-cred]").forEach((sel) => {
-    sel.addEventListener("change", async () => {
-      const id = sel.dataset.engCred;
-      const cfg = structuredClone ? structuredClone(adv.config || {}) : JSON.parse(JSON.stringify(adv.config || {}));
+  // 分段式凭据来源切换
+  panel.querySelectorAll("[data-eng-cred-btn]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mode = btn.dataset.engCredBtn;
+      const id = btn.dataset.engId;
+      const cfg = JSON.parse(JSON.stringify(adv.config || {}));
       cfg.engines = cfg.engines || {};
-      cfg.engines[id] = Object.assign({}, cfg.engines[id], { credential_mode: sel.value });
+      cfg.engines[id] = Object.assign({}, cfg.engines[id], { credential_mode: mode });
       try {
         adv.config = await inv("save_advisor_config", { config: cfg });
+        renderAdvisorSettingsPanel(panel);
         setEngMsg("凭据来源已保存。", "settings-status ok");
       } catch (e) {
         setEngMsg(`保存失败：${e}`, "settings-status err");
@@ -7579,36 +7784,64 @@ function wireAdvisorSettingsPanel(panel) {
     }
   });
 
-  panel.querySelectorAll("[data-style-edit]").forEach((btn) => {
+  // 风格库 Master-Detail 交互
+  panel.querySelectorAll("[data-select-style]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const s = (adv.styles || []).find((x) => x.id === btn.dataset.styleEdit);
-      if (!s) return;
+      adv.selectedStyleKey = btn.dataset.selectStyle;
+      renderAdvisorSettingsPanel(panel);
+    });
+  });
+  $("#btn-new-advisor-style")?.addEventListener("click", () => {
+    adv.selectedStyleKey = "__new__";
+    renderAdvisorSettingsPanel(panel);
+    $("#adv-style-id")?.focus();
+  });
+  panel.querySelectorAll("[data-style-clone]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const src = (adv.styles || []).find((x) => x.id === btn.dataset.styleClone);
+      if (!src) return;
+      adv.selectedStyleKey = "__new__";
+      renderAdvisorSettingsPanel(panel);
       const idInp = $("#adv-style-id");
       const nameInp = $("#adv-style-name");
       const descInp = $("#adv-style-desc");
       const bodyInp = $("#adv-style-body");
-      if (idInp) idInp.value = s.builtin ? `${s.id}-custom` : s.id;
-      if (nameInp) nameInp.value = s.builtin ? `${s.name}（副本）` : s.name;
-      if (descInp) descInp.value = s.description || "";
-      if (bodyInp) bodyInp.value = s.body || "";
-      setStyleMsg(s.builtin ? "已将内置风格载入编辑器，可修改后另存为新自定义风格。" : `正在编辑自定义风格 ${s.id}。`, "settings-status");
+      if (idInp) idInp.value = `${src.id}-custom`;
+      if (nameInp) nameInp.value = `${src.name}（自定义）`;
+      if (descInp) descInp.value = src.description || "";
+      if (bodyInp) bodyInp.value = src.body || "";
+      setStyleMsg("已复制内置风格作为模板，修改后点击保存即可。", "settings-status");
       bodyInp?.focus();
     });
   });
-
+  panel.querySelectorAll("[data-style-set-default]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sid = btn.dataset.styleSetDefault;
+      const cfg = JSON.parse(JSON.stringify(adv.config || {}));
+      cfg.default_style_id = sid;
+      try {
+        adv.config = await inv("save_advisor_config", { config: cfg });
+        adv.selectedStyleId = sid;
+        renderAdvisorSettingsPanel(panel);
+        setStyleMsg("已设为默认顾问风格。", "settings-status ok");
+      } catch (e) {
+        setStyleMsg(`设置默认风格失败：${e}`, "settings-status err");
+      }
+    });
+  });
   panel.querySelectorAll("[data-style-delete]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const sid = btn.dataset.styleDelete;
       try {
         await inv("delete_advisor_style", { id: sid });
         adv.styles = await inv("list_advisor_styles");
+        adv.selectedStyleKey = "";
         renderAdvisorSettingsPanel(panel);
       } catch (e) {
         setStyleMsg(`删除失败：${e}`, "settings-status err");
       }
     });
   });
-
   $("#advisor-style-form")?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const id = String($("#adv-style-id")?.value || "").trim();
@@ -7616,8 +7849,9 @@ function wireAdvisorSettingsPanel(panel) {
     const description = String($("#adv-style-desc")?.value || "").trim();
     const body = String($("#adv-style-body")?.value || "").trim();
     try {
-      await inv("save_advisor_style", { id, name, description, body });
+      const saved = await inv("save_advisor_style", { id, name, description, body });
       adv.styles = await inv("list_advisor_styles");
+      adv.selectedStyleKey = (saved && saved.id) || id;
       renderAdvisorSettingsPanel(panel);
       setStyleMsg(`已保存自定义风格 ${id}。`, "settings-status ok");
     } catch (e) {

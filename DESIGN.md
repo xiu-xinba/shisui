@@ -56,6 +56,7 @@ Four-role editorial typography (`src/styles.css`):
 | `.report-state-grid` | Three equal state cards (task / last run / latest report); 3 columns down to 860px, then stacked |
 | `.report-advisor-layout` | Dual-pane Daily Report workbench: ≥1280 `minmax(0, 62%) minmax(0, 38%)` (report reader + sticky private advisor chat); <1280 single column switched via `.advisor-pane-tabs` |
 | `.health-summary` / `.health-details` | One readable data-health sentence; per-source rows folded by default; long paths wrap |
+| `.cc-subtabs` / `.cc-app-switcher` / `.cc-engine-stage` / `.cc-style-master-detail` | CC Switch-inspired Settings →「投顾引擎与画像」workbench: top 3-tab strip (`CLI 引擎` / `投资者画像与隐私` / `顾问风格库`), horizontal 4-engine AppSwitcher pill bar, single focused engine stage with hairline config rows (zero nested cards), and Master-Detail style library |
 | `.settings-surface` | Full-width settings: 252px grouped section nav (header has `返回工作台` + demo badge) + page header and card work area centered at 1680px, both scroll independently |
 | `.sheet` (`.sheet-head`/`.sheet-title` + body), `.sheet .sheet-actions` | Sheet head/body/sticky action row; Esc/guard/focus return unchanged |
 
@@ -65,7 +66,7 @@ The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS
 
 - **≥1280px (`window.innerWidth`)**: holdings detail docks to the right of the table; compass becomes list + sticky evidence panel; index list is 340–380px.
 - **<1280px**: holdings detail falls back to a modal sheet; compass stacks and picking an index scrolls/focuses the four-question title with a visible `返回指数列表`.
-- **≤1100px**: settings cards, shortcut grid, and AI provider layout collapse to one column; `.rs-grid.three` collapses to 2 columns; `.overview-work` narrows its right column to 300px; acceptance sizes include 980×640.
+- **≤1100px**: settings cards, shortcut grid, AI provider layout, `.cc-config-rows`, and `.cc-style-master-detail` collapse to one column (`.cc-app-switcher` wraps to 2×2, then 1 column at ≤720px); `.rs-grid.three` collapses to 2 columns; `.overview-work` narrows its right column to 300px; acceptance sizes include 980×640.
 - **≤999px**: import preview/OCR side-by-side (`.import-work.two-col`) becomes one column.
 - **≤980px**: `--font-title` steps to 30px; `.rs-grid`, `.rs-grid.three`, `.workbench-grid`, and `.quota-grid` stack to one column.
 - **≤860px**: settings navigation becomes a single horizontal scrollable row above the panel; `.overview-work`, `.report-state-grid`, `.cp-list`, `.cp-q-grid`, and `.cp-log-form` stack to one column; theme previews remain three-up until ≤680px.
