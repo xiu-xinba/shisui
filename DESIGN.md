@@ -46,7 +46,7 @@ Four-role editorial typography (`src/styles.css`):
 
 | Primitive | Role |
 | --- | --- |
-| `.page-head` | Title/badge/description/actions; 1px bottom rule; title 34px Songti; demo mode appends one `演示数据` badge and dedupes caller badges |
+| `.page-head` | Title/badge/description/actions; 1px bottom rule; title `--font-title: 32px` Songti (`29px` at ≤980, `26px` at ≤680); demo mode appends one `演示数据` badge and dedupes caller badges |
 | `.context-bar` | `role="group"`; date, provenance, data mode, single refresh; source note only as hover annotation |
 | `.page-status` | One page-level failure/loading/stale block: reason + affected + up to two recovery actions + folded diagnostics/copy; used by overview, holdings, research, compass |
 | `.overview-ledger`, `.ledger-metrics`, `.ledger-metric` | 3–4 cell ruled ledger; tabular value, note line for date/coverage; `is-unavailable` dims values without faking zero |
@@ -68,9 +68,9 @@ The Batch 3 plan called the split pattern `.split-workbench`; in the shipped CSS
 - **<1280px**: holdings detail falls back to a modal sheet; compass stacks and picking an index scrolls/focuses the four-question title with a visible `返回指数列表`.
 - **≤1100px**: settings cards, shortcut grid, AI provider layout, `.cc-config-rows`, and `.cc-style-master-detail` collapse to one column (`.cc-app-switcher` wraps to 2×2, then 1 column at ≤720px); `.rs-grid.three` collapses to 2 columns; `.overview-work` narrows its right column to 300px; acceptance sizes include 980×640.
 - **≤999px**: import preview/OCR side-by-side (`.import-work.two-col`) becomes one column.
-- **≤980px**: `--font-title` steps to 30px; `.rs-grid`, `.rs-grid.three`, `.workbench-grid`, and `.quota-grid` stack to one column.
+- **≤980px**: `--font-title` steps to `29px`; `.rs-grid`, `.rs-grid.three`, `.workbench-grid`, and `.quota-grid` stack to one column.
 - **≤860px**: settings navigation becomes a single horizontal scrollable row above the panel; `.overview-work`, `.report-state-grid`, `.cp-list`, `.cp-q-grid`, and `.cp-log-form` stack to one column; theme previews remain three-up until ≤680px.
-- **≤680px**: `--font-title` steps to 28px, gutter 12px, ledger becomes a 2-column grid (third metric spans full row in `.overview-ledger`), `.theme-grid` stacks to one column, footer shortcut hint hides.
+- **≤680px**: `--font-title` steps to `26px`, gutter 12px, ledger becomes a 2-column grid (third metric spans full row in `.overview-ledger`), `.theme-grid` stacks to one column, footer shortcut hint hides.
 
 Acceptance budgets: holdings thead ≤340 and first row ≤375 at 980×640; wide detail title and selected row share the 1280×820 first screen; compass pick puts the evidence title inside 980×640. The research tabs are at 327.05 at 980×640 (≤330; follow-up from 341.05) with the first PE evidence row at 454.89 above the 610px pane bottom; the sentiment chart metadata is below the fold at 980/1280 and visible after scrolling. See `docs/acceptance/shisui/ui-evidence-ledger/batch3-report.md` for measured values and `NOT_RUN` items.
 
