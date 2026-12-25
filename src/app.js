@@ -2275,8 +2275,9 @@ const CHART_FALLBACK_TOKENS = {
   green: "#92ae8b",
   orange: "#ddb468",
   chartArea: "rgba(148, 178, 187, .16)",
-  sans: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif',
-  serif: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", "Source Han Serif SC", serif',
+  sans: '"Noto Sans SC", "Source Han Sans SC", "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif',
+  serif: '"Source Han Serif SC", "Noto Serif SC", "Noto Serif CJK SC", "Songti SC", "STZhongsong", "Sitka Heading", "Georgia", serif',
+  num: '"Segoe UI Variable Display", "Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif',
 };
 
 /** 从根元素实时读取 CSS 语义令牌，供 ECharts 纸面化主题使用。 */
@@ -2304,6 +2305,7 @@ function chartThemeTokens() {
     chartArea: read("--chart-area", CHART_FALLBACK_TOKENS.chartArea),
     sans: read("--sans", CHART_FALLBACK_TOKENS.sans),
     serif: read("--serif", CHART_FALLBACK_TOKENS.serif),
+    num: read("--num", CHART_FALLBACK_TOKENS.num),
   };
 }
 
@@ -2433,11 +2435,11 @@ function buildLineChartOption({
             const dot = p.marker || (p.color ? `<span style="display:inline-block;width:6px;height:6px;border-radius:1px;background:${esc(p.color)};"></span>` : "");
             return `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;font-family:${esc(sansFamily)};line-height:1.55;">` +
               `<span style="display:inline-flex;align-items:center;gap:5px;color:${esc(t.label2)};">${dot}${esc(p.seriesName)}</span>` +
-              `<b style="font-variant-numeric:tabular-nums;font-weight:650;color:${esc(t.label)};">${esc(numText)}</b>` +
+              `<b style="font-family:${esc(t.num || sansFamily)};font-variant-numeric:tabular-nums lining-nums;font-weight:600;color:${esc(t.label)};">${esc(numText)}</b>` +
             `</div>`;
           })
           .join("");
-        return `<div style="font-family:${esc(serifFamily)};font-weight:600;font-size:12.5px;color:${esc(t.label)};padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${esc(t.hairline)};">${esc(head)}</div>` +
+        return `<div style="font-family:${esc(serifFamily)};font-weight:600;font-size:12.5px;letter-spacing:0.015em;color:${esc(t.label)};padding-bottom:4px;margin-bottom:4px;border-bottom:1px solid ${esc(t.hairline)};">${esc(head)}</div>` +
           (rows || `<div style="color:${esc(t.label3)};font-size:11.5px;">—</div>`);
       },
     },

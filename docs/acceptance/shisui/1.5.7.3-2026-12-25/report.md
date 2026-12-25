@@ -51,7 +51,7 @@
 | `%APPDATA%\ashare-quant\updates\Shisui-Setup-1.5.7.3.exe` | 27,840,295 B | 与安装包一致 `e52f876f...dc6` |
 | `%APPDATA%\ashare-quant\updates\latest.json` | `version=1.5.7.3`、`sig_len=128` | `6f7d47ad73c14f16da43c1d425c3793156f9c0d898fd780980567a02a1cef32f` |
 
-- 已发布至本地签名更新源：`published v1.5.7.3 -> C:\Users\31948\AppData\Roaming\ashare-quant\updates`、`PUBLISHED_COMMIT=14630774...`；`latest.json` 字段 version `1.5.7.3`、file `Shisui-Setup-1.5.7.3.exe`、sha256 `e52f...`、size 27,840,295、notes「1.5.7.3：修复真实浏览器网页版自动退出（presence 脚本先于 bridge.js 捕获 token；关闭最后页面后自动退出）」；使用内置公钥独立 OpenSSL 验签输出 **`Signature Verified Successfully`**。
+- 已发布至本地签名更新源：`published v1.5.7.3 -> %APPDATA%\ashare-quant\updates`、`PUBLISHED_COMMIT=14630774...`；`latest.json` 字段 version `1.5.7.3`、file `Shisui-Setup-1.5.7.3.exe`、sha256 `e52f...`、size 27,840,295、notes「1.5.7.3：修复真实浏览器网页版自动退出（presence 脚本先于 bridge.js 捕获 token；关闭最后页面后自动退出）」；使用内置公钥独立 OpenSSL 验签输出 **`Signature Verified Successfully`**。
 
 ---
 

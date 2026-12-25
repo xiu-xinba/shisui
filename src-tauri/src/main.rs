@@ -23,6 +23,30 @@ use core::store::Holding;
 /// 桌面壳全程持有的数据目录单写者锁；与 `--serve-web` 共用同一 `.serve.lock`。
 static DESKTOP_DATA_DIR_LOCK: OnceLock<core::store::ServeDataDirLock> = OnceLock::new();
 
+/// 在 `tauri_plugin_single_instance` 之后、窗口/WebView2 与 `.setup()` 之前获取数据目录单写者锁。
+/// Tauri 2 插件的 `setup` 按注册顺序在建窗与主 `.setup()` 之前执行：
+/// - 若已有另一个桌面实例，单实例插件会先聚焦已有窗口并 exit 0；
+/// - 若网页版占锁，此处先于 DB 播种、预览清理、WebView2 建窗与托盘创建直接提示并 exit 2。
+fn desktop_data_dir_lock_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("shisui-data-dir-lock")
+        .setup(|_app, _api| {
+            match serve::acquire_desktop_data_dir_lock(&core::store::default_app_data_dir()) {
+                Ok((_, lock)) => {
+                    let _ = DESKTOP_DATA_DIR_LOCK.set(lock);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("desktop data-dir lock failed: {e}");
+                    if std::env::var_os("SHISUI_DESKTOP_NO_DIALOG").is_none() {
+                        serve::show_native_error("拾穗 · 桌面版无法启动", &e);
+                    }
+                    std::process::exit(2);
+                }
+            }
+        })
+        .build()
+}
+
 // CLI 模式把报告状态辅助函数放在 cli 模块；这里导入以保持既有调用点与测试不变。
 use cli::{record_report_failure, record_report_success};
 #[cfg(test)]
@@ -1748,6 +1772,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(desktop_data_dir_lock_plugin())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
@@ -1893,21 +1918,6 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    // Single-instance 已在 build() 内处理重复桌面启动（聚焦已有窗口并 exit 0）。
-    // 主实例在创建 WebView2/窗口之前获取与 --serve-web 共用的数据目录单写者锁：
-    // 网页版占用同一 APPDATA 时明确提示并退出，绝不让 WebView2 先以资源占用错误失败。
-    match serve::acquire_desktop_data_dir_lock(&core::store::default_app_data_dir()) {
-        Ok((_, lock)) => {
-            let _ = DESKTOP_DATA_DIR_LOCK.set(lock);
-        }
-        Err(e) => {
-            eprintln!("desktop data-dir lock failed: {e}");
-            if std::env::var_os("SHISUI_DESKTOP_NO_DIALOG").is_none() {
-                serve::show_native_error("拾穗 · 桌面版无法启动", &e);
-            }
-            std::process::exit(2);
-        }
-    }
     app.run(|_app_handle, _event| {});
 }
 

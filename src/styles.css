@@ -43,11 +43,20 @@
   --space-4: 16px;
   --space-5: 24px;
   --space-6: 32px;
-  --font-title: 34px;
+  --font-title: 32px;
   --font-body: 14px;
   --font-aux: 12px;
-  --sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
-  --serif: "Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+  --fw-display: 600;
+  --fw-heading: 600;
+  --fw-strong: 600;
+  --tracking-body: 0.008em;
+  --tracking-display: 0.024em;
+  --tracking-heading: 0.014em;
+  --leading-body: 1.6;
+  --sans: "Noto Sans SC", "Source Han Sans SC", "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  --serif: "Source Han Serif SC", "Noto Serif SC", "Noto Serif CJK SC", "Songti SC", "STZhongsong", "Sitka Heading", "Georgia", serif;
+  --num: "Segoe UI Variable Display", "Segoe UI Variable Text", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
 }
 
 [data-theme="light"] {
@@ -77,28 +86,40 @@
   --primary: #9b3423;
   --primary-hover: #822819;
   --accent-ink: #912e20;
+  --fw-display: 650;
+  --fw-heading: 650;
+  --tracking-body: 0.004em;
 }
 
-@media (max-width: 980px) { :root { --font-title: 30px; } }
-@media (max-width: 680px) { :root { --font-title: 28px; } }
+@media (max-width: 980px) { :root { --font-title: 29px; } }
+@media (max-width: 680px) { :root { --font-title: 26px; } }
 
 * { margin: 0; padding: 0; box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 html, body { height: 100%; }
+html {
+  font-optical-sizing: auto;
+  text-rendering: optimizeLegibility;
+}
 body {
   overflow: hidden;
   background: var(--bg);
   color: var(--label);
-  font: var(--font-body)/1.55 var(--sans);
+  font: var(--font-body)/var(--leading-body) var(--sans);
+  letter-spacing: var(--tracking-body);
   -webkit-font-smoothing: antialiased;
 }
-button, input, textarea, select { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; letter-spacing: inherit; }
 button, summary { -webkit-user-select: none; user-select: none; }
 [hidden] { display: none !important; }
-.num { font-variant-numeric: tabular-nums; }
+.num {
+  font-family: var(--num);
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
 /* 单位字（亿/万亿/万/个百分点）在数值里退后一步：1.3.9 数字排版打磨。
    大数值（ledger 23px）缩得更多；小值（kv 14px）只轻缩，保证可读。 */
-.unit { font-size: 0.8em; margin-inline-start: 1px; }
-.ledger-value .unit { font-size: 0.58em; color: var(--label-2); font-weight: 550; margin-inline-start: 2px; letter-spacing: 0; }
+.unit { font-family: var(--sans); font-size: 0.8em; margin-inline-start: 1px; }
+.ledger-value .unit { font-family: var(--sans); font-size: 0.58em; color: var(--label-2); font-weight: 500; margin-inline-start: 2px; letter-spacing: 0.01em; }
 .spacer { flex: 1; min-width: 0; }
 .sr-only {
   position: absolute;
@@ -112,7 +133,7 @@ button, summary { -webkit-user-select: none; user-select: none; }
 ::selection { background: var(--selection); color: var(--label); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 a { color: var(--accent-ink); text-underline-offset: 3px; }
-code, kbd, samp { font-family: "Cascadia Mono", "Consolas", monospace; font-size: .92em; }
+code, kbd, samp { font-family: var(--mono); font-size: .9em; font-variant-numeric: tabular-nums; }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar); }
@@ -171,7 +192,7 @@ textarea { resize: none; }
   display: flex; align-items: center; gap: 12px;
   margin-bottom: 14px;
 }
-.card-title { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.card-title { font: var(--fw-heading) 16px/1.35 var(--serif); letter-spacing: var(--tracking-heading); }
 .card-sub { font-size: 12px; color: var(--label-2); }
 
 /* ---------- 温度环 ---------- */
@@ -183,8 +204,15 @@ textarea { resize: none; }
   align-items: center; justify-content: center;
   gap: 2px;
 }
-.ring-val { font-size: 46px; font-weight: 640; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
-.ring-band { font-size: 13px; font-weight: 600; letter-spacing: 0.08em; }
+.ring-val {
+  font-family: var(--num);
+  font-size: 46px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+.ring-band { font-size: 13px; font-weight: 600; letter-spacing: 0.1em; }
 .ring-caption { margin-top: 16px; font-size: 12px; color: var(--label-2); }
 
 /* ---------- 按钮 ---------- */
@@ -200,7 +228,8 @@ textarea { resize: none; }
   background: transparent;
   color: var(--label-2);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
+  letter-spacing: 0.015em;
   cursor: pointer;
   transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
@@ -210,6 +239,7 @@ textarea { resize: none; }
   background: var(--primary);
   border-color: var(--primary);
   color: var(--on-primary);
+  font-weight: 600;
 }
 .btn-primary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--primary-hover); border-color: var(--primary-hover); color: var(--on-primary); }
 .btn-quiet { border-color: transparent; }
@@ -255,8 +285,8 @@ textarea { resize: none; }
   gap: 10px 34px;
   margin-top: 16px;
 }
-.metric .k { font-size: 11px; color: var(--label-3); letter-spacing: 0.03em; }
-.metric .v { font-size: 15px; font-weight: 550; margin-top: 1px; font-variant-numeric: tabular-nums; }
+.metric .k { font-size: 11px; color: var(--label-3); letter-spacing: 0.04em; }
+.metric .v { font-family: var(--num); font-size: 15.5px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums lining-nums; }
 .metric .v.pos { color: var(--red); }
 .metric .v.neg { color: var(--green); }
 
@@ -326,7 +356,7 @@ details.raw pre {
   color: var(--label-3);
   font-variant-numeric: tabular-nums;
   white-space: pre-wrap;
-  font-family: "Consolas", "Cascadia Mono", monospace;
+  font-family: var(--mono);
 }
 
 /* ---------- 导入空态 ---------- */
@@ -341,7 +371,7 @@ details.raw pre {
   text-align: center;
 }
 .empty-import .ic-lg { width: 42px; height: 42px; stroke-width: 1.25; color: var(--label-3); opacity: 0.72; }
-.empty-import .t1 { font: 600 17px/1.35 var(--serif); letter-spacing: -0.015em; color: var(--label); }
+.empty-import .t1 { font: var(--fw-heading) 17px/1.38 var(--serif); letter-spacing: var(--tracking-heading); color: var(--label); }
 .empty-import .t2 { font-size: 13px; color: var(--label-2); max-width: 44ch; line-height: 1.7; text-wrap: pretty; }
 
 /* ---------- 迷你分段控件 ---------- */
@@ -402,7 +432,7 @@ details.raw pre {
 }
 
 .sheet-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
-.sheet-title { font-size: 24px; font-weight: 650; letter-spacing: -.02em;  font-family: var(--serif); }
+.sheet-title { font: var(--fw-display) 24px/1.28 var(--serif); letter-spacing: var(--tracking-heading); }
 .sheet-close {
   margin-left: auto;
   width: 30px; height: 30px; flex: none;
@@ -442,8 +472,10 @@ details.raw pre {
 
 .ai-review {
   font-size: 14px; line-height: 1.85;
+  letter-spacing: 0.01em;
   color: var(--label);
   white-space: pre-wrap;
+  text-wrap: pretty;
 }
 .ai-meta { font-size: 11.5px; color: var(--label-3); margin-top: 14px; }
 .ai-loading {
@@ -501,7 +533,9 @@ details.raw pre {
 .conclusion-text {
   margin-top: 14px;
   font-size: 15px; line-height: 1.85;
+  letter-spacing: 0.01em;
   color: var(--label);
+  text-wrap: pretty;
 }
 
 .struct-row {
@@ -514,12 +548,12 @@ details.raw pre {
 .struct-row:last-child { border-bottom: none; padding-bottom: 2px; }
 .struct-row:first-child { padding-top: 2px; }
 .sr-name { font-size: 13.5px; font-weight: 600; }
-.sr-price { font-size: 13px; color: var(--label-2); font-variant-numeric: tabular-nums; }
+.sr-price { font-family: var(--num); font-size: 13px; color: var(--label-2); font-variant-numeric: tabular-nums lining-nums; }
 .sr-bar { position: relative; height: 5px; border-radius: 2px; background: var(--track-bg); }
 .sr-bar i { position: absolute; top: 0; bottom: 0; border-radius: 2px; }
 .sr-bar i.up { left: 50%; background: var(--red); }
 .sr-bar i.down { right: 50%; background: var(--green); }
-.sr-pct { font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 550; }
+.sr-pct { font-family: var(--num); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums lining-nums; font-weight: 600; }
 .sr-pct.pos { color: var(--red); }
 .sr-pct.neg { color: var(--green); }
 
@@ -566,7 +600,7 @@ details.raw pre {
 .update-flow { display:flex; align-items:center; gap:12px; padding:12px 14px; border:1px solid var(--hairline); border-radius:var(--radius-control); background:var(--bg); margin-bottom:14px; }
 .update-version { display:flex; flex-direction:column; gap:2px; }
 .update-version small { color:var(--label-3); font-size:10px; }
-.update-version b { font-size:16px; font-variant-numeric:tabular-nums; }
+.update-version b { font-family: var(--num); font-size: 16px; font-variant-numeric: tabular-nums lining-nums; }
 .update-version.new b { color:var(--accent-ink); }
 .update-arrow { color:var(--label-3); font-size:18px; }
 .update-size { margin-left:auto; color:var(--label-2); font-size:12px; border:1px solid var(--hairline); border-radius:var(--radius-control); padding:3px 8px; }
@@ -585,7 +619,7 @@ details.raw pre {
 .update-progress-card { border:1px solid var(--hairline); border-radius:var(--radius-control); padding:18px; background:var(--surface-2); }
 .update-progress-head { display:flex; align-items:center; gap:10px; }
 .update-progress-head b { flex:1; font-size:14px; }
-.update-percent { font-variant-numeric:tabular-nums; color:var(--accent-ink); font-weight:700; }
+.update-percent { font-family: var(--num); font-variant-numeric: tabular-nums lining-nums; color: var(--accent-ink); font-weight: 650; }
 .update-bar { height:8px; border-radius:var(--radius-control); background:var(--track-bg); overflow:hidden; margin:14px 0 12px; }
 .update-bar i { display:block; height:100%; width:0; border-radius:var(--radius-control); background:var(--primary); transition:width .25s ease; }
 /* A4：无真实进度时的不确定态进度条；减少动效时退化为静态半条。 */

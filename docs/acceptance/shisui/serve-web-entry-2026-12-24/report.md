@@ -74,7 +74,7 @@ Node 测试 `tests/serve-presence.test.js`：6 项全部通过（无 meta 不启
 执行：
 
 ```powershell
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke -NodePath "C:\Users\31948\.dsh\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test.ps1 -Smoke -NodePath "<node.exe>"
 ```
 
 结果：**PASS**（日志 `target/serve-web-gate.log`；`FINAL_GATE_EXIT=0`）：

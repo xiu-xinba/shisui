@@ -185,7 +185,7 @@
   box-shadow: var(--card-shadow);
   text-align: center;
 }
-.workbench-start h2 { margin-bottom: 5px; color: var(--label); font: 600 18px/1.3 var(--serif); }
+.workbench-start h2 { margin-bottom: 5px; color: var(--label); font: var(--fw-heading) 18px/1.34 var(--serif); letter-spacing: var(--tracking-heading); }
 .workbench-start p { max-width: 52ch; margin-inline: auto; color: var(--label-2); }
 .rw-evidence {
   max-height: min(55dvh, 490px);
@@ -207,7 +207,7 @@
 .rw-ev-meta { margin-top: 3px; }
 .workbench-id { margin-top: var(--space-2); }
 .rw-report { display: grid; gap: var(--space-2); margin-top: var(--space-2); line-height: 1.65; overflow-wrap: anywhere; }
-.rw-report h3 { font: 600 17px/1.4 var(--serif); }
+.rw-report h3 { font: var(--fw-heading) 17px/1.4 var(--serif); letter-spacing: var(--tracking-heading); }
 .rw-report p, .rw-report li { text-wrap: pretty; }
 .rw-report ul { display: grid; gap: var(--space-2); padding-inline-start: 18px; }
 .rw-references { display: inline-flex; gap: 4px; flex-wrap: wrap; margin-inline-start: 4px; }
@@ -229,7 +229,7 @@
   width: 100%;
   min-height: 130px;
   margin-top: var(--space-3);
-  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-family: var(--mono);
   font-size: 13px;
 }
 .workbench-format { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--label-2); font-size: var(--font-aux); }
@@ -272,11 +272,12 @@
 .sample-note { max-width: 920px; color: var(--label-3); font-size: var(--font-aux); line-height: 1.8; }
 
 /* A6：研判渲染异常只展示短句，技术细节默认折叠。 */
-.research-error summary { cursor: pointer; color: var(--red); font: 600 13px/1.4 var(--serif); }
+.research-error summary { cursor: pointer; color: var(--red); font: var(--fw-heading) 13px/1.4 var(--serif); letter-spacing: .01em; }
 .research-error .err-detail {
   margin: 10px 0 0;
   max-height: 240px;
   overflow: auto;
+  font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--label-2);
@@ -287,7 +288,7 @@
 /* ---------- 1.4.0c：ETF 决策罗盘 ---------- */
 .cp-loading { padding: 24px 0; text-align: center; color: var(--label-2); }
 .cp-empty b { display: block; margin-bottom: 6px; }
-.cp-code { font-size: 11px; color: var(--label-3); font-variant-numeric: tabular-nums; }
+.cp-code { font-family: var(--num); font-size: 11px; letter-spacing: .02em; color: var(--label-3); font-variant-numeric: tabular-nums; }
 .cp-meta { font-size: 11.5px; color: var(--label-2); line-height: 1.6; }
 .cp-details { margin-top: 4px; }
 .cp-details summary { cursor: pointer; font-size: 11.5px; color: var(--label-2); }
@@ -301,7 +302,7 @@
   border-radius: var(--radius-card);
 }
 .cp-q-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
-.cp-q-head b { font: 600 14px/1.3 var(--serif); }
+.cp-q-head b { font: var(--fw-heading) 14.5px/1.32 var(--serif); letter-spacing: .01em; }
 .cp-q .rs-kv { font-size: 12px; }
 .cp-q-detail { margin-top: 8px; }
 .cp-missing { color: var(--red); font-size: 11px; font-weight: 400; }
@@ -318,6 +319,7 @@
   border-radius: var(--radius-control);
   background: var(--bg);
   color: var(--label-2);
+  font-family: var(--mono);
   font-size: 11.5px;
   user-select: text;
   word-break: break-all;
@@ -367,7 +369,7 @@
 .cp-row:not(.selected):hover { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent-ink) 45%, transparent); }
 .cp-row.selected { background: var(--selection); box-shadow: inset 3px 0 0 var(--accent-ink); }
 .cp-row-main { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
-.cp-row-main b { font: 600 14px/1.3 var(--serif); }
+.cp-row-main b { font: var(--fw-heading) 14.5px/1.32 var(--serif); letter-spacing: .008em; }
 .cp-row-meta { color: var(--label-3); font-size: 11.5px; overflow-wrap: anywhere; }
 .cp-row-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .cp-row .cp-details { grid-column: 1 / -1; }

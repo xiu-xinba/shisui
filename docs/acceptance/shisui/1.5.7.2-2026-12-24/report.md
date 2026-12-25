@@ -44,7 +44,7 @@
 | `%APPDATA%\ashare-quant\updates\latest.json` | `version=1.5.7.2`, `sig_len=128` | `e8f823574b9be6c1205403c3440350f4d15568d7c27ba1d64b24bc3417ab5759` |
 
 - `latest.json` 字段：`file=Shisui-Setup-1.5.7.2.exe`、`sha256=a4759b...`、`build_source_commit=99e5e08...`、`setup_size=27838669`、`published_at=2026-12-24T16:59:16.8102563+08:00`；签名 `465a6e7b...` 已用内置公钥独立验证。
-- 发布采用独立暂存目录 `target/publish-dist-1.5.7.2`（只含本次安装包、清单与 payload），未清理 `dist` 历史版本包；`publish_update.ps1` 输出 `published v1.5.7.2 -> C:\Users\31948\AppData\Roaming\ashare-quant\updates`、`PUBLISHED_COMMIT=99e5e08...`。
+- 发布采用独立暂存目录 `target/publish-dist-1.5.7.2`（只含本次安装包、清单与 payload），未清理 `dist` 历史版本包；`publish_update.ps1` 输出 `published v1.5.7.2 -> %APPDATA%\ashare-quant\updates`、`PUBLISHED_COMMIT=99e5e08...`。
 
 ---
 

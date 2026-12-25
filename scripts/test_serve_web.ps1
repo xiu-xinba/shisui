@@ -171,10 +171,16 @@ try {
     Write-Output "LOCK_RELEASE_RESTART_AND_RST_DISCONNECT_EXIT_CODE=0 ELAPSED_MS=$elapsed2"
 
     if ($TestDesktopConflict) {
-        # 网页版占用期间直接启动桌面版入口，必须锁冲突提示并 exit 2（不初始化窗口）。
+        # 网页版占用期间直接启动桌面版入口，必须锁冲突提示并 exit 2（先于 WebView2 与 .setup() 执行）。
         $web3 = Start-WebServe
         [void]$owned.Add($web3.Process)
         $url3 = $web3.Url
+        # 放入 4 个假预览文件：若桌面壳误在加锁前执行 .setup() 的 cleanup_old_previews(保留2个)，文件会被删。
+        $previewProbe = Join-Path $ap "ashare-quant\ocr_preview"
+        New-Item -ItemType Directory -Force -Path $previewProbe | Out-Null
+        foreach ($idx in 1..4) {
+            [IO.File]::WriteAllText((Join-Path $previewProbe "probe-$idx.png"), "probe-$idx")
+        }
         $deskPsi = New-Object System.Diagnostics.ProcessStartInfo
         $deskPsi.FileName = $exe
         $deskPsi.Arguments = ""
@@ -190,7 +196,11 @@ try {
         if ($desk.ExitCode -ne 2 -or $deskErr -notmatch "网页版拾穗正在运行，请先关闭浏览器中的网页版页面后再打开桌面版") {
             throw "桌面版锁冲突行为不符：code=$($desk.ExitCode) stderr=$deskErr"
         }
-        Write-Output "LOCK_CONFLICT_DESKTOP_EXIT2_OK"
+        $probeCount = @(Get-ChildItem -LiteralPath $previewProbe -File).Count
+        if ($probeCount -ne 4) {
+            throw "桌面版锁冲突退出前不应运行 .setup()（ocr_preview 探针数从 4 变为 $probeCount）"
+        }
+        Write-Output "LOCK_CONFLICT_DESKTOP_EXIT2_OK PRE_SETUP_ISOLATED=OK"
         # 结束本轮网页版占位，正常退出以清理锁。
         $page3 = Invoke-WebRequest -UseBasicParsing -Uri $url3 -TimeoutSec 10
         $token3 = [regex]::Match($page3.Content, 'name="shisui-serve-token" content="([^"]+)"').Groups[1].Value
@@ -212,4 +222,10 @@ try {
     $env:APPDATA = $oldAppData
     $env:SHISUI_SERVE_WEB_NO_DIALOG = $oldNoDialog
     $env:SHISUI_DESKTOP_NO_DIALOG = $oldDesktopNoDialog
+    Start-Sleep -Milliseconds 150
+    try {
+        if (Test-Path -LiteralPath $run) {
+            Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
 }
