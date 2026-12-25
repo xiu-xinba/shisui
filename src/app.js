@@ -191,6 +191,7 @@ function updateThemeButton() {
 }
 
 /* ---------- 侧栏折叠 ---------- */
+let railResizeTimer = null;
 function applyRailState(value, persist = true) {
   const rail = value === "collapsed" ? "collapsed" : "expanded";
   const app = $("#app");
@@ -203,6 +204,13 @@ function applyRailState(value, persist = true) {
   if (persist) {
     try { localStorage.setItem("cm-rail", rail); } catch (e) {}
   }
+  // 侧栏 216px↔56px 过渡结束后重算 ECharts 画布宽度，避免 ±160px 空白或溢出。
+  requestAnimationFrame(resizeCharts);
+  if (railResizeTimer) clearTimeout(railResizeTimer);
+  railResizeTimer = setTimeout(() => {
+    railResizeTimer = null;
+    resizeCharts();
+  }, 210);
 }
 
 /* 主题三态循环（深色 → 浅色 → 跟随系统），由侧栏图标按钮触发；
@@ -6887,8 +6895,8 @@ function advisorChatCardHtml() {
             ? adv.sessions.map((s) => `<option value="${esc(s.id)}"${s.id === adv.activeSessionId ? " selected" : ""}>${esc(s.title)}</option>`).join("")
             : `<option value="">新对话（随时开聊）</option>`}
         </select>
-        <button type="button" class="btn btn-quiet btn-sm" id="btn-new-advisor-session">新对话</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-delete-advisor-session"${adv.activeSessionId ? "" : ' aria-disabled="true"'}>删除</button>
+        <button type="button" class="btn btn-sm" id="btn-new-advisor-session">新对话</button>
+        <button type="button" class="btn btn-sm" id="btn-delete-advisor-session"${adv.activeSessionId ? "" : ' aria-disabled="true"'}>删除</button>
       </div>
       <div class="advisor-quick-chips" role="group" aria-label="快捷追问">
         ${prompts.map((p, idx) => `<button type="button" class="advisor-quick-chip" data-quick-ask="${idx}">${esc(p.label)}</button>`).join("")}
@@ -7269,10 +7277,11 @@ function advisorEnginesWorkspaceHtml() {
         </div>
       </header>
 
+      ${lifecycleBtns.length || (!IS_TAURI && eng.id !== "builtin_api") ? `
       <div class="cc-lifecycle-bar">
-        <div class="cc-lifecycle-actions">${lifecycleBtns.join("")}</div>
+        ${lifecycleBtns.length ? `<div class="cc-lifecycle-actions">${lifecycleBtns.join("")}</div>` : ""}
         ${!IS_TAURI && eng.id !== "builtin_api" ? `<span class="advisor-desktop-hint">${esc(badge.desktopOnlyInstallHint)}</span>` : ""}
-      </div>
+      </div>` : ""}
 
       <div class="cc-config-rows" data-render-form>
         <div class="cc-config-row">
@@ -7345,8 +7354,8 @@ function advisorEnginesWorkspaceHtml() {
           <div class="cc-config-ctrl">
             <div class="advisor-custom-row">
               <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="--profile headless {prompt_file}"${IS_TAURI ? "" : " readonly"}>
-              <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>填入 DSH 预设</button>
-              <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>保存模板</button>
+              <button type="button" class="btn btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>填入 DSH 预设</button>
+              <button type="button" class="btn btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli"${IS_TAURI ? "" : ' aria-disabled="true"'}>保存模板</button>
             </div>
           </div>
         </div>` : ""}
@@ -7402,7 +7411,7 @@ function advisorProfileWorkspaceHtml(cfg) {
             </select>
           </label>
         </div>
-        <label class="field" style="margin-top:14px">
+        <label class="field">
           <span>个人补充说明（可选）</span>
           <textarea id="adv-notes" rows="2" placeholder="例如：仅用 3 年以上闲钱定投，单次回撤超过 15% 会焦虑，希望多提醒组合隐性重叠。">${esc(prof.notes || "")}</textarea>
         </label>
@@ -7447,7 +7456,7 @@ function advisorStylesWorkspaceHtml(cfg) {
 
   const listHtml = `
     <div class="cc-style-rail">
-      <button type="button" class="btn btn-quiet btn-sm cc-new-style-btn${isNew ? " active" : ""}" id="btn-new-advisor-style">+ 新建自定义风格</button>
+      <button type="button" class="btn btn-sm cc-new-style-btn${isNew ? " active" : ""}" id="btn-new-advisor-style">+ 新建自定义风格</button>
       <div class="cc-style-list" role="listbox" aria-label="顾问风格列表">
         ${styles.map((s) => {
           const active = !isNew && selected && s.id === selected.id;

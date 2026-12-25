@@ -18,6 +18,56 @@
 .hs300-meta { font-size: 11.5px; color: var(--label-3); font-variant-numeric: tabular-nums; white-space: normal; overflow-wrap: anywhere; }
 .hs300-meta-block { padding: 8px 0; border-bottom: 1px solid var(--hairline); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
 .hs300-meta-block:last-child { border-bottom: none; }
+/* 研判只读证据卡（沪深300 / 上证50 / 海外观察）标题、列表与原生数据表排版 */
+#tab-research .rs-card > h3 {
+  margin: 0 0 10px;
+  font: var(--fw-heading) 15.5px/1.36 var(--serif);
+  letter-spacing: var(--tracking-heading);
+  color: var(--label);
+}
+#tab-research .rs-card ul:not(.reasons):not(.workbench-steps) {
+  margin: 6px 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--label-2);
+}
+#tab-research .rs-card .table-scroll {
+  margin-top: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+}
+#tab-research .rs-card .table-scroll table {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+#tab-research .rs-card .table-scroll th,
+#tab-research .rs-card .table-scroll td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--hairline);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.5;
+}
+#tab-research .rs-card .table-scroll thead th {
+  background: var(--surface-2);
+  color: var(--label-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#tab-research .rs-card .table-scroll tbody tr:last-child td { border-bottom: 0; }
+#tab-research .rs-card .table-scroll th.num,
+#tab-research .rs-card .table-scroll td.num {
+  text-align: right;
+  white-space: nowrap;
+  font-family: var(--num);
+  font-variant-numeric: tabular-nums lining-nums;
+}
 
 /* 研判页 · 历史顶底对照表 */
 .bt-row {
@@ -115,8 +165,9 @@
 }
 .research-summary-details[open] > summary { color: var(--label); margin-bottom: 4px; }
 .research-summary-details[open] > summary::before { content: "▾"; color: var(--accent-ink); }
-/* 研判首屏：摘要压缩 14px，把 980 的证据页签抬到 330 以内；不隐藏任何证据行。 */
+/* 研判首屏：摘要与页签紧凑收口，确保 980×640 下证据页签稳定 ≤330px；不隐藏任何证据行。 */
 #tab-research .research-mode { margin-bottom: 8px; }
+#tab-research .research-tabs-wrap { margin: 4px 0 8px; }
 #tab-research .research-summary { padding: 8px 14px; }
 #tab-research .research-summary-text { margin-top: 4px; }
 #tab-research .research-summary-details { margin-top: 4px; }
@@ -202,7 +253,7 @@
 }
 .rw-ev-main { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-2); }
 .rw-ev-main h3 { min-width: 0; font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
-.rw-ev-main b { flex-shrink: 0; color: var(--label); text-align: right; font-size: 13px; }
+.rw-ev-main b { flex-shrink: 0; color: var(--label); text-align: right; font-family: var(--num); font-size: 13px; font-variant-numeric: tabular-nums lining-nums; }
 .rw-ev-meta, .workbench-id { color: var(--label-3); font-size: var(--font-aux); overflow-wrap: anywhere; }
 .rw-ev-meta { margin-top: 3px; }
 .workbench-id { margin-top: var(--space-2); }

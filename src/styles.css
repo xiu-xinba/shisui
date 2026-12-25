@@ -526,6 +526,10 @@ details.raw pre {
 .chip-blue { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, transparent); }
 .chip-hold { color: var(--orange); background: color-mix(in srgb, var(--orange) 14%, transparent); }
 .chip-dim { color: var(--label-2); background: color-mix(in srgb, var(--label-2) 12%, transparent); }
+.chip-ok { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); border: 1px solid color-mix(in srgb, var(--green) 36%, var(--hairline)); }
+.chip-warn { color: var(--orange); background: color-mix(in srgb, var(--orange) 14%, transparent); border: 1px solid color-mix(in srgb, var(--orange) 36%, var(--hairline)); }
+.chip-info { color: var(--accent-ink); background: color-mix(in srgb, var(--primary) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent-ink) 34%, var(--hairline)); }
+.chip-muted { color: var(--label-2); background: var(--surface-2); border: 1px solid var(--hairline); }
 
 .conclusion-card { padding: 22px 26px; }
 .conclusion-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
