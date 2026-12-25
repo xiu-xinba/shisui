@@ -40,7 +40,8 @@ $nodeCheckFiles = @(
     "src\web-import-model.js",
     "src\update-ui.js",
     "src\layout-model.js",
-    "src\serve-presence.js"
+    "src\serve-presence.js",
+    "plugins\shisui-advisor\plugin.js"
 )
 $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\holdings-model.test.js"),
@@ -53,7 +54,8 @@ $nodeTestFiles = @(
     (Join-Path $repoRoot "tests\bridge.test.js"),
     (Join-Path $repoRoot "tests\update-ui.test.js"),
     (Join-Path $repoRoot "tests\contract-sync.test.js"),
-    (Join-Path $repoRoot "tests\serve-presence.test.js")
+    (Join-Path $repoRoot "tests\serve-presence.test.js"),
+    (Join-Path $repoRoot "tests\advisor-plugin.test.js")
 )
 
 function Stop-WithError([string]$Message) {

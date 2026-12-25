@@ -261,6 +261,12 @@ pub fn validate_custom_style_id(raw: &str) -> Result<String, String> {
     Ok(id.to_string())
 }
 
+pub const PLUGIN_JS_SOURCE: &str = include_str!("../../../plugins/shisui-advisor/plugin.js");
+pub const DAILY_REPORT_PROMPT: &str =
+    include_str!("../../../plugins/shisui-advisor/prompts/daily-report.md");
+pub const BLINDSPOT_AUDIT_PROMPT: &str =
+    include_str!("../../../plugins/shisui-advisor/prompts/blindspot-audit.md");
+
 fn builtin_styles() -> Vec<AdvisorStyleInfo> {
     vec![
         AdvisorStyleInfo {
@@ -268,28 +274,32 @@ fn builtin_styles() -> Vec<AdvisorStyleInfo> {
             name: "李大霄书籍稳健价值风".to_string(),
             description: "估值锚、股债性价比、大众情绪逆向、核心宽基与稳健心态纪律".to_string(),
             builtin: true,
-            body: "依据《李大霄投资战略》框架推演，不代表李大霄本人观点，不构成投资建议。".to_string(),
+            body: include_str!("../../../plugins/shisui-advisor/styles/lidaxiao-value.md")
+                .to_string(),
         },
         AdvisorStyleInfo {
             id: "beginner-mentor".to_string(),
             name: "新手白话启蒙风".to_string(),
             description: "大白话翻译当日市场变化、自动解释专业术语、提前点出新手情绪坑".to_string(),
             builtin: true,
-            body: "面向投资新手的白话解释与常见误区提示，不构成投资建议。".to_string(),
+            body: include_str!("../../../plugins/shisui-advisor/styles/beginner-mentor.md")
+                .to_string(),
         },
         AdvisorStyleInfo {
             id: "balanced-defense".to_string(),
             name: "均衡防守与配置风".to_string(),
             description: "聚焦组合回撤控制、资产相关性分散、股债再平衡与纪律边界".to_string(),
             builtin: true,
-            body: "围绕组合风险预算、相关性与防守平衡展开分析，不构成投资建议。".to_string(),
+            body: include_str!("../../../plugins/shisui-advisor/styles/balanced-defense.md")
+                .to_string(),
         },
         AdvisorStyleInfo {
             id: "macro-cycle".to_string(),
             name: "宏观政策与景气追踪风".to_string(),
             description: "结合联网检索的宏观数据、政策表态、海外利率与板块景气周期".to_string(),
             builtin: true,
-            body: "结合最新公开宏观、政策与行业景气变化做周期推演，不构成投资建议。".to_string(),
+            body: include_str!("../../../plugins/shisui-advisor/styles/macro-cycle.md")
+                .to_string(),
         },
     ]
 }
