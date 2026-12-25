@@ -67,6 +67,25 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// 计划任务可选的深度投顾附加钩子：默认关闭；开启后在 180s 内尝试把深度投顾段合入当日报告，
+/// 任何失败只返回降级备注，绝不覆盖/破坏已落盘的客观底账，也不影响 `--report` 退出码 0。
+fn maybe_enrich_scheduled_report(
+    report_path: &std::path::Path,
+    target_date: chrono::NaiveDate,
+) -> Option<String> {
+    let data_dir = core::store::data_dir();
+    let cfg = match core::advisor_profile::load_advisor_config_at(&data_dir) {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    if !cfg.scheduled_task_use_advisor {
+        return None;
+    }
+    let _ = (report_path, target_date);
+    // Task 5 接通 advisor_runtime 实际调用；此处先返回降级提示占位，保证纯客观底账完好。
+    Some("投顾深度段尚未启用运行时，已保留纯客观底账".to_string())
+}
+
 /// 生成报告并把运行结果写到 reports/last_run.txt（成功）或 last_error.txt（失败）。
 /// 用 catch_unwind 兜住 panic，保证 --report 无界面运行时也能落盘失败原因并退出 1。
 /// 生成前先读交易日历：Closed 直接跳过（exit 0）；Unknown 仅工作日兜底并明确记录。
@@ -76,7 +95,7 @@ fn run_report_mode() {
         println!("{message}");
         return;
     }
-    let note = decision.gate.note().map(str::to_string);
+    let mut note = decision.gate.note().map(str::to_string);
     let target_date = decision.date;
     if let Some(note) = &note {
         eprintln!("{note}");
@@ -86,6 +105,13 @@ fn run_report_mode() {
     }));
     match outcome {
         Ok(Ok(path)) => {
+            if let Some(adv_note) = maybe_enrich_scheduled_report(&path, target_date) {
+                eprintln!("{adv_note}");
+                note = Some(match note {
+                    Some(prev) => format!("{prev}；{adv_note}"),
+                    None => adv_note,
+                });
+            }
             let _ = record_report_success(&path, note.as_deref());
         }
         Ok(Err(e)) => {

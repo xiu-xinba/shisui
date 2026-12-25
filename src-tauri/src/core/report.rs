@@ -80,25 +80,21 @@ fn generate_daily_report_from_snapshot(target_date: NaiveDate, snap: &MarketSnap
     )
 }
 
-/// 日报生产核心：数据目录与取数闭包可注入，生产入口始终传真实 `store::data_dir`/网络取数；
-/// 离线回放只替换缓存目录与网络前置，不触碰全局 APPDATA。
+/// 渲染客观底账 Markdown（快照之后的持仓/行情/技术观察/沪深300段），供 `--report` 与手动深度研报复用。
 #[allow(clippy::too_many_arguments)]
-fn generate_daily_report_with<H, Q, K>(
-    target_date: NaiveDate,
+fn render_facts_markdown_with<H, Q, K>(
+    target: &str,
     snap: &MarketSnapshot,
     data_dir: &Path,
     load_holdings: H,
     holding_quotes: Q,
     kline: K,
-) -> Result<PathBuf>
+) -> Result<String>
 where
     H: FnOnce() -> Result<Vec<Holding>>,
     Q: Fn(&[String], bool) -> Vec<data::QuotePoint>,
     K: Fn(&str, u32) -> Result<data::Cached<Vec<data::IndexPoint>>>,
 {
-    let target = target_date.format("%Y-%m-%d").to_string();
-    ensure_target_matches_core(&target, &snap.core_date)?;
-
     let mut results = Vec::new();
     for h in load_holdings().context("读取持仓失败")? {
         if h.code.trim().is_empty() {
@@ -168,9 +164,30 @@ where
             r.quote_source = Some(if let Some(e) = &q.error { format!("{}：{e}", q.source) } else { q.source.clone() });
         }
     }
-    let md = render(&target, snap, &results);
+    let md = render(target, snap, &results);
     // 1.6.0：追加只读沪深300研究数据段；只读本地 DB，失败/缺失只写入缺口，绝不阻塞既有日报。
-    let md = format!("{md}\n{}", hs300_section_for_report(data_dir, &target));
+    Ok(format!("{md}\n{}", hs300_section_for_report(data_dir, target)))
+}
+
+/// 日报生产核心：数据目录与取数闭包可注入，生产入口始终传真实 `store::data_dir`/网络取数；
+/// 离线回放只替换缓存目录与网络前置，不触碰全局 APPDATA。
+#[allow(clippy::too_many_arguments)]
+fn generate_daily_report_with<H, Q, K>(
+    target_date: NaiveDate,
+    snap: &MarketSnapshot,
+    data_dir: &Path,
+    load_holdings: H,
+    holding_quotes: Q,
+    kline: K,
+) -> Result<PathBuf>
+where
+    H: FnOnce() -> Result<Vec<Holding>>,
+    Q: Fn(&[String], bool) -> Vec<data::QuotePoint>,
+    K: Fn(&str, u32) -> Result<data::Cached<Vec<data::IndexPoint>>>,
+{
+    let target = target_date.format("%Y-%m-%d").to_string();
+    ensure_target_matches_core(&target, &snap.core_date)?;
+    let md = render_facts_markdown_with(&target, snap, data_dir, load_holdings, holding_quotes, kline)?;
     let dir = data_dir.join("reports");
     write_report_files(&dir, &target, &md)
 }
@@ -416,6 +433,169 @@ pub fn list_daily_reports() -> Result<Vec<DailyReportItem>, String> {
 
 pub fn read_daily_report(id: Option<String>) -> Result<DailyReportDoc, String> {
     read_daily_report_in(&store::data_dir().join("reports"), id.as_deref())
+}
+
+/// 每日深度研报与原始客观底账之间的稳定锚点。
+#[allow(dead_code)]
+pub const REPORT_FACTS_ANCHOR: &str = "<!-- shisui-facts-anchor -->";
+#[allow(dead_code)]
+const REPORT_META_PREFIX: &str = "<!-- shisui-report-meta: ";
+#[allow(dead_code)]
+const REPORT_META_SUFFIX: &str = " -->";
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportMeta {
+    pub engine_id: String,
+    pub style_id: String,
+    pub style_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub core_date: String,
+    pub generated_at: String,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub based_on_latest_trading_day: bool,
+}
+
+/// 强制校验并补齐投顾免责声明与风格边界声明。
+#[allow(dead_code)]
+pub fn ensure_advisor_disclaimer(md: &str, style_id: &str) -> String {
+    let trimmed = md.trim_end();
+    let has_invest_notice =
+        trimmed.contains("不构成投资建议") || trimmed.contains("不构成任何投资建议");
+    let needs_lidaxiao = style_id.trim() == "lidaxiao-value";
+    let has_lidaxiao_notice = !needs_lidaxiao || trimmed.contains("不代表李大霄本人观点");
+    if has_invest_notice && has_lidaxiao_notice {
+        return trimmed.to_string();
+    }
+    let mut notes = Vec::new();
+    if !has_lidaxiao_notice {
+        notes.push("本分析仅参考公开书籍方法论框架，**不代表李大霄本人观点**。");
+    }
+    if !has_invest_notice {
+        notes.push("以上内容由本地 AI 投顾基于当前快照生成，仅供研究与自我检视参考，**不构成投资建议**，请结合自身风险承受能力独立决策。");
+    }
+    format!("{trimmed}\n\n> **风险与边界声明**：{}", notes.join(" "))
+}
+
+/// 将 AI 深度研报段与客观底账通过稳定锚点合入单份 Markdown 文件。
+#[allow(dead_code)]
+pub fn compose_advisor_daily_report(
+    meta: &ReportMeta,
+    ai_body: &str,
+    facts_md: &str,
+) -> String {
+    let cleaned_ai = ai_body.replace(REPORT_FACTS_ANCHOR, "").trim().to_string();
+    let guarded_ai = ensure_advisor_disclaimer(&cleaned_ai, &meta.style_id);
+    let meta_json = serde_json::to_string(meta)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace("-->", "--\\>");
+    format!(
+        "{REPORT_META_PREFIX}{meta_json}{REPORT_META_SUFFIX}\n{guarded_ai}\n\n{REPORT_FACTS_ANCHOR}\n{facts_md}"
+    )
+}
+
+/// 拆分单份研报 Markdown：返回 `(meta, ai_body, facts_md)`；无锚点的旧版报告完整归为 `facts_md`。
+#[allow(dead_code)]
+pub fn split_report_sections(content: &str) -> (Option<ReportMeta>, Option<String>, String) {
+    let Some(anchor_pos) = content.find(REPORT_FACTS_ANCHOR) else {
+        return (None, None, content.to_string());
+    };
+    let before = &content[..anchor_pos];
+    let after_raw = &content[anchor_pos + REPORT_FACTS_ANCHOR.len()..];
+    let facts_md = after_raw
+        .strip_prefix("\r\n")
+        .or_else(|| after_raw.strip_prefix('\n'))
+        .unwrap_or(after_raw)
+        .to_string();
+
+    let mut meta: Option<ReportMeta> = None;
+    let mut body_slice = before;
+    if let Some(rest) = before.strip_prefix(REPORT_META_PREFIX) {
+        if let Some(end_idx) = rest.find(REPORT_META_SUFFIX) {
+            let json_str = &rest[..end_idx];
+            if let Ok(parsed) = serde_json::from_str::<ReportMeta>(json_str) {
+                meta = Some(parsed);
+            }
+            body_slice = &rest[end_idx + REPORT_META_SUFFIX.len()..];
+        }
+    }
+    let ai_trimmed = body_slice.trim();
+    let ai_body = if ai_trimmed.is_empty() {
+        None
+    } else {
+        Some(ai_trimmed.to_string())
+    };
+    (meta, ai_body, facts_md)
+}
+
+/// 纯函数日期锚定：周末/节假日/盘中未收盘时自动锚定 `snap_core_date` 并标记 `based_on_latest_trading_day = true`。
+#[allow(dead_code)]
+pub fn resolve_manual_report_date_for(
+    snap_core_date: &str,
+    requested_id: Option<&str>,
+    today_cst: NaiveDate,
+    after_close: bool,
+) -> Result<(String, bool), String> {
+    let core_trimmed = snap_core_date.trim();
+    if core_trimmed.is_empty() {
+        return Err("核心行情日缺失，无法锚定研报日期".to_string());
+    }
+    let core_id = normalize_report_id(core_trimmed)
+        .map_err(|_| format!("核心行情日格式无效：{core_trimmed}"))?;
+    let core_fmt = format_report_date(&core_id);
+
+    if let Some(raw) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let req_id = normalize_report_id(raw)?;
+        let req_fmt = format_report_date(&req_id);
+        let today_id = today_cst.format("%Y%m%d").to_string();
+        let based = req_id != today_id || !after_close;
+        return Ok((req_fmt, based));
+    }
+
+    let today_id = today_cst.format("%Y%m%d").to_string();
+    let based_on_latest = core_id != today_id || !after_close;
+    Ok((core_fmt, based_on_latest))
+}
+
+#[allow(dead_code)]
+pub fn resolve_manual_report_date(
+    snap_core_date: &str,
+    requested_id: Option<&str>,
+) -> Result<(String, bool), String> {
+    use chrono::Timelike;
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset");
+    let now_cst = chrono::Utc::now().with_timezone(&offset);
+    let after_close = now_cst.hour() >= 15;
+    resolve_manual_report_date_for(snap_core_date, requested_id, now_cst.date_naive(), after_close)
+}
+
+#[allow(dead_code)]
+pub fn generate_facts_markdown_for_snapshot(
+    target_date: &str,
+    snap: &MarketSnapshot,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let id = normalize_report_id(target_date)?;
+    let formatted = format_report_date(&id);
+    render_facts_markdown_with(
+        &formatted,
+        snap,
+        data_dir,
+        store::load_holdings,
+        data::holding_quotes,
+        |symbol, datalen| data::sina_kline_with(symbol, datalen, false),
+    )
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[allow(dead_code)]
+pub fn write_report_files_in(dir: &Path, target: &str, md: &str) -> Result<PathBuf, String> {
+    write_report_files(dir, target, md).map_err(|e| format!("{e:#}"))
 }
 
 fn portfolio_totals(results: &[HoldingResult]) -> PortfolioTotals {
@@ -1920,5 +2100,87 @@ mod hs300_report_tests {
         assert!(export_daily_report_to(&reports_dir, &latest).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compose_and_split_report_preserves_facts_anchor_across_style_reruns() {
+        let original_facts = "# 拾穗 · 每日研判 2026-12-25\n\n## 客观底账\n- 沪深300：4000.00";
+        let meta_a = ReportMeta {
+            engine_id: "opencode".to_string(),
+            style_id: "lidaxiao-value".to_string(),
+            style_name: "李大霄书籍稳健价值风".to_string(),
+            session_id: Some("advs_1".to_string()),
+            core_date: "2026-12-25".to_string(),
+            generated_at: "2026-12-25T16:00:00Z".to_string(),
+            degraded: false,
+            degraded_reason: None,
+            based_on_latest_trading_day: false,
+        };
+        let composed_a = compose_advisor_daily_report(&meta_a, "## 深度分析 A", original_facts);
+        let (parsed_a, ai_a, facts_a) = split_report_sections(&composed_a);
+        assert_eq!(parsed_a.as_ref().unwrap().style_id, "lidaxiao-value");
+        assert!(ai_a.unwrap().contains("深度分析 A"));
+        assert_eq!(facts_a, original_facts);
+
+        // 换风格 B 重跑同一份文档，先拆出底账再合入风格 B，底账逐字节不变。
+        let meta_b = ReportMeta {
+            style_id: "beginner-mentor".to_string(),
+            style_name: "新手白话启蒙风".to_string(),
+            ..meta_a
+        };
+        let composed_b = compose_advisor_daily_report(&meta_b, "## 白话解读 B", &facts_a);
+        let (parsed_b, ai_b, facts_b) = split_report_sections(&composed_b);
+        assert_eq!(parsed_b.as_ref().unwrap().style_id, "beginner-mentor");
+        assert!(ai_b.unwrap().contains("白话解读 B"));
+        assert_eq!(facts_b, original_facts);
+    }
+
+    #[test]
+    fn legacy_report_without_anchor_splits_cleanly_as_facts_only() {
+        let legacy = "# 拾穗 · 每日研判 2026-12-20\n\n纯客观规则底账内容";
+        let (meta, ai, facts) = split_report_sections(legacy);
+        assert!(meta.is_none());
+        assert!(ai.is_none());
+        assert_eq!(facts, legacy);
+    }
+
+    #[test]
+    fn ensure_advisor_disclaimer_appends_required_notice_when_missing() {
+        let raw_lidaxiao = "## 今日主线\n估值处于合理区间。";
+        let guarded = ensure_advisor_disclaimer(raw_lidaxiao, "lidaxiao-value");
+        assert!(guarded.contains("不代表李大霄本人观点"));
+        assert!(guarded.contains("不构成投资建议"));
+
+        let raw_other = "## 今日主线\n注意风险分散。";
+        let guarded_other = ensure_advisor_disclaimer(raw_other, "balanced-defense");
+        assert!(guarded_other.contains("不构成投资建议"));
+        assert!(!guarded_other.contains("不代表李大霄本人观点"));
+    }
+
+    #[test]
+    fn resolve_manual_report_date_anchors_to_latest_core_on_weekend_or_intraday() {
+        let sat = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let (date, based_on_latest) =
+            resolve_manual_report_date_for("2026-12-25", None, sat, true).unwrap();
+        assert_eq!(date, "2026-12-25");
+        assert!(based_on_latest);
+
+        let fri = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let (intraday_date, intraday_based) =
+            resolve_manual_report_date_for("2026-12-25", None, fri, false).unwrap();
+        assert_eq!(intraday_date, "2026-12-25");
+        assert!(intraday_based);
+
+        let (post_close_date, post_close_based) =
+            resolve_manual_report_date_for("2026-12-25", None, fri, true).unwrap();
+        assert_eq!(post_close_date, "2026-12-25");
+        assert!(!post_close_based);
+
+        let (explicit, based_explicit) =
+            resolve_manual_report_date_for("2026-12-25", Some("20261224"), fri, true).unwrap();
+        assert_eq!(explicit, "2026-12-24");
+        assert!(based_explicit);
+
+        assert!(resolve_manual_report_date("", None).is_err());
     }
 }
