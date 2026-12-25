@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.5.7.16] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：优化 OpenCode 深度研报执行轮次与耗时——完整内嵌本地上下文免重复工具调用、新增批量 MCP 工具 `shisui_get_full_context`、沙箱禁掉无关的 `subagent/glob/grep` 并增加实时轮次/思考 token 进度反馈与 360 秒安全上限。
+
+### Changed
+
+- **消除推理模型多轮无效工具调用**：`build_cli_arg_prompt` 将内嵌上下文上限提升至 14,000 字符并在完整内嵌时显式指示模型直接复用、不再逐个串行调用 `shisui_get_*`；`shisui-agent/skills/daily-report/SKILL.md` 将联网检索收口为最多 1–2 次并行 `websearch`；`shisui-cli mcp` 新增 `shisui_get_full_context` 单次批量工具；OpenCode 沙箱额外禁用 `subagent` / `glob` / `grep` 防止绕路耗时。
+- **实时轮次与思考 token 反馈**：`emit_opencode_live_line` 同步解析 `step_start` / `step_finish` 推送当前推理轮次与思考 token 数，每日研报安全超时上限放宽至 360 秒。
+
 ## [1.5.7.15] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复仅开启 Windows 系统代理（如 Clash `127.0.0.1:7897`）而未设置全局 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量时 OpenCode 无法走代理导致 180 秒超时（并二次重试 360 秒）的问题，同时增加 OpenCode 实时流式进展推送与超时诊断输出。

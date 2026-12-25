@@ -488,6 +488,9 @@ pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) 
             "edit": "deny",
             "write": "deny",
             "question": "deny",
+            "subagent": "deny",
+            "glob": "deny",
+            "grep": "deny",
             "websearch": web_perm,
             "webfetch": web_perm
         },
@@ -2454,16 +2457,25 @@ fn build_combined_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
 }
 
 fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
-    // 完整提示词写入隔离 prompt.md，命令行参数严格控制在 10,000 字符以内，彻底避免 Windows CreateProcessW error 206。
+    // 完整提示词写入隔离 prompt.md；命令行参数控制在 ~18,000 字符内（远低于 Windows CreateProcessW 32KB 上限），
+    // 尽量一次性内嵌完整脱敏上下文，避免推理模型花多轮串行工具调用重复读取本地数据导致超时。
     let full = build_combined_prompt(req)?;
     let _ = store::write_atomic(&req.session_dir.join("prompt.md"), full.as_bytes());
     let ctx_snippet = std::fs::read_to_string(&req.context_path).unwrap_or_default();
-    let ctx_short: String = ctx_snippet.chars().take(5_500).collect();
-    let sys_short: String = req.system_instructions.trim().chars().take(2_400).collect();
-    let user_short: String = req.user_prompt.trim().chars().take(1_600).collect();
+    let ctx_truncated = ctx_snippet.chars().count() > 14_000;
+    let ctx_short: String = ctx_snippet.chars().take(14_000).collect();
+    let sys_short: String = req.system_instructions.trim().chars().take(2_600).collect();
+    let user_short: String = req.user_prompt.trim().chars().take(1_200).collect();
+    let ctx_heading = if ctx_truncated {
+        format!(
+            "## 当前隔离上下文摘录（已截断，完整内容可单次调用 shisui_get_full_context 或读取 {}）",
+            req.context_path.display()
+        )
+    } else {
+        "## 当前隔离上下文（已完整内嵌，无需再调用 shisui_get_* 工具重复读取；如需联网最多并行 1–2 次 websearch 后立刻输出研报正文）".to_string()
+    };
     let combined = format!(
-        "{sys_short}\n\n## 当前上下文摘录（完整结构化数据请调用 shisui_* 工具或读取 {}）\n```json\n{ctx_short}\n```\n\n## 用户请求\n{user_short}",
-        req.context_path.display()
+        "{sys_short}\n\n{ctx_heading}\n```json\n{ctx_short}\n```\n\n## 用户请求\n{user_short}"
     );
     // 绝不让传给外部 CLI 的位置参数以 `-` 开头，防止任何 CLI 解析器将其误判为 flag（如 YAML frontmatter `---`）。
     if combined.trim_start().starts_with('-') {
@@ -2494,6 +2506,7 @@ fn emit_opencode_live_line(
     session_id: Option<&str>,
     emit: &(impl Fn(AdvisorStreamEvent) + Send + Sync),
     streamed_text: &AtomicBool,
+    step_count: &std::sync::atomic::AtomicU32,
 ) {
     if !line.starts_with('{') {
         return;
@@ -2505,12 +2518,37 @@ fn emit_opencode_live_line(
     let sid = session_id.map(str::to_string);
     match ev_type {
         "step_start" => {
+            let n = step_count.fetch_add(1, Ordering::Relaxed) + 1;
             emit(AdvisorStreamEvent::stage(
                 run_id.to_string(),
                 sid,
                 "thinking",
-                "OpenCode 正在读取证据并组织分析…",
+                format!("OpenCode 正在执行第 {n} 轮深度推理与分析…"),
             ));
+        }
+        "step_finish" => {
+            let reason = val
+                .pointer("/part/reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reasoning_tok = val
+                .pointer("/part/tokens/reasoning")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let n = step_count.load(Ordering::Relaxed).max(1);
+            if reason == "tool-calls" {
+                let extra = if reasoning_tok > 0 {
+                    format!("（思考 {reasoning_tok} tokens）")
+                } else {
+                    String::new()
+                };
+                emit(AdvisorStreamEvent::stage(
+                    run_id.to_string(),
+                    sid,
+                    "tool_use",
+                    format!("第 {n} 轮推理完成{extra}，正在处理工具结果并继续生成…"),
+                ));
+            }
         }
         "tool_use" => {
             let tool = val
@@ -2641,6 +2679,7 @@ fn run_opencode_turn(
     // 仅当常驻服务不可达时回退 --standalone，若模型接口本身报错则直接呈现，绝不重复调用。
     let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
     let streamed_text = AtomicBool::new(false);
+    let step_count = std::sync::atomic::AtomicU32::new(0);
     let live_cb = |line: &str| {
         emit_opencode_live_line(
             line,
@@ -2648,6 +2687,7 @@ fn run_opencode_turn(
             req.session_id.as_deref(),
             emit,
             &streamed_text,
+            &step_count,
         );
     };
     let mut run_output: Option<(bool, String, String)> = None;

@@ -1015,8 +1015,23 @@ fn tool_get_history_briefs(env: &CliEnv, limit: usize) -> Value {
     })
 }
 
+fn tool_get_full_context(env: &CliEnv) -> Value {
+    json!({
+        "portfolio": tool_get_portfolio(env),
+        "market": tool_get_market_facts(env),
+        "legacy_signals": tool_get_legacy_signals(env),
+        "investor_profile": tool_get_investor_profile(env),
+        "history": tool_get_history_briefs(env, 5)
+    })
+}
+
 fn mcp_tools_list(readonly: bool) -> Value {
     let mut tools = vec![
+        json!({
+            "name": "shisui_get_full_context",
+            "description": "一次性批量读取拾穗完整只读上下文（脱敏持仓、客观市场快照、既有算法辅助参考、投资者画像与风格、近 5 期历史摘要与纪律承诺），推荐优先单次调用以减少多轮推理耗时",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
         json!({
             "name": "shisui_get_portfolio",
             "description": "读取拾穗本地脱敏持仓快照（代码、名称、权重占比、收益率与集中度；若未授权透露绝对金额则不含金额与份额）",
@@ -1158,6 +1173,7 @@ fn handle_mcp_request(env: &CliEnv, req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let res: Result<Value, String> = match name {
+                "shisui_get_full_context" => Ok(tool_get_full_context(env)),
                 "shisui_get_portfolio" => Ok(tool_get_portfolio(env)),
                 "shisui_get_market_facts" => Ok(tool_get_market_facts(env)),
                 "shisui_get_legacy_signals" => Ok(tool_get_legacy_signals(env)),
@@ -1521,6 +1537,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert!(names_rw.contains(&"shisui_get_full_context"));
         assert!(names_rw.contains(&"shisui_get_portfolio"));
         assert!(names_rw.contains(&"shisui_save_daily_report"));
 
