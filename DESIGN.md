@@ -39,8 +39,8 @@ Four-role editorial typography (`src/styles.css`):
   2. 持仓: compact ledger → table `hold-layout` (table + adjacent detail at ≥1280) → technical notes → collapsible portfolio review.
   3. 研判: five workspace tabs (`市场研判` / `研报工作台` / `沪深300研究` / `上证50研究` / `海外观察`); single page status when market fails → summary strip → evidence tabs/body (chart metadata) → AI review → methodology note; 研报工作台: scope/actions → five steps → evidence/report grid; 沪深300研究、上证50研究与海外观察: readonly evidence cards with isolated manual sync / desktop-only CSV form. The workbench and readonly research tabs stay reachable during a market failure.
   4. 罗盘: page status/health line → index list + four-question evidence (`cp-work`) → walk-forward/decision log disclosures.
-  5. 每日研判: three state cards → action row/status message.
-  6. 设置: full-window surface (hiding main sidebar rail, topbar & footer), 252px grouped header with `返回工作台` + demo badge, 3 balanced groups (偏好与行为 / 服务与数据 / 帮助与系统) × 2 clean typographic (icon-free) sections, page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow (`ol.update-steps-bar`) + sticky actions.
+  5. 每日研判: top private-advisor engine/style bar (with live streaming strip and folded 16:10 task status cards) → dual-pane `.report-advisor-layout` (≥1280px: 62% report reader with `深度研报 / 纯底账 / 原始 Markdown` anchor switch + 38% sticky multi-turn advisor chat; <1280px: top pane tabs).
+  6. 设置: full-window surface (hiding main sidebar rail, topbar & footer), 252px grouped header with `返回工作台` + demo badge, 3 groups (偏好与行为 / 服务与数据 / 帮助与系统) covering 7 clean typographic (icon-free) sections (including `投顾引擎与画像` under 服务与数据), page header + card-based work area; theme previews lead, independent settings use two-column cards, content centers at 1680px on wide screens; 数据健康 summary → folded per-source details; update sheet uses a four-step flow (`ol.update-steps-bar`) + sticky actions.
 
 ## Primitives
 
@@ -54,6 +54,7 @@ Four-role editorial typography (`src/styles.css`):
 | `.cp-work` | Split-workbench implementation for compass: ≥1280 `minmax(340px,380px) minmax(0,1fr)` with sticky evidence; <1280 stacked, 2-column list, ≤860 1 column |
 | `.import-steps` / `.import-confirm` | Three import steps; sticky bottom confirmation bar with source/date/counts and actions; hidden when empty |
 | `.report-state-grid` | Three equal state cards (task / last run / latest report); 3 columns down to 860px, then stacked |
+| `.report-advisor-layout` | Dual-pane Daily Report workbench: ≥1280 `minmax(0, 62%) minmax(0, 38%)` (report reader + sticky private advisor chat); <1280 single column switched via `.advisor-pane-tabs` |
 | `.health-summary` / `.health-details` | One readable data-health sentence; per-source rows folded by default; long paths wrap |
 | `.settings-surface` | Full-width settings: 252px grouped section nav (header has `返回工作台` + demo badge) + page header and card work area centered at 1680px, both scroll independently |
 | `.sheet` (`.sheet-head`/`.sheet-title` + body), `.sheet .sheet-actions` | Sheet head/body/sticky action row; Esc/guard/focus return unchanged |

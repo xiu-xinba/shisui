@@ -268,6 +268,28 @@ try {
     }
     Write-Output "SERVE_UNCHECKED_SAVE_REJECTED"
 
+    # 4d-2) 私人投顾流式 SSE 鉴权与桌面专有安装命令隔离。
+    try {
+        $null = Invoke-WebRequest -UseBasicParsing -Uri ($origin + "/api/advisor-stream") -Headers @{ "Origin" = $origin } -TimeoutSec 5
+        Fail "无 token 访问 /api/advisor-stream 应返回 401，实际成功"
+    } catch [System.Net.WebException] {
+        $respObj = $_.Exception.Response
+        $code = if ($respObj) { [int]$respObj.StatusCode } else { 0 }
+        if ($code -ne 401) {
+            Fail "无 token 访问 /api/advisor-stream 应返回 401，实际 $code"
+        }
+    }
+    Write-Output "SERVE_ADVISOR_STREAM_401_OK"
+
+    $installDenied = Invoke-ServeApi -Command "install_advisor_engine" -CommandArgs @{ engine_id = "opencode" } -AllowError
+    if ($installDenied.ok) {
+        Fail "serve 不得允许桌面专有命令 install_advisor_engine"
+    }
+    if ([string]$installDenied.error -notmatch "暂不支持") {
+        Fail "serve 拒绝 install_advisor_engine 原因不符合预期：$($installDenied.error)"
+    }
+    Write-Output "SERVE_ADVISOR_INSTALL_REJECTED_OK"
+
     $hState = Invoke-ServeApi -Command "load_holdings_state"
     $rev1 = [string]$hState.revision
     if (-not $rev1) {
