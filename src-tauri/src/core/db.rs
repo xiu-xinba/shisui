@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 static MIGRATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexValuationRow {
@@ -233,6 +233,10 @@ impl ShisuiDb {
         Ok(db)
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     #[cfg(test)]
     pub fn journal_mode(&self) -> Result<String, String> {
         self.conn
@@ -417,6 +421,13 @@ impl ShisuiDb {
             }
             self.migrate_v3()?;
         }
+        if applied < 4 {
+            // v3→v4：新增私人投顾配置/会话/消息表，不改写旧表；已有库先生成一致备份。
+            if had_existing_schema {
+                self.backup_before_v4()?;
+            }
+            self.migrate_v4()?;
+        }
         Ok(())
     }
 
@@ -469,6 +480,70 @@ impl ShisuiDb {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{label} 迁移前备份原子提交失败（已中止迁移）：{e}"));
         }
+        Ok(())
+    }
+
+    /// v3→v4：迁移前单文件一致快照；失败即中止迁移。
+    fn backup_before_v4(&self) -> Result<(), String> {
+        let backup = self.data_dir.join("shisui.db.pre-v4.bak");
+        self.atomic_backup_to(&backup, "v3→v4")
+    }
+
+    /// v4 迁移（加法表）：私人投顾配置、会话与消息表，不影响旧表数据。
+    fn migrate_v4(&mut self) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("v4 迁移开启事务失败：{e}"))?;
+        let cur: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if cur >= 4 {
+            return Ok(());
+        }
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS advisor_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS advisor_sessions (
+                id TEXT PRIMARY KEY,
+                report_date TEXT,
+                engine_id TEXT NOT NULL,
+                external_session_id TEXT,
+                style_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_advisor_sessions_report_date
+                ON advisor_sessions(report_date, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS advisor_messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES advisor_sessions(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system_note')),
+                content TEXT NOT NULL,
+                meta_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_advisor_messages_session
+                ON advisor_messages(session_id, created_at ASC);
+            ",
+        )
+        .map_err(|e| format!("v4 迁移建表失败：{e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(4, ?1);",
+            params![now_iso()],
+        )
+        .map_err(|e| format!("v4 迁移写入 schema_migrations 失败：{e}"))?;
+        tx.commit()
+            .map_err(|e| format!("v4 迁移提交事务失败：{e}"))?;
         Ok(())
     }
 
@@ -3145,7 +3220,8 @@ mod tests {
             let rows = stmt.query_map([], |r| r.get(0)).unwrap();
             rows.map(|r| r.unwrap()).collect()
         };
-        assert_eq!(versions, vec![1, 2, 3]);
+        let expected: Vec<i64> = (1..=CURRENT_SCHEMA_VERSION).collect();
+        assert_eq!(versions, expected);
 
         let series = db.query_stock_financials("600519", None).unwrap();
         assert_eq!(series.reports.len(), 3);
@@ -3291,7 +3367,7 @@ mod tests {
         assert!(backup.is_file() && std::fs::metadata(&backup).unwrap().len() > 0, "v2→v3 必须先生成非空一致备份");
         let conn = Connection::open(dir.0.join("shisui.db")).unwrap();
         let max_ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations;", [], |r| r.get(0)).unwrap();
-        assert_eq!(max_ver, 3);
+        assert_eq!(max_ver, CURRENT_SCHEMA_VERSION);
         let copied: i64 = conn.query_row("SELECT COUNT(*) FROM stock_financials_versions;", [], |r| r.get(0)).unwrap();
         assert_eq!(copied, 1, "v2 当前已知版本应复制进版本表");
         let q_old = db.query_stock_financial_versions_at("600519", "2025-04-05").unwrap();
