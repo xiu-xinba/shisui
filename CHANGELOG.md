@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.5.7.3] - 2026-12-25
+
+> 四段小步修复（不升三段号、不打 tag，直推本地签名更新源）：修复真实浏览器中网页版 presence 脚本晚于 bridge.js 执行、读不到 token 而不连接/不自动退出的问题。
+
+### Fixed
+
+- **真实浏览器网页版自动退出修复**：`--serve-web` 注入的 `/serve-presence.js` 改为在 `<head>` 中同步执行（去除 `defer`），在页面底部 `bridge.js` 读取并移除 token `<meta>` 之前捕获 token 并建立 `/api/serve-presence` SSE 连接；修复此前真实浏览器不注册 presence、关闭最后页面后服务残留并导致下次启动误报「桌面版拾穗正在运行」的问题。
+- **回归覆盖**：Rust 资源服务测试断言 presence 脚本不带 `defer` 且位于 `bridge.js` 之前；新增 `scripts/test_serve_web_edge.js` 使用隔离数据目录与 headless Microsoft Edge 实测页面加载、无 token meta 残留、关闭浏览器后 5s 内 exit 0。
+
 ## [1.5.7.2] - 2026-12-24
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：新增真正可由桌面快捷方式启动的本机网页版入口 `--serve-web`，并接入共享数据目录锁、内嵌前端资源与 presence 自动退出。
