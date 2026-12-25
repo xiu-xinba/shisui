@@ -148,7 +148,25 @@ const state = {
   hs300: { loading: false, loaded: false, data: null, error: null, seq: 0, syncing: false, syncMsg: "" },
   sse50: { loading: false, loaded: false, data: null, error: null, seq: 0, importName: "", importText: "", preview: null, previewError: "", importMessage: "", importBusy: false, importing: false },
   overseas: { loading: false, loaded: false, data: null, error: null, seq: 0 },
-  reportViewer: { list: [], listLoading: false, listError: null, selectedId: "", doc: null, docLoading: false, docError: null, viewMode: "rendered", listSeq: 0, docSeq: 0 },
+  reportViewer: { list: [], listLoading: false, listError: null, selectedId: "", doc: null, docLoading: false, docError: null, viewMode: "advisor", listSeq: 0, docSeq: 0 },
+  advisor: {
+    loaded: false,
+    loading: false,
+    config: null,
+    styles: [],
+    engines: [],
+    sessions: [],
+    activeSessionId: "",
+    messages: [],
+    selectedStyleId: "",
+    reportStream: null,
+    chatStream: null,
+    installStream: null,
+    mobilePane: "report",
+    engineBusyId: "",
+    styleEditingId: "",
+    streamSubscribed: false,
+  },
   detailCode: null,
   detailSheetOpen: false,
   sheetKind: null,
@@ -4996,6 +5014,7 @@ function renderSettingsPanel(section) {
   if (section === "tray") return renderTrayPanel(panel);
   if (section === "keys") return renderKeysPanel(panel);
   if (section === "ai") return renderAiPackagePanel(panel);
+  if (section === "advisor") return renderAdvisorSettingsPanel(panel);
   if (section === "data") return renderDataPanel(panel);
   return renderAboutPanel(panel);
 }
@@ -6354,7 +6373,7 @@ function reportReaderBodyHtml() {
     return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在加载历史每日研判报告…</div>`;
   }
   if (!rv.list.length && !rv.doc) {
-    return `<div class="report-reader-empty">还没有可查看的每日研判报告。<br>点击上方「立即生成」后，报告将直接在此处展示；需要外部归档时可再按需导出为文件。</div>`;
+    return `<div class="report-reader-empty">还没有可查看的每日研判报告。<br>点击上方「生成深度研报」即可基于最近交易日快照生成首份私人投顾研报；周末或盘中也可以直接到右侧向私人投顾提问。</div>`;
   }
   if (rv.docLoading && (!rv.doc || rv.doc.id !== rv.selectedId)) {
     return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在打开 ${esc(rv.selectedId ? `${rv.selectedId.slice(0, 4)}-${rv.selectedId.slice(4, 6)}-${rv.selectedId.slice(6, 8)}` : "最新")} 报告…</div>`;
@@ -6368,12 +6387,27 @@ function reportReaderBodyHtml() {
   if (rv.viewMode === "raw") {
     return `<pre class="report-md-raw">${esc(rv.doc.content)}</pre>`;
   }
-  return `<article class="report-md" aria-label="每日研判报告正文">${RM.renderDailyReportMarkdown(rv.doc.content)}</article>`;
+  const split = AM.splitDailyReportAnchor(rv.doc.content);
+  if (rv.viewMode === "facts") {
+    return `<article class="report-md" aria-label="客观底账正文">${RM.renderDailyReportMarkdown(split.factsMd || rv.doc.content)}</article>`;
+  }
+  // 默认深度研报视图：若该份报告含锚点则突出展示深度研报段（含元信息条），否则回退展示旧版客观底账并附引导。
+  if (split.hasAdvisor) {
+    const meta = split.meta || {};
+    const pills = [
+      meta.style_name ? `<span class="chip chip-info">${esc(meta.style_name)}</span>` : "",
+      meta.engine_id ? `<span class="chip chip-muted">引擎 ${esc(meta.engine_id)}</span>` : "",
+      meta.based_on_latest_trading_day ? `<span class="chip chip-warn">基于最近交易日 ${esc(meta.core_date || rv.doc.date)}</span>` : "",
+      meta.degraded ? `<span class="chip chip-warn">已降级：${esc(meta.degraded_reason || "保留基础分析")}</span>` : "",
+    ].filter(Boolean).join("");
+    return `${pills ? `<div class="advisor-report-meta-strip">${pills}</div>` : ""}<article class="report-md advisor-report-article" aria-label="私人投顾深度研报正文">${RM.renderDailyReportMarkdown(split.advisorMd)}</article>`;
+  }
+  return `<div class="advisor-legacy-banner">该日期当前为纯客观底账报告；点击上方「生成深度研报」可在保留这份客观底账的前提下叠加私人投顾深度解读与盲区提示。</div><article class="report-md" aria-label="每日研判报告正文">${RM.renderDailyReportMarkdown(rv.doc.content)}</article>`;
 }
 
 function reportReaderCardHtml() {
   const rv = state.reportViewer;
-  const rendered = rv.viewMode !== "raw";
+  const mode = rv.viewMode === "raw" || rv.viewMode === "facts" ? rv.viewMode : "advisor";
   const exportLabel = IS_TAURI ? "导出文件…" : "下载 .md 文件";
   const folderAction = IS_TAURI
     ? `<button type="button" class="link-btn" id="btn-open-reports">打开内部存储目录</button>`
@@ -6381,7 +6415,7 @@ function reportReaderCardHtml() {
   return `
     <section class="rs-card report-reader-card" aria-label="每日研判软件内阅读器">
       <div class="rs-card-head">
-        <span class="rs-card-title">报告阅读</span>
+        <span class="rs-card-title">研报阅读</span>
         <span class="rs-card-sub" id="report-reader-sub">${rv.doc ? `${esc(rv.doc.date)} · ${fmtBytes(rv.doc.size_bytes)}` : "软件内直接查看，按需导出"}</span>
       </div>
       <div class="report-reader-bar" id="report-reader-controls" data-render-form>
@@ -6389,8 +6423,9 @@ function reportReaderCardHtml() {
         <span class="report-reader-meta" id="report-reader-meta"></span>
         <div class="report-reader-actions">
           <div class="report-reader-seg" role="group" aria-label="阅读模式">
-            <button type="button" id="btn-report-mode-rendered" class="${rendered ? "active" : ""}" aria-pressed="${rendered}">排版阅读</button>
-            <button type="button" id="btn-report-mode-raw" class="${rendered ? "" : "active"}" aria-pressed="${!rendered}">原始 Markdown</button>
+            <button type="button" id="btn-report-mode-advisor" class="${mode === "advisor" ? "active" : ""}" aria-pressed="${mode === "advisor"}">深度研报</button>
+            <button type="button" id="btn-report-mode-facts" class="${mode === "facts" ? "active" : ""}" aria-pressed="${mode === "facts"}">纯底账</button>
+            <button type="button" id="btn-report-mode-raw" class="${mode === "raw" ? "active" : ""}" aria-pressed="${mode === "raw"}">原始 Markdown</button>
           </div>
           <button type="button" class="btn btn-quiet btn-sm" id="btn-copy-report">复制全文</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-export-report">${icon("external")}${exportLabel}</button>
@@ -6428,11 +6463,13 @@ function updateReportReaderControls() {
   if (sub) {
     sub.textContent = rv.doc ? `${rv.doc.date} · ${fmtBytes(rv.doc.size_bytes)}` : "软件内直接查看，按需导出";
   }
-  const rendered = rv.viewMode !== "raw";
-  const btnR = $("#btn-report-mode-rendered");
+  const mode = rv.viewMode === "raw" || rv.viewMode === "facts" ? rv.viewMode : "advisor";
+  const btnA = $("#btn-report-mode-advisor");
+  const btnF = $("#btn-report-mode-facts");
   const btnRaw = $("#btn-report-mode-raw");
-  if (btnR) { btnR.classList.toggle("active", rendered); btnR.setAttribute("aria-pressed", String(rendered)); }
-  if (btnRaw) { btnRaw.classList.toggle("active", !rendered); btnRaw.setAttribute("aria-pressed", String(!rendered)); }
+  if (btnA) { btnA.classList.toggle("active", mode === "advisor"); btnA.setAttribute("aria-pressed", String(mode === "advisor")); }
+  if (btnF) { btnF.classList.toggle("active", mode === "facts"); btnF.setAttribute("aria-pressed", String(mode === "facts")); }
+  if (btnRaw) { btnRaw.classList.toggle("active", mode === "raw"); btnRaw.setAttribute("aria-pressed", String(mode === "raw")); }
   const hasDoc = Boolean(rv.doc && rv.doc.content);
   const copyBtn = $("#btn-copy-report");
   const expBtn = $("#btn-export-report");
@@ -6617,9 +6654,14 @@ function wireReportPanel() {
     setExportMsg("");
     loadDailyReportDoc(id);
   });
-  $("#btn-report-mode-rendered")?.addEventListener("click", () => {
-    if (state.reportViewer.viewMode === "rendered") return;
-    state.reportViewer.viewMode = "rendered";
+  $("#btn-report-mode-advisor")?.addEventListener("click", () => {
+    if (state.reportViewer.viewMode === "advisor") return;
+    state.reportViewer.viewMode = "advisor";
+    updateReportReaderBody();
+  });
+  $("#btn-report-mode-facts")?.addEventListener("click", () => {
+    if (state.reportViewer.viewMode === "facts") return;
+    state.reportViewer.viewMode = "facts";
     updateReportReaderBody();
   });
   $("#btn-report-mode-raw")?.addEventListener("click", () => {
@@ -6682,26 +6724,892 @@ function wireReportPanel() {
   });
 }
 
+function initAdvisorStreamOnce() {
+  if (state.advisor.streamSubscribed) return;
+  if (!window.ShisuiBridge || typeof window.ShisuiBridge.subscribeAdvisorStream !== "function") return;
+  state.advisor.streamSubscribed = true;
+  window.ShisuiBridge.subscribeAdvisorStream((ev) => {
+    if (!ev || typeof ev !== "object") return;
+    const adv = state.advisor;
+    if (adv.reportStream && adv.reportStream.runId && ev.run_id === adv.reportStream.runId) {
+      adv.reportStream = AM.reduceStreamState(adv.reportStream, ev);
+      refreshAdvisorReportStreamSlot();
+    }
+    if (adv.chatStream && adv.chatStream.runId && ev.run_id === adv.chatStream.runId) {
+      adv.chatStream = AM.reduceStreamState(adv.chatStream, ev);
+      refreshAdvisorChatStreamSlot();
+    }
+    if (ev.run_id && String(ev.run_id).startsWith("install-")) {
+      adv.installStream = AM.reduceStreamState(adv.installStream || AM.createStreamState(ev.run_id), ev);
+      refreshAdvisorInstallProgressSlot();
+    }
+  });
+}
+
+async function ensureAdvisorMetaLoaded(force = false) {
+  const adv = state.advisor;
+  if (adv.loaded && !force) return;
+  if (adv.loading) return;
+  adv.loading = true;
+  try {
+    const [config, styles, engines, sessions] = await Promise.all([
+      inv("get_advisor_config"),
+      inv("list_advisor_styles"),
+      inv("list_advisor_engines"),
+      inv("list_advisor_sessions", {}),
+    ]);
+    adv.config = config || null;
+    adv.styles = Array.isArray(styles) ? styles : [];
+    adv.engines = Array.isArray(engines) ? engines : [];
+    adv.sessions = Array.isArray(sessions) ? sessions : [];
+    if (!adv.selectedStyleId && config && config.default_style_id) {
+      adv.selectedStyleId = config.default_style_id;
+    }
+    adv.loaded = true;
+    if (adv.sessions.length && !adv.activeSessionId) {
+      adv.activeSessionId = adv.sessions[0].id;
+      try {
+        const msgs = await inv("get_advisor_session_messages", { session_id: adv.activeSessionId });
+        adv.messages = Array.isArray(msgs) ? msgs : [];
+      } catch (e) {
+        adv.messages = [];
+      }
+    }
+  } catch (e) {
+    // 保持容错，具体面板展示错误
+  } finally {
+    adv.loading = false;
+  }
+}
+
+function activeAdvisorEngine() {
+  const adv = state.advisor;
+  const defId = adv.config && adv.config.default_engine_id ? adv.config.default_engine_id : "opencode";
+  return (adv.engines || []).find((e) => e.id === defId) || (adv.engines || [])[0] || null;
+}
+
+function advisorStreamBannerHtml(stream) {
+  if (!stream) return "";
+  if (stream.error) {
+    return `<div class="advisor-stream-bar err" role="alert">${esc(stream.error)}</div>`;
+  }
+  if (!stream.busy) return "";
+  const stage = stream.stageLabel || "正在调用本地投顾引擎…";
+  const preview = stream.buffer
+    ? `<div class="advisor-stream-preview">${esc(stream.buffer.slice(-320))}</div>`
+    : "";
+  return `<div class="advisor-stream-bar" role="status" aria-live="polite">
+    <div class="advisor-stream-head"><span class="spinner on" aria-hidden="true"></span><span>${esc(stage)}</span></div>
+    ${preview}
+  </div>`;
+}
+
+function refreshAdvisorReportStreamSlot() {
+  const slot = $("#advisor-report-stream");
+  if (!slot) return;
+  writeReadOnlyHtml(slot, advisorStreamBannerHtml(state.advisor.reportStream));
+}
+
+function refreshAdvisorChatStreamSlot() {
+  const slot = $("#advisor-chat-stream");
+  if (!slot) return;
+  writeReadOnlyHtml(slot, advisorStreamBannerHtml(state.advisor.chatStream));
+}
+
+function refreshAdvisorInstallProgressSlot() {
+  const slot = $("#advisor-install-progress");
+  if (!slot) return;
+  writeReadOnlyHtml(slot, advisorStreamBannerHtml(state.advisor.installStream));
+}
+
+function advisorEngineBarHtml() {
+  const adv = state.advisor;
+  const eng = activeAdvisorEngine();
+  const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
+  const styles = adv.styles.length
+    ? adv.styles
+    : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }];
+  const selectedStyle = adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value";
+  const busy = Boolean(adv.reportStream && adv.reportStream.busy);
+  return `
+    <div class="advisor-toolbar" id="advisor-report-bar" data-render-form>
+      <div class="advisor-toolbar-left">
+        <button type="button" class="advisor-engine-pill tone-${esc(badge.tone)}" id="btn-jump-advisor-settings" title="前往设置切换或安装 CLI 投顾引擎">
+          <span class="advisor-engine-dot" aria-hidden="true"></span>
+          <span>${esc(eng ? eng.name : "OpenCode CLI")}</span>
+          <span class="advisor-engine-state">${esc(badge.stateLabel)}</span>
+        </button>
+        <label class="advisor-style-label">
+          <span>顾问风格</span>
+          <select id="advisor-style-select" class="report-reader-select" aria-label="选择投顾风格">
+            ${styles.map((s) => `<option value="${esc(s.id)}"${s.id === selectedStyle ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
+          </select>
+        </label>
+      </div>
+      <div class="advisor-toolbar-right">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-generate-advisor-report"${busyAttrs(busy)}>生成深度研报</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-advisor-report"${busy ? "" : " hidden"}>取消</button>
+        <button type="button" class="btn btn-quiet btn-sm" id="btn-run-report">${icon("refresh")}仅生成底账</button>
+      </div>
+    </div>
+    <div id="advisor-report-stream" data-render-readonly>${advisorStreamBannerHtml(adv.reportStream)}</div>`;
+}
+
+function advisorChatMessagesHtml() {
+  const adv = state.advisor;
+  if (!adv.messages.length) {
+    return `<div class="advisor-chat-empty">
+      <p><strong>私人证券分析师已就位</strong></p>
+      <p>无需等到收盘，随时可以追问今日盘面、持仓集中度、估值锚或让你没想到的隐性盲区。点击下方快捷提问或直接输入。</p>
+    </div>`;
+  }
+  return adv.messages
+    .map((m) => AM.buildAdvisorMessageHtml(m, esc, (md) => RM.renderDailyReportMarkdown(md)))
+    .join("");
+}
+
+function advisorChatCardHtml() {
+  const adv = state.advisor;
+  const prompts = AM.quickAskPrompts(adv.config && adv.config.profile, state.reportViewer.doc && state.reportViewer.doc.date);
+  const busy = Boolean(adv.chatStream && adv.chatStream.busy);
+  return `
+    <section class="rs-card advisor-chat-card" aria-label="私人投顾追问">
+      <div class="rs-card-head">
+        <span class="rs-card-title">私人投顾追问</span>
+        <span class="rs-card-sub">多轮持久化 · 随时开聊</span>
+      </div>
+      <div class="advisor-session-bar" data-render-form>
+        <select id="advisor-session-select" class="report-reader-select" aria-label="切换投顾对话会话">
+          ${adv.sessions.length
+            ? adv.sessions.map((s) => `<option value="${esc(s.id)}"${s.id === adv.activeSessionId ? " selected" : ""}>${esc(s.title)}</option>`).join("")
+            : `<option value="">新对话（随时开聊）</option>`}
+        </select>
+        <button type="button" class="btn btn-quiet btn-sm" id="btn-new-advisor-session">新对话</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-delete-advisor-session"${adv.activeSessionId ? "" : ' aria-disabled="true"'}>删除</button>
+      </div>
+      <div class="advisor-quick-chips" role="group" aria-label="快捷追问">
+        ${prompts.map((p, idx) => `<button type="button" class="advisor-quick-chip" data-quick-ask="${idx}">${esc(p.label)}</button>`).join("")}
+      </div>
+      <div class="advisor-chat-messages" id="advisor-chat-messages" data-render-readonly>${advisorChatMessagesHtml()}</div>
+      <div id="advisor-chat-stream" data-render-readonly>${advisorStreamBannerHtml(adv.chatStream)}</div>
+      <form class="advisor-chat-form" id="advisor-chat-form" data-render-form>
+        <textarea id="advisor-chat-input" rows="2" placeholder="向私人投顾提问（如：我这组合最容易忽略什么盲区？Enter 发送，Shift+Enter 换行）" aria-label="输入投顾追问"></textarea>
+        <div class="advisor-chat-form-actions">
+          <span class="settings-status" id="advisor-chat-msg" role="status" aria-live="polite"></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-advisor-chat"${busy ? "" : " hidden"}>停止</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="btn-send-advisor-msg"${busyAttrs(busy)}>发送追问</button>
+        </div>
+      </form>
+    </section>`;
+}
+
+function refreshAdvisorChatMessagesReadOnly() {
+  const box = $("#advisor-chat-messages");
+  if (!box) return;
+  writeReadOnlyHtml(box, advisorChatMessagesHtml());
+  box.scrollTop = box.scrollHeight;
+}
+
+function wireAdvisorWorkbench() {
+  const adv = state.advisor;
+  const setReportMsg = (text, cls = "settings-status") => {
+    const el = $("#report-msg");
+    if (el && el.isConnected) {
+      el.textContent = text;
+      el.className = cls;
+    }
+  };
+  const setChatMsg = (text, cls = "settings-status") => {
+    const el = $("#advisor-chat-msg");
+    if (el && el.isConnected) {
+      el.textContent = text;
+      el.className = cls;
+    }
+  };
+
+  $("#btn-jump-advisor-settings")?.addEventListener("click", () => {
+    navigate("settings", "advisor");
+  });
+  $("#advisor-style-select")?.addEventListener("change", (ev) => {
+    adv.selectedStyleId = String(ev.target.value || "lidaxiao-value");
+  });
+
+  // 窄屏双栏页签切换
+  document.querySelectorAll("[data-advisor-pane]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.advisorPane === "chat" ? "chat" : "report";
+      adv.mobilePane = target;
+      const layout = $("#report-advisor-layout");
+      if (layout) layout.dataset.mobilePane = target;
+      document.querySelectorAll("[data-advisor-pane]").forEach((b) => {
+        const active = b.dataset.advisorPane === target;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+    });
+  });
+
+  $("#btn-generate-advisor-report")?.addEventListener("click", async () => {
+    const btn = $("#btn-generate-advisor-report");
+    const cancelBtn = $("#btn-cancel-advisor-report");
+    if (btn && btn.getAttribute("aria-disabled") === "true") return;
+    const runId = `rep-ui-${Date.now()}`;
+    adv.reportStream = AM.createStreamState(runId);
+    adv.reportStream.stageLabel = "正在启动私人投顾引擎生成深度研报…";
+    if (btn) setBusyButton(btn, true);
+    if (cancelBtn) cancelBtn.hidden = false;
+    refreshAdvisorReportStreamSlot();
+    setReportMsg("正在结合客观底账与您的画像生成深度研报…", "settings-status");
+    try {
+      const res = await inv("generate_advisor_daily_report", {
+        date_id: state.reportViewer.selectedId || null,
+        engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
+        style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
+        run_id: runId,
+      });
+      adv.reportStream = AM.reduceStreamState(adv.reportStream, { kind: "done", run_id: runId, text: "" });
+      refreshAdvisorReportStreamSlot();
+      state.reportViewer.viewMode = "advisor";
+      if (res && res.doc) {
+        state.reportViewer.doc = res.doc;
+        state.reportViewer.selectedId = res.doc.id;
+      }
+      await loadDailyReportList(res && res.doc ? res.doc.id : "");
+      await ensureAdvisorMetaLoaded(true);
+      setReportMsg("深度研报已生成并保留原始客观底账（可随时切换「纯底账」核对）。", "settings-status ok");
+    } catch (e) {
+      adv.reportStream = AM.reduceStreamState(adv.reportStream, { kind: "error", run_id: runId, message: String(e) });
+      refreshAdvisorReportStreamSlot();
+      setReportMsg(`生成失败：${e}`, "settings-status err");
+    } finally {
+      if (btn && btn.isConnected) setBusyButton(btn, false);
+      if (cancelBtn && cancelBtn.isConnected) cancelBtn.hidden = true;
+    }
+  });
+
+  $("#btn-cancel-advisor-report")?.addEventListener("click", () => {
+    const rid = adv.reportStream && adv.reportStream.runId;
+    if (rid) inv("cancel_advisor_run", { run_id: rid }).catch(() => {});
+  });
+
+  $("#advisor-session-select")?.addEventListener("change", async (ev) => {
+    const sid = String(ev.target.value || "");
+    adv.activeSessionId = sid;
+    if (!sid) {
+      adv.messages = [];
+      refreshAdvisorChatMessagesReadOnly();
+      return;
+    }
+    try {
+      const msgs = await inv("get_advisor_session_messages", { session_id: sid });
+      adv.messages = Array.isArray(msgs) ? msgs : [];
+      refreshAdvisorChatMessagesReadOnly();
+    } catch (e) {
+      setChatMsg(`读取会话失败：${e}`, "settings-status err");
+    }
+  });
+
+  $("#btn-new-advisor-session")?.addEventListener("click", () => {
+    adv.activeSessionId = "";
+    adv.messages = [];
+    const sel = $("#advisor-session-select");
+    if (sel) {
+      const opt = sel.querySelector('option[value=""]');
+      if (!opt) sel.insertAdjacentHTML("afterbegin", `<option value="">新对话（随时开聊）</option>`);
+      sel.value = "";
+    }
+    refreshAdvisorChatMessagesReadOnly();
+    $("#advisor-chat-input")?.focus();
+  });
+
+  $("#btn-delete-advisor-session")?.addEventListener("click", async () => {
+    if (!adv.activeSessionId) return;
+    try {
+      await inv("delete_advisor_session", { session_id: adv.activeSessionId });
+      adv.activeSessionId = "";
+      adv.messages = [];
+      await ensureAdvisorMetaLoaded(true);
+      if (currentPage === "report") renderReportPage();
+    } catch (e) {
+      setChatMsg(`删除会话失败：${e}`, "settings-status err");
+    }
+  });
+
+  const submitChat = async (rawText) => {
+    const text = String(rawText || "").trim();
+    if (!text) return;
+    const sendBtn = $("#btn-send-advisor-msg");
+    const cancelBtn = $("#btn-cancel-advisor-chat");
+    const input = $("#advisor-chat-input");
+    if (sendBtn && sendBtn.getAttribute("aria-disabled") === "true") return;
+    const runId = `chat-ui-${Date.now()}`;
+    adv.chatStream = AM.createStreamState(runId);
+    adv.chatStream.stageLabel = "私人投顾正在结合你的画像与持仓分析…";
+    if (sendBtn) setBusyButton(sendBtn, true);
+    if (cancelBtn) cancelBtn.hidden = false;
+    if (input) input.value = "";
+    // 乐观展示本轮用户消息
+    adv.messages = [...adv.messages, { role: "user", content: text, created_at: new Date().toISOString() }];
+    refreshAdvisorChatMessagesReadOnly();
+    refreshAdvisorChatStreamSlot();
+    setChatMsg("");
+    try {
+      const res = await inv("send_advisor_message", {
+        session_id: adv.activeSessionId || null,
+        report_date: (state.reportViewer.doc && state.reportViewer.doc.date) || null,
+        engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
+        style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
+        content: text,
+        run_id: runId,
+      });
+      adv.chatStream = AM.reduceStreamState(adv.chatStream, { kind: "done", run_id: runId, text: "" });
+      refreshAdvisorChatStreamSlot();
+      if (res && res.session) {
+        adv.activeSessionId = res.session.id;
+        const msgs = await inv("get_advisor_session_messages", { session_id: res.session.id });
+        adv.messages = Array.isArray(msgs) ? msgs : adv.messages;
+        const sessions = await inv("list_advisor_sessions", {});
+        adv.sessions = Array.isArray(sessions) ? sessions : adv.sessions;
+        const sel = $("#advisor-session-select");
+        if (sel) {
+          sel.innerHTML = adv.sessions
+            .map((s) => `<option value="${esc(s.id)}"${s.id === adv.activeSessionId ? " selected" : ""}>${esc(s.title)}</option>`)
+            .join("");
+        }
+        const delBtn = $("#btn-delete-advisor-session");
+        if (delBtn) delBtn.removeAttribute("aria-disabled");
+      }
+      refreshAdvisorChatMessagesReadOnly();
+    } catch (e) {
+      adv.chatStream = AM.reduceStreamState(adv.chatStream, { kind: "error", run_id: runId, message: String(e) });
+      refreshAdvisorChatStreamSlot();
+      setChatMsg(`发送失败：${e}`, "settings-status err");
+    } finally {
+      if (sendBtn && sendBtn.isConnected) setBusyButton(sendBtn, false);
+      if (cancelBtn && cancelBtn.isConnected) cancelBtn.hidden = true;
+    }
+  };
+
+  $("#advisor-chat-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const input = $("#advisor-chat-input");
+    submitChat(input ? input.value : "");
+  });
+  $("#advisor-chat-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      submitChat(ev.currentTarget.value);
+    }
+  });
+  $("#btn-cancel-advisor-chat")?.addEventListener("click", () => {
+    const rid = adv.chatStream && adv.chatStream.runId;
+    if (rid) inv("cancel_advisor_run", { run_id: rid }).catch(() => {});
+  });
+
+  const quickList = AM.quickAskPrompts(adv.config && adv.config.profile, state.reportViewer.doc && state.reportViewer.doc.date);
+  document.querySelectorAll("[data-quick-ask]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const item = quickList[Number(btn.dataset.quickAsk)];
+      if (item) submitChat(item.prompt);
+    });
+  });
+}
+
 function renderReportPage() {
   const pane = $("#tab-report");
   if (!pane) return;
+  initAdvisorStreamOnce();
+  const adv = state.advisor;
   const reportDescription = IS_DEMO
-    ? "网页预览展示演示报告；桌面版每个交易日 16:10 自动生成并保存在软件内供随时阅读，需要时可导出为文件。"
+    ? "网页预览展示私人投顾深度研报与多轮追问演示；桌面版支持 OpenCode 只读沙箱一键安装与本地持久化。"
     : IS_SERVE
-      ? "可在软件内直接查看历史每日研判报告并按需下载导出；计划任务请在桌面版设置。"
-      : "每个交易日 16:10（工作日触发；非交易日自动跳过）自动生成每日研判，可在软件内直接阅读历史报告，需要时再导出为文件。";
-  const reportCardSub = "每个交易日 16:10 · 软件内阅读";
+      ? "本地服务模式支持直接生成深度研报与多轮私人投顾追问；CLI 安装与计划任务请在桌面版设置。"
+      : "以 AI 私人投顾为核心的双栏研判工作台：左侧阅读深度研报与客观底账，右侧随时追问持仓与盲区。";
   pane.innerHTML = `
     ${pageHead("每日研判", { description: reportDescription })}
-    <section class="rs-card">
+    <section class="rs-card advisor-hero-card">
       <div class="rs-card-head">
-        <span class="rs-card-title">任务与生成</span>
-        <span class="rs-card-sub">${reportCardSub}</span>
+        <span class="rs-card-title">私人投顾引擎与生成</span>
+        <span class="rs-card-sub">深度研报保留客观底账锚点 · 既有规则仅作参考</span>
       </div>
-      ${reportPanelHtml()}
+      ${advisorEngineBarHtml()}
+      <div class="settings-status" id="report-msg" role="status" aria-live="polite" aria-atomic="true"></div>
+      <details class="advisor-task-details">
+        <summary>定时任务与收盘底账状态（每个交易日 16:10）</summary>
+        <div id="report-status" style="margin-top:12px"><div class="settings-status">读取状态…</div></div>
+      </details>
     </section>
-    ${reportReaderCardHtml()}`;
+    <div class="advisor-pane-tabs" role="group" aria-label="研报与追问切换">
+      <button type="button" class="${adv.mobilePane !== "chat" ? "active" : ""}" data-advisor-pane="report" aria-pressed="${adv.mobilePane !== "chat"}">每日深度研报</button>
+      <button type="button" class="${adv.mobilePane === "chat" ? "active" : ""}" data-advisor-pane="chat" aria-pressed="${adv.mobilePane === "chat"}">私人投顾追问</button>
+    </div>
+    <div class="report-advisor-layout" id="report-advisor-layout" data-mobile-pane="${esc(adv.mobilePane)}">
+      <div class="report-advisor-main">${reportReaderCardHtml()}</div>
+      <aside class="report-advisor-side">${advisorChatCardHtml()}</aside>
+    </div>`;
   wireReportPanel();
+  wireAdvisorWorkbench();
+  if (!adv.loaded) {
+    ensureAdvisorMetaLoaded().then(() => {
+      if (currentPage === "report") renderReportPage();
+    });
+  }
+}
+
+/* ---------- 设置页：投顾引擎与画像（CC Switch 式多 CLI 管理） ---------- */
+
+function advisorEnginesCardsHtml() {
+  const adv = state.advisor;
+  const engines = adv.engines || [];
+  if (!engines.length) {
+    return `<div class="settings-status">正在探测本机与受管 CLI 引擎…</div>`;
+  }
+  const cfg = adv.config || {};
+  return `<div class="advisor-engine-grid">${engines.map((eng) => {
+    const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
+    const pref = (cfg.engines && cfg.engines[eng.id]) || {};
+    const busy = adv.engineBusyId === eng.id;
+    const riskNeeded = eng.requires_risk_confirm;
+    return `<article class="advisor-engine-card${eng.active ? " active" : ""}" data-engine-card="${esc(eng.id)}">
+      <div class="advisor-engine-head">
+        <div>
+          <h4>${esc(eng.name)}</h4>
+          <p class="advisor-engine-meta">
+            <span class="chip chip-${esc(badge.tone)}">${esc(badge.stateLabel)}</span>
+            ${eng.recommended ? `<span class="chip chip-info">默认推荐</span>` : ""}
+            ${eng.active ? `<span class="chip chip-ok">当前默认</span>` : ""}
+            ${eng.version ? `<span class="num">${esc(eng.version)}</span>` : ""}
+          </p>
+        </div>
+        <div class="advisor-engine-primary-act">
+          ${eng.active
+            ? `<span class="settings-status ok">使用中</span>`
+            : `<button type="button" class="btn btn-quiet btn-sm" data-eng-action="activate" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>设为默认</button>`}
+        </div>
+      </div>
+      <p class="desc">${esc(eng.notes)}</p>
+      ${eng.binary_path ? `<div class="advisor-engine-path" title="${esc(eng.binary_path)}">路径：<code>${esc(eng.binary_path)}</code></div>` : ""}
+      ${eng.id !== "builtin_api" ? `<div class="advisor-engine-opts" data-render-form>
+        <label class="advisor-inline-field">
+          <span>凭据来源</span>
+          <select data-eng-cred="${esc(eng.id)}">
+            <option value="shisui_profile"${pref.credential_mode !== "engine_native" ? " selected" : ""}>同步拾穗「AI 模型与额度」</option>
+            <option value="engine_native"${pref.credential_mode === "engine_native" ? " selected" : ""}>复用本机 CLI 原生登录</option>
+          </select>
+        </label>
+        ${riskNeeded ? `<label class="advisor-check-row">
+          <input type="checkbox" data-eng-risk="${esc(eng.id)}"${pref.external_cli_risk_accepted ? " checked" : ""}>
+          <span>我理解该外部 CLI 的能力边界，确认在隔离会话目录内运行</span>
+        </label>` : ""}
+        ${eng.id === "custom_cli" ? `<div class="advisor-custom-cli-box">
+          <div class="advisor-custom-row">
+            <input type="text" data-custom-cli-path value="${esc(pref.custom_path || "")}" placeholder="桌面版选择本地 CLI 可执行路径" readonly>
+            <button type="button" class="btn btn-ghost btn-sm" data-eng-action="pick_custom" data-eng-id="custom_cli"${badge.canPickCustom ? "" : ' aria-disabled="true"'}>选择文件…</button>
+          </div>
+          <div class="advisor-custom-row">
+            <input type="text" data-custom-cli-args value="${esc(pref.custom_args_template || "--profile headless {prompt_file}")}" placeholder="参数模板（支持 {context_file} / {prompt_file}）">
+            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="dsh_preset" data-eng-id="custom_cli">填入 DSH 预设</button>
+            <button type="button" class="btn btn-quiet btn-sm" data-eng-action="save_custom" data-eng-id="custom_cli">保存模板</button>
+          </div>
+        </div>` : ""}
+      </div>` : ""}
+      <div class="advisor-engine-actions">
+        ${eng.supports_auto_install ? `<button type="button" class="btn btn-primary btn-sm" data-eng-action="install" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canInstall)}>${eng.source_kind === "managed" ? "校验升级" : "一键安装"}</button>` : ""}
+        ${eng.supports_auto_install ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="check_update" data-eng-id="${esc(eng.id)}"${busyAttrs(busy)}>检查更新</button>` : ""}
+        ${(eng.id === "opencode" || eng.id === "omp") ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="import_local" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canImport)}>离线导入…</button>` : ""}
+        ${eng.id === "opencode" && eng.install_state !== "not_installed" ? `<button type="button" class="btn btn-quiet btn-sm" data-eng-action="restart" data-eng-id="opencode"${busyAttrs(busy)}>重启服务</button>` : ""}
+        ${eng.source_kind === "managed" ? `<button type="button" class="btn btn-ghost btn-sm" data-eng-action="uninstall" data-eng-id="${esc(eng.id)}"${busyAttrs(busy || !badge.canUninstall)}>卸载受管包</button>` : ""}
+        ${!IS_TAURI && eng.id !== "builtin_api" ? `<span class="advisor-desktop-hint">${esc(badge.desktopOnlyInstallHint)}</span>` : ""}
+      </div>
+    </article>`;
+  }).join("")}</div>`;
+}
+
+function advisorStylesListHtml() {
+  const styles = state.advisor.styles || [];
+  if (!styles.length) return `<div class="settings-status">正在加载风格库…</div>`;
+  return `<div class="advisor-style-grid">${styles.map((s) => `
+    <article class="advisor-style-card">
+      <div class="advisor-style-head">
+        <strong>${esc(s.name)}</strong>
+        <span class="chip ${s.builtin ? "chip-muted" : "chip-info"}">${s.builtin ? "内置" : "自定义"}</span>
+      </div>
+      <p class="desc">${esc(s.description || "自定义投资顾问风格")}</p>
+      <div class="advisor-style-actions">
+        <button type="button" class="btn btn-quiet btn-sm" data-style-edit="${esc(s.id)}">${s.builtin ? "查看说明" : "编辑"}</button>
+        ${s.builtin ? "" : `<button type="button" class="btn btn-ghost btn-sm" data-style-delete="${esc(s.id)}">删除</button>`}
+      </div>
+    </article>`).join("")}</div>`;
+}
+
+function renderAdvisorSettingsPanel(panel) {
+  initAdvisorStreamOnce();
+  const adv = state.advisor;
+  const cfg = adv.config || {
+    default_engine_id: "opencode",
+    default_style_id: "lidaxiao-value",
+    share_absolute_amounts: false,
+    allow_web_search: true,
+    scheduled_task_use_advisor: false,
+    profile: { experience_level: "beginner", risk_tolerance: "balanced", horizon: "long_term", notes: "" },
+    engines: {},
+  };
+  const prof = cfg.profile || {};
+  panel.innerHTML = `
+    ${settingsPageHead("投顾引擎与画像", "像 CC Switch 一样在软件内管理与切换 OpenCode / OMP / 自定义 CLI 与内置接口，并配置你的投资者画像与顾问风格。", "服务与数据")}
+    <div class="settings-stack">
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <div>
+            <h3>CLI 投顾引擎管理</h3>
+            <p class="desc">默认推荐 OpenCode（强制只读沙箱 bash/edit/write=deny，挂载 shisui-advisor 插件）；未安装 CLI 时可随时切至「内置 AI 接口」零安装兜底。</p>
+          </div>
+          <button type="button" class="btn btn-quiet btn-sm" id="btn-refresh-advisor-engines">重新探测</button>
+        </div>
+        <div id="advisor-install-progress" data-render-readonly>${advisorStreamBannerHtml(adv.installStream)}</div>
+        <div class="settings-status" id="advisor-engines-msg" role="status" aria-live="polite"></div>
+        <div id="advisor-engines-slot" data-render-readonly>${advisorEnginesCardsHtml()}</div>
+      </section>
+
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <div>
+            <h3>投资者画像与隐私边界</h3>
+            <p class="desc">用于让每日深度研报与私人投顾贴合你的经验、风险偏好与持有周期；默认严格脱敏，绝不外发持仓份额与具体金额。</p>
+          </div>
+        </div>
+        <form id="advisor-profile-form" class="advisor-profile-form" data-render-form>
+          <div class="settings-grid">
+            <label class="field">
+              <span>投资经验层级</span>
+              <select id="adv-exp">
+                <option value="beginner"${prof.experience_level === "beginner" ? " selected" : ""}>投资新手（偏好大白话与术语翻译）</option>
+                <option value="intermediate"${prof.experience_level === "intermediate" ? " selected" : ""}>进阶投资者（熟悉宽基与估值指标）</option>
+                <option value="experienced"${prof.experience_level === "experienced" ? " selected" : ""}>资深投资者（偏重宏观与组合对冲）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>风险承受偏好</span>
+              <select id="adv-risk">
+                <option value="conservative"${prof.risk_tolerance === "conservative" ? " selected" : ""}>保守稳健（回撤控制优先）</option>
+                <option value="balanced"${prof.risk_tolerance === "balanced" ? " selected" : ""}>均衡配置（估值与防守并重）</option>
+                <option value="aggressive"${prof.risk_tolerance === "aggressive" ? " selected" : ""}>积极进取（可承受较大波动）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>计划投资周期</span>
+              <select id="adv-horizon">
+                <option value="short_term"${prof.horizon === "short_term" ? " selected" : ""}>短期（1 年以内）</option>
+                <option value="medium_term"${prof.horizon === "medium_term" ? " selected" : ""}>中期（1–3 年）</option>
+                <option value="long_term"${prof.horizon === "long_term" ? " selected" : ""}>长期（3 年以上余钱投资）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>默认顾问风格</span>
+              <select id="adv-default-style">
+                ${(adv.styles.length ? adv.styles : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }]).map((s) => `<option value="${esc(s.id)}"${s.id === cfg.default_style_id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <label class="field" style="margin-top:12px">
+            <span>个人补充说明（可选，例如最大可承受回撤、每月定投节奏、关注领域）</span>
+            <textarea id="adv-notes" rows="2" placeholder="例如：仅用 3 年以上闲钱定投，单次回撤超过 15% 会焦虑，希望多提醒组合隐性重叠。">${esc(prof.notes || "")}</textarea>
+          </label>
+          <div class="advisor-toggles">
+            <label class="advisor-check-row">
+              <input type="checkbox" id="adv-web-search"${cfg.allow_web_search ? " checked" : ""}>
+              <span>允许 CLI 引擎联网检索今日新闻与政策催化（需本机代理可用；无网时诚实注明未检索）</span>
+            </label>
+            <label class="advisor-check-row">
+              <input type="checkbox" id="adv-share-amounts"${cfg.share_absolute_amounts ? " checked" : ""}>
+              <span>允许向 AI 传递具体持仓份额与金额（默认关闭，仅传持仓比例与盈亏百分比）</span>
+            </label>
+            <label class="advisor-check-row">
+              <input type="checkbox" id="adv-sched-advisor"${cfg.scheduled_task_use_advisor ? " checked" : ""}>
+              <span>每日 16:10 定时任务自动附加投顾深度研报（默认关闭；超时或失败自动保留纯客观底账）</span>
+            </label>
+          </div>
+          <div class="setting-actions" style="margin-top:14px">
+            <button type="submit" class="btn btn-primary btn-sm" id="btn-save-advisor-profile">保存画像与偏好</button>
+            <span class="settings-status" id="advisor-profile-msg" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <div>
+            <h3>顾问风格库</h3>
+            <p class="desc">内置 4 套结构化风格包，并支持自定义 Markdown 风格（内置风格不可覆盖）。</p>
+          </div>
+        </div>
+        <div id="advisor-styles-slot" data-render-readonly>${advisorStylesListHtml()}</div>
+        <form id="advisor-style-form" class="advisor-style-form" data-render-form>
+          <h4 id="advisor-style-form-title">新建 / 编辑自定义风格</h4>
+          <div class="settings-grid">
+            <label class="field">
+              <span>风格 ID（小写字母/数字/连字符）</span>
+              <input type="text" id="adv-style-id" placeholder="例如：my-dividend-focus">
+            </label>
+            <label class="field">
+              <span>风格名称</span>
+              <input type="text" id="adv-style-name" placeholder="例如：红利现金流防守风">
+            </label>
+          </div>
+          <label class="field" style="margin-top:10px">
+            <span>简介</span>
+            <input type="text" id="adv-style-desc" placeholder="一句话说明适用场景">
+          </label>
+          <label class="field" style="margin-top:10px">
+            <span>风格指令正文（Markdown）</span>
+            <textarea id="adv-style-body" rows="4" placeholder="描述你希望投顾遵循的分析顺序、语气、侧重点与必查盲区…"></textarea>
+          </label>
+          <div class="setting-actions" style="margin-top:12px">
+            <button type="submit" class="btn btn-quiet btn-sm" id="btn-save-advisor-style">保存自定义风格</button>
+            <span class="settings-status" id="advisor-style-msg" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+    </div>`;
+
+  wireAdvisorSettingsPanel(panel);
+  if (!adv.loaded) {
+    ensureAdvisorMetaLoaded().then(() => {
+      if (currentPage === "settings" && state.settingsSection === "advisor") {
+        renderAdvisorSettingsPanel(panel);
+      }
+    });
+  }
+}
+
+function wireAdvisorSettingsPanel(panel) {
+  const adv = state.advisor;
+  const setEngMsg = (text, cls = "settings-status") => {
+    const el = $("#advisor-engines-msg");
+    if (el && el.isConnected) { el.textContent = text; el.className = cls; }
+  };
+  const setProfMsg = (text, cls = "settings-status") => {
+    const el = $("#advisor-profile-msg");
+    if (el && el.isConnected) { el.textContent = text; el.className = cls; }
+  };
+  const setStyleMsg = (text, cls = "settings-status") => {
+    const el = $("#advisor-style-msg");
+    if (el && el.isConnected) { el.textContent = text; el.className = cls; }
+  };
+
+  const refreshEngines = async () => {
+    try {
+      const [cfg, engines] = await Promise.all([inv("get_advisor_config"), inv("list_advisor_engines")]);
+      adv.config = cfg;
+      adv.engines = Array.isArray(engines) ? engines : [];
+      if (currentPage === "settings" && state.settingsSection === "advisor") {
+        renderAdvisorSettingsPanel(panel);
+      }
+    } catch (e) {
+      setEngMsg(`探测引擎失败：${e}`, "settings-status err");
+    }
+  };
+
+  $("#btn-refresh-advisor-engines")?.addEventListener("click", refreshEngines);
+
+  panel.querySelectorAll("[data-eng-cred]").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const id = sel.dataset.engCred;
+      const cfg = structuredClone ? structuredClone(adv.config || {}) : JSON.parse(JSON.stringify(adv.config || {}));
+      cfg.engines = cfg.engines || {};
+      cfg.engines[id] = Object.assign({}, cfg.engines[id], { credential_mode: sel.value });
+      try {
+        adv.config = await inv("save_advisor_config", { config: cfg });
+        setEngMsg("凭据来源已保存。", "settings-status ok");
+      } catch (e) {
+        setEngMsg(`保存失败：${e}`, "settings-status err");
+      }
+    });
+  });
+
+  panel.querySelectorAll("[data-eng-risk]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const id = chk.dataset.engRisk;
+      const cfg = JSON.parse(JSON.stringify(adv.config || {}));
+      cfg.engines = cfg.engines || {};
+      cfg.engines[id] = Object.assign({}, cfg.engines[id], { external_cli_risk_accepted: Boolean(chk.checked) });
+      try {
+        adv.config = await inv("save_advisor_config", { config: cfg });
+        setEngMsg(chk.checked ? `已确认 ${id} 外部 CLI 风险边界。` : `已取消 ${id} 风险确认。`, "settings-status ok");
+      } catch (e) {
+        setEngMsg(`保存失败：${e}`, "settings-status err");
+      }
+    });
+  });
+
+  panel.querySelectorAll("[data-eng-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.getAttribute("aria-disabled") === "true") return;
+      const action = btn.dataset.engAction;
+      const id = btn.dataset.engId;
+      if (action === "dsh_preset") {
+        const inp = panel.querySelector("[data-custom-cli-args]");
+        if (inp) inp.value = "--profile headless {prompt_file}";
+        setEngMsg("已填入 DSH 无头参数预设，请点击「保存模板」落盘。", "settings-status");
+        return;
+      }
+      if (action === "save_custom") {
+        const argsInp = panel.querySelector("[data-custom-cli-args]");
+        const cfg = JSON.parse(JSON.stringify(adv.config || {}));
+        cfg.engines = cfg.engines || {};
+        cfg.engines.custom_cli = Object.assign({}, cfg.engines.custom_cli, {
+          custom_args_template: String((argsInp && argsInp.value) || "").trim() || null,
+        });
+        try {
+          adv.config = await inv("save_advisor_config", { config: cfg });
+          setEngMsg("自定义 CLI 参数模板已保存。", "settings-status ok");
+        } catch (e) {
+          setEngMsg(`保存失败：${e}`, "settings-status err");
+        }
+        return;
+      }
+      if (action === "activate") {
+        const cfg = JSON.parse(JSON.stringify(adv.config || {}));
+        cfg.default_engine_id = id;
+        try {
+          adv.config = await inv("save_advisor_config", { config: cfg });
+          await refreshEngines();
+          setEngMsg(`已将默认投顾引擎切换为 ${id}。`, "settings-status ok");
+        } catch (e) {
+          setEngMsg(`切换失败：${e}`, "settings-status err");
+        }
+        return;
+      }
+      adv.engineBusyId = id;
+      setBusyButton(btn, true);
+      try {
+        if (action === "check_update") {
+          setEngMsg(`正在查询 ${id} 最新官方 Release…`);
+          const info = await inv("check_advisor_engine_update", { engine_id: id });
+          setEngMsg(
+            `${id} 最新版本：${info.latest_version || "未知"}（校验清单：${info.checksum_available ? "官方 SHA-256 可用" : "缺失"}）`,
+            "settings-status ok"
+          );
+        } else if (action === "install") {
+          setEngMsg(`正在校验下载并安装 ${id}…`);
+          await inv("install_advisor_engine", { engine_id: id });
+          await refreshEngines();
+          setEngMsg(`${id} 安装并自检完成。`, "settings-status ok");
+        } else if (action === "import_local") {
+          const picked = await inv("pick_advisor_engine_file");
+          if (!picked) {
+            setEngMsg("已取消本地导入。", "settings-status");
+          } else {
+            const ok = window.confirm(`确认从以下可信本地包导入 ${id} 吗？\n${picked}`);
+            if (ok) {
+              await inv("import_advisor_engine_local", { engine_id: id, source_path: picked, user_confirmed: true });
+              await refreshEngines();
+              setEngMsg(`${id} 离线导入并自检完成。`, "settings-status ok");
+            }
+          }
+        } else if (action === "pick_custom") {
+          const picked = await inv("pick_advisor_engine_file");
+          if (picked) {
+            const cfg = JSON.parse(JSON.stringify(adv.config || {}));
+            cfg.engines = cfg.engines || {};
+            cfg.engines.custom_cli = Object.assign({}, cfg.engines.custom_cli, { custom_path: picked });
+            adv.config = await inv("save_advisor_config", { config: cfg });
+            await refreshEngines();
+            setEngMsg(`已选择自定义 CLI 路径：${picked}`, "settings-status ok");
+          }
+        } else if (action === "restart") {
+          await inv("restart_advisor_engine", { engine_id: id });
+          await refreshEngines();
+          setEngMsg(`${id} 常驻服务已重启。`, "settings-status ok");
+        } else if (action === "uninstall") {
+          const ok = window.confirm(`确认卸载拾穗受管目录中的 ${id} 吗？（不会影响系统 PATH 或您的个人数据）`);
+          if (ok) {
+            await inv("uninstall_advisor_engine", { engine_id: id });
+            await refreshEngines();
+            setEngMsg(`已卸载受管 ${id}。`, "settings-status ok");
+          }
+        }
+      } catch (e) {
+        setEngMsg(`操作失败：${e}`, "settings-status err");
+      } finally {
+        adv.engineBusyId = "";
+        if (btn && btn.isConnected) setBusyButton(btn, false);
+      }
+    });
+  });
+
+  $("#advisor-profile-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = $("#btn-save-advisor-profile");
+    if (btn && btn.getAttribute("aria-disabled") === "true") return;
+    setBusyButton(btn, true);
+    const base = JSON.parse(JSON.stringify(adv.config || { engines: {} }));
+    base.default_style_id = String($("#adv-default-style")?.value || "lidaxiao-value");
+    base.allow_web_search = Boolean($("#adv-web-search")?.checked);
+    base.share_absolute_amounts = Boolean($("#adv-share-amounts")?.checked);
+    base.scheduled_task_use_advisor = Boolean($("#adv-sched-advisor")?.checked);
+    base.profile = {
+      experience_level: String($("#adv-exp")?.value || "beginner"),
+      risk_tolerance: String($("#adv-risk")?.value || "balanced"),
+      horizon: String($("#adv-horizon")?.value || "long_term"),
+      notes: String($("#adv-notes")?.value || "").trim(),
+    };
+    try {
+      adv.config = await inv("save_advisor_config", { config: base });
+      adv.selectedStyleId = adv.config.default_style_id;
+      setProfMsg("投资者画像与隐私偏好已保存。", "settings-status ok");
+    } catch (e) {
+      setProfMsg(`保存失败：${e}`, "settings-status err");
+    } finally {
+      if (btn && btn.isConnected) setBusyButton(btn, false);
+    }
+  });
+
+  panel.querySelectorAll("[data-style-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const s = (adv.styles || []).find((x) => x.id === btn.dataset.styleEdit);
+      if (!s) return;
+      const idInp = $("#adv-style-id");
+      const nameInp = $("#adv-style-name");
+      const descInp = $("#adv-style-desc");
+      const bodyInp = $("#adv-style-body");
+      if (idInp) idInp.value = s.builtin ? `${s.id}-custom` : s.id;
+      if (nameInp) nameInp.value = s.builtin ? `${s.name}（副本）` : s.name;
+      if (descInp) descInp.value = s.description || "";
+      if (bodyInp) bodyInp.value = s.body || "";
+      setStyleMsg(s.builtin ? "已将内置风格载入编辑器，可修改后另存为新自定义风格。" : `正在编辑自定义风格 ${s.id}。`, "settings-status");
+      bodyInp?.focus();
+    });
+  });
+
+  panel.querySelectorAll("[data-style-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sid = btn.dataset.styleDelete;
+      try {
+        await inv("delete_advisor_style", { id: sid });
+        adv.styles = await inv("list_advisor_styles");
+        renderAdvisorSettingsPanel(panel);
+      } catch (e) {
+        setStyleMsg(`删除失败：${e}`, "settings-status err");
+      }
+    });
+  });
+
+  $("#advisor-style-form")?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const id = String($("#adv-style-id")?.value || "").trim();
+    const name = String($("#adv-style-name")?.value || "").trim();
+    const description = String($("#adv-style-desc")?.value || "").trim();
+    const body = String($("#adv-style-body")?.value || "").trim();
+    try {
+      await inv("save_advisor_style", { id, name, description, body });
+      adv.styles = await inv("list_advisor_styles");
+      renderAdvisorSettingsPanel(panel);
+      setStyleMsg(`已保存自定义风格 ${id}。`, "settings-status ok");
+    } catch (e) {
+      setStyleMsg(`保存风格失败：${e}`, "settings-status err");
+    }
+  });
 }
 
 /* ---------- 1.4.0c：ETF 决策罗盘 ----------

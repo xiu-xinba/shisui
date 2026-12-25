@@ -601,6 +601,7 @@ const SCRIPT_ORDER = [
   "web-fixtures.js",
   "web-adapter.js",
   "bridge.js",
+  "advisor-model.js",
   "layout-model.js",
   "app.js",
   "update-ui.js",

@@ -125,7 +125,8 @@ test("settings navigation groups are balanced, non-redundant, and cover all six 
       keys.push(item.key);
     }
   }
-  assert.deepEqual(keys, ["appearance", "tray", "ai", "data", "keys", "about"]);
+  assert.deepEqual(keys, ["appearance", "tray", "ai", "advisor", "data", "keys", "about"]);
+  assert.equal(LM.settingsSectionMeta("advisor").label, "投顾引擎与画像");
   assert.equal(LM.settingsSectionMeta("about").label, "更新与关于");
   assert.equal(LM.settingsSectionMeta("unknown").key, "appearance");
 });

@@ -1,0 +1,204 @@
+/* 私人投顾前端纯逻辑模型（UMD：浏览器暴露 window.AM，Node 单测可直接 require）。 */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.AM = factory();
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const REPORT_FACTS_ANCHOR = "<!-- shisui-facts-anchor -->";
+  const REPORT_META_PREFIX = "<!-- shisui-report-meta: ";
+  const REPORT_META_SUFFIX = " -->";
+
+  function splitDailyReportAnchor(content) {
+    const raw = String(content ?? "");
+    const idx = raw.indexOf(REPORT_FACTS_ANCHOR);
+    if (idx < 0) {
+      return {
+        hasAdvisor: false,
+        meta: null,
+        advisorMd: "",
+        factsMd: raw,
+      };
+    }
+    const before = raw.slice(0, idx);
+    const afterRaw = raw.slice(idx + REPORT_FACTS_ANCHOR.length);
+    const factsMd = afterRaw.replace(/^\r?\n/, "");
+
+    let meta = null;
+    let body = before;
+    if (before.startsWith(REPORT_META_PREFIX)) {
+      const end = before.indexOf(REPORT_META_SUFFIX, REPORT_META_PREFIX.length);
+      if (end > 0) {
+        const jsonStr = before.slice(REPORT_META_PREFIX.length, end);
+        try {
+          meta = JSON.parse(jsonStr);
+        } catch (e) {
+          meta = null;
+        }
+        body = before.slice(end + REPORT_META_SUFFIX.length);
+      }
+    }
+    const advisorMd = body.trim();
+    return {
+      hasAdvisor: Boolean(advisorMd),
+      meta,
+      advisorMd,
+      factsMd,
+    };
+  }
+
+  function createStreamState(runId) {
+    return {
+      runId: String(runId || ""),
+      busy: Boolean(runId),
+      stage: "",
+      stageLabel: "",
+      buffer: "",
+      toolNotes: [],
+      degraded: false,
+      degradedReason: "",
+      error: "",
+    };
+  }
+
+  function reduceStreamState(prev, event) {
+    const base = prev || createStreamState("");
+    if (!event || typeof event !== "object") return base;
+    if (base.runId && event.run_id && String(event.run_id) !== base.runId) {
+      return base;
+    }
+    const kind = String(event.kind || "");
+    if (kind === "stage") {
+      return {
+        ...base,
+        busy: true,
+        stage: String(event.stage || ""),
+        stageLabel: String(event.label || ""),
+        error: "",
+      };
+    }
+    if (kind === "delta") {
+      return {
+        ...base,
+        busy: true,
+        buffer: base.buffer + String(event.text || ""),
+      };
+    }
+    if (kind === "tool_use") {
+      const note = `${String(event.tool || "tool")}：${String(event.summary || "")}`.trim();
+      return {
+        ...base,
+        busy: true,
+        toolNotes: [...base.toolNotes.slice(-5), note],
+      };
+    }
+    if (kind === "done") {
+      return {
+        ...base,
+        busy: false,
+        stage: "done",
+        stageLabel: "",
+        buffer: event.text != null ? String(event.text) : base.buffer,
+        degraded: Boolean(event.degraded),
+        degradedReason: String(event.degraded_reason || ""),
+        error: "",
+      };
+    }
+    if (kind === "error") {
+      return {
+        ...base,
+        busy: false,
+        stage: "error",
+        stageLabel: "",
+        error: String(event.message || "执行失败"),
+      };
+    }
+    return base;
+  }
+
+  function engineBadgeModel(engine, opts) {
+    const e = engine || {};
+    const isDesktop = Boolean(opts && opts.isDesktop);
+    const state = String(e.install_state || "not_installed");
+    let stateLabel = "未安装";
+    let tone = "muted";
+    if (state === "ready") {
+      stateLabel = e.server_running ? "已就绪 · 常驻中" : "已就绪";
+      tone = "ok";
+    } else if (state === "system_detected") {
+      stateLabel = "检测到系统 CLI";
+      tone = "info";
+    } else if (state === "error") {
+      stateLabel = "状态异常";
+      tone = "warn";
+    }
+    const supportsAuto = Boolean(e.supports_auto_install);
+    const managed = e.source_kind === "managed";
+    return {
+      stateLabel,
+      tone,
+      canInstall: isDesktop && supportsAuto,
+      canImport: isDesktop && (e.id === "opencode" || e.id === "omp"),
+      canUninstall: isDesktop && managed,
+      canPickCustom: isDesktop && e.id === "custom_cli",
+      desktopOnlyInstallHint: isDesktop ? "" : "安装、导入与卸载请在桌面版中操作",
+    };
+  }
+
+  function quickAskPrompts(profile, reportDate) {
+    const exp = String((profile && profile.experience_level) || "beginner");
+    const day = reportDate ? `${reportDate} ` : "最近 ";
+    const out = [
+      {
+        label: "查我没想到的盲区",
+        prompt: `请基于${day}快照和我的持仓结构，专门指出 3 个我最容易忽视的隐性风险、相关性重叠或反方情景。`,
+      },
+      {
+        label: "大白话翻译今日行情",
+        prompt: `请用${exp === "beginner" ? "完全新手能听懂的大白话" : "清晰直观的语言"}总结${day}市场核心变化，并说明哪些只是短期噪音、哪些值得留心。`,
+      },
+      {
+        label: "体检持仓分散与回撤",
+        prompt: "按我当前的持仓比例和风险偏好，如果市场出现 15% 的阶段性回撤，我最薄弱的一环在哪里？应该提前检查哪几条纪律？",
+      },
+      {
+        label: "估值锚与股债性价比",
+        prompt: "按稳健价值与股债性价比视角，目前核心宽基估值处于什么位置？哪些指标缺失或偏旧需要我保持谨慎？",
+      },
+    ];
+    return out;
+  }
+
+  function buildAdvisorMessageHtml(msg, esc, renderMd) {
+    const m = msg || {};
+    const role = m.role === "user" ? "user" : "assistant";
+    const roleLabel = role === "user" ? "我的提问" : "私人投顾";
+    const raw = String(m.content ?? "");
+    const stamp = m.created_at ? String(m.created_at).slice(0, 16).replace("T", " ") : "";
+    let bodyHtml;
+    if (role === "user") {
+      bodyHtml = `<p class="advisor-msg-text">${esc(raw).replace(/\r?\n/g, "<br>")}</p>`;
+    } else {
+      const rendered = typeof renderMd === "function" ? String(renderMd(raw)) : `<p>${esc(raw)}</p>`;
+      // 双重防御：即便外部渲染器漏过滤，也剥离任何 script 标签。
+      bodyHtml = rendered.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    }
+    return `<article class="advisor-msg advisor-msg-${role}">
+      <header class="advisor-msg-head">
+        <span class="advisor-msg-role">${esc(roleLabel)}</span>
+        ${stamp ? `<time class="advisor-msg-time">${esc(stamp)}</time>` : ""}
+      </header>
+      <div class="advisor-msg-body">${bodyHtml}</div>
+    </article>`;
+  }
+
+  return {
+    REPORT_FACTS_ANCHOR,
+    splitDailyReportAnchor,
+    createStreamState,
+    reduceStreamState,
+    engineBadgeModel,
+    quickAskPrompts,
+    buildAdvisorMessageHtml,
+  };
+});
