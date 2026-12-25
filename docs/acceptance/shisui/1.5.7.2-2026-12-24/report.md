@@ -1,5 +1,7 @@
 # 1.5.7.2 四段小步发布、安装与桌面网页版快捷方式验收报告（2026-12-24）
 
+> 后续（2026-12-25）：真实浏览器验收发现本版注入的 presence 脚本带 `defer`，晚于页面底部 `bridge.js` 删除 token meta，导致网页版未建立 presence、关闭页面后服务残留并引发再次启动误报「桌面版正在运行」。该缺陷已由 **1.5.7.3** 修复（`1769a93` / `1463077`，true Edge 验证通过）；本报告保留 1.5.7.2 当时事实。详见 [1.5.7.3 修复与发布验收](1.5.7.3-2026-12-25/report.md)。
+
 - **版本口径**：`1.5.7.2`（`Cargo/tauri = 1.5.7`、`installer/version.4th = 2`、安装器 PE `1.5.7.2`、payload FileVersion `1.5.7`、Web `1.5.7-web`；四段小步更新：不打 Git tag、不建 GitHub Release）
 - **发布源码提交**：`99e5e08f585987760e9a19e2f0c54cf2b123935b`（`chore(release): prepare 1.5.7.2`，已推送至 `origin/main`）
 - **实现提交**：`c4923c1f40150aa383aea6f94d14dd0a6fb14753`（`feat(serve): add --serve-web with shared writer lock and auto-exit`）；实现验收见 [serve-web-entry-2026-12-24](serve-web-entry-2026-12-24/report.md)
