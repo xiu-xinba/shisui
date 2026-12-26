@@ -299,6 +299,16 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             .map_err(|e| format!("ADVISOR_ENGINES_THREAD_FAILED: {e}"))?;
             out(result?)
         }
+        "list_opencode_models" => {
+            let result = tokio::task::spawn_blocking(|| {
+                let dir = crate::core::store::data_dir();
+                let cfg = crate::core::advisor_profile::load_advisor_config_at(&dir)?;
+                crate::core::advisor_runtime::list_opencode_models(&dir, &cfg)
+            })
+            .await
+            .map_err(|e| format!("OPENCODE_MODELS_THREAD_FAILED: {e}"))?;
+            out(result?)
+        }
         "check_advisor_engine_update" => {
             let engine_id: String = req(&args, &["engine_id", "engineId"], "engine_id")?;
             let result = tokio::task::spawn_blocking(move || {
@@ -341,6 +351,12 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             let date_id: Option<String> = opt(&args, &["date_id", "dateId"], "date_id")?;
             let engine_id: Option<String> = opt(&args, &["engine_id", "engineId"], "engine_id")?;
             let style_id: Option<String> = opt(&args, &["style_id", "styleId"], "style_id")?;
+            let model_id: Option<String> = opt(&args, &["model_id", "modelId"], "model_id")?;
+            let reasoning_effort: Option<String> = opt(
+                &args,
+                &["reasoning_effort", "reasoningEffort"],
+                "reasoning_effort",
+            )?;
             let run_id: Option<String> = opt(&args, &["run_id", "runId"], "run_id")?;
             let result = tokio::task::spawn_blocking(move || {
                 crate::core::advisor_session::generate_advisor_daily_report_blocking(
@@ -348,6 +364,8 @@ pub async fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
                     date_id.as_deref(),
                     engine_id.as_deref(),
                     style_id.as_deref(),
+                    model_id.as_deref(),
+                    reasoning_effort.as_deref(),
                     run_id.as_deref(),
                 )
             })
@@ -493,6 +511,7 @@ wrapper!(list_advisor_styles);
 wrapper!(save_advisor_style, id: String, name: String, description: Option<String>, body: String);
 wrapper!(delete_advisor_style, id: String);
 wrapper!(list_advisor_engines);
+wrapper!(list_opencode_models);
 wrapper_snake!(check_advisor_engine_update, engine_id: String);
 wrapper_snake!(stop_advisor_engine, engine_id: String);
 wrapper_snake!(restart_advisor_engine, engine_id: String);
@@ -501,6 +520,8 @@ wrapper_snake!(
     date_id: Option<String>,
     engine_id: Option<String>,
     style_id: Option<String>,
+    model_id: Option<String>,
+    reasoning_effort: Option<String>,
     run_id: Option<String>
 );
 wrapper!(get_external_mcp_info);

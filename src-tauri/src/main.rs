@@ -2009,6 +2009,7 @@ fn main() {
             commands::save_advisor_style,
             commands::delete_advisor_style,
             commands::list_advisor_engines,
+            commands::list_opencode_models,
             commands::check_advisor_engine_update,
             commands::stop_advisor_engine,
             commands::restart_advisor_engine,

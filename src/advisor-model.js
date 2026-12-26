@@ -265,6 +265,65 @@
     };
   }
 
+  const EFFORT_LABELS = Object.freeze({
+    none: "关闭 (none)",
+    minimal: "极简 (minimal)",
+    low: "低 (low)",
+    medium: "中 (medium)",
+    high: "高 (high)",
+    xhigh: "极高 (xhigh)",
+    max: "最强 (max)",
+  });
+
+  function reasoningEffortLabel(variant) {
+    const key = String(variant || "").trim();
+    if (!key) return "模型默认";
+    return EFFORT_LABELS[key.toLowerCase()] || key;
+  }
+
+  function groupOpenCodeModels(models) {
+    const list = Array.isArray(models) ? models : [];
+    const loggedIn = [];
+    const shisui = [];
+    const free = [];
+    for (const m of list) {
+      if (!m || !m.id) continue;
+      if (m.provider_id === "shisui" || m.source === "shisui_profile") {
+        shisui.push(m);
+      } else if (m.provider_id === "opencode") {
+        free.push(m);
+      } else {
+        loggedIn.push(m);
+      }
+    }
+    const groups = [];
+    if (loggedIn.length) groups.push({ label: "OpenCode 已登录模型", items: loggedIn });
+    if (shisui.length) groups.push({ label: "拾穗接口档案", items: shisui });
+    if (free.length) groups.push({ label: "OpenCode 免费模型", items: free });
+    return groups;
+  }
+
+  function resolveOpenCodeModelSelection(models, selectedModelId, selectedEffort, opts) {
+    const list = Array.isArray(models) ? models : [];
+    const autoPickFirst = Boolean(opts && opts.autoPickFirst);
+    const wantedModel = String(selectedModelId || "").trim();
+    let matched = wantedModel ? list.find((m) => m && m.id === wantedModel) : null;
+    if (!matched && !wantedModel && autoPickFirst && list.length) {
+      // 首次自动导入且用户尚未显式选择时，优先预选第一个已登录 OpenCode 模型（非免费限额）
+      matched = list.find((m) => m && m.provider_id && m.provider_id !== "opencode" && m.provider_id !== "shisui") || null;
+    }
+    const modelId = matched ? matched.id : wantedModel;
+    const variants = matched && Array.isArray(matched.variants) ? matched.variants.filter(Boolean) : [];
+    const wantedEffort = String(selectedEffort || "").trim();
+    const effort = wantedEffort && variants.includes(wantedEffort) ? wantedEffort : "";
+    return {
+      modelId,
+      effort,
+      variants,
+      matched: matched || null,
+    };
+  }
+
   return {
     REPORT_FACTS_ANCHOR,
     INSTALL_STAGES,
@@ -272,6 +331,9 @@
     createStreamState,
     reduceStreamState,
     formatInstallProgressModel,
+    reasoningEffortLabel,
+    groupOpenCodeModels,
+    resolveOpenCodeModelSelection,
     engineBadgeModel,
     quickAskPrompts,
     buildAdvisorMessageHtml,

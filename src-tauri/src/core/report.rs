@@ -446,6 +446,10 @@ pub struct ReportMeta {
     pub style_id: String,
     pub style_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub core_date: String,
     pub generated_at: String,
@@ -2098,6 +2102,8 @@ mod hs300_report_tests {
             engine_id: "opencode".to_string(),
             style_id: "lidaxiao-value".to_string(),
             style_name: "李大霄书籍稳健价值风".to_string(),
+            model_id: Some("opencode-go/subq-savant-1.5".to_string()),
+            reasoning_effort: Some("high".to_string()),
             session_id: Some("advs_1".to_string()),
             core_date: "2026-12-25".to_string(),
             generated_at: "2026-12-25T16:00:00Z".to_string(),

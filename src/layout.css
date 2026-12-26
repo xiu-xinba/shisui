@@ -1469,6 +1469,25 @@ ol.update-steps-bar li[data-state="done"] { color: var(--label-2); }
   gap: 6px;
   font-size: 12px;
   color: var(--label-2);
+  white-space: nowrap;
+}
+.advisor-model-select {
+  max-width: 240px;
+}
+.advisor-effort-select {
+  min-width: 112px;
+  max-width: 168px;
+}
+.advisor-model-refresh {
+  padding-inline: 8px;
+}
+.advisor-models-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--label-2);
+}
+.advisor-models-hint.err {
+  color: var(--red);
 }
 .advisor-task-details {
   margin-top: 10px;

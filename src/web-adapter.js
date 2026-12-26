@@ -1050,10 +1050,49 @@
     ].join("\n");
   }
 
+  function demoOpenCodeModels() {
+    return [
+      {
+        id: "opencode-go/subq-savant-1.5",
+        provider_id: "opencode-go",
+        model_id: "subq-savant-1.5",
+        name: "SubQ Savant 1.5",
+        variants: ["low", "high", "max"],
+        source: "opencode",
+      },
+      {
+        id: "opencode-go/muse-ember-1.1",
+        provider_id: "opencode-go",
+        model_id: "muse-ember-1.1",
+        name: "Muse Ember 1.1",
+        variants: ["minimal", "low", "medium", "high", "xhigh", "max"],
+        source: "opencode",
+      },
+      {
+        id: "opencode-go/deepseek-v4.1-flash",
+        provider_id: "opencode-go",
+        model_id: "deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash",
+        variants: ["low", "high", "max"],
+        source: "opencode",
+      },
+      {
+        id: "opencode/big-pickle",
+        provider_id: "opencode",
+        model_id: "big-pickle",
+        name: "Big Pickle",
+        variants: [],
+        source: "opencode",
+      },
+    ];
+  }
+
   function demoGenerateAdvisorDailyReport(args) {
     const cfg = demoAdvisorConfig();
     const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
     const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "opencode");
+    const modelId = String((args && (args.model_id || args.modelId)) || "").trim() || null;
+    const reasoningEffort = String((args && (args.reasoning_effort || args.reasoningEffort)) || "").trim() || null;
     const styles = demoAdvisorStyles();
     const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
     const baseDocs = demoDailyReportDocs();
@@ -1068,6 +1107,8 @@
       engine_id: engineId,
       style_id: style.id,
       style_name: style.name,
+      model_id: modelId,
+      reasoning_effort: reasoningEffort,
       session_id: sessionId,
       core_date: targetDoc.date,
       generated_at: new Date().toISOString(),
@@ -1307,6 +1348,7 @@
     save_advisor_style: (args) => demoSaveAdvisorStyle(args),
     delete_advisor_style: (args) => demoDeleteAdvisorStyle(args),
     list_advisor_engines: () => demoAdvisorEngines(),
+    list_opencode_models: () => demoOpenCodeModels(),
     check_advisor_engine_update: (args) => ({
       engine_id: String((args && (args.engine_id || args.engineId)) || "opencode"),
       current_version: null,

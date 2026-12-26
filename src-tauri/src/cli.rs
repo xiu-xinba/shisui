@@ -123,6 +123,11 @@ fn maybe_enrich_scheduled_report(
         style.name,
         style.body
     );
+    let engine_pref = cfg.engines.get(&cfg.default_engine_id);
+    let selected_model = engine_pref.and_then(|p| p.selected_model.clone());
+    let reasoning_effort = engine_pref.and_then(|p| p.reasoning_effort.clone());
+    let session_title =
+        core::advisor_session::format_advisor_session_title(chrono::Utc::now(), &style.name);
     let req = core::advisor_runtime::AdvisorRunRequest {
         run_id: format!("sched-{}", target_date.format("%Y%m%d")),
         session_id: None,
@@ -133,8 +138,11 @@ fn maybe_enrich_scheduled_report(
         context_path,
         session_dir,
         external_session_id: None,
+        model_id: selected_model.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+        session_title: Some(session_title),
         allow_web_search: cfg.allow_web_search,
-        timeout_secs: 180,
+        timeout_secs: 360,
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     match core::advisor_runtime::run_advisor_turn(&data_dir, &cfg, req, cancel, |_| {}) {
@@ -143,6 +151,8 @@ fn maybe_enrich_scheduled_report(
                 engine_id: res.engine_id,
                 style_id: style.id,
                 style_name: style.name,
+                model_id: selected_model,
+                reasoning_effort,
                 session_id: None,
                 core_date: date_str.clone(),
                 generated_at: chrono::Utc::now().to_rfc3339(),

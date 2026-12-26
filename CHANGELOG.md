@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [1.5.7.18] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：统一 OpenCode 工作区为 `shisui-advisor` 并按北京时间精确到分钟命名可见会话；升级五项深度研报提示词与盲区硬结构；在「每日研判」生成前支持直接从 OpenCode 导入并选择模型与思考强度档位（`provider/model#variant`）。
+
+### Added
+
+- **从 OpenCode 直接导入模型与思考强度档位**：新增 `list_opencode_models` 命令，通过本地常驻 OpenCode v2 `/api/model`（兜底 `opencode models --standalone`）自动导入已登录模型（如 `opencode-go/*`、`opencode/*` 与拾穗档案）及每个模型真实支持的思考强度 `variants`（如 `minimal / low / medium / high / xhigh / max`）；在「每日研判」顶部工具条新增「模型」「导入模型」「思考强度」联动选择器并记住上次偏好，生成时按 `-m provider/model#variant` 透传并记录在研报元信息条中。
+
+### Changed
+
+- **统一 OpenCode 工作区与分钟级可见会话命名**：常驻 `opencode serve` 与 `--standalone` 回退统一落在 `%APPDATA%\ashare-quant\shisui-advisor` 工作区，移除 `--archived` 隐藏参数，并通过 `--title` 按北京时间精确到分钟命名（`YYYY-MM-DD HH:MM 每日研报 · <风格>`），在 OpenCode 桌面端整齐归拢且可直接点开继续追问。
+- **五项深度研报提示词升级**：更新 `shisui-agent/skills/{daily-report,blindspot-audit,advisor-chat}/SKILL.md` 与 `plugins/shisui-advisor/prompts/*.md`，强制开篇「今日一页结论」（含行动级别三选一）、投资者画像与 `notes` 硬分流、跨日「相对上期的边际变化」复盘、盲区三段式硬结构（`持仓/指标锚定 → 为何忽略 → 证伪/兑现信号`）及无头模式联网缺失的一句话收口，同时将提示词裁剪上限提升至 4,200 字符。
+
 ## [1.5.7.17] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：修复 OpenCode v2.6.7 无头模式下调用内置 `websearch` 触发交互确认导致以 `Cancelled a request for input this run cannot answer: Web Search` 中止的问题。

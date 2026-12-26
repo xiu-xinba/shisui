@@ -215,11 +215,28 @@ fn compute_tech_views_best_effort(holdings: &[store::Holding]) -> Vec<signals::T
     views
 }
 
+/// 按北京时间精确到分钟格式化 OpenCode 会话标题，例如 `2026-12-26 15:10 每日研报 · 李大霄书籍稳健价值风`。
+pub fn format_advisor_session_title(
+    now_utc: chrono::DateTime<chrono::Utc>,
+    style_name: &str,
+) -> String {
+    let cst = chrono::FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset");
+    let stamp = now_utc.with_timezone(&cst).format("%Y-%m-%d %H:%M");
+    let style_clean = style_name.trim();
+    if style_clean.is_empty() {
+        format!("{stamp} 每日研报")
+    } else {
+        format!("{stamp} 每日研报 · {style_clean}")
+    }
+}
+
 pub fn generate_advisor_daily_report_blocking(
     data_dir: &Path,
     date_id: Option<&str>,
     engine_id: Option<&str>,
     style_id: Option<&str>,
+    model_id: Option<&str>,
+    reasoning_effort: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<GenerateAdvisorReportResult, String> {
     let rid = run_id
@@ -244,6 +261,28 @@ pub fn generate_advisor_daily_report_blocking(
         .filter(|s| !s.is_empty())
         .unwrap_or(cfg.default_style_id.as_str());
     let style = resolve_style_at(data_dir, eff_style_id)?;
+    let engine_pref = cfg.engines.get(&eff_engine);
+    let eff_model_id = model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            engine_pref
+                .and_then(|p| p.selected_model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+    let eff_reasoning_effort = reasoning_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .or_else(|| {
+            engine_pref
+                .and_then(|p| p.reasoning_effort.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        })
+        .map(str::to_string);
+    let session_title = format_advisor_session_title(chrono::Utc::now(), &style.name);
 
     publish_stream_event(AdvisorStreamEvent::stage(
         rid.clone(),
@@ -288,7 +327,7 @@ pub fn generate_advisor_daily_report_blocking(
         Some(&target_date),
         &eff_engine,
         &style.id,
-        &format!("{target_date} 深度研报 · {}", style.name),
+        &session_title,
     )?;
     let session_dir = data_dir.join("advisor_sessions").join(&session.id);
 
@@ -322,6 +361,9 @@ pub fn generate_advisor_daily_report_blocking(
         context_path,
         session_dir,
         external_session_id: None,
+        model_id: eff_model_id.clone(),
+        reasoning_effort: eff_reasoning_effort.clone(),
+        session_title: Some(session_title),
         allow_web_search: cfg.allow_web_search,
         timeout_secs: 360,
     };
@@ -341,6 +383,8 @@ pub fn generate_advisor_daily_report_blocking(
         engine_id: run_res.engine_id.clone(),
         style_id: style.id.clone(),
         style_name: style.name.clone(),
+        model_id: eff_model_id,
+        reasoning_effort: eff_reasoning_effort,
         session_id: Some(session.id.clone()),
         core_date: snap.core_date.clone(),
         generated_at: chrono::Utc::now().to_rfc3339(),
@@ -504,6 +548,9 @@ where
         context_path,
         session_dir,
         external_session_id: session.external_session_id.clone(),
+        model_id: None,
+        reasoning_effort: None,
+        session_title: None,
         allow_web_search: cfg.allow_web_search,
         timeout_secs: 150,
     };
@@ -685,5 +732,17 @@ mod tests {
         assert!(err.contains("模拟失败"));
         let sessions = crate::core::advisor_profile::list_sessions_at(&tmp.0, None).unwrap();
         assert!(sessions.is_empty(), "失败的新建会话不应留下孤儿会话：{sessions:?}");
+    }
+
+    #[test]
+    fn advisor_session_title_formats_beijing_time_to_minute() {
+        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-26T07:05:42Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            format_advisor_session_title(utc, "李大霄书籍稳健价值风"),
+            "2026-12-26 15:05 每日研报 · 李大霄书籍稳健价值风"
+        );
+        assert_eq!(format_advisor_session_title(utc, "  "), "2026-12-26 15:05 每日研报");
     }
 }

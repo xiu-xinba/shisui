@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -226,6 +227,17 @@ pub enum AdvisorRunMode {
     Chat,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeModelOption {
+    pub id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    pub source: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AdvisorRunRequest {
     pub run_id: String,
@@ -237,6 +249,9 @@ pub struct AdvisorRunRequest {
     pub context_path: PathBuf,
     pub session_dir: PathBuf,
     pub external_session_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub session_title: Option<String>,
     pub allow_web_search: bool,
     pub timeout_secs: u64,
 }
@@ -605,9 +620,179 @@ pub fn get_external_mcp_info(data_dir: &Path) -> ExternalMcpInfo {
     }
 }
 
+/// 拾穗在 OpenCode 桌面端与 CLI 中统一归拢的固定工作区目录（`%APPDATA%\ashare-quant\shisui-advisor`）。
+pub fn opencode_workspace_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("shisui-advisor")
+}
+
+/// 将 `provider/model` 与可选的思考强度档位（OpenCode variant）组装为 `-m provider/model#variant`。
+pub fn format_opencode_model_spec(
+    model_id: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<String> {
+    let raw_model = model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))?;
+    let base = raw_model.split('#').next().unwrap_or(raw_model).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let effort = reasoning_effort
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("default")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    match effort {
+        Some(v) => Some(format!("{base}#{v}")),
+        None => Some(base.to_string()),
+    }
+}
+
+fn model_sort_rank(provider_id: &str) -> u8 {
+    match provider_id {
+        "opencode-go" => 0,
+        "shisui" => 2,
+        "opencode" => 3,
+        _ => 1,
+    }
+}
+
+/// 解析 OpenCode v2 `GET /api/model` 返回的 JSON（包含每个模型的 `variants` 思考强度档位）。
+pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOption>, String> {
+    let val: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("解析 OpenCode 模型列表 JSON 失败：{e}"))?;
+    let items = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .ok_or_else(|| "OpenCode /api/model 响应缺少 data 数组".to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let provider_id = item
+            .get("providerID")
+            .or_else(|| item.get("provider_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_id = item
+            .get("modelID")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (Some(pid), Some(mid)) = (provider_id, model_id) else {
+            continue;
+        };
+        let full_id = format!("{pid}/{mid}");
+        if !seen.insert(full_id.clone()) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(mid)
+            .to_string();
+        let mut variants = Vec::new();
+        if let Some(arr) = item.get("variants").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(vid) = v
+                    .get("id")
+                    .and_then(|s| s.as_str())
+                    .or_else(|| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !variants.iter().any(|existing| existing == vid) {
+                        variants.push(vid.to_string());
+                    }
+                }
+            }
+        } else if let Some(map) = item.get("variants").and_then(|v| v.as_object()) {
+            for vid in map.keys() {
+                let clean = vid.trim();
+                if !clean.is_empty() && !variants.iter().any(|existing| existing == clean) {
+                    variants.push(clean.to_string());
+                }
+            }
+        }
+        let source = if pid == "shisui" {
+            "shisui_profile".to_string()
+        } else {
+            "opencode".to_string()
+        };
+        out.push(OpenCodeModelOption {
+            id: full_id,
+            provider_id: pid.to_string(),
+            model_id: mid.to_string(),
+            name,
+            variants,
+            source,
+        });
+    }
+    out.sort_by(|a, b| {
+        model_sort_rank(&a.provider_id)
+            .cmp(&model_sort_rank(&b.provider_id))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    Ok(out)
+}
+
+/// 回退解析 `opencode models --standalone` 的纯文本 `provider/model` 行列表。
+pub fn parse_opencode_models_lines(stdout: &str) -> Vec<OpenCodeModelOption> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains(' ') {
+            continue;
+        }
+        let Some((pid, mid)) = trimmed.split_once('/') else {
+            continue;
+        };
+        let pid = pid.trim();
+        let mid = mid.trim();
+        if pid.is_empty() || mid.is_empty() {
+            continue;
+        }
+        let full_id = format!("{pid}/{mid}");
+        if !seen.insert(full_id.clone()) {
+            continue;
+        }
+        out.push(OpenCodeModelOption {
+            id: full_id,
+            provider_id: pid.to_string(),
+            model_id: mid.to_string(),
+            name: mid.to_string(),
+            variants: Vec::new(),
+            source: if pid == "shisui" {
+                "shisui_profile".to_string()
+            } else {
+                "opencode".to_string()
+            },
+        });
+    }
+    out.sort_by(|a, b| {
+        model_sort_rank(&a.provider_id)
+            .cmp(&model_sort_rank(&b.provider_id))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+    out
+}
+
 /// 构造 OpenCode 运行时配置（沙箱权限 + MCP 只读工具桥 + 插件 + 可选的拾穗 AI 接口档案映射）。
 ///
-/// 当 `credential_mode != "engine_native"`（默认 `"shisui_profile"`）时，
+/// 当 `credential_mode != "engine_native"`（默认 `"shisui_profile"`）且未显式指定 OpenCode 原生模型时，
 /// 把当前激活的拾穗 AI 接口档案注入为 OpenCode 自定义 OpenAI 兼容 provider `shisui`（开启 `tool_call: true`），
 /// API Key 仅通过 `{env:SHISUI_PROVIDER_API_KEY}` 引用，绝不将明文密钥写入配置文件或 JSON 字符串。
 #[cfg(test)]
@@ -617,7 +802,71 @@ pub fn build_opencode_runtime_config(
     pref: &EngineUserPref,
     provider: &ai_providers::Provider,
 ) -> Result<(serde_json::Value, Option<String>), String> {
-    build_opencode_runtime_config_with_mcp(plugin_dir, allow_web_search, pref, provider, None)
+    build_opencode_runtime_config_with_mcp(
+        plugin_dir,
+        allow_web_search,
+        pref,
+        provider,
+        None,
+        None,
+        true,
+    )
+}
+
+fn attach_optional_shisui_provider(
+    cfg: &mut serde_json::Value,
+    provider: &ai_providers::Provider,
+    set_default_model: bool,
+) -> Result<Option<String>, String> {
+    let raw_base = provider.base_url.trim();
+    let model_id = provider.model.trim();
+    if raw_base.is_empty() || model_id.is_empty() {
+        return Ok(None);
+    }
+    let has_key = !provider.api_key.trim().is_empty();
+    let validated_base = ai_endpoint::validate_ai_target(raw_base, has_key)?;
+    let model_spec = format!("shisui/{model_id}");
+    let display_name = if provider.name.trim().is_empty() {
+        "Shisui Profile"
+    } else {
+        provider.name.trim()
+    };
+    let mut options = serde_json::Map::new();
+    options.insert(
+        "baseURL".to_string(),
+        serde_json::Value::String(validated_base),
+    );
+    if has_key {
+        options.insert(
+            "apiKey".to_string(),
+            serde_json::Value::String("{env:SHISUI_PROVIDER_API_KEY}".to_string()),
+        );
+    }
+    let mut models = serde_json::Map::new();
+    models.insert(
+        model_id.to_string(),
+        serde_json::json!({ "name": model_id, "tool_call": true }),
+    );
+    if let Some(obj) = cfg.as_object_mut() {
+        if set_default_model {
+            obj.insert(
+                "model".to_string(),
+                serde_json::Value::String(model_spec.clone()),
+            );
+        }
+        obj.insert(
+            "provider".to_string(),
+            serde_json::json!({
+                "shisui": {
+                    "name": display_name,
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": options,
+                    "models": models
+                }
+            }),
+        );
+    }
+    Ok(Some(model_spec))
 }
 
 fn build_opencode_runtime_config_with_mcp(
@@ -626,6 +875,8 @@ fn build_opencode_runtime_config_with_mcp(
     pref: &EngineUserPref,
     provider: &ai_providers::Provider,
     mcp_ctx: Option<(&Path, &Path, &Path)>,
+    explicit_model: Option<&str>,
+    require_shisui_profile: bool,
 ) -> Result<(serde_json::Value, Option<String>), String> {
     let mut cfg = build_opencode_sandbox_config(plugin_dir, allow_web_search);
     if let Some((cli_exe, data_dir, context_path)) = mcp_ctx {
@@ -651,70 +902,49 @@ fn build_opencode_runtime_config_with_mcp(
             );
         }
     }
-
-    let mode = pref.credential_mode.trim();
-    if mode == "engine_native" || mode == "cli_own" {
-        return Ok((cfg, None));
-    }
-
-    let raw_base = provider.base_url.trim();
-    let model_id = provider.model.trim();
-    if raw_base.is_empty() || model_id.is_empty() {
-        return Err(
-            "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请先前往「设置 → AI 模型与额度」填写接口地址、模型与 API Key，或在「设置 → Agent 引擎与画像」切换为「复用 CLI 原生登录」。"
-                .to_string(),
-        );
-    }
-    let has_key = !provider.api_key.trim().is_empty();
-    let validated_base = ai_endpoint::validate_ai_target(raw_base, has_key)?;
-    // OpenCode v2.6.x 内置 websearch 在无头 + 未登录 OpenCode Cloud 模式下会触发交互确认并导致整个运行以 exit 1 中止；
-    // 在 shisui_profile 无头模式下显式禁用内置 websearch（保留 webfetch 与 shisui MCP 工具），彻底避免误中止。
+    // OpenCode v2.6.x 内置 websearch 在无头模式下可能触发交互确认并导致运行以 exit 1 中止；
+    // 无头研报运行时统一禁用内置 websearch（保留 webfetch 与 shisui MCP 工具），彻底避免误中止。
     if let Some(perm) = cfg.get_mut("permission").and_then(|v| v.as_object_mut()) {
         perm.insert(
             "websearch".to_string(),
             serde_json::Value::String("deny".to_string()),
         );
     }
-    let model_spec = format!("shisui/{model_id}");
-    let display_name = if provider.name.trim().is_empty() {
-        "Shisui Profile"
-    } else {
-        provider.name.trim()
-    };
-    let mut options = serde_json::Map::new();
-    options.insert(
-        "baseURL".to_string(),
-        serde_json::Value::String(validated_base),
-    );
-    if has_key {
-        options.insert(
-            "apiKey".to_string(),
-            serde_json::Value::String("{env:SHISUI_PROVIDER_API_KEY}".to_string()),
-        );
+
+    let explicit_clean = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .map(|s| s.split('#').next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+
+    // 情形 A：用户在研报工具条显式选择了 OpenCode 已登录模型（非 shisui/*）
+    if let Some(chosen) = explicit_clean {
+        if !chosen.starts_with("shisui/") {
+            let _ = attach_optional_shisui_provider(&mut cfg, provider, false);
+            return Ok((cfg, Some(chosen.to_string())));
+        }
     }
-    let mut models = serde_json::Map::new();
-    models.insert(
-        model_id.to_string(),
-        serde_json::json!({ "name": model_id, "tool_call": true }),
-    );
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(
-            "model".to_string(),
-            serde_json::Value::String(model_spec.clone()),
-        );
-        obj.insert(
-            "provider".to_string(),
-            serde_json::json!({
-                "shisui": {
-                    "name": display_name,
-                    "npm": "@ai-sdk/openai-compatible",
-                    "options": options,
-                    "models": models
-                }
-            }),
-        );
+
+    let mode = pref.credential_mode.trim();
+    let wants_shisui = explicit_clean.is_some_and(|m| m.starts_with("shisui/"))
+        || (mode != "engine_native" && mode != "cli_own");
+
+    if !wants_shisui {
+        let _ = attach_optional_shisui_provider(&mut cfg, provider, false);
+        return Ok((cfg, None));
     }
-    Ok((cfg, Some(model_spec)))
+
+    let attached = attach_optional_shisui_provider(&mut cfg, provider, require_shisui_profile)?;
+    if let Some(spec) = attached {
+        return Ok((cfg, Some(spec)));
+    }
+    if !require_shisui_profile {
+        return Ok((cfg, None));
+    }
+    Err(
+        "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请直接在「每日研判」上方下拉框选择已登录的 OpenCode 模型，或前往「设置 → AI 模型与额度」配置拾穗接口档案。"
+            .to_string(),
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1957,7 +2187,7 @@ pub fn restart_managed_server(
     let id = AdvisorEngineId::parse(engine_id)?;
     stop_managed_server(id.as_str());
     if id == AdvisorEngineId::OpenCode {
-        let workspace = data_dir.join("advisor_sessions").join("daemon");
+        let workspace = opencode_workspace_dir(data_dir);
         let provider = ai_providers::active_or_default();
         let _ = ensure_opencode_server(
             data_dir,
@@ -1965,12 +2195,98 @@ pub fn restart_managed_server(
             &workspace,
             cfg.allow_web_search,
             &provider,
+            false,
         );
     }
     probe_all_engines(data_dir, cfg)
         .into_iter()
         .find(|e| e.id == id.as_str())
         .ok_or_else(|| "无法刷新引擎状态".to_string())
+}
+
+/// 从已安装的 OpenCode 中读取全部可用模型及各自的思考强度档位（`variants`）。
+pub fn list_opencode_models(
+    data_dir: &Path,
+    cfg: &AdvisorConfig,
+) -> Result<Vec<OpenCodeModelOption>, String> {
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode).ok_or_else(
+        || {
+            "尚未安装 OpenCode CLI，请前往「设置 → Agent 引擎与画像」一键校验安装或配置本机 PATH"
+                .to_string()
+        },
+    )?;
+    let workspace = opencode_workspace_dir(data_dir);
+    std::fs::create_dir_all(&workspace)
+        .map_err(|e| format!("创建 OpenCode 工作区目录失败：{e}"))?;
+    let provider = ai_providers::active_or_default();
+
+    // 主通道：通过常驻 opencode serve 查询 /api/model，一次获取完整名称与思考强度 variants。
+    if let Ok((base_url, server_pw)) = ensure_opencode_server(
+        data_dir,
+        cfg,
+        &workspace,
+        cfg.allow_web_search,
+        &provider,
+        false,
+    ) {
+        let auth_val = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{server_pw}"))
+        );
+        let url = format!("{base_url}/api/model");
+        let agent = loopback_agent();
+        for attempt in 0..18 {
+            if let Ok(resp) = agent
+                .get(&url)
+                .set("Authorization", &auth_val)
+                .timeout(Duration::from_secs(4))
+                .call()
+            {
+                if let Ok(body) = resp.into_string() {
+                    if let Ok(models) = parse_opencode_api_models_json(&body) {
+                        if !models.is_empty() {
+                            return Ok(models);
+                        }
+                    }
+                }
+            }
+            if attempt < 17 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        }
+    }
+
+    // 兜底通道：直接调用 `opencode models --standalone` 获取模型 ID 列表。
+    let mut cmd = Command::new(&exe);
+    cmd.args(["models", "--standalone"])
+        .current_dir(&workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_system_proxy_env(&mut cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let job = JobObjectGuard::new()?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("调用 OpenCode 模型列表失败：{e}"))?;
+    job.assign_child(&child)?;
+    let cancel = AtomicBool::new(false);
+    let (ok, stdout, stderr) =
+        wait_child_with_cancel(child, &cancel, Duration::from_secs(15), &[])?;
+    let parsed = parse_opencode_models_lines(&stdout);
+    if !parsed.is_empty() {
+        return Ok(parsed);
+    }
+    if !ok {
+        let detail = extract_error_from_cli_output(&stdout, &stderr)
+            .unwrap_or_else(|| "子进程返回非零退出码".to_string());
+        return Err(format!("读取 OpenCode 模型列表失败：{detail}"));
+    }
+    Err("OpenCode 未返回可用模型，请确认已在 OpenCode 中登录账号或配置模型提供方".to_string())
 }
 
 // ---------- OpenCode 插件同步与常驻/单次调用 ----------
@@ -2085,9 +2401,12 @@ fn ensure_opencode_server(
     workspace_dir: &Path,
     allow_web_search: bool,
     provider: &ai_providers::Provider,
+    require_shisui_profile: bool,
 ) -> Result<(String, String), String> {
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
         .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → Agent 引擎与画像」一键校验安装或配置本机 PATH".to_string())?;
+    std::fs::create_dir_all(workspace_dir)
+        .map_err(|e| format!("创建 OpenCode 工作区目录失败：{e}"))?;
     let plugin_dir = sync_shisui_plugin(workspace_dir)?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
     let daemon_context_file = workspace_dir.join("current_context.json");
@@ -2101,6 +2420,8 @@ fn ensure_opencode_server(
         &pref,
         provider,
         mcp_ctx,
+        None,
+        require_shisui_profile,
     )?;
     let runtime_json = serde_json::to_string(&runtime_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
@@ -2478,7 +2799,7 @@ fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
     let ctx_snippet = std::fs::read_to_string(&req.context_path).unwrap_or_default();
     let ctx_truncated = ctx_snippet.chars().count() > 14_000;
     let ctx_short: String = ctx_snippet.chars().take(14_000).collect();
-    let sys_short: String = req.system_instructions.trim().chars().take(2_600).collect();
+    let sys_short: String = req.system_instructions.trim().chars().take(4_200).collect();
     let user_short: String = req.user_prompt.trim().chars().take(1_200).collect();
     let ctx_heading = if ctx_truncated {
         format!(
@@ -2507,6 +2828,7 @@ struct OpenCodeExecParams<'a> {
     pref: &'a EngineUserPref,
     provider: &'a ai_providers::Provider,
     model_spec: Option<&'a str>,
+    session_title: Option<&'a str>,
     server_conn: Option<(&'a str, &'a str)>,
     ext_session_id: Option<&'a str>,
     prompt: &'a str,
@@ -2621,12 +2943,14 @@ fn exec_opencode_cli_once(
     } else {
         cmd.arg("--standalone");
     }
-    cmd.args(["--archived", "--auto", "--format", "json"]);
+    cmd.args(["--auto", "--format", "json"]);
     if let Some(m) = p.model_spec {
         cmd.args(["-m", m]);
     }
     if let Some(ext) = p.ext_session_id.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--session", ext]);
+    } else if let Some(title) = p.session_title.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--title", title]);
     }
     cmd.arg(p.prompt)
         .current_dir(p.working_dir)
@@ -2658,20 +2982,34 @@ fn run_opencode_turn(
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
         .ok_or_else(|| "未检测到 OpenCode CLI，请先在「设置 → Agent 引擎与画像」一键安装".to_string())?;
     std::fs::create_dir_all(&req.session_dir).map_err(|e| format!("创建会话目录失败：{e}"))?;
-    let plugin_dir = sync_shisui_plugin(&req.session_dir)?;
+    let opencode_ws = opencode_workspace_dir(data_dir);
+    std::fs::create_dir_all(&opencode_ws)
+        .map_err(|e| format!("创建 OpenCode 工作区目录失败：{e}"))?;
+    let plugin_dir = sync_shisui_plugin(&opencode_ws)?;
     let pref = cfg.engines.get("opencode").cloned().unwrap_or_default();
     let provider = ai_providers::active_or_default();
     let cli_exe = resolve_shisui_cli_binary();
     let mcp_ctx = cli_exe
         .as_deref()
         .map(|cli| (cli, data_dir, req.context_path.as_path()));
-    let (runtime_cfg, model_spec) = build_opencode_runtime_config_with_mcp(
+    let requested_model = req
+        .model_id
+        .as_deref()
+        .or(pref.selected_model.as_deref());
+    let requested_effort = req
+        .reasoning_effort
+        .as_deref()
+        .or(pref.reasoning_effort.as_deref());
+    let (runtime_cfg, base_model_spec) = build_opencode_runtime_config_with_mcp(
         &plugin_dir,
         req.allow_web_search,
         &pref,
         &provider,
         mcp_ctx,
+        requested_model,
+        true,
     )?;
+    let model_spec = format_opencode_model_spec(base_model_spec.as_deref(), requested_effort);
     let runtime_json = serde_json::to_string(&runtime_cfg)
         .map_err(|e| format!("序列化 OpenCode 沙箱配置失败：{e}"))?;
 
@@ -2679,19 +3017,22 @@ fn run_opencode_turn(
         AdvisorRunMode::DailyReport => "每日深度研报",
         AdvisorRunMode::Chat => "私人投顾追问",
     };
+    let model_hint = model_spec
+        .as_deref()
+        .map(|m| format!("（模型：{m}）"))
+        .unwrap_or_default();
     emit(AdvisorStreamEvent::stage(
         req.run_id.clone(),
         req.session_id.clone(),
         "thinking",
-        format!("OpenCode 只读沙箱正在生成{mode_label}…"),
+        format!("OpenCode 只读沙箱正在生成{mode_label}{model_hint}…"),
     ));
 
     let prompt = build_cli_arg_prompt(req)?;
     let timeout = Duration::from_secs(req.timeout_secs.max(30));
 
-    // 优先通过常驻 opencode serve（原生 v2 客户端协议 + 一次性随机密码）快速复用；
-    // 仅当常驻服务不可达时回退 --standalone，若模型接口本身报错则直接呈现，绝不重复调用。
-    let daemon_ws = data_dir.join("advisor_sessions").join("daemon");
+    // 统一在固定工作区 `shisui-advisor` 下运行（常驻 serve 与 standalone 回退同目录），
+    // 保证 OpenCode 桌面端里所有拾穗研报会话都整齐归拢在同一工作区下且按时间精确命名。
     let streamed_text = AtomicBool::new(false);
     let step_count = std::sync::atomic::AtomicU32::new(0);
     let live_cb = |line: &str| {
@@ -2708,22 +3049,27 @@ fn run_opencode_turn(
     if !cancel.load(Ordering::Relaxed) {
         if let Ok(_turn_guard) = daemon_turn_lock().lock() {
             if let Ok(ctx_bytes) = std::fs::read(&req.context_path) {
-                let _ = std::fs::create_dir_all(&daemon_ws);
-                let _ = store::write_atomic(&daemon_ws.join("current_context.json"), &ctx_bytes);
+                let _ = store::write_atomic(&opencode_ws.join("current_context.json"), &ctx_bytes);
             }
-            if let Ok((base_url, server_pw)) =
-                ensure_opencode_server(data_dir, cfg, &daemon_ws, req.allow_web_search, &provider)
-            {
-                let daemon_ctx = daemon_ws.join("current_context.json");
+            if let Ok((base_url, server_pw)) = ensure_opencode_server(
+                data_dir,
+                cfg,
+                &opencode_ws,
+                req.allow_web_search,
+                &provider,
+                false,
+            ) {
+                let daemon_ctx = opencode_ws.join("current_context.json");
                 match exec_opencode_cli_once(
                     &OpenCodeExecParams {
                         exe: &exe,
-                        working_dir: &daemon_ws,
+                        working_dir: &opencode_ws,
                         context_path: &daemon_ctx,
                         runtime_json: &runtime_json,
                         pref: &pref,
                         provider: &provider,
                         model_spec: model_spec.as_deref(),
+                        session_title: req.session_title.as_deref(),
                         server_conn: Some((&base_url, &server_pw)),
                         ext_session_id: req.external_session_id.as_deref(),
                         prompt: &prompt,
@@ -2763,12 +3109,13 @@ fn run_opencode_turn(
         None => exec_opencode_cli_once(
             &OpenCodeExecParams {
                 exe: &exe,
-                working_dir: &req.session_dir,
+                working_dir: &opencode_ws,
                 context_path: &req.context_path,
                 runtime_json: &runtime_json,
                 pref: &pref,
                 provider: &provider,
                 model_spec: model_spec.as_deref(),
+                session_title: req.session_title.as_deref(),
                 server_conn: None,
                 ext_session_id: req.external_session_id.as_deref(),
                 prompt: &prompt,
@@ -3117,6 +3464,9 @@ mod tests {
             context_path: tmp.0.join("context.json"),
             session_dir: tmp.0.clone(),
             external_session_id: None,
+            model_id: None,
+            reasoning_effort: None,
+            session_title: None,
             allow_web_search: false,
             timeout_secs: 10,
         };
@@ -3405,6 +3755,8 @@ mod tests {
                 Path::new("C:\\data"),
                 Path::new("C:\\data\\ctx.json"),
             )),
+            None,
+            true,
         )
         .expect("mcp config");
         assert_eq!(cfg_mcp["mcp"]["shisui"]["type"], "local");
@@ -3505,6 +3857,9 @@ mod tests {
             context_path: ctx_p,
             session_dir: tmp.0.clone(),
             external_session_id: None,
+            model_id: None,
+            reasoning_effort: None,
+            session_title: None,
             allow_web_search: false,
             timeout_secs: 30,
         };
@@ -3532,5 +3887,70 @@ mod tests {
         );
         assert_eq!(parse_windows_proxy_server("   "), None);
         assert_eq!(parse_windows_proxy_server("127.0.0.1:7897\r\nEvil"), None);
+    }
+
+    #[test]
+    fn opencode_models_api_parser_and_variant_spec_work() {
+        let sample = r#"{
+            "data": [
+                {"providerID":"opencode","modelID":"big-pickle","name":"Big Pickle","enabled":true,"variants":[]},
+                {"providerID":"opencode-go","modelID":"subq-savant-1.5","name":"SubQ Savant 1.5","enabled":true,"variants":[{"id":"low"},{"id":"high"},{"id":"max"}]},
+                {"providerID":"opencode-go","modelID":"disabled-m","name":"Disabled","enabled":false,"variants":[]},
+                {"providerID":"shisui","modelID":"deepseek-chat","name":"deepseek-chat","enabled":true,"variants":[]}
+            ]
+        }"#;
+        let models = parse_opencode_api_models_json(sample).expect("parse models");
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "opencode-go/subq-savant-1.5");
+        assert_eq!(models[0].variants, vec!["low", "high", "max"]);
+        assert_eq!(models[0].source, "opencode");
+        assert_eq!(models[1].id, "shisui/deepseek-chat");
+        assert_eq!(models[1].source, "shisui_profile");
+        assert_eq!(models[2].id, "opencode/big-pickle");
+        assert!(models[2].variants.is_empty());
+
+        let fallback = parse_opencode_models_lines("opencode/big-pickle\nopencode-go/glm-5.3-flash\n");
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].id, "opencode-go/glm-5.3-flash");
+
+        assert_eq!(
+            format_opencode_model_spec(Some("opencode-go/subq-savant-1.5"), Some("high")).as_deref(),
+            Some("opencode-go/subq-savant-1.5#high")
+        );
+        assert_eq!(
+            format_opencode_model_spec(Some("opencode-go/subq-savant-1.5#low"), Some("max")).as_deref(),
+            Some("opencode-go/subq-savant-1.5#max")
+        );
+        assert_eq!(
+            format_opencode_model_spec(Some("opencode/big-pickle"), Some("default")).as_deref(),
+            Some("opencode/big-pickle")
+        );
+        assert_eq!(format_opencode_model_spec(None, Some("high")), None);
+
+        // 显式选择 OpenCode 原生模型时，即使 shisui_profile 未配置也不应阻断
+        let plugin_dir = Path::new("C:\\sandbox\\.shisui-plugin");
+        let pref = EngineUserPref {
+            credential_mode: "shisui_profile".to_string(),
+            ..Default::default()
+        };
+        let empty_provider = ai_providers::Provider::default();
+        let (cfg_native, spec) = build_opencode_runtime_config_with_mcp(
+            plugin_dir,
+            true,
+            &pref,
+            &empty_provider,
+            None,
+            Some("opencode-go/subq-savant-1.5"),
+            true,
+        )
+        .expect("explicit opencode model must work without shisui profile");
+        assert_eq!(spec.as_deref(), Some("opencode-go/subq-savant-1.5"));
+        assert_eq!(cfg_native["permission"]["websearch"], "deny");
+        assert!(cfg_native.get("model").is_none());
+
+        assert_eq!(
+            opencode_workspace_dir(Path::new("C:\\data")),
+            PathBuf::from("C:\\data\\shisui-advisor")
+        );
     }
 }

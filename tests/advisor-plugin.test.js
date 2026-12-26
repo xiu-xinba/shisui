@@ -132,4 +132,7 @@ test("standalone shisui-agent package ships all skills and 4 built-in styles", (
   const dailySkill = fs.readFileSync(path.join(agentDir, "skills", "daily-report", "SKILL.md"), "utf8");
   assert.match(dailySkill, /shisui_save_daily_report/);
   assert.match(dailySkill, /不代表李大霄本人观点/);
+  assert.match(dailySkill, /今日一页结论/);
+  assert.match(dailySkill, /相对上期的边际变化/);
+  assert.match(dailySkill, /shisui-advisor/);
 });

@@ -78,6 +78,10 @@ pub struct EngineUserPref {
     pub external_cli_risk_accepted: bool,
     #[serde(default)]
     pub custom_args_template: Option<String>,
+    #[serde(default)]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +225,23 @@ fn sanitize_config(cfg: &AdvisorConfig) -> AdvisorConfig {
                 Some(trimmed.to_string())
             };
         }
+        pref.selected_model = pref
+            .selected_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+            .map(|s| s.chars().take(160).collect());
+        pref.reasoning_effort = pref
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("default")
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .map(|s| s.chars().take(32).collect());
     }
     out
 }

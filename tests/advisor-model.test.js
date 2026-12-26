@@ -145,3 +145,37 @@ test("formatInstallProgressModel computes 5-step states, determinate percent and
   assert.equal(pm0.percentText, "进行中…");
   assert.equal(pm0.steps[0].state, "active");
 });
+
+test("groupOpenCodeModels and resolveOpenCodeModelSelection handle variants and fallback cleanly", () => {
+  const models = [
+    { id: "opencode-go/subq-savant-1.5", provider_id: "opencode-go", model_id: "subq-savant-1.5", name: "SubQ Savant 1.5", variants: ["low", "high", "max"], source: "opencode" },
+    { id: "shisui/deepseek-chat", provider_id: "shisui", model_id: "deepseek-chat", name: "deepseek-chat", variants: [], source: "shisui_profile" },
+    { id: "opencode/big-pickle", provider_id: "opencode", model_id: "big-pickle", name: "Big Pickle", variants: [], source: "opencode" },
+  ];
+  const groups = AM.groupOpenCodeModels(models);
+  assert.deepEqual(groups.map((g) => g.label), ["OpenCode 已登录模型", "拾穗接口档案", "OpenCode 免费模型"]);
+
+  // 首次自动导入（autoPickFirst=true）且未选模型时默认优先选首个已登录模型
+  const auto = AM.resolveOpenCodeModelSelection(models, "", "", { autoPickFirst: true });
+  assert.equal(auto.modelId, "opencode-go/subq-savant-1.5");
+  assert.deepEqual(auto.variants, ["low", "high", "max"]);
+  assert.equal(auto.effort, "");
+
+  // 显式选择「跟随引擎默认」（autoPickFirst=false）时保留空值不回弹
+  const explicitDefault = AM.resolveOpenCodeModelSelection(models, "", "high", { autoPickFirst: false });
+  assert.equal(explicitDefault.modelId, "");
+  assert.equal(explicitDefault.effort, "");
+
+  // 切换到无档位模型时自动清空不兼容的思考强度
+  const switched = AM.resolveOpenCodeModelSelection(models, "opencode/big-pickle", "high");
+  assert.equal(switched.modelId, "opencode/big-pickle");
+  assert.deepEqual(switched.variants, []);
+  assert.equal(switched.effort, "");
+
+  // 有效档位保留并给出中文标签
+  const valid = AM.resolveOpenCodeModelSelection(models, "opencode-go/subq-savant-1.5", "high");
+  assert.equal(valid.effort, "high");
+  assert.equal(AM.reasoningEffortLabel("high"), "高 (high)");
+  assert.equal(AM.reasoningEffortLabel("xhigh"), "极高 (xhigh)");
+  assert.equal(AM.reasoningEffortLabel(""), "模型默认");
+});

@@ -155,9 +155,15 @@ const state = {
     config: null,
     styles: [],
     engines: [],
+    models: [],
+    modelsLoading: false,
+    modelsLoaded: false,
+    modelsError: "",
     mcpInfo: null,
     mcpHostTab: "opencode",
     selectedStyleId: "",
+    selectedModelId: "",
+    selectedReasoningEffort: "",
     reportStream: null,
     installStream: null,
     engineBusyId: "",
@@ -6405,6 +6411,7 @@ function reportReaderBodyHtml() {
     const pills = [
       meta.style_name ? `<span class="chip chip-info">${esc(meta.style_name)}</span>` : "",
       meta.engine_id ? `<span class="chip chip-muted">引擎 ${esc(meta.engine_id)}</span>` : "",
+      meta.model_id ? `<span class="chip chip-muted">${esc(meta.model_id)}${meta.reasoning_effort ? ` · ${esc(meta.reasoning_effort)}` : ""}</span>` : "",
       meta.based_on_latest_trading_day ? `<span class="chip chip-warn">基于最近交易日 ${esc(meta.core_date || rv.doc.date)}</span>` : "",
       meta.degraded ? `<span class="chip chip-warn">已降级：${esc(meta.degraded_reason || "保留基础分析")}</span>` : "",
     ].filter(Boolean).join("");
@@ -6774,11 +6781,135 @@ async function ensureAdvisorMetaLoaded(force = false) {
     if (!adv.selectedStyleId && config && config.default_style_id) {
       adv.selectedStyleId = config.default_style_id;
     }
+    const ocPref = config && config.engines && config.engines.opencode ? config.engines.opencode : null;
+    if (!adv.selectedModelId && ocPref && ocPref.selected_model) {
+      adv.selectedModelId = String(ocPref.selected_model);
+    }
+    if (!adv.selectedReasoningEffort && ocPref && ocPref.reasoning_effort) {
+      adv.selectedReasoningEffort = String(ocPref.reasoning_effort);
+    }
     adv.loaded = true;
   } catch (e) {
     // 保持容错，具体面板展示错误
   } finally {
     adv.loading = false;
+  }
+}
+
+async function loadOpenCodeModels(force = false) {
+  const adv = state.advisor;
+  if (adv.modelsLoading) return;
+  if (adv.modelsLoaded && !force) return;
+  const eng = activeAdvisorEngine();
+  if (eng && eng.id !== "opencode") return;
+  if (!IS_DEMO && eng && eng.install_state === "not_installed") return;
+  adv.modelsLoading = true;
+  adv.modelsError = "";
+  updateAdvisorModelControlsInPlace();
+  try {
+    const list = await inv("list_opencode_models");
+    adv.models = Array.isArray(list) ? list : [];
+    adv.modelsLoaded = true;
+    const ocPref = adv.config && adv.config.engines && adv.config.engines.opencode ? adv.config.engines.opencode : null;
+    const initialModel = adv.selectedModelId || (ocPref && ocPref.selected_model) || "";
+    const resolved = AM.resolveOpenCodeModelSelection(
+      adv.models,
+      initialModel,
+      adv.selectedReasoningEffort || (ocPref && ocPref.reasoning_effort) || "",
+      { autoPickFirst: !initialModel && !adv.modelSelectionTouched }
+    );
+    adv.selectedModelId = resolved.modelId;
+    adv.selectedReasoningEffort = resolved.effort;
+  } catch (e) {
+    adv.modelsError = String(e || "读取 OpenCode 模型失败");
+  } finally {
+    adv.modelsLoading = false;
+    updateAdvisorModelControlsInPlace();
+  }
+}
+
+function persistOpenCodeModelPref(modelId, effort) {
+  const adv = state.advisor;
+  if (!adv.config) return;
+  const next = JSON.parse(JSON.stringify(adv.config));
+  if (!next.engines || typeof next.engines !== "object") next.engines = {};
+  if (!next.engines.opencode) next.engines.opencode = { credential_mode: "shisui_profile" };
+  next.engines.opencode.selected_model = modelId || null;
+  next.engines.opencode.reasoning_effort = effort || null;
+  adv.config = next;
+  inv("save_advisor_config", { config: next })
+    .then((saved) => {
+      if (saved) adv.config = saved;
+    })
+    .catch(() => {});
+}
+
+function buildAdvisorModelSelectOptionsHtml(models, selectedModelId, loading) {
+  if (loading && !models.length) {
+    return `<option value="">正在从 OpenCode 导入模型…</option>`;
+  }
+  const groups = AM.groupOpenCodeModels(models);
+  const opts = [`<option value=""${!selectedModelId ? " selected" : ""}>跟随引擎默认</option>`];
+  const hasSelected = selectedModelId && models.some((m) => m && m.id === selectedModelId);
+  if (selectedModelId && !hasSelected) {
+    opts.push(`<option value="${esc(selectedModelId)}" selected>${esc(selectedModelId)}</option>`);
+  }
+  for (const g of groups) {
+    const inner = g.items.map((m) => {
+      const label = m.name && m.name !== m.model_id ? `${m.name} (${m.provider_id})` : m.id;
+      return `<option value="${esc(m.id)}"${m.id === selectedModelId ? " selected" : ""}>${esc(label)}</option>`;
+    }).join("");
+    opts.push(`<optgroup label="${esc(g.label)}">${inner}</optgroup>`);
+  }
+  return opts.join("");
+}
+
+function buildAdvisorEffortOptionsHtml(variants, selectedEffort) {
+  if (!variants.length) {
+    return `<option value="" selected>模型默认（无档位）</option>`;
+  }
+  const opts = [`<option value=""${!selectedEffort ? " selected" : ""}>模型默认</option>`];
+  for (const v of variants) {
+    opts.push(`<option value="${esc(v)}"${v === selectedEffort ? " selected" : ""}>${esc(AM.reasoningEffortLabel(v))}</option>`);
+  }
+  return opts.join("");
+}
+
+function updateAdvisorModelControlsInPlace() {
+  const adv = state.advisor;
+  const modelSel = $("#advisor-model-select");
+  const effortSel = $("#advisor-effort-select");
+  const refreshBtn = $("#btn-refresh-opencode-models");
+  const hintEl = $("#advisor-models-hint");
+  if (!modelSel || !effortSel) return;
+  const resolved = AM.resolveOpenCodeModelSelection(
+    adv.models,
+    adv.selectedModelId,
+    adv.selectedReasoningEffort
+  );
+  adv.selectedModelId = resolved.modelId;
+  adv.selectedReasoningEffort = resolved.effort;
+  modelSel.innerHTML = buildAdvisorModelSelectOptionsHtml(adv.models, resolved.modelId, adv.modelsLoading);
+  modelSel.disabled = adv.modelsLoading && !adv.models.length;
+  effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort);
+  effortSel.disabled = !resolved.variants.length;
+  if (refreshBtn) {
+    refreshBtn.disabled = adv.modelsLoading;
+    refreshBtn.setAttribute("aria-busy", adv.modelsLoading ? "true" : "false");
+  }
+  if (hintEl) {
+    if (adv.modelsError) {
+      hintEl.textContent = `模型导入提示：${adv.modelsError}`;
+      hintEl.className = "advisor-models-hint err";
+      hintEl.hidden = false;
+    } else if (adv.modelsLoading && !adv.models.length) {
+      hintEl.textContent = "正在从 OpenCode 读取已登录模型与思考强度档位…";
+      hintEl.className = "advisor-models-hint";
+      hintEl.hidden = false;
+    } else {
+      hintEl.textContent = "";
+      hintEl.hidden = true;
+    }
   }
 }
 
@@ -6836,12 +6967,37 @@ function refreshAdvisorInstallProgressSlot() {
 function advisorEngineBarHtml() {
   const adv = state.advisor;
   const eng = activeAdvisorEngine();
+  const isOpenCode = !eng || eng.id === "opencode";
   const badge = AM.engineBadgeModel(eng, { isDesktop: IS_TAURI });
   const styles = adv.styles.length
     ? adv.styles
     : [{ id: "lidaxiao-value", name: "李大霄书籍稳健价值风" }];
   const selectedStyle = adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value";
+  const resolvedModel = AM.resolveOpenCodeModelSelection(
+    adv.models,
+    adv.selectedModelId,
+    adv.selectedReasoningEffort
+  );
   const busy = Boolean(adv.reportStream && adv.reportStream.busy);
+  const modelControlsHtml = isOpenCode
+    ? `
+        <label class="advisor-style-label advisor-model-label">
+          <span>模型</span>
+          <select id="advisor-model-select" class="report-reader-select advisor-model-select" aria-label="选择 OpenCode 模型"${adv.modelsLoading && !adv.models.length ? " disabled" : ""}>
+            ${buildAdvisorModelSelectOptionsHtml(adv.models, resolvedModel.modelId, adv.modelsLoading)}
+          </select>
+        </label>
+        <button type="button" class="btn btn-quiet btn-sm advisor-model-refresh" id="btn-refresh-opencode-models" title="重新从 OpenCode 导入可用模型与思考强度档位"${adv.modelsLoading ? ' disabled aria-busy="true"' : ""}>${icon("refresh")}<span>导入模型</span></button>
+        <label class="advisor-style-label advisor-effort-label">
+          <span>思考强度</span>
+          <select id="advisor-effort-select" class="report-reader-select advisor-effort-select" aria-label="选择思考强度"${!resolvedModel.variants.length ? " disabled" : ""}>
+            ${buildAdvisorEffortOptionsHtml(resolvedModel.variants, resolvedModel.effort)}
+          </select>
+        </label>`
+    : "";
+  const modelHintText = adv.modelsError
+    ? `模型导入提示：${adv.modelsError}`
+    : (adv.modelsLoading && !adv.models.length ? "正在从 OpenCode 读取已登录模型与思考强度档位…" : "");
   return `
     <div class="advisor-toolbar" id="advisor-report-bar" data-render-form>
       <div class="advisor-toolbar-left">
@@ -6856,6 +7012,7 @@ function advisorEngineBarHtml() {
             ${styles.map((s) => `<option value="${esc(s.id)}"${s.id === selectedStyle ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
           </select>
         </label>
+        ${modelControlsHtml}
       </div>
       <div class="advisor-toolbar-right">
         <button type="button" class="btn btn-primary btn-sm" id="btn-generate-advisor-report"${busyAttrs(busy)}>生成深度研报</button>
@@ -6863,6 +7020,7 @@ function advisorEngineBarHtml() {
         <button type="button" class="btn btn-quiet btn-sm" id="btn-run-report">${icon("refresh")}仅生成底账</button>
       </div>
     </div>
+    <div id="advisor-models-hint" class="advisor-models-hint${adv.modelsError ? " err" : ""}" role="status" aria-live="polite"${modelHintText ? "" : " hidden"}>${esc(modelHintText)}</div>
     <div id="advisor-report-stream" data-render-readonly>${advisorStreamBannerHtml(adv.reportStream)}</div>`;
 }
 
@@ -6881,6 +7039,26 @@ function wireReportAdvisorBar() {
   });
   $("#advisor-style-select")?.addEventListener("change", (ev) => {
     adv.selectedStyleId = String(ev.target.value || "lidaxiao-value");
+  });
+  $("#advisor-model-select")?.addEventListener("change", (ev) => {
+    adv.modelSelectionTouched = true;
+    const nextModel = String(ev.target.value || "").trim();
+    const resolved = AM.resolveOpenCodeModelSelection(adv.models, nextModel, adv.selectedReasoningEffort, { autoPickFirst: false });
+    adv.selectedModelId = resolved.modelId;
+    adv.selectedReasoningEffort = resolved.effort;
+    const effortSel = $("#advisor-effort-select");
+    if (effortSel) {
+      effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort);
+      effortSel.disabled = !resolved.variants.length;
+    }
+    persistOpenCodeModelPref(adv.selectedModelId, adv.selectedReasoningEffort);
+  });
+  $("#advisor-effort-select")?.addEventListener("change", (ev) => {
+    adv.selectedReasoningEffort = String(ev.target.value || "").trim();
+    persistOpenCodeModelPref(adv.selectedModelId, adv.selectedReasoningEffort);
+  });
+  $("#btn-refresh-opencode-models")?.addEventListener("click", () => {
+    loadOpenCodeModels(true);
   });
   $("#btn-copy-external-agent-prompt")?.addEventListener("click", async () => {
     const docDate = (state.reportViewer.doc && state.reportViewer.doc.date) || "最新一期";
@@ -6902,17 +7080,24 @@ function wireReportAdvisorBar() {
     const cancelBtn = $("#btn-cancel-advisor-report");
     if (btn && btn.getAttribute("aria-disabled") === "true") return;
     const runId = `rep-ui-${Date.now()}`;
+    const chosenModel = adv.selectedModelId || null;
+    const chosenEffort = adv.selectedReasoningEffort || null;
+    const modelTag = chosenModel
+      ? `（${chosenModel}${chosenEffort ? ` · ${chosenEffort}` : ""}）`
+      : "";
     adv.reportStream = AM.createStreamState(runId);
-    adv.reportStream.stageLabel = "正在通过 OpenCode + shisui MCP 生成深度研报…";
+    adv.reportStream.stageLabel = `正在通过 OpenCode + shisui MCP 生成深度研报${modelTag}…`;
     if (btn) setBusyButton(btn, true);
     if (cancelBtn) cancelBtn.hidden = false;
     refreshAdvisorReportStreamSlot();
-    setReportMsg("正在委托外部 Agent CLI 结合客观底账与您的画像生成深度研报…", "settings-status");
+    setReportMsg(`正在委托外部 Agent CLI 结合客观底账与您的画像生成深度研报${modelTag}…`, "settings-status");
     try {
       const res = await inv("generate_advisor_daily_report", {
         date_id: null,
         engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
         style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
+        model_id: chosenModel,
+        reasoning_effort: chosenEffort,
         run_id: runId,
       });
       adv.reportStream = AM.reduceStreamState(adv.reportStream, { kind: "done", run_id: runId, text: "" });
@@ -6970,8 +7155,13 @@ function renderReportPage() {
   wireReportAdvisorBar();
   if (!adv.loaded) {
     ensureAdvisorMetaLoaded().then(() => {
-      if (currentPage === "report") renderReportPage();
+      if (currentPage === "report") {
+        renderReportPage();
+        loadOpenCodeModels(false);
+      }
     });
+  } else if (!adv.modelsLoaded && !adv.modelsLoading) {
+    loadOpenCodeModels(false);
   }
 }
 
