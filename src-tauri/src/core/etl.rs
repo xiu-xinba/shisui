@@ -168,10 +168,11 @@ pub fn plan_incremental_etl_at(
     for ds in DEFAULT_ETL_DATASETS {
         let key = ds.as_str();
         let matching: Vec<&SyncWatermark> = watermarks.iter().filter(|w| w.dataset == key).collect();
+        // 多标的数据集取最滞后的水位线（min），避免单一标的已更新而掩盖其余标的过期。
         let wm_date = matching
             .iter()
             .filter_map(|w| w.last_trade_date.as_ref())
-            .max()
+            .min()
             .cloned();
         let has_failure = matching.iter().any(|w| w.consecutive_failures > 0);
         let up_to_date = wm_date
@@ -261,15 +262,18 @@ fn execute_due_dataset(
     dataset: &str,
     target_trade_day: &str,
     max_retries: u32,
+    force: bool,
 ) -> EtlExecutionItem {
     let (ok, attempts, detail) = match dataset {
         "IndexDaily" => retry_task(max_retries, || {
             let mut ok_codes = Vec::new();
             for sym in ["sh000300", "sh000016", "sh000905", "sz399006", "sh000688"] {
-                let res = data::sina_kline(sym, 260).map_err(|e| format!("{sym}:{e:#}"))?;
+                let res = data::sina_kline_with(sym, 260, force)
+                    .map_err(|e| format!("{sym}:{e:#}"))?;
                 ok_codes.push(format!("{sym}({})", res.value.len()));
             }
-            let h = data::csindex_kline("H30269", 260).map_err(|e| format!("H30269:{e:#}"))?;
+            let h = data::csindex_kline_with("H30269", 260, force)
+                .map_err(|e| format!("H30269:{e:#}"))?;
             ok_codes.push(format!("H30269({})", h.value.len()));
             Ok(ok_codes.join(", "))
         }),
@@ -290,7 +294,7 @@ fn execute_due_dataset(
             Ok(ok_codes.join(", "))
         }),
         "Bond10" => retry_task(max_retries, || {
-            let res = data::bond10_series().map_err(|e| format!("{e:#}"))?;
+            let res = data::bond10_series_with(force).map_err(|e| format!("{e:#}"))?;
             Ok(format!("rows={}", res.value.len()))
         }),
         "EtfShares" => retry_task(max_retries, || {
@@ -377,6 +381,7 @@ pub fn run_incremental_etl_at(
                     &task.dataset,
                     &report.target_trade_day,
                     task.max_retries,
+                    opts.force,
                 ));
             }
         }

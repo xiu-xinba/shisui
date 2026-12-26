@@ -598,9 +598,9 @@ fn copilot_card_with_override(overridden: bool) -> QuotaCard {
                             format!("剩余 {count:.0}")
                         };
                         let mut w = if unlimited {
-                            let used = remaining_opt.map(|r| 100.0 - r).unwrap_or(0.0);
-                            let mut item = window(label, used, None, Some(detail));
-                            item.remaining_pct = remaining_opt.unwrap_or(100.0);
+                            // 无限额窗口固定满额，避免上游同时返回 percent_remaining=0 时触发误报「已用完」。
+                            let mut item = window(label, 0.0, None, Some(detail));
+                            item.remaining_pct = 100.0;
                             item
                         } else {
                             let remaining = remaining_opt.unwrap_or(0.0);

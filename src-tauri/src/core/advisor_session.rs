@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::core::advisor_context::{
-    build_advisor_context, collect_recent_history_briefs, write_session_context_atomic,
+    build_advisor_context, collect_recent_history_briefs_excluding, write_session_context_atomic,
     AdvisorContextInput,
 };
 use crate::core::advisor_profile::{
     append_message_at, create_session_at, delete_session_at, load_advisor_config_at,
-    resolve_style_at, update_session_external_id_at, BLINDSPOT_AUDIT_PROMPT, DAILY_REPORT_PROMPT,
+    load_hot_skill, resolve_style_at, strip_markdown_frontmatter, update_session_external_id_at,
+    BLINDSPOT_AUDIT_PROMPT, DAILY_REPORT_PROMPT,
 };
 #[cfg(test)]
 use crate::core::advisor_profile::{
@@ -166,27 +167,14 @@ impl Drop for ActiveRunGuard {
     }
 }
 
-fn strip_markdown_frontmatter(raw: &str) -> &str {
-    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
-    let Some(rest) = trimmed
-        .strip_prefix("---\r\n")
-        .or_else(|| trimmed.strip_prefix("---\n"))
-    else {
-        return trimmed;
-    };
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        offset += line.len();
-        if line.trim() == "---" {
-            return rest[offset..].trim_start();
-        }
-    }
-    trimmed
-}
-
-fn build_system_instructions(style_name: &str, style_body: &str, mode: AdvisorRunMode) -> String {
-    let daily_body = strip_markdown_frontmatter(DAILY_REPORT_PROMPT).trim();
-    let blindspot_body = strip_markdown_frontmatter(BLINDSPOT_AUDIT_PROMPT).trim();
+pub(crate) fn build_system_instructions_at(
+    data_dir: &Path,
+    style_name: &str,
+    style_body: &str,
+    mode: AdvisorRunMode,
+) -> String {
+    let daily_body = load_hot_skill(data_dir, "daily-report", DAILY_REPORT_PROMPT);
+    let blindspot_body = load_hot_skill(data_dir, "blindspot-audit", BLINDSPOT_AUDIT_PROMPT);
     let style_clean = strip_markdown_frontmatter(style_body).trim();
     match mode {
         AdvisorRunMode::DailyReport => format!(
@@ -199,7 +187,12 @@ fn build_system_instructions(style_name: &str, style_body: &str, mode: AdvisorRu
     }
 }
 
-fn compute_tech_views_best_effort(holdings: &[store::Holding]) -> Vec<signals::TechView> {
+#[cfg(test)]
+fn build_system_instructions(style_name: &str, style_body: &str, mode: AdvisorRunMode) -> String {
+    build_system_instructions_at(Path::new(""), style_name, style_body, mode)
+}
+
+pub(crate) fn compute_tech_views_best_effort(holdings: &[store::Holding]) -> Vec<signals::TechView> {
     let mut views = Vec::new();
     for h in holdings.iter().take(20) {
         let Some(symbol) = store::sina_symbol(&h.code) else {
@@ -262,26 +255,39 @@ pub fn generate_advisor_daily_report_blocking(
         .unwrap_or(cfg.default_style_id.as_str());
     let style = resolve_style_at(data_dir, eff_style_id)?;
     let engine_pref = cfg.engines.get(&eff_engine);
-    let eff_model_id = model_id
+    let requested_model_clean = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let saved_model_clean = engine_pref
+        .and_then(|p| p.selected_model.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            engine_pref
-                .and_then(|p| p.selected_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+        .filter(|s| !s.is_empty());
+    let eff_model_id = requested_model_clean
+        .or(saved_model_clean)
         .map(str::to_string);
-    let eff_reasoning_effort = reasoning_effort
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-        .or_else(|| {
-            engine_pref
-                .and_then(|p| p.reasoning_effort.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-        })
-        .map(str::to_string);
+    // 显式传入 "" 或 "default" 表示用户选择模型默认档位，不得复活旧 SQLite 里的 reasoning_effort；
+    // 仅当调用方省略 reasoning_effort 且模型与已保存偏好一致（或未覆盖模型）时才沿用偏好。
+    let eff_reasoning_effort = match reasoning_effort {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => {
+            let same_model = requested_model_clean.is_none()
+                || requested_model_clean == saved_model_clean;
+            if same_model {
+                engine_pref
+                    .and_then(|p| p.reasoning_effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        }
+    };
     let session_title = format_advisor_session_title(chrono::Utc::now(), &style.name);
 
     publish_stream_event(AdvisorStreamEvent::stage(
@@ -320,7 +326,7 @@ pub fn generate_advisor_daily_report_blocking(
     let codes: Vec<String> = holdings.iter().map(|h| h.code.clone()).collect();
     let quotes = data::holding_quotes(&codes, false);
     let tech_views = compute_tech_views_best_effort(&holdings);
-    let history = collect_recent_history_briefs(&reports_dir, 5);
+    let history = collect_recent_history_briefs_excluding(&reports_dir, 5, Some(&target_date));
 
     let session = create_session_at(
         data_dir,
@@ -353,7 +359,8 @@ pub fn generate_advisor_daily_report_blocking(
             "请基于 {target_date} 客观快照与用户持仓比例，按「{}」风格撰写今日深度研报，务必包含「你可能没注意到的风险与反方视角」。",
             style.name
         ),
-        system_instructions: build_system_instructions(
+        system_instructions: build_system_instructions_at(
+            data_dir,
             &style.name,
             &style.body,
             AdvisorRunMode::DailyReport,
@@ -362,7 +369,10 @@ pub fn generate_advisor_daily_report_blocking(
         session_dir,
         external_session_id: None,
         model_id: eff_model_id.clone(),
-        reasoning_effort: eff_reasoning_effort.clone(),
+        // 若用户显式选择默认档位，传 "default" 阻止运行时再次复活 engine_pref.reasoning_effort。
+        reasoning_effort: eff_reasoning_effort
+            .clone()
+            .or_else(|| Some("default".to_string())),
         session_title: Some(session_title),
         allow_web_search: cfg.allow_web_search,
         timeout_secs: 360,
@@ -383,7 +393,7 @@ pub fn generate_advisor_daily_report_blocking(
         engine_id: run_res.engine_id.clone(),
         style_id: style.id.clone(),
         style_name: style.name.clone(),
-        model_id: eff_model_id,
+        model_id: run_res.resolved_model_id.clone().or(eff_model_id),
         reasoning_effort: eff_reasoning_effort,
         session_id: Some(session.id.clone()),
         core_date: snap.core_date.clone(),
@@ -515,7 +525,7 @@ where
     } else {
         data::holding_quotes(&codes, false)
     };
-    let history = collect_recent_history_briefs(&data_dir.join("reports"), 5);
+    let history = collect_recent_history_briefs_excluding(&data_dir.join("reports"), 5, None);
     let packet = build_advisor_context(AdvisorContextInput {
         report_date: report_date.or(session.report_date.as_deref()),
         snap,
@@ -540,7 +550,8 @@ where
         engine_id: eff_engine.clone(),
         mode: AdvisorRunMode::Chat,
         user_prompt: prompt_with_history,
-        system_instructions: build_system_instructions(
+        system_instructions: build_system_instructions_at(
+            data_dir,
             &style.name,
             &style.body,
             AdvisorRunMode::Chat,
@@ -693,6 +704,7 @@ mod tests {
                     degraded: false,
                     degraded_reason: None,
                     external_session_id: Some("ext-1".to_string()),
+                    resolved_model_id: None,
                 })
             },
         )

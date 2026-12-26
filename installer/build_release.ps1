@@ -121,6 +121,20 @@ try {
     Copy-Item -LiteralPath $targetHelper -Destination (Join-Path $stageDir "shisui-setup-helper.exe") -Force
     Copy-Item -LiteralPath $targetCli -Destination (Join-Path $stageDir "shisui-cli.exe") -Force
     Copy-Item -LiteralPath $agentSource -Destination (Join-Path $stageDir "agent") -Recurse -Force
+    $requiredAgentFiles = @(
+        "README.md",
+        "skills\daily-report\SKILL.md",
+        "skills\blindspot-audit\SKILL.md",
+        "skills\advisor-chat\SKILL.md",
+        "styles\lidaxiao-value.md",
+        "styles\beginner-mentor.md",
+        "styles\balanced-defense.md",
+        "styles\macro-cycle.md"
+    )
+    foreach ($relAgent in $requiredAgentFiles) {
+        $agentFile = Join-Path $stageDir ("agent\" + $relAgent)
+        if (-not (Test-Path -LiteralPath $agentFile -PathType Leaf)) { throw "独立 Agent 技能资产缺失：agent\$relAgent" }
+    }
     $targetHash = Get-Sha256 $targetExe
     $helperHash = Get-Sha256 $targetHelper
     $cliHash = Get-Sha256 $targetCli
@@ -462,6 +476,7 @@ try {
     Write-Output "PAYLOAD_EXE=$payloadDir\Shisui.exe"
     Write-Output "PAYLOAD_SHA256=$payloadHash"
     Write-Output "HELPER_SHA256=$helperHash"
+    Write-Output "CLI_SHA256=$cliHash"
     Write-Output "PAYLOAD_VERSION=$payloadVersion"
     Write-Output "INSTALLER_VERSION=$installerVersion"
     Write-Output "OCR_FILES=$($sourceFiles.Count)"

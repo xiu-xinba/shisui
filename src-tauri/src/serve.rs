@@ -199,6 +199,18 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// script-src 不放宽：任何注入的 HTML 都不能变成脚本执行。
 const SERVE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
+/// 与 commands::pick 一致：必须跳过 null 字段，防止 `{"pack_dir": null, "packDir": "..."}` 绕过拦截。
+fn has_external_pack_dir(args: &serde_json::Value) -> bool {
+    ["pack_dir", "packDir"].iter().any(|key| {
+        args.get(*key)
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| match v.as_str() {
+                Some(s) => !s.trim().is_empty(),
+                None => true,
+            })
+    })
+}
+
 fn with_security_headers(
     builder: hyper::http::response::Builder,
 ) -> hyper::http::response::Builder {
@@ -572,12 +584,7 @@ async fn handle(
         // P1a.1：serve 不操作真实计划任务；桌面端 dispatch 分支保持可用。
         // P1-01：serve 只接受带 revision 的保存；未受检的 save_holdings 会静默覆盖
         // 另一个标签页刚写入的持仓。
-        let has_external_pack_dir = cmd == "import_pack_to_db"
-            && args
-                .get("pack_dir")
-                .or_else(|| args.get("packDir"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
+        let has_external_pack_dir = cmd == "import_pack_to_db" && has_external_pack_dir(&args);
         let has_privileged_advisor_mutation = if cmd == "save_advisor_config" {
             match args.get("config").cloned().and_then(|v| {
                 serde_json::from_value::<crate::core::advisor_profile::AdvisorConfig>(v).ok()
@@ -2406,5 +2413,37 @@ Host: 127.0.0.1
         assert_eq!(v3["ok"], true, "serve 应允许保存投资者画像：{body3}");
         assert_eq!(v3["data"]["profile"]["experience"], "experienced");
         assert_eq!(v3["data"]["profile"]["horizon"], "medium");
+    }
+
+    #[test]
+    fn has_external_pack_dir_rejects_null_snake_case_with_camel_case_bypass() {
+        assert!(has_external_pack_dir(&serde_json::json!({
+            "pack_dir": null,
+            "packDir": "C:\\external\\pack"
+        })));
+        assert!(has_external_pack_dir(&serde_json::json!({
+            "pack_dir": "   ",
+            "packDir": "C:\\external\\pack"
+        })));
+        assert!(!has_external_pack_dir(&serde_json::json!({
+            "pack_dir": null,
+            "packDir": null
+        })));
+        assert!(!has_external_pack_dir(&serde_json::json!({
+            "pack_dir": "  ",
+            "packDir": ""
+        })));
+        // 真实 HTTP 路径也必须拦截 {"pack_dir": null, "packDir": "..."}
+        let (cfg, addr) = start_server();
+        let (status, body) = invoke(
+            addr,
+            &cfg,
+            "import_pack_to_db",
+            serde_json::json!({ "pack_dir": null, "packDir": "C:\\external\\pack" }),
+        );
+        assert_eq!(status, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(val["ok"], false, "serve 必须拦截 null+packDir 绕过：{body}");
+        assert!(val["error"].as_str().unwrap_or("").contains("暂不支持"));
     }
 }

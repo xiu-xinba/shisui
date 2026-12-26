@@ -86,7 +86,7 @@ impl AdvisorEngineId {
 
     fn candidate_exe_names(self) -> &'static [&'static str] {
         match self {
-            Self::OpenCode => &["opencode.exe", "opencode-windows-x64.exe"],
+            Self::OpenCode => &["opencode.exe", "opencode-cli.exe", "opencode-windows-x64.exe"],
             Self::Omp => &["omp.exe", "omp-windows-x64.exe"],
             Self::CustomCli => &[],
         }
@@ -271,6 +271,8 @@ pub struct AdvisorRunResult {
     pub degraded_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model_id: Option<String>,
 }
 
 // ---------- Win32 Job Object 托管（保证主进程退出或丢弃守卫时彻底终止常驻/单次子进程树） ----------
@@ -425,6 +427,15 @@ impl JobObjectGuard {
     }
 }
 
+fn assign_child_or_kill(job: &JobObjectGuard, child: &mut Child) -> Result<(), String> {
+    if let Err(e) = job.assign_child(child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok(())
+}
+
 // ---------- 常驻服务端注册表 ----------
 
 struct ManagedServer {
@@ -440,9 +451,14 @@ struct ManagedServer {
 
 static MANAGED_SERVERS: OnceLock<Mutex<HashMap<String, ManagedServer>>> = OnceLock::new();
 static DAEMON_TURN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static OPENCODE_SERVER_START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn daemon_turn_lock() -> &'static Mutex<()> {
     DAEMON_TURN_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn opencode_server_start_lock() -> &'static Mutex<()> {
+    OPENCODE_SERVER_START_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn server_registry() -> &'static Mutex<HashMap<String, ManagedServer>> {
@@ -492,8 +508,19 @@ fn percent_encode_file_uri_path(path_norm: &str) -> String {
     out
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn build_opencode_sandbox_config(plugin_dir: &Path, allow_web_search: bool) -> serde_json::Value {
-    let plugin_file = plugin_dir.join("plugin.js");
+    let plugin_file = strip_windows_verbatim_prefix(&plugin_dir.join("plugin.js"));
     let plugin_norm = plugin_file.to_string_lossy().replace('\\', "/");
     let encoded = percent_encode_file_uri_path(&plugin_norm);
     let plugin_uri = if encoded.starts_with('/') {
@@ -571,11 +598,15 @@ pub fn get_external_mcp_info(data_dir: &Path) -> ExternalMcpInfo {
             .and_then(|p| p.parent().map(|d| d.join("shisui-cli.exe")))
             .unwrap_or_else(|| PathBuf::from("shisui-cli.exe"))
     });
-    let cli_path = cli_path_buf.to_string_lossy().into_owned();
-    let agent_dir = resolve_agent_assets_dir(data_dir)
+    let cli_path = strip_windows_verbatim_prefix(&cli_path_buf)
         .to_string_lossy()
         .into_owned();
-    let data_dir_str = data_dir.to_string_lossy().into_owned();
+    let agent_dir = strip_windows_verbatim_prefix(&resolve_agent_assets_dir(data_dir))
+        .to_string_lossy()
+        .into_owned();
+    let data_dir_str = strip_windows_verbatim_prefix(data_dir)
+        .to_string_lossy()
+        .into_owned();
 
     let opencode_mcp = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
@@ -628,7 +659,7 @@ pub fn get_external_mcp_info(data_dir: &Path) -> ExternalMcpInfo {
 
 /// 拾穗在 OpenCode 桌面端与 CLI 中统一归拢的固定工作区目录（`%APPDATA%\ashare-quant\shisui-advisor`）。
 pub fn opencode_workspace_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("shisui-advisor")
+    strip_windows_verbatim_prefix(data_dir).join("shisui-advisor")
 }
 
 /// 将 `provider/model` 与可选的思考强度档位（OpenCode variant）组装为 `-m provider/model#variant`。
@@ -1024,6 +1055,9 @@ fn build_opencode_runtime_config_with_mcp(
 ) -> Result<(serde_json::Value, Option<String>), String> {
     let mut cfg = build_opencode_sandbox_config(plugin_dir, allow_web_search);
     if let Some((cli_exe, data_dir, context_path)) = mcp_ctx {
+        let cli_clean = strip_windows_verbatim_prefix(cli_exe);
+        let data_clean = strip_windows_verbatim_prefix(data_dir);
+        let ctx_clean = strip_windows_verbatim_prefix(context_path);
         if let Some(obj) = cfg.as_object_mut() {
             obj.insert(
                 "mcp".to_string(),
@@ -1031,15 +1065,15 @@ fn build_opencode_runtime_config_with_mcp(
                     "shisui": {
                         "type": "local",
                         "command": [
-                            cli_exe.to_string_lossy(),
+                            cli_clean.to_string_lossy(),
                             "mcp",
                             "--readonly",
                             "--data-dir",
-                            data_dir.to_string_lossy()
+                            data_clean.to_string_lossy()
                         ],
                         "enabled": true,
                         "environment": {
-                            "SHISUI_ADVISOR_CONTEXT_FILE": context_path.to_string_lossy()
+                            "SHISUI_ADVISOR_CONTEXT_FILE": ctx_clean.to_string_lossy()
                         }
                     }
                 }),
@@ -1078,12 +1112,15 @@ fn build_opencode_runtime_config_with_mcp(
         return Ok((cfg, None));
     }
 
-    let attached = attach_optional_shisui_provider(&mut cfg, provider, require_shisui_profile)?;
+    if !require_shisui_profile {
+        // 非强制模式（常驻服务预热/拉取模型目录）下，即便拾穗档案未配或地址无效也不得阻断 OpenCode 原生模型。
+        let _ = attach_optional_shisui_provider(&mut cfg, provider, false);
+        return Ok((cfg, None));
+    }
+
+    let attached = attach_optional_shisui_provider(&mut cfg, provider, true)?;
     if let Some(spec) = attached {
         return Ok((cfg, Some(spec)));
-    }
-    if !require_shisui_profile {
-        return Ok((cfg, None));
     }
     Err(
         "OpenCode 当前使用「同步拾穗档案」凭据，但尚未配置可用的 AI 接口或模型。请直接在「每日研判」上方下拉框选择已登录的 OpenCode 模型，或前往「设置 → AI 模型与额度」配置拾穗接口档案。"
@@ -1203,6 +1240,31 @@ pub fn extract_verified_zip_binary(
     Ok(staged_path)
 }
 
+fn redact_auth_scheme(text: &mut String, scheme: &str) {
+    let needle = format!("{scheme} ");
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let lower_tail = text[search_from..].to_ascii_lowercase();
+        let Some(rel) = lower_tail.find(&needle) else {
+            break;
+        };
+        let start = search_from + rel + needle.len();
+        if start >= text.len() {
+            break;
+        }
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .map(|r| start + r)
+            .unwrap_or(text.len());
+        if end > start && &text[start..end] != "[REDACTED]" {
+            text.replace_range(start..end, "[REDACTED]");
+            search_from = start + "[REDACTED]".len();
+        } else {
+            search_from = end.max(start + 1);
+        }
+    }
+}
+
 pub fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
     let mut out = msg.to_string();
     for secret in secrets {
@@ -1211,18 +1273,9 @@ pub fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
             out = out.replace(s, "[REDACTED]");
         }
     }
-    // 防御性脱敏形如 "Bearer xxx" 的片段
-    let lower = out.to_ascii_lowercase();
-    if let Some(pos) = lower.find("bearer ") {
-        let start = pos + 7;
-        let end = out[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-            .map(|rel| start + rel)
-            .unwrap_or(out.len());
-        if end > start && &out[start..end] != "[REDACTED]" {
-            out.replace_range(start..end, "[REDACTED]");
-        }
-    }
+    // 防御性全量脱敏形如 "Bearer xxx" 与 "Basic xxx" 的所有认证头片段。
+    redact_auth_scheme(&mut out, "bearer");
+    redact_auth_scheme(&mut out, "basic");
     out
 }
 
@@ -1297,7 +1350,7 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let job = JobObjectGuard::new().ok();
+    let mut job = JobObjectGuard::new().ok();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 {} --version 失败：{e}", exe.display()))?;
@@ -1313,6 +1366,7 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
+                    drop(job.take());
                     let _ = child.wait();
                     let _ = out_handle.join();
                     let _ = err_handle.join();
@@ -1322,6 +1376,7 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
             }
             Err(e) => {
                 let _ = child.kill();
+                drop(job.take());
                 let _ = child.wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
@@ -1348,19 +1403,32 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
     Ok(first_line)
 }
 
+fn parse_version_sort_key(dir_name: &str) -> Vec<u64> {
+    dir_name
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '_'])
+        .filter_map(|seg| seg.parse::<u64>().ok())
+        .collect()
+}
+
 fn find_opencode_desktop_bundled_cli() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let appdata = std::env::var_os("APPDATA")?;
         let cli_root = PathBuf::from(appdata).join("rune-opencode.stable").join("cli");
         let entries = std::fs::read_dir(&cli_root).ok()?;
-        let mut candidates: Vec<PathBuf> = entries
+        let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = entries
             .flatten()
-            .map(|e| e.path().join("opencode-cli.exe"))
-            .filter(|p| p.is_file())
+            .filter_map(|e| {
+                let dir_name = e.file_name().to_string_lossy().into_owned();
+                let exe = e.path().join("opencode-cli.exe");
+                exe.is_file()
+                    .then(|| (parse_version_sort_key(&dir_name), dir_name, exe))
+            })
             .collect();
-        candidates.sort();
-        candidates.pop()
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.pop().map(|(_, _, p)| p)
     }
     #[cfg(not(windows))]
     {
@@ -1419,39 +1487,61 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
 
         let resolved = resolve_engine_binary(data_dir, cfg, id);
         let meta = read_managed_meta(data_dir, id);
+        let desktop_service_up =
+            id == AdvisorEngineId::OpenCode && discover_running_local_opencode_service().is_some();
         let (install_state, source_kind, binary_path, version, notes) = match resolved {
             Some((path, kind)) => {
-                let ver = if kind == "managed" {
-                    meta.as_ref()
-                        .and_then(|m| m.version.clone())
-                        .or_else(|| probe_binary_version(&path).ok())
+                let probe_res = if kind == "managed" {
+                    if let Some(v) = meta.as_ref().and_then(|m| m.version.clone()) {
+                        Ok(v)
+                    } else {
+                        probe_binary_version(&path)
+                    }
                 } else {
-                    probe_binary_version(&path).ok()
+                    probe_binary_version(&path)
                 };
-                let state = if kind == "system" {
-                    EngineInstallState::SystemDetected
-                } else {
-                    EngineInstallState::Ready
-                };
-                let note = match id {
-                    AdvisorEngineId::OpenCode => {
-                        "Tier-1 强制只读沙箱（bash/edit/write=deny），自动挂载 shisui-cli MCP 工具桥。".to_string()
+                match probe_res {
+                    Ok(ver) => {
+                        let state = if kind == "system" {
+                            EngineInstallState::SystemDetected
+                        } else {
+                            EngineInstallState::Ready
+                        };
+                        let note = match id {
+                            AdvisorEngineId::OpenCode => {
+                                "Tier-1 强制只读沙箱（bash/edit/write=deny），自动挂载 shisui-cli MCP 工具桥。".to_string()
+                            }
+                            AdvisorEngineId::Omp => {
+                                "Tier-2 外部 CLI：启用前需勾选外部 CLI 风险确认，在隔离会话目录运行。".to_string()
+                            }
+                            AdvisorEngineId::CustomCli => {
+                                "支持自定义本地 Agent CLI（可一键填入 DSH 无头参数预设）。".to_string()
+                            }
+                        };
+                        (
+                            state,
+                            kind.to_string(),
+                            Some(path.display().to_string()),
+                            Some(ver),
+                            note,
+                        )
                     }
-                    AdvisorEngineId::Omp => {
-                        "Tier-2 外部 CLI：启用前需勾选外部 CLI 风险确认，在隔离会话目录运行。".to_string()
-                    }
-                    AdvisorEngineId::CustomCli => {
-                        "支持自定义本地 Agent CLI（可一键填入 DSH 无头参数预设）。".to_string()
-                    }
-                };
-                (
-                    state,
-                    kind.to_string(),
-                    Some(path.display().to_string()),
-                    ver,
-                    note,
-                )
+                    Err(probe_err) => (
+                        EngineInstallState::Error,
+                        kind.to_string(),
+                        Some(path.display().to_string()),
+                        None,
+                        format!("检测到可执行文件，但版本自检失败：{probe_err}"),
+                    ),
+                }
             }
+            None if desktop_service_up => (
+                EngineInstallState::SystemDetected,
+                "desktop_service".to_string(),
+                None,
+                None,
+                "检测到本机 OpenCode 桌面端后台服务正在运行，可直接读取已登录模型列表；如需软件内触发无头研报，请确保 OpenCode CLI 可用或一键安装。".to_string(),
+            ),
             None => (
                 EngineInstallState::NotInstalled,
                 "none".to_string(),
@@ -1481,7 +1571,7 @@ pub fn probe_all_engines(data_dir: &Path, cfg: &AdvisorConfig) -> Vec<EngineStat
             binary_path,
             version,
             active,
-            server_running: is_server_running(id.as_str()),
+            server_running: is_server_running(id.as_str()) || desktop_service_up,
             supports_auto_install: id.github_repo().is_some(),
             requires_risk_confirm: matches!(id, AdvisorEngineId::Omp | AdvisorEngineId::CustomCli),
             risk_accepted: pref.external_cli_risk_accepted,
@@ -1953,7 +2043,7 @@ fn read_bounded_with_progress<R: std::io::Read>(
     let mut out = Vec::new();
     let mut buf = [0u8; 65_536];
     let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
     let mut last_pct: Option<u8> = None;
     let mut downloaded: u64 = 0;
 
@@ -1979,11 +2069,18 @@ fn read_bounded_with_progress<R: std::io::Read>(
         } else {
             None
         };
-        let due = last_emit.elapsed() >= Duration::from_millis(220)
-            || (pct.is_some() && pct != last_pct && last_emit.elapsed() >= Duration::from_millis(80));
+        let due = match last_emit {
+            None => true,
+            Some(prev) => {
+                prev.elapsed() >= Duration::from_millis(220)
+                    || (pct.is_some()
+                        && pct != last_pct
+                        && prev.elapsed() >= Duration::from_millis(80))
+            }
+        };
         if due {
             on_progress(downloaded, total_bytes, pct, speed_bps);
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
             last_pct = pct;
         }
     }
@@ -2127,6 +2224,13 @@ fn finalize_staged_binary(
         .ok_or_else(|| "安装后刷新引擎状态失败".to_string())
 }
 
+struct StageDirGuard(PathBuf);
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn install_engine_online(
     data_dir: &Path,
     engine_id: &str,
@@ -2224,6 +2328,7 @@ pub fn install_engine_online(
             speed_bps: None,
         });
         let stage_dir = managed_engine_dir(data_dir, id).join("staging");
+        let _stage_guard = StageDirGuard(stage_dir.clone());
         let staged = if asset.name.to_ascii_lowercase().ends_with(".zip") {
             extract_verified_zip_binary(
                 &pkg_bytes,
@@ -2317,6 +2422,7 @@ pub fn import_engine_local(
         .unwrap_or("")
         .to_ascii_lowercase();
     let stage_dir = managed_engine_dir(data_dir, id).join("staging");
+    let _stage_guard = StageDirGuard(stage_dir.clone());
     let staged = match ext.as_str() {
         "zip" => extract_verified_zip_binary(&bytes, None, id.candidate_exe_names(), &stage_dir)?,
         "exe" => {
@@ -2373,7 +2479,7 @@ pub fn restart_managed_server(
         .ok_or_else(|| "无法刷新引擎状态".to_string())
 }
 
-/// 校验本机 OpenCode 后台服务注册地址（严格仅限 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`），
+/// 校验本机 OpenCode 后台服务注册地址（严格仅限 `http://127.0.0.1:<port>`、`http://localhost:<port>` 或 `http://[::1]:<port>`），
 /// 防止将本机 `service.json` 中的认证密码发往任何非环回主机。
 pub fn validate_loopback_opencode_service_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -2384,8 +2490,15 @@ pub fn validate_loopback_opencode_service_url(raw: &str) -> Option<String> {
     if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
         return None;
     }
-    let (host, port_str) = rest.split_once(':')?;
-    if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
+    let (host, port_str) = if let Some(after_v6) = rest.strip_prefix("[::1]:") {
+        ("[::1]", after_v6)
+    } else {
+        rest.split_once(':')?
+    };
+    if !host.eq_ignore_ascii_case("127.0.0.1")
+        && !host.eq_ignore_ascii_case("localhost")
+        && host != "[::1]"
+    {
         return None;
     }
     let port: u16 = port_str.parse().ok()?;
@@ -2444,7 +2557,8 @@ fn discover_running_local_opencode_service() -> Option<(String, Option<String>)>
 }
 
 fn opencode_directory_header_value(workspace: &Path) -> String {
-    let raw = workspace.to_string_lossy();
+    let clean = strip_windows_verbatim_prefix(workspace);
+    let raw = clean.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 16);
     for b in raw.as_bytes() {
         let keep = b.is_ascii_alphanumeric()
@@ -2618,15 +2732,28 @@ pub fn list_opencode_models(
         },
     )?;
 
-    // 通道 2：通过拾穗托管的 opencode serve 等待插件就绪后再读取 /api/provider + /api/model
-    if let Ok((base_url, server_pw)) = ensure_opencode_server(
-        data_dir,
-        cfg,
-        &workspace,
-        cfg.allow_web_search,
-        &provider,
-        false,
-    ) {
+    // 通道 2：若拾穗已存在活跃的托管 opencode serve 直接复用（绝不重启正在使用的守护进程），否则按需启动。
+    let active_managed = server_registry().lock().ok().and_then(|mut reg| {
+        if let Some(existing) = reg.get_mut("opencode") {
+            if matches!(existing.child.try_wait(), Ok(None)) {
+                return Some((existing.base_url.clone(), existing.server_password.clone()));
+            }
+            reg.remove("opencode");
+        }
+        None
+    });
+    let managed_conn = active_managed.or_else(|| {
+        ensure_opencode_server(
+            data_dir,
+            cfg,
+            &workspace,
+            cfg.allow_web_search,
+            &provider,
+            false,
+        )
+        .ok()
+    });
+    if let Some((base_url, server_pw)) = managed_conn {
         if let Some(mut models) =
             fetch_opencode_catalog_from_endpoint(&base_url, Some(&server_pw), &workspace)
         {
@@ -2649,13 +2776,13 @@ pub fn list_opencode_models(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let job = JobObjectGuard::new()?;
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("调用 OpenCode 模型列表失败：{e}"))?;
-    job.assign_child(&child)?;
+    assign_child_or_kill(&job, &mut child)?;
     let cancel = AtomicBool::new(false);
     let (ok, stdout, stderr) =
-        wait_child_with_cancel(child, &cancel, Duration::from_secs(15), &[])?;
+        wait_child_with_cancel(child, Some(job), &cancel, Duration::from_secs(15), &[])?;
     let mut parsed = parse_opencode_models_lines(&stdout);
     append_configured_shisui_profile_model(&mut parsed, &provider);
     if !parsed.is_empty() {
@@ -2709,7 +2836,7 @@ fn no_proxy_with_loopback() -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    for host in ["127.0.0.1", "localhost"] {
+    for host in ["127.0.0.1", "localhost", "::1"] {
         if !parts.iter().any(|p| p.eq_ignore_ascii_case(host)) {
             parts.push(host.to_string());
         }
@@ -2746,22 +2873,19 @@ fn pick_ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn apply_credential_env_for(
+/// 专用于 OpenCode：绝不污染 `OPENAI_API_KEY` / `OPENAI_BASE_URL`（避免串扰 OpenCode 原生 `openai` 提供方）；
+/// 仅当 `runtime_cfg` 已挂载自定义 `provider.shisui`（且已通过 `validate_ai_target` 校验）时注入 `SHISUI_PROVIDER_API_KEY`。
+fn apply_opencode_credential_env(
     cmd: &mut Command,
-    pref: &EngineUserPref,
+    runtime_cfg: &serde_json::Value,
     provider: &ai_providers::Provider,
 ) -> Vec<String> {
     let mut secrets = Vec::new();
-    let mode = pref.credential_mode.trim();
-    if mode != "engine_native" && mode != "cli_own" {
+    if runtime_cfg.pointer("/provider/shisui").is_some() {
         let key = provider.api_key.trim();
         if !key.is_empty() {
             cmd.env("SHISUI_PROVIDER_API_KEY", key);
-            cmd.env("OPENAI_API_KEY", key);
             secrets.push(key.to_string());
-        }
-        if !provider.base_url.trim().is_empty() {
-            cmd.env("OPENAI_BASE_URL", provider.base_url.trim());
         }
         if !provider.model.trim().is_empty() {
             cmd.env("SHISUI_ADVISOR_MODEL", provider.model.trim());
@@ -2770,7 +2894,35 @@ fn apply_credential_env_for(
     secrets
 }
 
-fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Vec<String> {
+fn apply_credential_env_for(
+    cmd: &mut Command,
+    pref: &EngineUserPref,
+    provider: &ai_providers::Provider,
+) -> Result<Vec<String>, String> {
+    let mut secrets = Vec::new();
+    let mode = pref.credential_mode.trim();
+    if mode != "engine_native" && mode != "cli_own" {
+        let key = provider.api_key.trim();
+        let raw_base = provider.base_url.trim();
+        if !raw_base.is_empty() {
+            let validated = ai_endpoint::validate_ai_target(raw_base, !key.is_empty())?;
+            cmd.env("OPENAI_BASE_URL", validated);
+        } else if !key.is_empty() {
+            return Err("已配置 API Key 但缺少有效的 AI 接口地址（base_url）".to_string());
+        }
+        if !key.is_empty() {
+            cmd.env("SHISUI_PROVIDER_API_KEY", key);
+            cmd.env("OPENAI_API_KEY", key);
+            secrets.push(key.to_string());
+        }
+        if !provider.model.trim().is_empty() {
+            cmd.env("SHISUI_ADVISOR_MODEL", provider.model.trim());
+        }
+    }
+    Ok(secrets)
+}
+
+fn apply_credential_env(cmd: &mut Command, pref: &EngineUserPref) -> Result<Vec<String>, String> {
     let provider = ai_providers::active_or_default();
     apply_credential_env_for(cmd, pref, &provider)
 }
@@ -2783,6 +2935,10 @@ fn ensure_opencode_server(
     provider: &ai_providers::Provider,
     require_shisui_profile: bool,
 ) -> Result<(String, String), String> {
+    // 串行化冷启动检查与拉起，防止并发调用 TOCTOU 重复 spawn 并误杀正常服务。
+    let _start_guard = opencode_server_start_lock()
+        .lock()
+        .map_err(|_| "OpenCode 启动互斥锁已损坏".to_string())?;
     let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode)
         .ok_or_else(|| "尚未安装 OpenCode CLI，请前往「设置 → Agent 引擎与画像」一键校验安装或配置本机 PATH".to_string())?;
     std::fs::create_dir_all(workspace_dir)
@@ -2840,7 +2996,7 @@ fn ensure_opencode_server(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _secrets = apply_credential_env_for(&mut cmd, &pref, provider);
+    let _secrets = apply_opencode_credential_env(&mut cmd, &runtime_cfg, provider);
     apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
@@ -2851,7 +3007,7 @@ fn ensure_opencode_server(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 OpenCode 常驻服务失败：{e}"))?;
-    job.assign_child(&child)?;
+    assign_child_or_kill(&job, &mut child)?;
 
     // 等待本地端口就绪（最多 6 秒，绕过系统代理）
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -2876,8 +3032,41 @@ fn ensure_opencode_server(
     }
     if !healthy {
         let _ = child.kill();
+        drop(job);
         let _ = child.wait();
         return Err("OpenCode serve 健康检查未就绪，将回退独立执行模式".to_string());
+    }
+
+    // 对齐官方 waitForPlugins：冷启动后短轮询 /api/plugin 确认集成与插件加载完成，避免首轮调用读到未初始化目录。
+    let auth_val = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("opencode:{server_password}"))
+    );
+    let dir_hdr = opencode_directory_header_value(workspace_dir);
+    let plugin_deadline = Instant::now() + Duration::from_secs(5);
+    let plugin_url = format!("{base_url}/api/plugin");
+    while Instant::now() < plugin_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        match agent
+            .get(&plugin_url)
+            .set("Authorization", &auth_val)
+            .set("x-opencode-directory", &dir_hdr)
+            .timeout(Duration::from_millis(800))
+            .call()
+        {
+            Ok(resp) => {
+                if let Ok(body) = resp.into_string() {
+                    if parse_plugins_data_len(&body).is_some_and(|n| n > 0) {
+                        break;
+                    }
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => break,
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
 
     let mut reg = server_registry()
@@ -2901,6 +3090,7 @@ fn ensure_opencode_server(
 
 fn wait_child_with_streaming(
     mut child: Child,
+    mut job: Option<JobObjectGuard>,
     cancel: &AtomicBool,
     timeout: Duration,
     secrets: &[String],
@@ -2945,6 +3135,8 @@ fn wait_child_with_streaming(
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
+                // 必须在 join 管道线程前释放 Job Object，确保持有 stdout/stderr 句柄的孙进程树一并终止，杜绝死锁。
+                drop(job.take());
                 let _ = child.wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
@@ -2955,6 +3147,7 @@ fn wait_child_with_streaming(
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
+                        drop(job.take());
                         let _ = child.wait();
                         let partial_out = redact_secrets(
                             &String::from_utf8_lossy(&out_handle.join().unwrap_or_default()),
@@ -2983,6 +3176,7 @@ fn wait_child_with_streaming(
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    drop(job.take());
                     let _ = child.wait();
                     let _ = out_handle.join();
                     let _ = err_handle.join();
@@ -2993,6 +3187,8 @@ fn wait_child_with_streaming(
                 }
             }
         };
+        // 正常退出后同样先释放 Job Object，防止残留后台孙进程拖住管道 EOF。
+        drop(job.take());
         let stdout_bytes = out_handle.join().unwrap_or_default();
         let stderr_bytes = err_handle.join().unwrap_or_default();
         let stdout = redact_secrets(&String::from_utf8_lossy(&stdout_bytes), &secret_refs);
@@ -3003,11 +3199,12 @@ fn wait_child_with_streaming(
 
 fn wait_child_with_cancel(
     child: Child,
+    job: Option<JobObjectGuard>,
     cancel: &AtomicBool,
     timeout: Duration,
     secrets: &[String],
 ) -> Result<(bool, String, String), String> {
-    wait_child_with_streaming(child, cancel, timeout, secrets, &|_| {})
+    wait_child_with_streaming(child, job, cancel, timeout, secrets, &|_| {})
 }
 
 fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
@@ -3024,7 +3221,8 @@ fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
-            if val.get("type").is_some() {
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !ev_type.is_empty() {
                 saw_json_event = true;
             }
             if ext_sid.is_none() {
@@ -3034,6 +3232,19 @@ fn extract_text_from_cli_output(raw: &str) -> (String, Option<String>) {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
+            }
+            // 严格过滤思考链（reasoning）与工具/生命周期事件，绝不把内部推理过程写入正式研报正文。
+            if matches!(
+                ev_type,
+                "reasoning" | "tool_use" | "tool_result" | "step_start" | "step_finish" | "error"
+            ) {
+                continue;
+            }
+            let part_type = val.pointer("/part/type").and_then(|v| v.as_str());
+            if let Some(pt) = part_type {
+                if !pt.eq_ignore_ascii_case("text") {
+                    continue;
+                }
             }
             if let Some(txt) = val
                 .pointer("/part/text")
@@ -3186,8 +3397,10 @@ fn build_cli_arg_prompt(req: &AdvisorRunRequest) -> Result<String, String> {
             "## 当前隔离上下文摘录（已截断，完整内容可单次调用 shisui_get_full_context 或读取 {}）",
             req.context_path.display()
         )
+    } else if req.allow_web_search {
+        "## 当前隔离上下文（已完整内嵌，无需再调用 shisui_get_* 工具重复读取；无头模式已禁用交互式 websearch，如需联网补充增量信息可使用 webfetch 后立刻输出研报正文）".to_string()
     } else {
-        "## 当前隔离上下文（已完整内嵌，无需再调用 shisui_get_* 工具重复读取；如需联网最多并行 1–2 次 websearch 后立刻输出研报正文）".to_string()
+        "## 当前隔离上下文（已完整内嵌，无需再调用 shisui_get_* 工具重复读取；当前未开启联网，请直接基于本地客观证据输出研报正文）".to_string()
     };
     let combined = format!(
         "{sys_short}\n\n{ctx_heading}\n```json\n{ctx_short}\n```\n\n## 用户请求\n{user_short}"
@@ -3204,8 +3417,8 @@ struct OpenCodeExecParams<'a> {
     exe: &'a Path,
     working_dir: &'a Path,
     context_path: &'a Path,
+    runtime_cfg: &'a serde_json::Value,
     runtime_json: &'a str,
-    pref: &'a EngineUserPref,
     provider: &'a ai_providers::Provider,
     model_spec: Option<&'a str>,
     session_title: Option<&'a str>,
@@ -3313,13 +3526,16 @@ fn exec_opencode_cli_once(
 ) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new(p.exe);
     cmd.arg("run");
-    let mut secrets = apply_credential_env_for(&mut cmd, p.pref, p.provider);
+    let mut secrets = apply_opencode_credential_env(&mut cmd, p.runtime_cfg, p.provider);
     apply_system_proxy_env(&mut cmd);
     if let Some((base_url, password)) = p.server_conn {
         cmd.args(["--server", base_url]);
         cmd.env("OPENCODE_PASSWORD", password)
             .env("OPENCODE_SERVER_PASSWORD", password);
         secrets.push(password.to_string());
+        secrets.push(
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")),
+        );
     } else {
         cmd.arg("--standalone");
     }
@@ -3345,11 +3561,32 @@ fn exec_opencode_cli_once(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let job = JobObjectGuard::new()?;
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 OpenCode CLI 失败：{e}"))?;
-    job.assign_child(&child)?;
-    wait_child_with_streaming(child, p.cancel, p.timeout, &secrets, on_stdout_line)
+    assign_child_or_kill(&job, &mut child)?;
+    wait_child_with_streaming(child, Some(job), p.cancel, p.timeout, &secrets, on_stdout_line)
+}
+
+fn acquire_daemon_turn_lock_cancellable(
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Option<std::sync::MutexGuard<'static, ()>>, String> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消本次投顾生成".to_string());
+        }
+        match daemon_turn_lock().try_lock() {
+            Ok(guard) => return Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(Some(e.into_inner())),
+        }
+    }
 }
 
 fn run_opencode_turn(
@@ -3376,10 +3613,18 @@ fn run_opencode_turn(
         .model_id
         .as_deref()
         .or(pref.selected_model.as_deref());
-    let requested_effort = req
-        .reasoning_effort
-        .as_deref()
-        .or(pref.reasoning_effort.as_deref());
+    // 仅当调用方未显式传入 reasoning_effort（含 "default"）且模型未切换时，才沿用保存的 reasoning_effort。
+    let requested_effort = match req.reasoning_effort.as_deref() {
+        Some(raw) => Some(raw),
+        None => {
+            let same_model = req.model_id.is_none() || req.model_id == pref.selected_model;
+            if same_model {
+                pref.reasoning_effort.as_deref()
+            } else {
+                None
+            }
+        }
+    };
     let (runtime_cfg, base_model_spec) = build_opencode_runtime_config_with_mcp(
         &plugin_dir,
         req.allow_web_search,
@@ -3409,7 +3654,8 @@ fn run_opencode_turn(
     ));
 
     let prompt = build_cli_arg_prompt(req)?;
-    let timeout = Duration::from_secs(req.timeout_secs.max(30));
+    let total_timeout = Duration::from_secs(req.timeout_secs.max(30));
+    let overall_deadline = Instant::now() + total_timeout;
 
     // 统一在固定工作区 `shisui-advisor` 下运行（常驻 serve 与 standalone 回退同目录），
     // 保证 OpenCode 桌面端里所有拾穗研报会话都整齐归拢在同一工作区下且按时间精确命名。
@@ -3427,7 +3673,7 @@ fn run_opencode_turn(
     };
     let mut run_output: Option<(bool, String, String)> = None;
     if !cancel.load(Ordering::Relaxed) {
-        if let Ok(_turn_guard) = daemon_turn_lock().lock() {
+        if let Some(_turn_guard) = acquire_daemon_turn_lock_cancellable(cancel, overall_deadline)? {
             if let Ok(ctx_bytes) = std::fs::read(&req.context_path) {
                 let _ = store::write_atomic(&opencode_ws.join("current_context.json"), &ctx_bytes);
             }
@@ -3439,41 +3685,44 @@ fn run_opencode_turn(
                 &provider,
                 false,
             ) {
-                let daemon_ctx = opencode_ws.join("current_context.json");
-                match exec_opencode_cli_once(
-                    &OpenCodeExecParams {
-                        exe: &exe,
-                        working_dir: &opencode_ws,
-                        context_path: &daemon_ctx,
-                        runtime_json: &runtime_json,
-                        pref: &pref,
-                        provider: &provider,
-                        model_spec: model_spec.as_deref(),
-                        session_title: req.session_title.as_deref(),
-                        server_conn: Some((&base_url, &server_pw)),
-                        ext_session_id: req.external_session_id.as_deref(),
-                        prompt: &prompt,
-                        timeout,
-                        cancel,
-                    },
-                    &live_cb,
-                ) {
-                    Ok((true, stdout, stderr)) => {
-                        run_output = Some((true, stdout, stderr));
-                    }
-                    Ok((false, stdout, stderr)) => {
-                        let parsed = extract_error_from_cli_output(&stdout, &stderr)
-                            .unwrap_or_default();
-                        if is_opencode_daemon_connect_error(&parsed) {
-                            stop_managed_server("opencode");
-                        } else {
-                            run_output = Some((false, stdout, stderr));
+                let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                if remaining >= Duration::from_secs(5) {
+                    let daemon_ctx = opencode_ws.join("current_context.json");
+                    match exec_opencode_cli_once(
+                        &OpenCodeExecParams {
+                            exe: &exe,
+                            working_dir: &opencode_ws,
+                            context_path: &daemon_ctx,
+                            runtime_cfg: &runtime_cfg,
+                            runtime_json: &runtime_json,
+                            provider: &provider,
+                            model_spec: model_spec.as_deref(),
+                            session_title: req.session_title.as_deref(),
+                            server_conn: Some((&base_url, &server_pw)),
+                            ext_session_id: req.external_session_id.as_deref(),
+                            prompt: &prompt,
+                            timeout: remaining,
+                            cancel,
+                        },
+                        &live_cb,
+                    ) {
+                        Ok((true, stdout, stderr)) => {
+                            run_output = Some((true, stdout, stderr));
                         }
-                    }
-                    Err(e) => {
-                        stop_managed_server("opencode");
-                        if cancel.load(Ordering::Relaxed) || e.contains("超时") {
-                            return Err(e);
+                        Ok((false, stdout, stderr)) => {
+                            let parsed = extract_error_from_cli_output(&stdout, &stderr)
+                                .unwrap_or_default();
+                            if is_opencode_daemon_connect_error(&parsed) {
+                                stop_managed_server("opencode");
+                            } else {
+                                run_output = Some((false, stdout, stderr));
+                            }
+                        }
+                        Err(e) => {
+                            stop_managed_server("opencode");
+                            if cancel.load(Ordering::Relaxed) || e.contains("超时") {
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -3486,24 +3735,33 @@ fn run_opencode_turn(
 
     let (ok, stdout, stderr) = match run_output {
         Some(res) => res,
-        None => exec_opencode_cli_once(
-            &OpenCodeExecParams {
-                exe: &exe,
-                working_dir: &opencode_ws,
-                context_path: &req.context_path,
-                runtime_json: &runtime_json,
-                pref: &pref,
-                provider: &provider,
-                model_spec: model_spec.as_deref(),
-                session_title: req.session_title.as_deref(),
-                server_conn: None,
-                ext_session_id: req.external_session_id.as_deref(),
-                prompt: &prompt,
-                timeout,
-                cancel,
-            },
-            &live_cb,
-        )?,
+        None => {
+            let remaining = overall_deadline.saturating_duration_since(Instant::now());
+            if remaining < Duration::from_secs(5) {
+                return Err(format!(
+                    "投顾 CLI 执行超时（超过 {} 秒）",
+                    total_timeout.as_secs()
+                ));
+            }
+            exec_opencode_cli_once(
+                &OpenCodeExecParams {
+                    exe: &exe,
+                    working_dir: &opencode_ws,
+                    context_path: &req.context_path,
+                    runtime_cfg: &runtime_cfg,
+                    runtime_json: &runtime_json,
+                    provider: &provider,
+                    model_spec: model_spec.as_deref(),
+                    session_title: req.session_title.as_deref(),
+                    server_conn: None,
+                    ext_session_id: req.external_session_id.as_deref(),
+                    prompt: &prompt,
+                    timeout: remaining,
+                    cancel,
+                },
+                &live_cb,
+            )?
+        }
     };
 
     let (text, ext_sid) = extract_text_from_cli_output(&stdout);
@@ -3538,6 +3796,7 @@ fn run_opencode_turn(
         degraded,
         degraded_reason,
         external_session_id: ext_sid.or_else(|| req.external_session_id.clone()),
+        resolved_model_id: base_model_spec,
     })
 }
 
@@ -3566,7 +3825,7 @@ fn run_omp_turn(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let secrets = apply_credential_env(&mut cmd, &pref);
+    let secrets = apply_credential_env(&mut cmd, &pref)?;
     apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
@@ -3574,10 +3833,11 @@ fn run_omp_turn(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let job = JobObjectGuard::new()?;
-    let child = cmd.spawn().map_err(|e| format!("启动 OMP 失败：{e}"))?;
-    job.assign_child(&child)?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 OMP 失败：{e}"))?;
+    assign_child_or_kill(&job, &mut child)?;
     let (ok, stdout, stderr) = wait_child_with_cancel(
         child,
+        Some(job),
         cancel,
         Duration::from_secs(req.timeout_secs.max(30)),
         &secrets,
@@ -3605,6 +3865,7 @@ fn run_omp_turn(
         degraded: false,
         degraded_reason: None,
         external_session_id: ext_sid,
+        resolved_model_id: None,
     })
 }
 
@@ -3653,7 +3914,7 @@ fn run_custom_cli_turn(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let secrets = apply_credential_env(&mut cmd, &pref);
+    let secrets = apply_credential_env(&mut cmd, &pref)?;
     apply_system_proxy_env(&mut cmd);
     #[cfg(windows)]
     {
@@ -3661,12 +3922,13 @@ fn run_custom_cli_turn(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let job = JobObjectGuard::new()?;
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动自定义 CLI 失败：{e}"))?;
-    job.assign_child(&child)?;
+    assign_child_or_kill(&job, &mut child)?;
     let (ok, stdout, stderr) = wait_child_with_cancel(
         child,
+        Some(job),
         cancel,
         Duration::from_secs(req.timeout_secs.max(30)),
         &secrets,
@@ -3696,6 +3958,7 @@ fn run_custom_cli_turn(
         degraded: false,
         degraded_reason: None,
         external_session_id: ext_sid,
+        resolved_model_id: None,
     })
 }
 
@@ -3899,7 +4162,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(150));
                 cancel_bg.store(true, Ordering::Relaxed);
             });
-            let err = wait_child_with_cancel(child2, &cancel, Duration::from_secs(10), &[])
+            let err = wait_child_with_cancel(child2, None, &cancel, Duration::from_secs(10), &[])
                 .unwrap_err();
             assert!(err.contains("已取消"), "应返回取消错误：{err}");
         }
@@ -3982,7 +4245,7 @@ mod tests {
         let child = cmd.spawn().expect("spawn self helper");
         let cancel = AtomicBool::new(false);
         let (ok, stdout, _stderr) =
-            wait_child_with_cancel(child, &cancel, Duration::from_secs(10), &[])
+            wait_child_with_cancel(child, None, &cancel, Duration::from_secs(10), &[])
                 .expect("large stdout must drain cleanly without pipe deadlock");
         assert!(ok, "helper should exit 0");
         assert!(stdout.len() >= 150_000, "应完整读回 150KB 输出，实际 {}", stdout.len());
@@ -4388,5 +4651,90 @@ mod tests {
             opencode_workspace_dir(Path::new("C:\\data")),
             PathBuf::from("C:\\data\\shisui-advisor")
         );
+    }
+
+    #[test]
+    fn extract_text_filters_reasoning_events_and_redact_masks_multiple_auth_tokens() {
+        let jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_r1","part":{"type":"step-start"}}"#,
+            "\n",
+            r#"{"type":"reasoning","sessionID":"ses_r1","part":{"type":"reasoning","text":"INTERNAL THOUGHT SECRET"}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_r1","part":{"type":"reasoning","text":"ALSO INTERNAL"}}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_r1","part":{"type":"tool","text":"TOOL OUTPUT"}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_r1","part":{"type":"text","text":"正式研报结论。"}}"#,
+            "\n",
+            r#"{"type":"step_finish","sessionID":"ses_r1","part":{"type":"step-finish","reason":"stop"}}"#
+        );
+        let (txt, sid) = extract_text_from_cli_output(jsonl);
+        assert_eq!(txt, "正式研报结论。");
+        assert_eq!(sid.as_deref(), Some("ses_r1"));
+        assert!(!txt.contains("INTERNAL"));
+        assert!(!txt.contains("TOOL OUTPUT"));
+
+        let raw = "Header1: Bearer tok_first_12345; Header2: bearer tok_second_67890; Auth3: Basic b3BlbmNvZGU6c2VjcmV0";
+        let redacted = redact_secrets(raw, &[]);
+        assert!(!redacted.contains("tok_first_12345"), "{redacted}");
+        assert!(!redacted.contains("tok_second_67890"), "{redacted}");
+        assert!(!redacted.contains("b3BlbmNvZGU6c2VjcmV0"), "{redacted}");
+        assert_eq!(redacted.matches("[REDACTED]").count(), 3, "{redacted}");
+    }
+
+    #[test]
+    fn verbatim_prefix_ipv6_loopback_semver_sort_and_credential_isolation() {
+        // Windows \\?\ 前缀在 plugin URI、x-opencode-directory 和工作区路径中均应剥离
+        let verbatim_plugin = Path::new(r"\\?\C:\Users\demo\shisui-advisor\.shisui-plugin");
+        let cfg = build_opencode_sandbox_config(verbatim_plugin, false);
+        let uri = cfg["plugin"][0].as_str().unwrap();
+        assert!(
+            uri.starts_with("file:///C:/Users/demo/"),
+            "不得残留 verbatim 前缀：{uri}"
+        );
+        assert!(!uri.contains("%3F"), "{uri}");
+
+        let dir_hdr = opencode_directory_header_value(Path::new(r"\\?\D:\data\shisui-advisor"));
+        assert_eq!(dir_hdr, r"D:\data\shisui-advisor");
+
+        // IPv6 环回允许
+        assert_eq!(
+            validate_loopback_opencode_service_url("http://[::1]:28894/").as_deref(),
+            Some("http://[::1]:28894")
+        );
+
+        // 版本号排序：2.10.0 必须大于 2.9.0
+        assert!(parse_version_sort_key("2.10.0") > parse_version_sort_key("2.9.0"));
+        assert!(parse_version_sort_key("v2.10.0") > parse_version_sort_key("v2.9.5"));
+
+        // OMP/CustomCLI 的 apply_credential_env_for 必须校验 base_url 拦截 SSRF/非 HTTPS 带 Key
+        let pref = EngineUserPref {
+            credential_mode: "shisui_profile".to_string(),
+            ..Default::default()
+        };
+        let bad_provider = ai_providers::Provider {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            api_key: "sk-secret-value".to_string(),
+            model: "m".to_string(),
+            ..Default::default()
+        };
+        let mut cmd = Command::new("echo");
+        assert!(
+            apply_credential_env_for(&mut cmd, &pref, &bad_provider).is_err(),
+            "带 Key 的非 HTTPS 环回地址必须被拦截"
+        );
+
+        // 非强制模式（require_shisui_profile=false）在拾穗档案非法时不得阻断 OpenCode 服务初始化
+        let (cfg_ok, _) = build_opencode_runtime_config_with_mcp(
+            Path::new(r"C:\sandbox\.shisui-plugin"),
+            false,
+            &pref,
+            &bad_provider,
+            None,
+            None,
+            false,
+        )
+        .expect("require_shisui_profile=false 不应被无效拾穗档案阻断");
+        assert!(cfg_ok.get("provider").is_none());
     }
 }

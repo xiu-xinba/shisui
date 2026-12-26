@@ -1786,15 +1786,44 @@ fn explorer_exe() -> Result<std::path::PathBuf, String> {
     }
 }
 
+fn seed_dir_if_missing(src: &Path, dst: &Path) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&from) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let to = dst.join(entry.file_name());
+        if meta.is_dir() {
+            seed_dir_if_missing(&from, &to);
+        } else if meta.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
 fn open_folder(kind: String) -> Result<(), String> {
     let data_dir = core::store::data_dir();
     let dir = match kind.as_str() {
         "reports" => data_dir.join("reports"),
         "updates" => data_dir.join("updates"),
         "agent" => {
-            let p = core::advisor_runtime::resolve_agent_assets_dir(&data_dir);
-            let _ = std::fs::create_dir_all(&p);
-            p
+            // 始终打开用户可写覆盖目录（%APPDATA%\ashare-quant\agent），避免用户直接改写安装目录导致后续升级冲突或覆盖丢失。
+            let user_agent = data_dir.join("agent");
+            if !user_agent.exists() {
+                let source = core::advisor_runtime::resolve_agent_assets_dir(&data_dir);
+                let _ = std::fs::create_dir_all(&user_agent);
+                if source != user_agent && source.is_dir() {
+                    seed_dir_if_missing(&source, &user_agent);
+                }
+            }
+            user_agent
         }
         _ => data_dir,
     };

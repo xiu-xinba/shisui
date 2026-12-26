@@ -491,7 +491,7 @@ pub fn compose_advisor_daily_report(
     let guarded_ai = ensure_advisor_disclaimer(&cleaned_ai, &meta.style_id);
     let meta_json = serde_json::to_string(meta)
         .unwrap_or_else(|_| "{}".to_string())
-        .replace("-->", "--\\>");
+        .replace("-->", "--\\u003e");
     format!(
         "{REPORT_META_PREFIX}{meta_json}{REPORT_META_SUFFIX}\n{guarded_ai}\n\n{REPORT_FACTS_ANCHOR}\n{facts_md}"
     )
@@ -2177,5 +2177,29 @@ mod hs300_report_tests {
         assert!(based_explicit);
 
         assert!(resolve_manual_report_date("", None).is_err());
+    }
+
+    #[test]
+    fn compose_report_escapes_html_comment_closing_sequence_as_valid_json() {
+        let meta = ReportMeta {
+            engine_id: "opencode".to_string(),
+            style_id: "custom-arrow".to_string(),
+            style_name: "核心-->防守".to_string(),
+            model_id: Some("opencode-go/m".to_string()),
+            reasoning_effort: None,
+            session_id: None,
+            core_date: "2026-12-26".to_string(),
+            generated_at: "2026-12-26T08:00:00Z".to_string(),
+            degraded: false,
+            degraded_reason: None,
+            based_on_latest_trading_day: false,
+        };
+        let composed = compose_advisor_daily_report(&meta, "## 正文", "# 底账");
+        assert!(composed.contains("--\\u003e"), "应使用合法 JSON 转义：{composed}");
+        let (parsed, ai, facts) = split_report_sections(&composed);
+        let parsed = parsed.expect("包含 --> 的元数据必须可完整反序列化");
+        assert_eq!(parsed.style_name, "核心-->防守");
+        assert!(ai.unwrap().contains("正文"));
+        assert_eq!(facts, "# 底账");
     }
 }

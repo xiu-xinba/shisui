@@ -1264,6 +1264,38 @@ pub fn parse_financial_csv(text: &str) -> Result<FinancialReport, String> {
     Ok(f)
 }
 
+fn is_non_monetary_financial_field(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "roe"
+            | "roa"
+            | "roic"
+            | "eps"
+            | "bps"
+            | "dps"
+            | "dividend_per_share"
+            | "dividend_yield"
+            | "total_shares"
+            | "float_shares"
+            | "gross_margin"
+            | "net_margin"
+            | "operating_margin"
+            | "debt_ratio"
+            | "payout_ratio"
+            | "pe"
+            | "pb"
+            | "ps"
+            | "pcf"
+    ) || lower.ends_with("_ratio")
+        || lower.ends_with("_pct")
+        || lower.ends_with("_rate")
+        || lower.ends_with("_margin")
+        || lower.ends_with("_yield")
+        || lower.ends_with("_per_share")
+        || lower.ends_with("_shares")
+}
+
 pub fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if f.code.len() != 6 || !f.code.chars().all(|c| c.is_ascii_digit()) { return Err("证券代码必须是 6 位数字".into()); }
     let period = chrono::NaiveDate::parse_from_str(&f.period, "%Y-%m-%d").map_err(|_| "报告期末必须是合法 YYYY-MM-DD".to_string())?;
@@ -1277,14 +1309,17 @@ pub fn normalize_financial(f: &mut FinancialReport) -> Result<(), String> {
     if !f.normalized {
         for (k, v) in f.fields.iter_mut() {
             if let Some(x) = v.value {
-                let scaled = x * mult;
-                if !scaled.is_finite() {
-                    return Err(format!("字段 {k} 单位换算后溢出或非有限值"));
+                if !is_non_monetary_financial_field(k) {
+                    let scaled = x * mult;
+                    if !scaled.is_finite() {
+                        return Err(format!("字段 {k} 单位换算后溢出或非有限值"));
+                    }
+                    v.value = Some(scaled);
                 }
-                v.value = Some(scaled);
             }
             v.raw = if v.raw.is_empty() { v.value.map(|x| x.to_string()).unwrap_or_default() } else { v.raw.clone() };
         }
+        f.unit = "元".into();
         f.normalized = true;
     }
     if f.scope.is_empty() { f.scope = "consolidated".into(); }
@@ -1861,5 +1896,39 @@ mod tests {
         assert!(joined.contains("快照标识为空"), "{joined}");
         assert!(joined.contains("研报版本不匹配"), "{joined}");
         assert!(joined.contains("快照结构版本不匹配"), "{joined}");
+    }
+
+    #[test]
+    fn normalize_financial_keeps_ratios_and_per_share_unscaled_and_updates_unit() {
+        let text = r#"{
+            "code":"600519",
+            "market":"SH",
+            "company":"示例",
+            "period":"2025-12-31",
+            "disclosed_at":"2026-04-01",
+            "currency":"CNY",
+            "unit":"万元",
+            "scope":"consolidated",
+            "fields":{
+                "revenue":{"value":1000},
+                "net_profit":{"value":200},
+                "roe":{"value":25.5},
+                "eps":{"value":12.34},
+                "dividend_per_share":{"value":5.5},
+                "gross_margin":{"value":91.2},
+                "debt_ratio":{"value":18.4},
+                "total_shares":{"value":1256197800}
+            }
+        }"#;
+        let f = parse_financial_json(text).unwrap();
+        assert_eq!(f.unit, "元", "归一后 unit 字段须更新为元");
+        assert_eq!(f.fields["revenue"].value, Some(10_000_000.0));
+        assert_eq!(f.fields["net_profit"].value, Some(2_000_000.0));
+        assert_eq!(f.fields["roe"].value, Some(25.5), "ROE 比率不得乘以万元系数");
+        assert_eq!(f.fields["eps"].value, Some(12.34), "EPS 每股指标不得乘以万元系数");
+        assert_eq!(f.fields["dividend_per_share"].value, Some(5.5), "每股股息不得乘以万元系数");
+        assert_eq!(f.fields["gross_margin"].value, Some(91.2), "毛利率不得乘以万元系数");
+        assert_eq!(f.fields["debt_ratio"].value, Some(18.4), "负债率不得乘以万元系数");
+        assert_eq!(f.fields["total_shares"].value, Some(1_256_197_800.0), "总股本不得乘以万元系数");
     }
 }

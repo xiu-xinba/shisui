@@ -164,6 +164,7 @@ const state = {
     selectedStyleId: "",
     selectedModelId: "",
     selectedReasoningEffort: "",
+    modelSelectionTouched: false,
     reportStream: null,
     installStream: null,
     engineBusyId: "",
@@ -6387,7 +6388,7 @@ function reportReaderBodyHtml() {
     return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在加载历史每日研判报告…</div>`;
   }
   if (!rv.list.length && !rv.doc) {
-    return `<div class="report-reader-empty">还没有可查看的每日研判报告。<br>点击上方「生成深度研报」即可基于最近交易日快照生成首份私人投顾研报；周末或盘中也可以直接到右侧向私人投顾提问。</div>`;
+    return `<div class="report-reader-empty">还没有可查看的每日研判报告。<br>点击上方「生成深度研报」即可基于最近交易日快照生成首份投顾研报；也可在 OpenCode / Claude Code / Codex 等外部 Agent 宿主中挂载 shisui-cli MCP 进行多轮私人投顾追问。</div>`;
   }
   if (rv.docLoading && (!rv.doc || rv.doc.id !== rv.selectedId)) {
     return `<div class="report-reader-empty" role="status"><span class="spinner on" aria-hidden="true"></span> 正在打开 ${esc(rv.selectedId ? `${rv.selectedId.slice(0, 4)}-${rv.selectedId.slice(4, 6)}-${rv.selectedId.slice(6, 8)}` : "最新")} 报告…</div>`;
@@ -6802,7 +6803,6 @@ async function loadOpenCodeModels(force = false) {
   if (adv.modelsLoaded && !force) return;
   const eng = activeAdvisorEngine();
   if (eng && eng.id !== "opencode") return;
-  if (!IS_DEMO && eng && eng.install_state === "not_installed") return;
   adv.modelsLoading = true;
   adv.modelsError = "";
   updateAdvisorModelControlsInPlace();
@@ -6821,7 +6821,10 @@ async function loadOpenCodeModels(force = false) {
     adv.selectedModelId = resolved.modelId;
     adv.selectedReasoningEffort = resolved.effort;
   } catch (e) {
-    adv.modelsError = String(e || "读取 OpenCode 模型失败");
+    // 若仅是首次后台静默探测且本机既未安装 CLI 也未运行桌面后台服务，不展示刺眼红错；用户主动点击「导入模型」时完整提示。
+    adv.modelsError = (!force && eng && eng.install_state === "not_installed")
+      ? ""
+      : String(e || "读取 OpenCode 模型失败");
   } finally {
     adv.modelsLoading = false;
     updateAdvisorModelControlsInPlace();
@@ -7097,7 +7100,7 @@ function wireReportAdvisorBar() {
         engine_id: (adv.config && adv.config.default_engine_id) || "opencode",
         style_id: adv.selectedStyleId || (adv.config && adv.config.default_style_id) || "lidaxiao-value",
         model_id: chosenModel,
-        reasoning_effort: chosenEffort,
+        reasoning_effort: chosenEffort || "default",
         run_id: runId,
       });
       adv.reportStream = AM.reduceStreamState(adv.reportStream, { kind: "done", run_id: runId, text: "" });

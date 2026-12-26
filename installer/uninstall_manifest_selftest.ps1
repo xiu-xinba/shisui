@@ -13,15 +13,18 @@ function Fail([string]$m) { Write-Output "C2_MANIFEST_FAIL: $m"; $script:failed+
 $inst = Join-Path $dir "install with spaces"
 $owned = @(
     "Shisui.exe",
+    "shisui-cli.exe",
     "README.txt",
     "THIRD_PARTY_NOTICES.md",
     "daily_report.cmd",
+    "agent\skills\daily-report\SKILL.md",
     "assets\ocr\onnxruntime.dll",
     "licenses\ECharts-NOTICE.txt",
     "licenses\crates\serde-1.0.0\LICENSE"
 )
 $foreign = @(
     "user-notes.txt",
+    "agent\user-custom.md",
     "assets\ocr\my-model.onnx",
     "licenses\vendor-extra.txt",
     "licenses\crates\serde-1.0.0\NOTICE-extra.txt"
@@ -31,7 +34,7 @@ foreach ($rel in ($owned + $foreign)) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p) | Out-Null
     [IO.File]::WriteAllText($p, "x")
 }
-$dirs = @("assets", "assets\ocr", "licenses", "licenses\crates", "licenses\crates\serde-1.0.0")
+$dirs = @("agent", "agent\skills", "agent\skills\daily-report", "assets", "assets\ocr", "licenses", "licenses\crates", "licenses\crates\serde-1.0.0")
 # 清单故意不带末尾换行：最后一项分别是 THIRD_PARTY_NOTICES.md / licenses。
 [IO.File]::WriteAllText((Join-Path $inst ".shisui-files"), ($owned -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText((Join-Path $inst ".shisui-dirs"), (($dirs | Sort-Object { ($_.Split('\')).Count } -Descending) -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
@@ -131,7 +134,7 @@ if ($LASTEXITCODE -eq 0) { Fail "现代目录清单是目录未被拒绝" }
 if (-not (Test-Path -LiteralPath (Join-Path $modernBad "Shisui.exe"))) { Fail "现代目录清单坏时删除了首项" }
 
 # 6) setup.nsi 静态断言：冲突名、退役旧入口、助手调用。
-foreach ($need in @("shisui-setup-helper.exe", "uninstall-manifest", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire-old-uninstaller", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
+foreach ($need in @("shisui-setup-helper.exe", "shisui-cli.exe", "uninstall-manifest", "使用说明.txt", "task_setup.log", "PreviousShisuiDir", "retire-old-uninstaller", "CangMou.exe", ".shisui-files", ".shisui-dirs", "CheckInstallDirConflict")) {
     if (-not $nsi.Contains($need)) { Fail "setup.nsi 缺少：$need" }
 }
 if (-not (Get-Content -LiteralPath $helperSource -Raw -Encoding UTF8).Contains("is_reparse")) { Fail "卸载助手未检查重解析点" }

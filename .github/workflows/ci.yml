@@ -88,13 +88,16 @@ jobs:
         shell: pwsh
         run: cargo build --manifest-path src-tauri/Cargo.toml --locked
 
-      - name: Runtime smoke (version, serve isolation, compass states)
+      - name: Runtime smoke (version, serve isolation, compass states, serve-web)
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           $env:APPDATA = Join-Path $env:RUNNER_TEMP "shisui-ci-appdata"
           New-Item -ItemType Directory -Force -Path $env:APPDATA | Out-Null
           powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/smoke_release.ps1 -ExePath src-tauri/target/debug/shisui.exe
+          if ($LASTEXITCODE -ne 0) { throw "smoke_release.ps1 failed (exit $LASTEXITCODE)" }
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/test_serve_web.ps1 -ExePath src-tauri/target/debug/shisui.exe -TestDesktopConflict
+          if ($LASTEXITCODE -ne 0) { throw "test_serve_web.ps1 failed (exit $LASTEXITCODE)" }
 
       - name: Frontend syntax (app.js)
         shell: pwsh
@@ -116,7 +119,7 @@ jobs:
         shell: pwsh
         run: node --check src/ai-providers-model.js
 
-      - name: Frontend syntax (web runtime)
+      - name: Frontend syntax (web runtime & advisor plugin)
         shell: pwsh
         run: |
           node --check src/bridge.js
@@ -124,6 +127,9 @@ jobs:
           node --check src/web-fixtures.js
           node --check src/web-import-model.js
           node --check src/update-ui.js
+          node --check src/advisor-model.js
+          node --check src/serve-presence.js
+          node --check plugins/shisui-advisor/plugin.js
 
       - name: Syntax check layout-model.js
         shell: pwsh
@@ -167,3 +173,15 @@ jobs:
       - name: Contract sync tests
         shell: pwsh
         run: node --test tests/contract-sync.test.js
+
+      - name: Serve presence tests
+        shell: pwsh
+        run: node --test tests/serve-presence.test.js
+
+      - name: Advisor plugin tests
+        shell: pwsh
+        run: node --test tests/advisor-plugin.test.js
+
+      - name: Advisor model tests
+        shell: pwsh
+        run: node --test tests/advisor-model.test.js

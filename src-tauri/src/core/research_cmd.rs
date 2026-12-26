@@ -168,7 +168,8 @@ fn ai_report(text: &str, snapshot: &R::EvidenceSnapshot) -> Option<R::ResearchRe
     let raw = strip_fence(text);
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
-    let v: Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let slice = raw.get(start..=end)?;
+    let v: Value = serde_json::from_str(slice).ok()?;
     let mut findings = Vec::new();
     if let Some(arr) = v.get("findings").and_then(|x| x.as_array()) {
         for f in arr {
@@ -1056,5 +1057,14 @@ mod tests {
 
         assert_eq!(std::fs::read(&saved_json).unwrap(), saved_bytes, "已有研报不得被无关写盘失败破坏");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_report_handles_closing_brace_before_opening_brace_without_panicking() {
+        let snap = market_snapshot();
+        // `}` 先于 `{` 出现时（start > end），不得发生切片 panic，应安全返回 None 触发降级。
+        assert!(ai_report("} garbage {", &snap).is_none());
+        assert!(ai_report("} no open brace", &snap).is_none());
+        assert!(ai_report("no braces at all", &snap).is_none());
     }
 }

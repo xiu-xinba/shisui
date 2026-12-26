@@ -94,15 +94,20 @@ fn maybe_enrich_scheduled_report(
     let holdings = core::store::load_holdings().unwrap_or_default();
     let codes: Vec<String> = holdings.iter().map(|h| h.code.clone()).collect();
     let quotes = core::data::holding_quotes(&codes, false);
+    let tech_views = core::advisor_session::compute_tech_views_best_effort(&holdings);
     let snap = core::data::fetch_market(false).ok();
-    let history = core::advisor_context::collect_recent_history_briefs(&data_dir.join("reports"), 5);
+    let history = core::advisor_context::collect_recent_history_briefs_excluding(
+        &data_dir.join("reports"),
+        5,
+        Some(&date_str),
+    );
     let packet = core::advisor_context::build_advisor_context(
         core::advisor_context::AdvisorContextInput {
             report_date: Some(&date_str),
             snap: snap.as_ref(),
             holdings: &holdings,
             quotes: &quotes,
-            tech_views: &[],
+            tech_views: &tech_views,
             discipline: core::app_prefs::discipline(),
             config: &cfg,
             style: &style,
@@ -116,12 +121,11 @@ fn maybe_enrich_scheduled_report(
         Ok(p) => p,
         Err(e) => return Some(format!("深度投顾降级（写入上下文失败：{e}），已保留客观底账")),
     };
-    let system_instructions = format!(
-        "{}\n\n{}\n\n## 当前顾问风格：{}\n{}",
-        core::advisor_profile::DAILY_REPORT_PROMPT,
-        core::advisor_profile::BLINDSPOT_AUDIT_PROMPT,
-        style.name,
-        style.body
+    let system_instructions = core::advisor_session::build_system_instructions_at(
+        &data_dir,
+        &style.name,
+        &style.body,
+        core::advisor_runtime::AdvisorRunMode::DailyReport,
     );
     let engine_pref = cfg.engines.get(&cfg.default_engine_id);
     let selected_model = engine_pref.and_then(|p| p.selected_model.clone());
@@ -151,7 +155,7 @@ fn maybe_enrich_scheduled_report(
                 engine_id: res.engine_id,
                 style_id: style.id,
                 style_name: style.name,
-                model_id: selected_model,
+                model_id: res.resolved_model_id.or(selected_model),
                 reasoning_effort,
                 session_id: None,
                 core_date: date_str.clone(),

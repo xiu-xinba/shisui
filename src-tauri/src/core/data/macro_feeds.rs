@@ -2907,7 +2907,7 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
     };
     let data_mode = data_mode_from(&sources);
 
-    Ok(MarketSnapshot {
+    let snap = MarketSnapshot {
         trade_date,
         data_mode,
         pack_id,
@@ -2965,7 +2965,45 @@ pub fn assemble_market(online: OnlineMarketData, data_dir: &std::path::Path) -> 
             compute_valuation_scissors("000300", s.core_pe, "000905", s.style_pe, &s.as_of)
         }),
         degraded_note,
-    })
+    };
+
+    // 供独立控制台 CLI/MCP（shisui-cli）只读读取最新市场快照；跳过 2500 点 idx_points 以控制体积。
+    if data_dir.is_dir() && (!snap.core_date.is_empty() || !snap.trade_date.is_empty()) {
+        let cache = cache_dir_from(data_dir);
+        let compact = serde_json::json!({
+            "schema": "shisui-market-snapshot/1",
+            "indices_pct_scale": "decimal",
+            "trade_date": &snap.trade_date,
+            "core_date": &snap.core_date,
+            "data_mode": &snap.data_mode,
+            "stale": snap.stale,
+            "indices": &snap.indices,
+            "amount_yi": snap.amount_yi,
+            "amount_missing": snap.amount_missing,
+            "core_quote_stale": snap.core_quote_stale,
+            "bond10": snap.bond10,
+            "bond_as_of": &snap.bond_as_of,
+            "margin": &snap.margin,
+            "adv": snap.adv,
+            "dec": snap.dec,
+            "flat": snap.flat,
+            "breadth_date": &snap.breadth_date,
+            "breadth_missing": snap.breadth_missing,
+            "breadth_stale": snap.breadth_stale,
+            "temperature": snap.temperature,
+            "temperature_missing": snap.temperature_missing,
+            "temperature_stale": snap.temperature_stale,
+            "temperature_reason": &snap.temperature_reason,
+            "band": snap.band,
+            "pe_rows": &snap.pe_rows,
+            "review": &snap.review,
+        });
+        if let Ok(text) = serde_json::to_string(&compact) {
+            let _ = write_cache_atomic(&cache.join("latest_market_snapshot.json"), &text);
+        }
+    }
+
+    Ok(snap)
 }
 pub fn csindex_pe_series(code: &str) -> Result<Cached<Vec<(String, f64)>>> {
     csindex_pe_series_with(code, false)

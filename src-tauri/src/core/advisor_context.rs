@@ -431,7 +431,9 @@ pub fn build_advisor_context(input: AdvisorContextInput<'_>) -> AdvisorContextPa
                     .map(|i| IndexFact {
                         name: i.name.clone(),
                         price: round2(i.price),
-                        pct: round2(i.pct),
+                        // MarketSnapshot.indices[i].pct 为小数比例（如 +1.25% 存为 0.0125），
+                        // 输出到 context.json 须换算为百分点数，与 report.rs 保持一致。
+                        pct: round2(i.pct * 100.0),
                     })
                     .collect(),
                 amount_yi,
@@ -443,17 +445,36 @@ pub fn build_advisor_context(input: AdvisorContextInput<'_>) -> AdvisorContextPa
                 breadth_status,
             };
 
-            let temperature = metric_from_flag(
-                snap.temperature,
-                snap.temperature_missing,
-                snap.temperature_stale,
-                core_as_of,
-                if snap.temperature_reason.trim().is_empty() {
-                    None
-                } else {
-                    Some(snap.temperature_reason.clone())
-                },
-            );
+            // macro_feeds.rs 在 temperature_stale==true 时会将数值置零哨兵；
+            // 与 valuation.rs / report.rs 保持一致，过期或缺失时均不输出伪造 0.0。
+            let temperature = if snap.temperature_missing || snap.temperature_stale {
+                MetricField {
+                    value: None,
+                    status: if snap.temperature_missing {
+                        "missing"
+                    } else {
+                        "stale"
+                    },
+                    as_of: core_as_of,
+                    reason: if snap.temperature_reason.trim().is_empty() {
+                        None
+                    } else {
+                        Some(snap.temperature_reason.clone())
+                    },
+                }
+            } else {
+                metric_from_flag(
+                    snap.temperature,
+                    false,
+                    false,
+                    core_as_of,
+                    if snap.temperature_reason.trim().is_empty() {
+                        None
+                    } else {
+                        Some(snap.temperature_reason.clone())
+                    },
+                )
+            };
             let pe_references = snap
                 .review
                 .pe
@@ -599,10 +620,30 @@ fn extract_report_brief(content: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn collect_recent_history_briefs(reports_dir: &Path, limit: usize) -> Vec<HistoryBriefItem> {
+    collect_recent_history_briefs_excluding(reports_dir, limit, None)
+}
+
+pub fn collect_recent_history_briefs_excluding(
+    reports_dir: &Path,
+    limit: usize,
+    exclude_date: Option<&str>,
+) -> Vec<HistoryBriefItem> {
     if limit == 0 {
         return Vec::new();
     }
+    let exclude_norm: Option<String> = exclude_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 8 {
+                format!("{}-{}-{}", &digits[0..4], &digits[4..6], &digits[6..8])
+            } else {
+                s.to_string()
+            }
+        });
     let Ok(rd) = std::fs::read_dir(reports_dir) else {
         return Vec::new();
     };
@@ -618,6 +659,9 @@ pub fn collect_recent_history_briefs(reports_dir: &Path, limit: usize) -> Vec<Hi
         if let Some(rest) = name.strip_prefix("report_").and_then(|s| s.strip_suffix(".md")) {
             if rest.len() == 8 && rest.bytes().all(|b| b.is_ascii_digit()) {
                 let date = format!("{}-{}-{}", &rest[0..4], &rest[4..6], &rest[6..8]);
+                if exclude_norm.as_deref() == Some(date.as_str()) {
+                    continue;
+                }
                 entries.push((date, path));
             }
         }
@@ -851,6 +895,75 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("shisui-advisor-context/1"));
         assert!(text.contains("advisory_only"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indices_pct_scales_decimal_to_percentage_points_and_stale_temperature_is_none() {
+        use crate::core::data::IndexQuote;
+        let snap = MarketSnapshot {
+            core_date: "2026-12-25".to_string(),
+            trade_date: "2026-12-25".to_string(),
+            indices: vec![
+                IndexQuote {
+                    name: "沪深300".to_string(),
+                    price: 4123.456,
+                    pct: 0.0125, // +1.25% stored as decimal
+                },
+                IndexQuote {
+                    name: "中证500".to_string(),
+                    price: 5800.0,
+                    pct: -0.0084, // -0.84% stored as decimal
+                },
+            ],
+            temperature: 0.0,
+            temperature_missing: false,
+            temperature_stale: true,
+            temperature_reason: "BREADTH_STALE".to_string(),
+            band: "数据过期",
+            ..Default::default()
+        };
+        let cfg = AdvisorConfig::default();
+        let style = sample_style();
+        let pkt = build_advisor_context(AdvisorContextInput {
+            report_date: Some("2026-12-25"),
+            snap: Some(&snap),
+            holdings: &[],
+            quotes: &[],
+            tech_views: &[],
+            discipline: DisciplinePrefs::default(),
+            config: &cfg,
+            style: &style,
+            history_briefs: vec![],
+        });
+        assert_eq!(pkt.objective_facts.market.indices.len(), 2);
+        assert_eq!(pkt.objective_facts.market.indices[0].pct, 1.25);
+        assert_eq!(pkt.objective_facts.market.indices[1].pct, -0.84);
+        assert_eq!(
+            pkt.legacy_algo_references.temperature.value, None,
+            "过期温度哨兵 0.0 不得伪装为冰点 0"
+        );
+        assert_eq!(pkt.legacy_algo_references.temperature.status, "stale");
+    }
+
+    #[test]
+    fn collect_recent_history_briefs_excluding_skips_target_date() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("advisor-ctx-excl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report_20261224.md"), "# 2026-12-24\n昨日结论").unwrap();
+        std::fs::write(dir.join("report_20261225.md"), "# 2026-12-25\n今日底账").unwrap();
+
+        let briefs = collect_recent_history_briefs_excluding(&dir, 5, Some("2026-12-25"));
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(briefs[0].date, "2026-12-24");
+
+        let briefs2 = collect_recent_history_briefs_excluding(&dir, 5, Some("20261225"));
+        assert_eq!(briefs2.len(), 1);
+        assert_eq!(briefs2[0].date, "2026-12-24");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

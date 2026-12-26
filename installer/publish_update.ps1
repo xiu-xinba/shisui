@@ -86,13 +86,16 @@ if (-not $payloadVersionNorm -or $payloadVersionNorm -ne (Get-NormalizedVersion 
     throw "payload 主程序 FileVersion '$payloadVersion' 与 Cargo 基线（$cargoBase）不一致"
 }
 $payloadExeHash = Get-Sha256 $payloadExe
+$payloadCli = Join-Path $dist "Shisui\shisui-cli.exe"
+if (-not (Test-Path -LiteralPath $payloadCli -PathType Leaf)) { throw "找不到 payload 独立 CLI/MCP：$payloadCli" }
+$payloadCliHash = Get-Sha256 $payloadCli
 Write-Output "version check: installer=$installerVersionNorm payload=$payloadVersionNorm expected=$version (Cargo base $cargoBase)"
 
 # ---------- C3：构建溯源清单与发布绑定 ----------
 $manifestPath = Join-Path $dist "build-manifest-$version.json"
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "缺少构建溯源清单：$manifestPath" }
 $buildManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "setup_size", "payload_exe_sha256", "helper_exe_sha256", "archive_check")) {
+foreach ($field in @("version", "build_source_commit", "setup_name", "sha256", "setup_size", "payload_exe_sha256", "helper_exe_sha256", "cli_exe_sha256", "archive_check")) {
     if ($null -eq $buildManifest.$field -or [string]::IsNullOrWhiteSpace([string]$buildManifest.$field)) {
         throw "构建溯源清单缺少字段：$field"
     }
@@ -104,6 +107,7 @@ if ($buildManifest.setup_size -isnot [int64] -and $buildManifest.setup_size -isn
 if (([string]$buildManifest.sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 sha256 格式无效" }
 if (([string]$buildManifest.payload_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 payload_exe_sha256 格式无效" }
 if (([string]$buildManifest.helper_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 helper_exe_sha256 格式无效" }
+if (([string]$buildManifest.cli_exe_sha256) -notmatch '^[0-9a-fA-F]{64}$') { throw "构建清单 cli_exe_sha256 格式无效" }
 if ([string]$buildManifest.archive_check -ne "OK") { throw "构建归档核验未通过，拒绝发布" }
 if ([string]$buildManifest.build_source_commit -ne $ExpectedCommit) {
     throw "构建提交与经审核的预期提交不一致：清单=$($buildManifest.build_source_commit)，预期=$ExpectedCommit"
@@ -117,6 +121,9 @@ if ([int64]$buildManifest.setup_size -ne [int64]$setup.Length) {
 }
 if ($payloadExeHash -ne ([string]$buildManifest.payload_exe_sha256).ToLowerInvariant()) {
     throw "payload 主程序哈希与构建溯源清单不一致"
+}
+if ($payloadCliHash -ne ([string]$buildManifest.cli_exe_sha256).ToLowerInvariant()) {
+    throw "payload shisui-cli.exe 哈希与构建溯源清单不一致"
 }
 Write-Output "build manifest: commit=$($buildManifest.build_source_commit) sha256=$($buildManifest.sha256) size=$($buildManifest.setup_size)"
 
@@ -135,7 +142,7 @@ try {
     $pubDerPath = Join-Path $tempRoot "update-signing-key.pub.der"
     $pubPemPath = Join-Path $tempRoot "update-signing-key.pub.pem"
     $extractDir = Join-Path $tempRoot "nsis-extract"
-    & $sevenZip e -y "-o$extractDir" $setup.FullName "Shisui.exe" "shisui-setup-helper.exe" | Out-Null
+    & $sevenZip e -y "-o$extractDir" $setup.FullName "Shisui.exe" "shisui-setup-helper.exe" "shisui-cli.exe" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "安装包解包失败（7z exit $LASTEXITCODE）" }
     $embeddedExe = Join-Path $extractDir "Shisui.exe"
     if (-not (Test-Path -LiteralPath $embeddedExe -PathType Leaf)) { throw "安装包内未找到 Shisui.exe" }
@@ -169,7 +176,14 @@ try {
             throw "安装包内嵌 shisui-setup-helper.exe 哈希与构建清单不一致：内嵌=$embeddedHelperHash，清单=$expectedHelperHash"
         }
     }
-    Write-Output "embedded exe check: sha256=$embeddedHash version=$embeddedVersionNorm"
+    $embeddedCli = Join-Path $extractDir "shisui-cli.exe"
+    if (-not (Test-Path -LiteralPath $embeddedCli -PathType Leaf)) { throw "安装包内未找到 shisui-cli.exe" }
+    $embeddedCliHash = Get-Sha256 $embeddedCli
+    $expectedCliHash = ([string]$buildManifest.cli_exe_sha256).ToLowerInvariant()
+    if ($embeddedCliHash -ne $payloadCliHash -or $embeddedCliHash -ne $expectedCliHash) {
+        throw "安装包内嵌 shisui-cli.exe 与 payload/构建清单哈希不一致：内嵌=$embeddedCliHash，清单=$expectedCliHash"
+    }
+    Write-Output "embedded exe check: sha256=$embeddedHash cli_sha256=$embeddedCliHash version=$embeddedVersionNorm"
 
     $hash = $setupHash
     $nl = [char]10

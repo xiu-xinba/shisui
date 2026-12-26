@@ -15,7 +15,7 @@
 | 朱砂按钮 / 文字强调 | `--primary`、`--accent-ink` | `#a83d29` / `#9b3423`，`#ef927d` / `#912e20` |
 | 涨跌与语义色 | `--red`、`--green`、`--orange`、`--blue` | `#e48371` / `#9f3021`，`#92ae8b` / `#386743`，`#ddb468` / `#7b4c13`，`#94b2bb` / `#315d6a` |
 | 间距与形状 | `--space-1…6`、`--radius-control` / `--radius-pill` / `--radius-panel` | 4、8、12、16、24、32 px，控件、标签与面板统一 2 px |
-| 字号 | `--font-title`、`--font-body`、`--font-aux` | 页题 34 / 30 / 28 px，正文 14 px，辅助 12 px |
+| 字号 | `--font-title`、`--font-body`、`--font-aux` | 页题 32 / 29 / 26 px，正文 14 px，辅助 12 px |
 
 `src/layout.css` 负责应用外壳、页头、指标账簿、持仓表格与设置布局。`src/research.css` 负责研判页签、证据列表、研报及录入区。`src/quota.css` 定义额度卡和额度条。通用按钮、输入、弹层和焦点使用共享令牌。交互状态见 [UX 契约](../UX-CONTRACT.md)。
 

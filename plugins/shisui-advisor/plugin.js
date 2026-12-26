@@ -63,6 +63,28 @@ function makeReadOnlyTool(description, extractFn, contextPath) {
 
 function createShisuiAdvisorTools(contextPath) {
   return {
+    shisui_get_full_context: makeReadOnlyTool(
+      "一次性批量读取拾穗完整只读上下文（脱敏持仓、客观市场快照、既有算法辅助参考、投资者画像与风格、近 5 期历史摘要与纪律承诺）",
+      (ctx) => {
+        const facts = (ctx && ctx.objective_facts) || {};
+        const leg = (ctx && ctx.legacy_algo_references) || {};
+        return {
+          portfolio: {
+            share_absolute_amounts: Boolean(facts.share_absolute_amounts),
+            portfolio: Array.isArray(facts.portfolio) ? facts.portfolio : [],
+            portfolio_summary: facts.portfolio_summary || null,
+          },
+          market: facts.market || {},
+          legacy_signals: Object.assign({ advisory_only: true }, leg),
+          investor_profile: (ctx && ctx.user_context) || {},
+          history: {
+            history_briefs: Array.isArray(facts.history_briefs) ? facts.history_briefs : [],
+            discipline_commitments: facts.discipline_commitments || {},
+          },
+        };
+      },
+      contextPath
+    ),
     shisui_get_portfolio: makeReadOnlyTool(
       "读取拾穗本地脱敏持仓快照（代码、名称、权重占比、收益率及集中度；若未授权透露绝对金额则不含金额与份额）",
       (ctx) => {

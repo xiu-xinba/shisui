@@ -89,5 +89,9 @@ if ($createAt -lt 0) {
     }
 }
 
+if (-not $nsi.Contains('process-exists -Name shisui-cli') -or -not $nsi.Contains('/IM ${CLI_EXE} /F')) {
+    Fail "setup.nsi 未在安装/卸载前关闭正在运行的 shisui-cli.exe"
+}
+
 if ($failed -gt 0) { Write-Output "SETUP_FLOW_SELFTEST_FAILED"; exit 1 }
 Write-Output "SETUP_FLOW_SELFTEST_OK"

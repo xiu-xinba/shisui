@@ -13,6 +13,7 @@
 
 | 工具名 | 权限 | 用途 |
 |---|---|---|
+| `shisui_get_full_context` | 只读 | 一次性批量读取脱敏持仓、客观市场快照、既有算法辅助参考、投资者画像与近 5 期历史摘要（推荐优先调用） |
 | `shisui_get_portfolio` | 只读 | 读取脱敏持仓权重、盈亏率与集中度（默认隐藏绝对金额，严格遵守隐私开关） |
 | `shisui_get_market_facts` | 只读 | 读取核心行情日、宽基涨跌、成交额、10Y 国债、两融与市场广度 |
 | `shisui_get_legacy_signals` | 只读 | 读取拾穗内置旧算法参考读数（标注 `advisory_only: true`，可质疑或推翻） |
@@ -20,16 +21,16 @@
 | `shisui_get_history_briefs` | 只读 | 读取近 5 期历史研报摘要与 4 项投资纪律承诺 |
 | `shisui_list_reports` | 只读 | 列出拾穗本地已归档的每日研判报告列表 |
 | `shisui_read_report` | 只读 | 读取指定日期（或最新一期）完整研报与客观底账 |
-| `shisui_save_daily_report` | 受控写回 | 校验日期并保留当日客观底账锚点后，原子回写深度研报到 `reports/YYYY-MM-DD.md` |
+| `shisui_save_daily_report` | 受控写回 | 校验日期并保留当日客观底账锚点后，原子回写深度研报到 `reports/report_YYYYMMDD.md` |
 
 ## 快速接入外部宿主
 
-在终端运行以下命令即可打印对应宿主的开箱配置：
+在终端运行以下命令即可打印对应宿主的开箱配置（默认安装目录为 `%LOCALAPPDATA%\Programs\Shisui`，也可在「设置 → Agent 引擎与画像」直接一键复制）：
 
 ```powershell
-E:\Shisui\shisui-cli.exe mcp-config --host opencode
-E:\Shisui\shisui-cli.exe mcp-config --host claude
-E:\Shisui\shisui-cli.exe mcp-config --host generic
+& "$env:LOCALAPPDATA\Programs\Shisui\shisui-cli.exe" mcp-config --host opencode
+& "$env:LOCALAPPDATA\Programs\Shisui\shisui-cli.exe" mcp-config --host claude
+& "$env:LOCALAPPDATA\Programs\Shisui\shisui-cli.exe" mcp-config --host generic
 ```
 
 ## 目录结构

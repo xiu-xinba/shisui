@@ -6,7 +6,7 @@
 > - 安装器使用可视进度模式（`/UPDATEVIEW`），不再使用旧版 PowerShell 静默助手。
 > - 当前版本、构建/测试与发布流程以 `README.md`、`installer/UPDATE_SIGNING.md` 和 `scripts/test.ps1` 为准。
 
-> 来源：Zcode 项目记忆 `C:\Users\31948\.zcode\cli\memories\projects\just-a-demo-135dd444c9780061\memory\one-click-updater.md`、`installer-upgrade-requirements.md`、`versioning-release-policy.md`、`ascii-paths-preference.md`，以及 2026-11-21 本机真实更新记录。
+> 来源：历史项目记忆（`one-click-updater.md`、`installer-upgrade-requirements.md`、`versioning-release-policy.md`、`ascii-paths-preference.md`），以及 2026-11-21 本机真实更新记录。
 > 本文件供后续会话快速恢复上下文；不是用户文档。
 
 ## 1. 更新通道（关键事实）
@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$Repo\installer\publish_upd
   - 安装目录：`E:\Shisui.backup-1.2.15-20261121-1655`
   - 数据：`target\backup\attempt-11-data-20261121-1655`
   - 失败候选/旧清单：`target\backup\real-updates-*`
-- 真实更新源：`C:\Users\31948\AppData\Roaming\ashare-quant\updates`。
+- 真实更新源：`%APPDATA%\ashare-quant\updates`。
 - 最终候选：**1.2.30**，构建提交 `40f628cd15d25b471d0ae9409ecc2fff0b0b88f1`，包 SHA256 `eb4d2dc6c2590718f7a498aede22253a57f7140133a901d5e1da03e10bb9117b`。
 - 实际结果：**1.2.15 → 1.2.30 静默安装成功**，安装器 exit 0；注册表 `DisplayVersion=1.2.30`；`holdings.json` 哈希与备份一致；快捷方式、任务、卸载入口存在。
 - 第一次通过 1.2.15 的 App 内一键更新失败：旧助手报 `Get-FileHash` 不是 cmdlet。根因是旧版助手/安装器运行环境对 PowerShell 模块依赖不可靠；本轮已把更新助手和安装器运行期哈希改为 .NET `System.Security.Cryptography.SHA256`。

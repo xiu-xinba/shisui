@@ -24,7 +24,6 @@
     advisorConfig: "shisui.web.advisor.config.v1",
     advisorStyles: "shisui.web.advisor.styles.v1",
     advisorSessions: "shisui.web.advisor.sessions.v1",
-    advisorMessages: "shisui.web.advisor.messages.v1",
     advisorReports: "shisui.web.advisor.reports.v1",
   };
   const DISCIPLINE_FIELDS = ["surplus_confirmed", "no_leverage", "understandable", "risk_budget"];
@@ -986,12 +985,12 @@
   }
 
   function demoExternalMcpInfo() {
-    const cliPath = "E:\\Shisui\\shisui-cli.exe";
+    const cliPath = "%LOCALAPPDATA%\\Programs\\Shisui\\shisui-cli.exe";
     const dataDir = "%APPDATA%\\ashare-quant";
     return {
       cli_path: cliPath,
       cli_available: true,
-      agent_dir: "E:\\Shisui\\agent",
+      agent_dir: "%LOCALAPPDATA%\\Programs\\Shisui\\agent",
       data_dir: dataDir,
       opencode_mcp_json: JSON.stringify({
         $schema: "https://opencode.ai/config.json",
@@ -1175,97 +1174,6 @@
       content: composed,
     };
     return { doc, meta, session_id: sessionId, run_id: `demo-run-${Date.now()}` };
-  }
-
-  function demoListAdvisorSessions() {
-    const sessions = readJson(KEYS.advisorSessions, []);
-    return Array.isArray(sessions) ? sessions : [];
-  }
-
-  function demoGetAdvisorSessionMessages(args) {
-    const sid = String((args && (args.session_id || args.sessionId)) || "").trim();
-    const map = readJson(KEYS.advisorMessages, {});
-    return Array.isArray(map[sid]) ? map[sid] : [];
-  }
-
-  function demoSendAdvisorMessage(args) {
-    const content = String((args && args.content) || "").trim();
-    if (!content) throw "追问内容不能为空";
-    const cfg = demoAdvisorConfig();
-    const styleId = String((args && (args.style_id || args.styleId)) || cfg.default_style_id || "lidaxiao-value");
-    const engineId = String((args && (args.engine_id || args.engineId)) || cfg.default_engine_id || "opencode");
-    const styles = demoAdvisorStyles();
-    const style = styles.find((s) => s.id === styleId) || DEMO_BUILTIN_STYLES[0];
-    const sessions = demoListAdvisorSessions();
-    let sid = String((args && (args.session_id || args.sessionId)) || "").trim();
-    let session = sessions.find((s) => s.id === sid);
-    const now = new Date().toISOString();
-    if (!session) {
-      sid = `demo-chat-${Date.now()}`;
-      session = {
-        id: sid,
-        kind: "chat",
-        report_date: (args && (args.report_date || args.reportDate)) || null,
-        engine_id: engineId,
-        style_id: style.id,
-        external_session_id: null,
-        title: content.slice(0, 24),
-        created_at: now,
-        updated_at: now,
-      };
-      sessions.unshift(session);
-    } else {
-      session.updated_at = now;
-    }
-    writeJson(KEYS.advisorSessions, sessions.slice(0, 30));
-    const map = readJson(KEYS.advisorMessages, {});
-    const list = Array.isArray(map[sid]) ? map[sid] : [];
-    const userMsg = {
-      id: `u-${Date.now()}`,
-      session_id: sid,
-      role: "user",
-      content,
-      meta_json: null,
-      created_at: now,
-    };
-    const replyText = [
-      `收到你的问题（当前风格：**${style.name}** · 网页演示响应）：`,
-      "",
-      `- **直接回应**：针对「${content.slice(0, 48)}」，先看仓位纪律与估值安全边际，而不是短期涨跌噪音。`,
-      "- **容易忽略的视角**：请核对这笔决定是否满足「闲钱投资、不用杠杆、买得懂、承受得住回撤」四条底线。",
-      "",
-      "> **风险与边界声明**：以上为网页演示模拟回复，不代表任何个人观点，**不构成投资建议**。桌面版与本地服务模式会接入真实 OpenCode / CLI 投顾引擎。",
-    ].join("\n");
-    const assistantMsg = {
-      id: `a-${Date.now() + 1}`,
-      session_id: sid,
-      role: "assistant",
-      content: replyText,
-      meta_json: JSON.stringify({ engine_id: engineId, style_id: style.id, degraded: false }),
-      created_at: new Date(Date.now() + 10).toISOString(),
-    };
-    list.push(userMsg, assistantMsg);
-    map[sid] = list;
-    writeJson(KEYS.advisorMessages, map);
-    return {
-      session,
-      user_message: userMsg,
-      assistant_message: assistantMsg,
-      run_id: `demo-chat-run-${Date.now()}`,
-      engine_id: engineId,
-      degraded: false,
-      degraded_reason: null,
-    };
-  }
-
-  function demoDeleteAdvisorSession(args) {
-    const sid = String((args && (args.session_id || args.sessionId)) || "").trim();
-    const sessions = demoListAdvisorSessions().filter((s) => s.id !== sid);
-    writeJson(KEYS.advisorSessions, sessions);
-    const map = readJson(KEYS.advisorMessages, {});
-    delete map[sid];
-    writeJson(KEYS.advisorMessages, map);
-    return null;
   }
 
   function demoDailyReportDocs() {

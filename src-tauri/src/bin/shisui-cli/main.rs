@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{FixedOffset, NaiveDate, Utc};
+use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -110,6 +110,10 @@ struct ReportMeta {
     style_id: String,
     style_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
     core_date: String,
     generated_at: String,
@@ -187,6 +191,17 @@ fn read_text_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "文件不是有效的 UTF-8 文本".to_string())
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dest
         .parent()
@@ -197,31 +212,35 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err("拒绝覆盖目录或符号链接".to_string());
         }
     }
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("shisui"),
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("写入临时文件失败：{e}"))?;
-    let _ = f.sync_all();
-    drop(f);
-    if let Err(e) = fs::rename(&tmp, dest) {
-        // Windows rename onto existing file may fail if dest exists; replace cleanly.
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-            if let Err(e2) = fs::rename(&tmp, dest) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("替换目标文件失败：{e2}"));
+    let base = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shisui");
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..16u32 {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let tmp = parent.join(format!(".{base}.tmp-{pid}-{nanos}-{attempt}"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
             }
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("移动目标文件失败：{e}"));
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时文件失败：{e}")),
         }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| "无法创建唯一临时文件".to_string())?;
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败：{e}"));
+    }
+    // 绝不先删除目标文件再重命名，避免 rename 失败时丢失原有目标文件。
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换目标文件失败（原文件未改动）：{e}"));
     }
     Ok(())
 }
@@ -268,6 +287,7 @@ fn load_advisor_config_ro(data_dir: &Path) -> AdvisorConfigLite {
     let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return AdvisorConfigLite::default();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let raw: Option<String> = conn
         .query_row(
             "SELECT config_json FROM advisor_config WHERE id = 1;",
@@ -433,6 +453,18 @@ fn load_latest_market_cache(data_dir: &Path) -> Option<Value> {
     if !cache_dir.is_dir() {
         return None;
     }
+    // 优先读取桌面端/CLI 每次 assemble_market 原子落盘的最新市场快照。
+    let latest_snap = cache_dir.join("latest_market_snapshot.json");
+    if latest_snap.is_file() {
+        if let Ok(text) = read_text_bounded(&latest_snap, MAX_READ_BYTES) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if val.is_object() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    // 兼容旧版或自定义夹具中的 market_*.json。
     let mut best: Option<(String, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
@@ -450,41 +482,105 @@ fn load_latest_market_cache(data_dir: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// 解析 `kline_{sh|sz|bj}{6位代码}_{datalen}_{YYYYMMDD}.json` 文件名，返回 `(code6, is_quote_1d, yyyymmdd)`。
+fn parse_kline_cache_filename(name: &str) -> Option<(String, bool, String)> {
+    let stem = name.strip_prefix("kline_")?.strip_suffix(".json")?;
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let sym = parts[0];
+    let datalen = parts[1];
+    let date8 = parts[2];
+    if date8.len() != 8 || !date8.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code = sym
+        .strip_prefix("sh")
+        .or_else(|| sym.strip_prefix("sz"))
+        .or_else(|| sym.strip_prefix("bj"))?;
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !datalen.bytes().all(|b| b.is_ascii_digit()) || datalen.is_empty() {
+        return None;
+    }
+    Some((code.to_string(), datalen == "1", date8.to_string()))
+}
+
 fn load_latest_quote_prices(data_dir: &Path) -> BTreeMap<String, (f64, String)> {
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, (f64, String)> = BTreeMap::new();
     let cache_dir = data_dir.join("cache");
     let Ok(entries) = fs::read_dir(&cache_dir) else {
         return map;
     };
+
+    // 1. 收集真实行情缓存 `kline_{sh|sz}{code}_{len}_{YYYYMMDD}.json`（按缓存日期优先，同日优先 datalen=1 实时报价）
+    //    同时兼容 `quotes_{YYYYMMDD}.json` 夹具文件。
+    let mut kline_best: BTreeMap<String, (String, bool, PathBuf)> = BTreeMap::new();
     let mut quote_files: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("quotes_") && name.ends_with(".json") {
+        if let Some((code, is_1d, date8)) = parse_kline_cache_filename(&name) {
+            let replace = match kline_best.get(&code) {
+                None => true,
+                Some((prev_date, prev_1d, _)) => (date8.as_str(), is_1d) > (prev_date.as_str(), *prev_1d),
+            };
+            if replace {
+                kline_best.insert(code, (date8, is_1d, entry.path()));
+            }
+        } else if name.starts_with("quotes_") && name.ends_with(".json") {
             quote_files.push((name, entry.path()));
         }
     }
+
+    for (code, (_date8, _is_1d, path)) in kline_best {
+        let Ok(text) = read_text_bounded(&path, MAX_READ_BYTES) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        if let Some((price, date)) = arr.iter().rev().find_map(|pt| {
+            let close = pt
+                .get("close")
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)?;
+            let d = pt
+                .get("date")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some((close, d))
+        }) {
+            map.insert(code, (price, date));
+        }
+    }
+
+    // 2. 兼容 quotes_YYYYMMDD.json（若 kline 缓存未覆盖该代码则补齐）。
     quote_files.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((_, latest_path)) = quote_files.first() else {
-        return map;
-    };
-    let Ok(text) = read_text_bounded(latest_path, MAX_READ_BYTES) else {
-        return map;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return map;
-    };
-    let arr = val
-        .get("value")
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-    if let Some(items) = arr {
-        for item in items {
-            let code = item.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let price = item.get("price").and_then(|v| v.as_f64());
-            let date = item.get("date").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if !code.is_empty() {
-                if let Some(p) = price.filter(|x| x.is_finite() && *x > 0.0) {
-                    map.insert(code.to_string(), (p, date.to_string()));
+    if let Some((_, latest_path)) = quote_files.first() {
+        if let Ok(text) = read_text_bounded(latest_path, MAX_READ_BYTES) {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                let arr = val
+                    .get("value")
+                    .and_then(|v| v.as_array())
+                    .or_else(|| val.as_array());
+                if let Some(items) = arr {
+                    for item in items {
+                        let code = item.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let price = item.get("price").and_then(|v| v.as_f64());
+                        let date = item.get("date").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !code.is_empty() && !map.contains_key(code) {
+                            if let Some(p) = price.filter(|x| x.is_finite() && *x > 0.0) {
+                                map.insert(code.to_string(), (p, date.to_string()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -826,15 +922,13 @@ fn save_daily_report_controlled(
         .unwrap_or("external_agent")
         .to_string();
 
-    let offset = FixedOffset::east_opt(8 * 3600).expect("valid UTC+8");
-    let generated_at = Utc::now()
-        .with_timezone(&offset)
-        .format("%Y-%m-%d %H:%M")
-        .to_string();
+    let generated_at = Utc::now().to_rfc3339();
     let meta = ReportMeta {
         engine_id: engine_id.clone(),
         style_id: eff_style_id.clone(),
         style_name: style_name.clone(),
+        model_id: None,
+        reasoning_effort: None,
         session_id: None,
         core_date: formatted_date.clone(),
         generated_at: generated_at.clone(),
@@ -846,14 +940,28 @@ fn save_daily_report_controlled(
     let guarded_ai = ensure_advisor_disclaimer(&cleaned_ai, &eff_style_id);
     let meta_json = serde_json::to_string(&meta)
         .unwrap_or_else(|_| "{}".to_string())
-        .replace("-->", "--\\>");
+        .replace("-->", "--\\u003e");
     let composed = format!(
         "{REPORT_META_PREFIX}{meta_json}{REPORT_META_SUFFIX}\n{guarded_ai}\n\n{REPORT_FACTS_ANCHOR}\n{existing_facts}"
     );
 
     write_atomic(&target_path, composed.as_bytes())?;
-    let latest_path = reports_dir.join("latest.md");
-    let _ = write_atomic(&latest_path, composed.as_bytes());
+    // 仅当回写日期不早于当前已归档的最新报告日时才更新 latest.md，避免历史补录覆盖最新报告。
+    let newest_existing_id = list_reports_ro(&env.data_dir)
+        .ok()
+        .and_then(|rows| {
+            rows.first()
+                .and_then(|r| r.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+    if newest_existing_id
+        .as_deref()
+        .is_none_or(|newest| id8.as_str() >= newest)
+    {
+        let latest_path = reports_dir.join("latest.md");
+        let _ = write_atomic(&latest_path, composed.as_bytes());
+    }
 
     Ok(json!({
         "ok": true,
@@ -920,6 +1028,21 @@ fn tool_get_portfolio(env: &CliEnv) -> Value {
     out
 }
 
+fn metric_json(value: Option<f64>, status: &str, as_of: Option<String>, reason: Option<String>) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(v) = value.filter(|x| x.is_finite()) {
+        obj.insert("value".to_string(), json!(round2(v)));
+    }
+    obj.insert("status".to_string(), json!(status));
+    if let Some(d) = as_of.filter(|s| !s.trim().is_empty()) {
+        obj.insert("as_of".to_string(), json!(d));
+    }
+    if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+        obj.insert("reason".to_string(), json!(r));
+    }
+    Value::Object(obj)
+}
+
 fn tool_get_market_facts(env: &CliEnv) -> Value {
     if let Some(ctx) = read_session_context(env) {
         if let Some(market) = ctx.pointer("/objective_facts/market") {
@@ -930,19 +1053,149 @@ fn tool_get_market_facts(env: &CliEnv) -> Value {
         }
     }
     match load_latest_market_cache(&env.data_dir) {
-        Some(snap) => json!({
-            "source": "local_cache",
-            "core_date": snap.get("core_date").cloned().unwrap_or(Value::Null),
-            "trade_date": snap.get("trade_date").cloned().unwrap_or(Value::Null),
-            "stale": snap.get("stale").cloned().unwrap_or(json!(true)),
-            "indices": snap.get("indices").cloned().unwrap_or_else(|| json!([])),
-            "amount_yi": snap.get("amount_yi").cloned().unwrap_or(Value::Null),
-            "amount_missing": snap.get("amount_missing").cloned().unwrap_or(json!(false)),
-            "bond10": snap.get("bond10").cloned().unwrap_or(Value::Null),
-            "margin_rzye_yi": snap.get("margin_rzye_yi").cloned().unwrap_or(Value::Null),
-            "adv": snap.get("adv").cloned().unwrap_or(Value::Null),
-            "dec": snap.get("dec").cloned().unwrap_or(Value::Null)
-        }),
+        Some(snap) => {
+            let core_date = snap
+                .get("core_date")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let trade_date = snap
+                .get("trade_date")
+                .and_then(|v| v.as_str())
+                .unwrap_or(core_date.as_str())
+                .to_string();
+            let data_mode = snap
+                .get("data_mode")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("cache")
+                .to_string();
+            let stale = snap.get("stale").and_then(|v| v.as_bool()).unwrap_or(true);
+            let core_as_of = (!core_date.trim().is_empty()).then(|| core_date.clone());
+
+            // MarketSnapshot.indices[i].pct 为小数比例（如 +1.25% 存为 0.0125），换算为百分点数。
+            let pct_is_percent = snap
+                .get("indices_pct_scale")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("percent"));
+            let indices: Vec<Value> = snap
+                .get("indices")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let name = item.get("name")?.as_str()?;
+                            let price = item.get("price")?.as_f64().filter(|x| x.is_finite())?;
+                            let raw_pct = item.get("pct")?.as_f64().filter(|x| x.is_finite())?;
+                            let pct = if pct_is_percent {
+                                round2(raw_pct)
+                            } else {
+                                round2(raw_pct * 100.0)
+                            };
+                            Some(json!({
+                                "name": name,
+                                "price": round2(price),
+                                "pct": pct
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let amount_missing = snap
+                .get("amount_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let core_quote_stale = snap
+                .get("core_quote_stale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let amount_yi = if amount_missing {
+                metric_json(None, "missing", core_as_of.clone(), Some("amount_missing".to_string()))
+            } else if let Some(val) = snap.get("amount_yi").and_then(|v| v.as_f64()).filter(|x| x.is_finite()) {
+                metric_json(
+                    Some(val),
+                    if core_quote_stale { "stale" } else { "available" },
+                    core_as_of.clone(),
+                    None,
+                )
+            } else {
+                metric_json(None, "missing", core_as_of.clone(), Some("amount_missing".to_string()))
+            };
+
+            let bond_as_of = snap
+                .get("bond_as_of")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let bond10_pct = match snap.get("bond10").and_then(|v| v.as_f64()).filter(|x| x.is_finite()) {
+                Some(b) => metric_json(Some(b), "available", bond_as_of, None),
+                None => metric_json(None, "missing", None, Some("bond10_unavailable".to_string())),
+            };
+
+            let margin_as_of = snap
+                .pointer("/margin/as_of")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let margin_rzye_val = snap
+                .pointer("/margin/rzye_yi")
+                .or_else(|| snap.get("margin_rzye_yi"))
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite());
+            let margin_rzye_yi = match margin_rzye_val {
+                Some(v) => metric_json(Some(v), "available", margin_as_of.clone(), None),
+                None => metric_json(None, "missing", None, Some("margin_rzye_missing".to_string())),
+            };
+            let margin_pct_val = snap
+                .pointer("/margin/pct_float")
+                .or_else(|| snap.get("margin_pct_float"))
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite());
+            let margin_pct_float = match margin_pct_val {
+                Some(v) => metric_json(Some(v), "available", margin_as_of, None),
+                None => metric_json(None, "missing", None, Some("margin_pct_float_missing".to_string())),
+            };
+
+            let breadth_missing = snap
+                .get("breadth_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let breadth_stale = snap
+                .get("breadth_stale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (breadth_adv, breadth_dec, breadth_status) = if breadth_missing {
+                (Value::Null, Value::Null, "missing")
+            } else {
+                let adv = snap.get("adv").and_then(|v| v.as_u64());
+                let dec = snap.get("dec").and_then(|v| v.as_u64());
+                match (adv, dec) {
+                    (Some(a), Some(d)) => (
+                        json!(a),
+                        json!(d),
+                        if breadth_stale { "stale" } else { "available" },
+                    ),
+                    _ => (Value::Null, Value::Null, "missing"),
+                }
+            };
+
+            json!({
+                "source": "local_cache",
+                "market": {
+                    "core_date": core_date,
+                    "trade_date": trade_date,
+                    "data_mode": data_mode,
+                    "stale": stale,
+                    "indices": indices,
+                    "amount_yi": amount_yi,
+                    "bond10_pct": bond10_pct,
+                    "margin_rzye_yi": margin_rzye_yi,
+                    "margin_pct_float": margin_pct_float,
+                    "breadth_adv": breadth_adv,
+                    "breadth_dec": breadth_dec,
+                    "breadth_status": breadth_status
+                }
+            })
+        }
         None => json!({
             "source": "local_cache",
             "status": "missing",
@@ -958,13 +1211,92 @@ fn tool_get_legacy_signals(env: &CliEnv) -> Value {
         }
     }
     match load_latest_market_cache(&env.data_dir) {
-        Some(snap) => json!({
-            "advisory_only": true,
-            "disclaimer": "以下指标仅作拾穗本地规则辅助参考（advisory_only），不作为独立投资决策依据，AI 顾问可结合新信息质疑或推翻。",
-            "temperature": snap.get("temperature").cloned().unwrap_or(Value::Null),
-            "band": snap.get("band").cloned().unwrap_or(Value::Null),
-            "pe_table": snap.get("pe_table").cloned().unwrap_or_else(|| json!([]))
-        }),
+        Some(snap) => {
+            let core_as_of = snap
+                .get("core_date")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let temp_missing = snap
+                .get("temperature_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let temp_stale = snap
+                .get("temperature_stale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let temp_reason = snap
+                .get("temperature_reason")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let temperature = if temp_missing || temp_stale {
+                metric_json(
+                    None,
+                    if temp_missing { "missing" } else { "stale" },
+                    core_as_of,
+                    temp_reason,
+                )
+            } else if let Some(v) = snap.get("temperature").and_then(|x| x.as_f64()).filter(|x| x.is_finite()) {
+                metric_json(Some(v), "available", core_as_of, None)
+            } else {
+                metric_json(None, "missing", core_as_of, temp_reason)
+            };
+
+            let pe_references: Vec<Value> = if let Some(arr) = snap.pointer("/review/pe").and_then(|v| v.as_array()) {
+                arr.iter()
+                    .map(|p| {
+                        let pe = p.get("pe").and_then(|v| v.as_f64()).filter(|x| x.is_finite()).map(round2);
+                        let pct = p.get("pct").and_then(|v| v.as_f64()).filter(|x| x.is_finite()).map(|v| round2(v * 100.0));
+                        json!({
+                            "name": p.get("name").cloned().unwrap_or(Value::Null),
+                            "pe": pe,
+                            "pct": pct,
+                            "band": p.get("band").cloned().unwrap_or(Value::Null),
+                            "as_of": p.get("as_of").cloned().unwrap_or(Value::Null),
+                            "status": p.get("status").cloned().unwrap_or(json!("unknown"))
+                        })
+                    })
+                    .collect()
+            } else if let Some(arr) = snap
+                .get("pe_rows")
+                .or_else(|| snap.get("pe_table"))
+                .and_then(|v| v.as_array())
+            {
+                arr.iter()
+                    .map(|p| {
+                        let pe = p.get("pe").and_then(|v| v.as_f64()).filter(|x| x.is_finite()).map(round2);
+                        let pct = p.get("pct").and_then(|v| v.as_f64()).filter(|x| x.is_finite()).map(|v| {
+                            if v <= 1.0 { round2(v * 100.0) } else { round2(v) }
+                        });
+                        json!({
+                            "name": p.get("name").cloned().unwrap_or(Value::Null),
+                            "pe": pe,
+                            "pct": pct,
+                            "as_of": p.get("as_of").cloned().unwrap_or(Value::Null)
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let band = if temp_missing {
+                Value::Null
+            } else {
+                snap.get("band").cloned().unwrap_or(Value::Null)
+            };
+
+            json!({
+                "advisory_only": true,
+                "disclaimer": "以下指标仅作拾穗本地规则辅助参考（advisory_only），不作为独立投资决策依据，AI 顾问可结合新信息质疑或推翻。",
+                "temperature": temperature,
+                "band": band,
+                "rule_badge": snap.pointer("/review/badge").cloned().unwrap_or(Value::Null),
+                "rule_summary": snap.pointer("/review/summary").cloned().unwrap_or(Value::Null),
+                "pe_references": pe_references
+            })
+        }
         None => json!({
             "advisory_only": true,
             "status": "missing"
@@ -1128,12 +1460,8 @@ fn handle_mcp_request(env: &CliEnv, req: &Value) -> Option<Value> {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // JSON-RPC notifications have no id and expect no response.
-    if id.is_none() && method.starts_with("notifications/") {
-        return None;
-    }
-
-    let resp_id = id.unwrap_or(Value::Null);
+    // JSON-RPC 2.0: any request without `id` is a notification and must not receive a response.
+    let resp_id = id?;
     match method {
         "initialize" => {
             let client_ver = params
@@ -1296,9 +1624,12 @@ fn run_mcp_stdio(env: &CliEnv) -> i32 {
             continue;
         }
 
-        // 同时兼容 Content-Length LSP 帧与标准 NDJSON 行协议。
-        let (payload_str, use_content_length) =
-            if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        // 同时兼容 Content-Length LSP 帧（大小写无关）与标准 NDJSON 行协议。
+        let content_len_rest = trimmed
+            .get(..15)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("content-length:"))
+            .map(|_| &trimmed[15..]);
+        let (payload_str, use_content_length) = if let Some(rest) = content_len_rest {
                 let len: usize = rest.trim().parse().unwrap_or(0);
                 // 跳过后续 header 直至空行
                 loop {
@@ -1339,8 +1670,12 @@ fn run_mcp_stdio(env: &CliEnv) -> i32 {
 }
 
 fn build_mcp_config_snippet(host: &str, cli_exe: &Path, data_dir: &Path) -> Value {
-    let cli_str = cli_exe.to_string_lossy().into_owned();
-    let data_str = data_dir.to_string_lossy().into_owned();
+    let cli_str = strip_windows_verbatim_prefix(cli_exe)
+        .to_string_lossy()
+        .into_owned();
+    let data_str = strip_windows_verbatim_prefix(data_dir)
+        .to_string_lossy()
+        .into_owned();
     match host.trim().to_ascii_lowercase().as_str() {
         "opencode" => json!({
             "$schema": "https://opencode.ai/config.json",
@@ -1450,12 +1785,25 @@ fn main() {
                     }
                 }
             } else {
-                let mut buf = String::new();
-                if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                let mut raw = Vec::new();
+                if let Err(e) = io::stdin()
+                    .take(MAX_READ_BYTES + 1)
+                    .read_to_end(&mut raw)
+                {
                     eprintln!("读取标准输入失败：{e}");
                     std::process::exit(1);
                 }
-                buf
+                if raw.len() as u64 > MAX_READ_BYTES {
+                    eprintln!("标准输入超过 2 MiB 安全上限，已拒绝导入");
+                    std::process::exit(1);
+                }
+                match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        eprintln!("标准输入不是有效的 UTF-8 文本");
+                        std::process::exit(1);
+                    }
+                }
             };
             match save_daily_report_controlled(
                 &env,
@@ -1652,5 +2000,132 @@ mod tests {
             .unwrap();
         assert!(text.contains("今日核心定调"));
         assert!(text.contains("李大霄书籍稳健价值风"));
+    }
+
+    #[test]
+    fn kline_cache_and_latest_market_snapshot_power_standalone_mcp_tools() {
+        let tmp = Scratch::new("kline-and-snap");
+        fs::write(
+            tmp.0.join("holdings.json"),
+            r#"[{"code":"510300","name":"沪深300ETF","shares":10000,"cost":3.5},{"code":"159915","name":"创业板ETF","shares":5000,"cost":2.0}]"#,
+        )
+        .unwrap();
+        let cache = tmp.0.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        // 真实桌面缓存文件格式：kline_{sh|sz}{code}_{datalen}_{YYYYMMDD}.json
+        fs::write(
+            cache.join("kline_sh510300_250_20261224.json"),
+            r#"[{"date":"2026-12-24","close":4.00,"volume":100}]"#,
+        )
+        .unwrap();
+        fs::write(
+            cache.join("kline_sh510300_1_20261225.json"),
+            r#"[{"date":"2026-12-25","close":4.20,"volume":100}]"#,
+        )
+        .unwrap();
+        fs::write(
+            cache.join("kline_sz159915_1_20261225.json"),
+            r#"[{"date":"2026-12-25","close":2.10,"volume":100}]"#,
+        )
+        .unwrap();
+        fs::write(
+            cache.join("latest_market_snapshot.json"),
+            serde_json::to_string(&json!({
+                "schema": "shisui-market-snapshot/1",
+                "indices_pct_scale": "decimal",
+                "trade_date": "2026-12-25",
+                "core_date": "2026-12-25",
+                "data_mode": "online",
+                "stale": false,
+                "indices": [{"name": "沪深300", "price": 4100.0, "pct": 0.0125}],
+                "amount_yi": 15200.5,
+                "amount_missing": false,
+                "core_quote_stale": false,
+                "bond10": 1.72,
+                "bond_as_of": "2026-12-25",
+                "margin": {"rzye_yi": 18500.2, "pct_float": 2.35, "as_of": "2026-12-24"},
+                "adv": 3200,
+                "dec": 1800,
+                "breadth_missing": false,
+                "breadth_stale": false,
+                "temperature": 0.0,
+                "temperature_missing": false,
+                "temperature_stale": true,
+                "temperature_reason": "BREADTH_STALE",
+                "band": "数据过期",
+                "review": {
+                    "badge": "估值合理",
+                    "summary": "沪深300估值处于中段",
+                    "pe": [{"name": "沪深300", "pe": 12.5, "pct": 0.45, "band": "中段", "as_of": "2026-12-25", "status": "available"}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let env = CliEnv {
+            data_dir: tmp.0.clone(),
+            context_file: None,
+            readonly: true,
+        };
+        let pf = tool_get_portfolio(&env);
+        assert_eq!(pf["portfolio"].as_array().unwrap().len(), 2);
+        assert_eq!(pf["portfolio"][0]["price"], 4.2);
+        assert_eq!(pf["portfolio"][0]["quote_date"], "2026-12-25");
+        assert_eq!(pf["portfolio"][0]["pnl_pct"], 20.0);
+        assert_eq!(pf["portfolio"][1]["price"], 2.1);
+
+        let mk = tool_get_market_facts(&env);
+        assert_eq!(mk["source"], "local_cache");
+        assert_eq!(mk["market"]["core_date"], "2026-12-25");
+        assert_eq!(mk["market"]["indices"][0]["pct"], 1.25);
+        assert_eq!(mk["market"]["margin_rzye_yi"]["value"], 18500.2);
+        assert_eq!(mk["market"]["amount_yi"]["value"], 15200.5);
+        assert_eq!(mk["market"]["breadth_adv"], 3200);
+
+        let leg = tool_get_legacy_signals(&env);
+        assert_eq!(leg["advisory_only"], true);
+        assert!(leg["temperature"].get("value").is_none(), "过期温度不得输出 0.0");
+        assert_eq!(leg["temperature"]["status"], "stale");
+        assert_eq!(leg["pe_references"][0]["pct"], 45.0);
+    }
+
+    #[test]
+    fn save_daily_report_guards_latest_md_on_backdated_import_and_escapes_comment_meta() {
+        let tmp = Scratch::new("backdated-and-meta");
+        let env = CliEnv {
+            data_dir: tmp.0.clone(),
+            context_file: None,
+            readonly: false,
+        };
+        save_daily_report_controlled(
+            &env,
+            "2026-12-26",
+            "## 最新期正文",
+            Some("lidaxiao-value"),
+            Some("opencode"),
+        )
+        .expect("latest save");
+        let latest_before = fs::read_to_string(tmp.0.join("reports/latest.md")).unwrap();
+        assert!(latest_before.contains("最新期正文"));
+
+        // 补录旧日期不得覆盖 latest.md，且包含 --> 的 style_id 仍能合法 JSON 反序列化
+        save_daily_report_controlled(
+            &env,
+            "2026-12-20",
+            "## 历史补录正文",
+            Some("arrow-->style"),
+            Some("opencode"),
+        )
+        .expect("backdated save");
+        let latest_after = fs::read_to_string(tmp.0.join("reports/latest.md")).unwrap();
+        assert_eq!(latest_after, latest_before, "历史补录不得覆盖 latest.md");
+
+        let old_doc = read_report_ro(&tmp.0, Some("2026-12-20")).unwrap();
+        assert_eq!(old_doc["meta"]["style_id"], "arrow-->style");
+
+        // 所有无 id 的 JSON-RPC 通知均应静默忽略
+        assert!(handle_mcp_request(&env, &json!({"jsonrpc":"2.0","method":"initialized"})).is_none());
+        assert!(handle_mcp_request(&env, &json!({"jsonrpc":"2.0","method":"notifications/cancelled"})).is_none());
     }
 }

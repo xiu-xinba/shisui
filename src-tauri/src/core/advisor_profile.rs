@@ -336,6 +336,66 @@ pub const DAILY_REPORT_PROMPT: &str =
 pub const BLINDSPOT_AUDIT_PROMPT: &str =
     include_str!("../../../shisui-agent/skills/blindspot-audit/SKILL.md");
 
+pub fn strip_markdown_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+    else {
+        return trimmed;
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "---" {
+            return rest[offset..].trim_start();
+        }
+    }
+    trimmed
+}
+
+fn read_hot_asset_text(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+pub fn load_hot_skill(dir: &Path, skill_name: &str, fallback: &str) -> String {
+    let candidates = [
+        dir.join("agent").join("skills").join(skill_name).join("SKILL.md"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.parent()
+                    .map(|d| d.join("agent").join("skills").join(skill_name).join("SKILL.md"))
+            })
+            .unwrap_or_default(),
+    ];
+    for c in candidates {
+        if let Some(text) = read_hot_asset_text(&c) {
+            return strip_markdown_frontmatter(&text).trim().to_string();
+        }
+    }
+    strip_markdown_frontmatter(fallback).trim().to_string()
+}
+
 fn load_hot_style(dir: &Path, id: &str, fallback: &str) -> String {
     let candidates = [
         dir.join("agent").join("styles").join(format!("{id}.md")),
@@ -345,12 +405,8 @@ fn load_hot_style(dir: &Path, id: &str, fallback: &str) -> String {
             .unwrap_or_default(),
     ];
     for c in candidates {
-        if !c.as_os_str().is_empty() && c.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&c) {
-                if !text.trim().is_empty() {
-                    return text;
-                }
-            }
+        if let Some(text) = read_hot_asset_text(&c) {
+            return text;
         }
     }
     fallback.to_string()
@@ -718,13 +774,25 @@ pub fn list_messages_at(dir: &Path, session_id: &str) -> Result<Vec<AdvisorMessa
 }
 
 pub fn delete_session_at(dir: &Path, session_id: &str) -> Result<(), String> {
+    let trimmed = session_id.trim();
     let db = ShisuiDb::open_at(dir)?;
     db.conn()
         .execute(
             "DELETE FROM advisor_sessions WHERE id = ?1;",
-            params![session_id.trim()],
+            params![trimmed],
         )
         .map_err(|e| format!("删除投顾会话失败：{e}"))?;
+    // 清理该会话隔离目录（严格校验单段安全标识，防路径穿越）。
+    if !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        let sess_dir = dir.join("advisor_sessions").join(trimmed);
+        if sess_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&sess_dir);
+        }
+    }
     Ok(())
 }
 

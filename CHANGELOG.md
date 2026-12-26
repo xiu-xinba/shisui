@@ -4,6 +4,36 @@
 
 ## [Unreleased]
 
+## [1.5.7.20] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：全软件深度审计与集中修复——消除 3 项 P0 级数据/MCP/进程死锁隐患，修复 13 项 P1 级凭据隔离、竞态、推理链泄露、路径规范化、安装发布链与 CI 漂移缺陷，并同步清理前端与文档漂移。
+
+### Fixed
+
+- **修复投顾上下文与独立 MCP 的 P0 数据失真（P0-1 / P0-2）**：
+  - `advisor_context.rs` 输出宽基指数涨跌幅时将小数比例正确换算为百分点数（`pct * 100.0`），并在市场温度过期（`temperature_stale`）时输出 `null` 而非 `0.0` 哨兵；
+  - `macro_feeds.rs` 在 `assemble_market` 末尾原子持久化精简 `cache/latest_market_snapshot.json`；`shisui-cli` 读取真实 `latest_market_snapshot.json` 与 `cache/kline_{sh|sz|bj}<code>_<len>_<YYYYMMDD>.json` 缓存，彻底修复外部 MCP 宿主拿不到行情快照与持仓现价的问题；
+  - `shisui-cli` 同步支持 `ReportMeta` 模型/档位字段与 RFC3339 时间戳、历史补录防覆盖 `latest.md`、SQLite `busy_timeout(5s)`、受限 stdin 读取（2 MiB）、安全原子写（绝不先删目标文件）、大小写无关 `Content-Length` 与全量 JSON-RPC 通知忽略。
+- **消除子进程取消/超时管道死锁（P0-3）**：将 `JobObjectGuard` 传入 `wait_child_with_streaming` / `wait_child_with_cancel` 与 `probe_binary_version`，取消或超时时先销毁 Job Object 终止整个子进程树再 `join` 管道线程；绑定 Job Object 失败时立即清理已拉起子进程。
+- **修复后端核心边界与安全细节**：
+  - `research_cmd.rs` `ai_report` 改用 `raw.get(start..=end)?`，杜绝 `}` 先于 `{` 时的切片 panic；
+  - `serve.rs` `has_external_pack_dir` 跳过 `null` 字段，封堵 `{"pack_dir": null, "packDir": "..."}` 绕过；
+  - `research.rs` `normalize_financial` 豁免 `roe`/`eps`/`dividend_per_share`/`total_shares`/`*_ratio`/`*_margin` 等非货币比率与每股指标并同步将 `unit` 更新为 `"元"`；
+  - `etl.rs` 多标的 watermark 改取最小值（`.min()`）并透传 `opts.force`；
+  - `quota.rs` Copilot `unlimited=true` 窗口固定满额，避免上游返回 `percent_remaining: 0` 误报「已用完」；
+  - `report.rs` 与 `shisui-cli` 将元数据 JSON 中的 `-->` 转义为合法 JSON `--\u003e`。
+- **加固 OpenCode / 投顾运行时与定时研报**：
+  - 分离 `apply_opencode_credential_env`，不再向 OpenCode 注入 `OPENAI_API_KEY`/`OPENAI_BASE_URL` 污染原生提供方，且支持在 `engine_native` 模式下按需选择 `shisui/*`；OMP/自定义 CLI 凭据注入前置 `validate_ai_target` SSRF/HTTPS 校验；
+  - `ensure_opencode_server` 增加启动互斥锁并按官方 `waitForPlugins` 等待 `/api/plugin` 就绪，支持 IPv6 `[::1]` 环回、语义版本号排序、`opencode-cli.exe` 自动探测及本机桌面后台服务状态识别；
+  - 剥离 Windows `\\?\` verbatim 路径前缀（修复 `--serve` 下插件 `file://` URI 与 `x-opencode-directory`）；
+  - `extract_text_from_cli_output` 严格过滤 `reasoning` / `tool_use` 等非正文事件，防止思考链泄入研报；
+  - 显式选择「模型默认」思考强度时不再复活旧 SQLite `reasoning_effort`；`redact_secrets` 全量脱敏所有 `Bearer`/`Basic` 令牌；
+  - `cli.rs` 定时研报复用 `build_system_instructions_at`（热加载 `agent/skills/*.md` 并剥离 YAML frontmatter）、补齐 `tech_views` 并排除当日避免自引用；`open_folder("agent")` 改为播种并打开用户可写 `%APPDATA%\ashare-quant\agent`；`plugins/shisui-advisor/plugin.js` 补齐 `shisui_get_full_context` 工具。
+- **补齐安装发布链、CI、前端与文档一致性**：
+  - `setup.nsi` 在安装/升级与卸载前检测并关闭正在运行的 `shisui-cli.exe`；`build_release.ps1` 与 `publish_update.ps1` 补齐 `agent/` 资产与 `shisui-cli.exe`（manifest/payload/归档内嵌）全链路 SHA-256 校验；
+  - `.github/workflows/ci.yml` 与 `scripts/test.ps1` 完全对齐（补齐 3 个语法检查、3 套前端测试与 `test_serve_web.ps1 -TestDesktopConflict`）；
+  - 修复前端 `loadOpenCodeModels` 在未安装 CLI 时跳过已运行 OpenCode Desktop 后台服务的问题、修正 `.cc-app-switcher` 3 列网格、清理 ~320 行废弃 `#tab-advisor` 样式与死演示代码，并同步更新 `DESIGN.md`、`UX-CONTRACT.md`、`README.md`、`shisui-agent/README.md`、`shisui-agent/skills/daily-report/SKILL.md` 与 `docs/AGENT_MEMORY.md`。
+
 ## [1.5.7.19] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：按 OpenCode 官方开源仓库（`anomalyco/opencode`）契约彻底修复模型拉取竞态与付费/免费分组错误——优先发现并复用本机运行中的 OpenCode 后台服务（`service.json`），严格等待 `/api/plugin` 就绪（`waitForPlugins`）后再联合读取 `/api/provider` 与 `/api/model`，按 `cost` 真实区分 `OpenCode Go`、`OpenCode API`（付费）、第三方提供方与 `OpenCode 免费模型`。

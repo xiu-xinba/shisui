@@ -113,7 +113,7 @@ test("glossary covers all six PLAN §8 terms with neutral, non-directive definit
   assert.equal(LM.filterGlossary("不存在的术语").length, 0);
 });
 
-test("settings navigation groups are balanced, non-redundant, and cover all six sections", () => {
+test("settings navigation groups are balanced, non-redundant, and cover all seven sections", () => {
   assert.equal(LM.SETTINGS_NAV_GROUPS.length, 3);
   const keys = [];
   for (const group of LM.SETTINGS_NAV_GROUPS) {

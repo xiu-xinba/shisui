@@ -10,6 +10,7 @@ const PLUGIN_DIR = path.join(__dirname, "..", "plugins", "shisui-advisor");
 const PLUGIN_FILE = path.join(PLUGIN_DIR, "plugin.js");
 
 const EXPECTED_TOOLS = [
+  "shisui_get_full_context",
   "shisui_get_portfolio",
   "shisui_get_market_facts",
   "shisui_get_legacy_signals",
@@ -17,7 +18,7 @@ const EXPECTED_TOOLS = [
   "shisui_get_investor_profile",
 ];
 
-test("shisui-advisor plugin exports all 5 read-only tools and reads sanitized context", async () => {
+test("shisui-advisor plugin exports all 6 read-only tools and reads sanitized context", async () => {
   const mod = require(PLUGIN_FILE);
   assert.equal(typeof mod.createShisuiAdvisorTools, "function");
 
@@ -48,6 +49,13 @@ test("shisui-advisor plugin exports all 5 read-only tools and reads sanitized co
 
     const tools = mod.createShisuiAdvisorTools(ctxPath);
     assert.deepEqual(Object.keys(tools).sort(), [...EXPECTED_TOOLS].sort());
+
+    const full = JSON.parse(await tools.shisui_get_full_context.execute({}));
+    assert.equal(full.portfolio.portfolio[0].code, "510300");
+    assert.equal(full.market.core_date, "2026-12-25");
+    assert.equal(full.legacy_signals.advisory_only, true);
+    assert.equal(full.investor_profile.style.id, "lidaxiao-value");
+    assert.equal(full.history.history_briefs.length, 1);
 
     const pf = JSON.parse(await tools.shisui_get_portfolio.execute({}));
     assert.equal(pf.portfolio[0].code, "510300");

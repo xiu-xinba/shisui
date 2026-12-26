@@ -10,13 +10,14 @@ Unicode true
   !define PRODUCT_VERSION "1.5.7"
 !endif
 !ifndef PRODUCT_VERSION4
-  !define PRODUCT_VERSION4 "1.5.7.19"
+  !define PRODUCT_VERSION4 "1.5.7.20"
 !endif
 !ifndef PRODUCT_VERSION_FULL
-  !define PRODUCT_VERSION_FULL "1.5.7.19"
+  !define PRODUCT_VERSION_FULL "1.5.7.20"
 !endif
 !define PRODUCT_PUBLISHER "拾穗"
 !define PRODUCT_EXE "Shisui.exe"
+!define CLI_EXE "shisui-cli.exe"
 !define PRODUCT_DIR "Shisui"
 !define LEGACY_NAME "持仓参谋"
 !define LEGACY_DIR "CangMou"
@@ -369,13 +370,29 @@ Function CloseRunningApps
       Abort
     done_old:
   ${EndIf}
+
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name shisui-cli'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到拾穗本地 MCP/CLI 桥（shisui-cli.exe）正在运行，安装程序需要先关闭它。是否继续？" IDYES kill_cli IDNO abort_cli
+    Goto done_cli
+    kill_cli:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${CLI_EXE} /F'
+      Sleep 800
+      Goto done_cli
+    abort_cli:
+      Abort
+    done_cli:
+  ${EndIf}
   Goto close_done
 
   close_silent:
-    ; 静默更新由独立原生更新助手启动安装器。这里只结束主程序本身，
+    ; 静默更新由独立原生更新助手启动安装器。这里只结束主程序与独立 CLI 桥本身，
     ; 不使用 /T：/T 可能连正在运行的安装器一起结束，导致更新中断。
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F'
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${CLI_EXE} /F'
     Sleep 1500
 
   close_done:
@@ -765,11 +782,27 @@ Function un.CloseRunningApps
       Abort
     un_done_old:
   ${EndIf}
+
+  nsExec::ExecToStack '"$PLUGINSDIR\shisui-setup-helper.exe" process-exists -Name shisui-cli'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    MessageBox MB_YESNO|MB_ICONQUESTION "检测到拾穗本地 MCP/CLI 桥（shisui-cli.exe）正在运行，卸载程序需要先关闭它。是否继续？" IDYES un_kill_cli IDNO un_abort_cli
+    Goto un_done_cli
+    un_kill_cli:
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${CLI_EXE} /F'
+      Sleep 800
+      Goto un_done_cli
+    un_abort_cli:
+      Abort
+    un_done_cli:
+  ${EndIf}
   Goto un_close_done
 
   un_close_silent:
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${PRODUCT_EXE} /F /T'
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${LEGACY_EXE} /F /T'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${CLI_EXE} /F'
     Sleep 1500
 
   un_close_done:

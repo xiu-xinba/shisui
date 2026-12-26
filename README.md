@@ -30,10 +30,10 @@ A股 ETF 本地量化研判桌面软件，使用 **Rust + Tauri 2 + WebView2** �
 - **罗盘（`shisui-compass-analysis/2`）**：六指数（沪深300/上证50/中证500/创业板/科创50/红利低波）就绪矩阵与四问评估；采用 10 年 PE 相对分位联合绝对回报安全垫（ERP / 股息率差）四档定档（深度低估/低估/合理/高估），剥离右侧趋势门控（趋势仅作背景观察，高估叠加量能 ≥80% 与动量转弱时输出高位放量波动提示），PB/PE 隐含 ROE 仅作代理参考；支持非重叠/周期末多折扩展窗口 walk-forward 验证（`conclusion_allowed=false`），未通过前只展示证据与缺口。
 - **研判与宏观风向标**：估值锚、情绪量能、结构分化、杠杆资金、历史顶底、条件清单；新增 Tier 1 宏观观测（两融占流通市值四档杠杆 2%/3%/4%、东方财富 HSAHP AH 股溢价指数、沪深300 vs 中证500 PE 估值剪刀差），巴菲特指数与资金供需保留为 Tier 2 结构预留。
 - **AI 解读**：可配置 OpenAI 兼容 API；Key 只保存在本机。
-- **每日研判与私人投顾工作台（M1）**：
-  - 双栏研判工作台（宽屏 62% 研报阅读 / 38% 多轮私人投顾追问；窄屏页签切换），支持「深度研报 / 纯底账 / 原始 Markdown」三态切换，所有深度研报通过 `<!-- shisui-facts-anchor -->` 锚点无损保留原始客观底账，既有本地算法明确标注 `advisory_only`。
-  - 「设置 → 投顾引擎与画像」采用 CC Switch 式多 CLI 引擎管理：默认推荐 **OpenCode**（强制只读沙箱 `bash/edit/write=deny` + 挂载独立只读插件 `plugins/shisui-advisor/plugin.js` + Win32 Job Object 托管），同时支持 **OMP (`oh-my-pi`)**、**自定义 CLI（内置 DSH 无头预设）** 与零安装 **内置 AI 接口** 兜底；桌面端支持官方 GitHub Releases SHA-256 校验一键安装与离线本地包导入。
-  - 内置 4 套投顾风格包（默认「李大霄书籍稳健价值风」，另含「新手白话启蒙风」「均衡防守与配置风」「宏观政策与景气追踪风」）及自定义 Markdown 风格库，强制附带「你可能没注意到的风险与反方视角」及免责声明；默认严格脱敏，仅传递持仓比例与盈亏百分比，绝不外发持仓具体份额与金额（除非用户显式勾选）。
+- **每日研判与独立投顾 Agent（Open Design 双调用架构）**：
+  - 全宽书刊式研报阅读器，支持「深度研报 / 纯底账 / 原始 Markdown」三态切换，所有深度研报通过 `<!-- shisui-facts-anchor -->` 锚点无损保留原始客观底账，既有本地算法明确标注 `advisory_only`；生成前可直接从本机已登录的 OpenCode 后台服务导入真实可用模型（区分 `OpenCode Go`、`OpenCode API` 付费与免费模型）及思考强度档位，所有研报会话统一归拢在 `%APPDATA%\ashare-quant\shisui-advisor` 工作区并按北京时间精确到分钟命名。
+  - 「设置 → Agent 引擎与画像」采用 CC Switch + Open Design 式多 CLI 引擎管理：默认推荐 **OpenCode**（强制只读沙箱 `bash/edit/write=deny` + 自动挂载随包本地 MCP Server `shisui-cli.exe mcp` 与只读插件 + Win32 Job Object 托管），同时支持 **OMP (`oh-my-pi`)** 与 **自定义 CLI（内置 DSH 无头预设）**；桌面端支持官方 GitHub Releases SHA-256 校验一键安装与离线本地包导入。多轮私人投顾追问可直接通过 `shisui-cli.exe mcp` 在 OpenCode Desktop / Claude Code / Codex / DSH 等外部专业宿主中进行并按需回写 `reports/report_YYYYMMDD.md`。
+  - 独立 `shisui-agent` 技能包随安装包分发至 `agent/` 并支持 `%APPDATA%\ashare-quant\agent\` 热覆盖；内置 4 套投顾风格包（默认「李大霄书籍稳健价值风」，另含「新手白话启蒙风」「均衡防守与配置风」「宏观政策与景气追踪风」）及自定义 Markdown 风格库，强制附带「你可能没注意到的风险与反方视角」及免责声明；默认严格脱敏，仅传递持仓比例与盈亏百分比，绝不外发持仓具体份额与金额（除非用户显式勾选）。
   - 保留无界面 CLI 报告模式（`--report`）与工作日 16:10 计划任务（默认仅生成客观底账，可在设置中 opt-in 附加深度研报，超时/失败优雅降级保留客观底账）。
 - **桌面体验**：深色 / 浅色（左侧日期栏图标快速切换）+ 跟随系统（设置 → 外观）、密度/动效偏好、窗口位置记忆、系统托盘、单实例、关闭行为设置。
 - **一键更新**：本机更新目录 + Ed25519 签名清单 + SHA-256 校验 + 原生更新助手（`shisui-setup-helper.exe`，不调用 PowerShell）+ 可见安装窗口 `/UPDATEVIEW` → 版本回读 → 自动重启。

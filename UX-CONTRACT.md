@@ -98,22 +98,15 @@
 ### 4.6 每日研判（report）
 
 1. 页头 `每日研判` + 能力说明（桌面 / serve / demo 各一行）。
-2. 顶部 AI 研报生成栏（`.advisor-hero-card`）：当前引擎徽标（点击直达「设置 → 投顾引擎与画像」）、顾问风格下拉（默认「李大霄书籍稳健价值风」）、主动作「生成深度研报」与「取消」（`aria-disabled` 忙态保焦）、次动作「仅生成底账」、流式进度条（`#advisor-report-stream`，`data-render-readonly`），下方默认折叠 16:10 定时任务与最近运行状态三卡。
-3. 全宽研报阅读器（`.report-reader-card`）：支持「深度研报 / 纯底账 / 原始 Markdown」三态切换，基于 `<!-- shisui-facts-anchor -->` 保留原始客观底账、支持历史报告切换、复制全文、按需导出与「前往私人投顾追问」快捷跳转（自动携带当前研报日期）。
+2. 顶部 Agent 研报委托栏（`.advisor-hero-card`）：当前引擎徽标（点击直达「设置 → Agent 引擎与画像」）、顾问风格下拉（默认「李大霄书籍稳健价值风」）、OpenCode 已登录模型与思考强度下拉（附「导入模型」刷新按钮）、主动作「生成深度研报」与「取消」（`aria-disabled` 忙态保焦）、次动作「仅生成底账」、流式进度条（`#advisor-report-stream`，`data-render-readonly`），下方默认折叠 16:10 定时任务与最近运行状态三卡。
+3. 全宽研报阅读器（`.report-reader-card`）：支持「深度研报 / 纯底账 / 原始 Markdown」三态切换，基于 `<!-- shisui-facts-anchor -->` 保留原始客观底账、支持历史报告切换、复制全文、按需导出与「复制外部追问提示词」快捷按钮（便于直接在 OpenCode Desktop / Claude Code / Codex 等外部宿主挂载同一 `shisui-cli.exe mcp` 继续多轮深度对话）。
 4. 桌面 / `--serve` / demo 各一行能力说明；serve/demo 禁用计划任务与 CLI 安装操作并明确提示。
-
-### 4.6b 私人投顾（advisor）
-
-1. 侧边栏独立顶级工作台入口（`#tab-advisor`，VS Code Agent 式全高布局）：
-   - 左侧 276px 会话轨（`.adv-rail`）：`+ 新对话`、持久化历史对话列表（选中高亮与删除）、底部常驻引擎状态药丸（直达「设置 → 投顾引擎与画像」）、顾问风格切换与隐私脱敏说明。
-   - 右侧全高对话主区（`.adv-main`）：顶部会话标题与可选研报上下文芯片（支持「查看研报」或清除关联）、中间自适应全高消息流（居中 860px 阅读宽，空态展示欢迎卡与 2×2 快捷追问卡片，`data-render-readonly`）、底部固定多行输入区（`#advisor-chat-form`，`data-render-form`，支持 Enter 发送 / Shift+Enter 换行与流式停止）。
-   - ≤980px：左侧会话轨自动折叠为顶部紧凑会话选择条（`.adv-mobile-bar`），对话与底部输入区保持全高可用。
 
 ### 4.7 设置（settings）
 
-- 全屏左右两栏：进入设置隐藏主侧栏、顶栏与页脚；左列 252px、三组纯文字七分区（外观与显示 / 启动与托盘 / AI 模型与额度 / 投顾引擎与画像 / 数据与本地库 / 快捷键与术语 / 更新与关于），右列当前分区；右列使用页头 + 卡片/双栏网格，内容上限 1680px 并在宽屏居中。左栏标题区包含可见的 `返回工作台`（`data-nav="overview"`，Enter 可激活），demo 模式另显示一个 `演示数据` badge。
-- **投顾引擎与画像**：CC Switch 式三段工作区（顶部 `.cc-subtabs` 支持方向键与 Home/End 切换）：
-  1. `CLI 引擎`：水平 AppSwitcher 引擎栏（`.cc-app-switcher`，OpenCode 默认推荐 / OMP / 自定义 CLI 含 DSH 预设 / 内置 AI 接口零安装兜底 + `重新探测`）+ 单一聚焦引擎详情舞台（`.cc-engine-stage`，无嵌套卡片：引擎标题与默认状态、水平生命周期操作条、进度日志与细线分隔配置行）；桌面端支持官方 GitHub Releases 校验安装/升级、离线本地包导入、重启与卸载，`--serve-web`/demo 中安装类操作置为 `aria-disabled` 并提示「请在桌面版操作」。
+- 全屏左右两栏：进入设置隐藏主侧栏、顶栏与页脚；左列 252px、三组纯文字七分区（外观与显示 / 启动与托盘 / AI 模型与额度 / Agent 引擎与画像 / 数据与本地库 / 快捷键与术语 / 更新与关于），右列当前分区；右列使用页头 + 卡片/双栏网格，内容上限 1680px 并在宽屏居中。左栏标题区包含可见的 `返回工作台`（`data-nav="overview"`，Enter 可激活），demo 模式另显示一个 `演示数据` badge。
+- **Agent 引擎与画像**：CC Switch + Open Design 式三段工作区（顶部 `.cc-subtabs` 支持方向键与 Home/End 切换）：
+  1. `CLI 引擎与外部 MCP`：水平 3 引擎 AppSwitcher 栏（`.cc-app-switcher`，OpenCode 默认推荐 / OMP / 自定义 CLI 含 DSH 预设 + `重新探测`）+ 单一聚焦引擎详情舞台（`.cc-engine-stage`，无嵌套卡片：引擎标题与默认状态、水平生命周期操作条、进度日志与细线分隔配置行）+ 外部 Agent MCP 接入配置卡（一键复制 OpenCode / Claude Code / 通用 stdio MCP JSON，支持打开用户热覆盖技能目录 `%APPDATA%\ashare-quant\agent`）；桌面端支持官方 GitHub Releases 校验安装/升级、离线本地包导入、重启与卸载，`--serve-web`/demo 中安装类操作置为 `aria-disabled` 并提示「请在桌面版操作」。
   2. `投资者画像与隐私`：2 列画像表单（投资经验/风险偏好/投资周期/默认风格 + 个人补充说明）与细线开关列表（默认关闭的持仓绝对金额共享、联网催化检索、定时任务附加开关）。
   3. `顾问风格库`：Master-Detail 双栏（左侧风格列表与 `+ 新建自定义风格`，右侧内置只读预览/设为默认/复制为自定义，或自定义 Markdown 风格直接编辑/保存/删除）。
 - 模型设置明确「选中档案」与「当前档案」；额度只由「查询额度」触发；空态只出现一次。
