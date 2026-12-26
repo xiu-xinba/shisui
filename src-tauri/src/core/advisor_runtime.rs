@@ -231,10 +231,16 @@ pub enum AdvisorRunMode {
 pub struct OpenCodeModelOption {
     pub id: String,
     pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
     pub model_id: String,
     pub name: String,
     #[serde(default)]
     pub variants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_variant: Option<String>,
+    #[serde(default)]
+    pub is_free: bool,
     pub source: String,
 }
 
@@ -651,18 +657,113 @@ pub fn format_opencode_model_spec(
     }
 }
 
-fn model_sort_rank(provider_id: &str) -> u8 {
+fn default_provider_display_name(provider_id: &str) -> String {
     match provider_id {
-        "opencode-go" => 0,
-        "shisui" => 2,
-        "opencode" => 3,
-        _ => 1,
+        "opencode-go" => "OpenCode Go".to_string(),
+        "opencode" => "OpenCode API".to_string(),
+        "shisui" => "拾穗接口档案".to_string(),
+        other => other.to_string(),
     }
 }
 
-/// 解析 OpenCode v2 `GET /api/model` 返回的 JSON（包含每个模型的 `variants` 思考强度档位）。
-pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOption>, String> {
-    let val: serde_json::Value = serde_json::from_str(body)
+fn model_sort_rank(provider_id: &str, is_free: bool) -> u8 {
+    if is_free {
+        return 5;
+    }
+    match provider_id {
+        "opencode-go" => 0,
+        "opencode" => 1,
+        "shisui" => 3,
+        _ => 2,
+    }
+}
+
+/// 严格对齐 OpenCode 官方 `isFreeModel`（`packages/tui/src/component/model-options.tsx` 与
+/// `packages/desktop/crates/opencode-kit/src/model/catalog.rs`）：
+/// 支持 `/api/model` 返回的 `cost` 对象或数组形式。
+fn detect_model_is_free(item: &serde_json::Value, provider_id: &str, model_id: &str) -> bool {
+    let mut entries = Vec::new();
+    match item.get("cost") {
+        Some(serde_json::Value::Array(arr)) => {
+            for entry in arr {
+                if entry.is_object() {
+                    entries.push(entry);
+                }
+            }
+        }
+        Some(obj @ serde_json::Value::Object(_)) => {
+            entries.push(obj);
+        }
+        _ => {}
+    }
+    if !entries.is_empty() {
+        let mut saw_numeric = false;
+        let mut any_paid = false;
+        for entry in entries {
+            for field in ["input", "output"] {
+                if let Some(v) = entry.get(field).and_then(|n| n.as_f64()) {
+                    if v.is_finite() {
+                        saw_numeric = true;
+                        if v > 0.0 {
+                            any_paid = true;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_numeric {
+            return !any_paid;
+        }
+    }
+    let lower_id = model_id.to_ascii_lowercase();
+    provider_id == "opencode" && (lower_id.ends_with("-free") || lower_id == "big-pickle")
+}
+
+/// 解析 OpenCode v2 `GET /api/provider` 返回的提供方名称映射（如 `opencode-go` → `OpenCode Go`，`opencode` → `OpenCode API`）。
+pub fn parse_opencode_providers_json(body: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return map;
+    };
+    let Some(items) = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+    else {
+        return map;
+    };
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_provider_display_name(id));
+        map.insert(id.to_string(), name);
+    }
+    map
+}
+
+/// 解析 OpenCode v2 `GET /api/provider` + `GET /api/model` 返回的目录，
+/// 按官方规则区分 `OpenCode Go`、`OpenCode API`（付费）、第三方已连接提供方与免费模型，
+/// 同时过滤非对话模型（image/video/speech/embedding 等）与 `deprecated` 模型。
+pub fn parse_opencode_api_catalog(
+    models_body: &str,
+    providers_body: Option<&str>,
+) -> Result<Vec<OpenCodeModelOption>, String> {
+    let provider_names = providers_body
+        .map(parse_opencode_providers_json)
+        .unwrap_or_default();
+    let val: serde_json::Value = serde_json::from_str(models_body)
         .map_err(|e| format!("解析 OpenCode 模型列表 JSON 失败：{e}"))?;
     let items = val
         .get("data")
@@ -674,6 +775,23 @@ pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOpt
     for item in items {
         if item.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
             continue;
+        }
+        if item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("deprecated"))
+        {
+            continue;
+        }
+        if let Some(ty) = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !ty.eq_ignore_ascii_case("chat") {
+                continue;
+            }
         }
         let provider_id = item
             .get("providerID")
@@ -724,6 +842,18 @@ pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOpt
                 }
             }
         }
+        let default_variant = item
+            .pointer("/experimental/defaultVariant")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .filter(|s| variants.is_empty() || variants.iter().any(|v| v == s))
+            .map(str::to_string);
+        let is_free = detect_model_is_free(item, pid, mid);
+        let provider_name = provider_names
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| default_provider_display_name(pid));
         let source = if pid == "shisui" {
             "shisui_profile".to_string()
         } else {
@@ -732,22 +862,30 @@ pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOpt
         out.push(OpenCodeModelOption {
             id: full_id,
             provider_id: pid.to_string(),
+            provider_name,
             model_id: mid.to_string(),
             name,
             variants,
+            default_variant,
+            is_free,
             source,
         });
     }
     out.sort_by(|a, b| {
-        model_sort_rank(&a.provider_id)
-            .cmp(&model_sort_rank(&b.provider_id))
+        model_sort_rank(&a.provider_id, a.is_free)
+            .cmp(&model_sort_rank(&b.provider_id, b.is_free))
             .then_with(|| a.provider_id.cmp(&b.provider_id))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
     Ok(out)
 }
 
-/// 回退解析 `opencode models --standalone` 的纯文本 `provider/model` 行列表。
+#[cfg(test)]
+pub fn parse_opencode_api_models_json(body: &str) -> Result<Vec<OpenCodeModelOption>, String> {
+    parse_opencode_api_catalog(body, None)
+}
+
+/// 回退解析 `opencode models` 的纯文本 `provider/model` 行列表。
 pub fn parse_opencode_models_lines(stdout: &str) -> Vec<OpenCodeModelOption> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -768,12 +906,18 @@ pub fn parse_opencode_models_lines(stdout: &str) -> Vec<OpenCodeModelOption> {
         if !seen.insert(full_id.clone()) {
             continue;
         }
+        let lower_mid = mid.to_ascii_lowercase();
+        let is_free =
+            pid == "opencode" && (lower_mid.ends_with("-free") || lower_mid == "big-pickle");
         out.push(OpenCodeModelOption {
             id: full_id,
             provider_id: pid.to_string(),
+            provider_name: default_provider_display_name(pid),
             model_id: mid.to_string(),
             name: mid.to_string(),
             variants: Vec::new(),
+            default_variant: None,
+            is_free,
             source: if pid == "shisui" {
                 "shisui_profile".to_string()
             } else {
@@ -782,8 +926,8 @@ pub fn parse_opencode_models_lines(stdout: &str) -> Vec<OpenCodeModelOption> {
         });
     }
     out.sort_by(|a, b| {
-        model_sort_rank(&a.provider_id)
-            .cmp(&model_sort_rank(&b.provider_id))
+        model_sort_rank(&a.provider_id, a.is_free)
+            .cmp(&model_sort_rank(&b.provider_id, b.is_free))
             .then_with(|| a.provider_id.cmp(&b.provider_id))
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
@@ -1204,6 +1348,26 @@ fn probe_binary_version(exe: &Path) -> Result<String, String> {
     Ok(first_line)
 }
 
+fn find_opencode_desktop_bundled_cli() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA")?;
+        let cli_root = PathBuf::from(appdata).join("rune-opencode.stable").join("cli");
+        let entries = std::fs::read_dir(&cli_root).ok()?;
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("opencode-cli.exe"))
+            .filter(|p| p.is_file())
+            .collect();
+        candidates.sort();
+        candidates.pop()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn resolve_engine_binary(
     data_dir: &Path,
     cfg: &AdvisorConfig,
@@ -1227,6 +1391,11 @@ fn resolve_engine_binary(
     }
     if let Some(sys) = find_in_system_path(id.candidate_exe_names()) {
         return Some((sys, "system"));
+    }
+    if id == AdvisorEngineId::OpenCode {
+        if let Some(desktop_cli) = find_opencode_desktop_bundled_cli() {
+            return Some((desktop_cli, "system"));
+        }
     }
     None
 }
@@ -2204,23 +2373,252 @@ pub fn restart_managed_server(
         .ok_or_else(|| "无法刷新引擎状态".to_string())
 }
 
-/// 从已安装的 OpenCode 中读取全部可用模型及各自的思考强度档位（`variants`）。
+/// 校验本机 OpenCode 后台服务注册地址（严格仅限 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`），
+/// 防止将本机 `service.json` 中的认证密码发往任何非环回主机。
+pub fn validate_loopback_opencode_service_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("http://")?;
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return None;
+    }
+    let (host, port_str) = rest.split_once(':')?;
+    if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("http://{host}:{port}"))
+}
+
+#[derive(Deserialize)]
+struct OpenCodeServiceRegistration {
+    url: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// 按 OpenCode 官方 `packages/client/src/service-probe.ts` (`fallback()`) 契约定位本机后台服务注册文件：
+/// `join(XDG_STATE_HOME || join(HOME/USERPROFILE, ".local", "state"), "opencode", "service.json")`。
+fn resolve_opencode_service_registration_path() -> Option<PathBuf> {
+    let state_root = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("state"))
+        })?;
+    Some(state_root.join("opencode").join("service.json"))
+}
+
+fn discover_running_local_opencode_service() -> Option<(String, Option<String>)> {
+    let reg_path = resolve_opencode_service_registration_path()?;
+    let text = std::fs::read_to_string(&reg_path).ok()?;
+    let reg: OpenCodeServiceRegistration = serde_json::from_str(&text).ok()?;
+    let base_url = validate_loopback_opencode_service_url(&reg.url)?;
+    let password = reg
+        .password
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let agent = loopback_agent();
+    let mut req = agent
+        .get(&format!("{base_url}/api/info"))
+        .timeout(Duration::from_millis(1200));
+    if let Some(ref pw) = password {
+        let auth_val = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{pw}"))
+        );
+        req = req.set("Authorization", &auth_val);
+    }
+    match req.call() {
+        Ok(resp) if (200..300).contains(&resp.status()) => Some((base_url, password)),
+        _ => None,
+    }
+}
+
+fn opencode_directory_header_value(workspace: &Path) -> String {
+    let raw = workspace.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b'\\' | b':');
+        if keep {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_plugins_data_len(body: &str) -> Option<usize> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    val.get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .map(Vec::len)
+}
+
+/// 对齐 OpenCode 官方 `waitForPlugins`（`packages/cli/src/services/plugin-startup.ts`）：
+/// 必须等待 `GET /api/plugin` 返回非空插件列表后再读取 `/api/provider` 与 `/api/model`，
+/// 避免在冷启动前 1–2 秒读到插件未就绪时的 96 条未过滤原始缓存（导致缺失 `opencode-go` 且混入未授权模型）。
+fn fetch_opencode_catalog_from_endpoint(
+    base_url: &str,
+    password: Option<&str>,
+    workspace: &Path,
+) -> Option<Vec<OpenCodeModelOption>> {
+    let agent = loopback_agent();
+    let auth_val = password.map(|pw| {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{pw}"))
+        )
+    });
+    let dir_hdr = opencode_directory_header_value(workspace);
+    let make_get = |path: &str, timeout: Duration| {
+        let mut req = agent
+            .get(&format!("{base_url}{path}"))
+            .set("x-opencode-directory", &dir_hdr)
+            .timeout(timeout);
+        if let Some(ref auth) = auth_val {
+            req = req.set("Authorization", auth);
+        }
+        req
+    };
+
+    // 1. 等待插件与 Console/集成目录就绪（与 OpenCode CLI `waitForPlugins` 一致，热服务首轮即返回）。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut plugins_ready = false;
+    while Instant::now() < deadline {
+        match make_get("/api/plugin", Duration::from_secs(3)).call() {
+            Ok(resp) => {
+                if let Ok(body) = resp.into_string() {
+                    if parse_plugins_data_len(&body).is_some_and(|n| n > 0) {
+                        plugins_ready = true;
+                        break;
+                    }
+                }
+            }
+            Err(ureq::Error::Status(404, _)) => {
+                // 旧版或未暴露 /api/plugin：稍候后直接读目录
+                std::thread::sleep(Duration::from_millis(1500));
+                plugins_ready = true;
+                break;
+            }
+            Err(_) => return None,
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if !plugins_ready {
+        return None;
+    }
+
+    // 2. 插件就绪后再拉取 /api/provider（获取真实分组名 OpenCode Go / OpenCode API 等）与 /api/model。
+    let providers_body = make_get("/api/provider", Duration::from_secs(4))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok());
+    for attempt in 0..8 {
+        if let Ok(resp) = make_get("/api/model", Duration::from_secs(4)).call() {
+            if let Ok(body) = resp.into_string() {
+                if let Ok(models) =
+                    parse_opencode_api_catalog(&body, providers_body.as_deref())
+                {
+                    if !models.is_empty() {
+                        return Some(models);
+                    }
+                }
+            }
+        }
+        if attempt < 7 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    None
+}
+
+fn append_configured_shisui_profile_model(
+    models: &mut Vec<OpenCodeModelOption>,
+    provider: &ai_providers::Provider,
+) {
+    let raw_base = provider.base_url.trim();
+    let model_id = provider.model.trim();
+    if raw_base.is_empty() || model_id.is_empty() {
+        return;
+    }
+    let has_key = !provider.api_key.trim().is_empty();
+    if ai_endpoint::validate_ai_target(raw_base, has_key).is_err() {
+        return;
+    }
+    let full_id = format!("shisui/{model_id}");
+    if models.iter().any(|m| m.id == full_id) {
+        return;
+    }
+    let display_provider = if provider.name.trim().is_empty() {
+        "拾穗接口档案".to_string()
+    } else {
+        format!("拾穗接口档案（{}）", provider.name.trim())
+    };
+    models.push(OpenCodeModelOption {
+        id: full_id,
+        provider_id: "shisui".to_string(),
+        provider_name: display_provider,
+        model_id: model_id.to_string(),
+        name: model_id.to_string(),
+        variants: Vec::new(),
+        default_variant: None,
+        is_free: false,
+        source: "shisui_profile".to_string(),
+    });
+    models.sort_by(|a, b| {
+        model_sort_rank(&a.provider_id, a.is_free)
+            .cmp(&model_sort_rank(&b.provider_id, b.is_free))
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+}
+
+/// 从本机 OpenCode 读取全部真实可用模型、提供方名称、免费/付费标记与思考强度档位（`variants`）。
+///
+/// 优先级严格对齐 OpenCode 官方架构：
+/// 1. 优先复用本机已运行的 OpenCode 后台服务（`~/.local/state/opencode/service.json`），零冷启动且与 OpenCode 桌面端 100% 一致；
+/// 2. 否则启动/复用拾穗托管的 `opencode serve` 并严格等待 `GET /api/plugin` 就绪（`waitForPlugins`）后再读取 `/api/provider` + `/api/model`；
+/// 3. 最后兜底调用 `opencode models`。
 pub fn list_opencode_models(
     data_dir: &Path,
     cfg: &AdvisorConfig,
 ) -> Result<Vec<OpenCodeModelOption>, String> {
-    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode).ok_or_else(
-        || {
-            "尚未安装 OpenCode CLI，请前往「设置 → Agent 引擎与画像」一键校验安装或配置本机 PATH"
-                .to_string()
-        },
-    )?;
     let workspace = opencode_workspace_dir(data_dir);
     std::fs::create_dir_all(&workspace)
         .map_err(|e| format!("创建 OpenCode 工作区目录失败：{e}"))?;
     let provider = ai_providers::active_or_default();
 
-    // 主通道：通过常驻 opencode serve 查询 /api/model，一次获取完整名称与思考强度 variants。
+    // 通道 1：优先读取本机已在运行的 OpenCode Desktop / CLI 后台服务（service.json）
+    if let Some((base_url, password)) = discover_running_local_opencode_service() {
+        if let Some(mut models) =
+            fetch_opencode_catalog_from_endpoint(&base_url, password.as_deref(), &workspace)
+        {
+            append_configured_shisui_profile_model(&mut models, &provider);
+            return Ok(models);
+        }
+    }
+
+    let (exe, _) = resolve_engine_binary(data_dir, cfg, AdvisorEngineId::OpenCode).ok_or_else(
+        || {
+            "尚未安装 OpenCode CLI，也未检测到正在运行的 OpenCode 桌面端后台服务；请前往「设置 → Agent 引擎与画像」安装 OpenCode"
+                .to_string()
+        },
+    )?;
+
+    // 通道 2：通过拾穗托管的 opencode serve 等待插件就绪后再读取 /api/provider + /api/model
     if let Ok((base_url, server_pw)) = ensure_opencode_server(
         data_dir,
         cfg,
@@ -2229,34 +2627,15 @@ pub fn list_opencode_models(
         &provider,
         false,
     ) {
-        let auth_val = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{server_pw}"))
-        );
-        let url = format!("{base_url}/api/model");
-        let agent = loopback_agent();
-        for attempt in 0..18 {
-            if let Ok(resp) = agent
-                .get(&url)
-                .set("Authorization", &auth_val)
-                .timeout(Duration::from_secs(4))
-                .call()
-            {
-                if let Ok(body) = resp.into_string() {
-                    if let Ok(models) = parse_opencode_api_models_json(&body) {
-                        if !models.is_empty() {
-                            return Ok(models);
-                        }
-                    }
-                }
-            }
-            if attempt < 17 {
-                std::thread::sleep(Duration::from_millis(350));
-            }
+        if let Some(mut models) =
+            fetch_opencode_catalog_from_endpoint(&base_url, Some(&server_pw), &workspace)
+        {
+            append_configured_shisui_profile_model(&mut models, &provider);
+            return Ok(models);
         }
     }
 
-    // 兜底通道：直接调用 `opencode models --standalone` 获取模型 ID 列表。
+    // 通道 3：兜底调用 `opencode models --standalone`（CLI 内部自带 waitForPlugins）
     let mut cmd = Command::new(&exe);
     cmd.args(["models", "--standalone"])
         .current_dir(&workspace)
@@ -2277,7 +2656,8 @@ pub fn list_opencode_models(
     let cancel = AtomicBool::new(false);
     let (ok, stdout, stderr) =
         wait_child_with_cancel(child, &cancel, Duration::from_secs(15), &[])?;
-    let parsed = parse_opencode_models_lines(&stdout);
+    let mut parsed = parse_opencode_models_lines(&stdout);
+    append_configured_shisui_profile_model(&mut parsed, &provider);
     if !parsed.is_empty() {
         return Ok(parsed);
     }
@@ -3891,27 +4271,83 @@ mod tests {
 
     #[test]
     fn opencode_models_api_parser_and_variant_spec_work() {
+        let providers = r#"{
+            "data": [
+                {"id":"opencode-go","name":"OpenCode Go"},
+                {"id":"opencode","name":"OpenCode API"},
+                {"id":"anthropic","name":"Anthropic"}
+            ]
+        }"#;
         let sample = r#"{
             "data": [
-                {"providerID":"opencode","modelID":"big-pickle","name":"Big Pickle","enabled":true,"variants":[]},
-                {"providerID":"opencode-go","modelID":"subq-savant-1.5","name":"SubQ Savant 1.5","enabled":true,"variants":[{"id":"low"},{"id":"high"},{"id":"max"}]},
+                {"providerID":"opencode","modelID":"big-pickle","name":"Big Pickle","type":"chat","status":"active","enabled":true,"cost":{"input":0,"output":0},"variants":[]},
+                {"providerID":"opencode","modelID":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","type":"chat","status":"active","enabled":true,"cost":[{"input":3.0,"output":15.0}],"variants":[{"id":"low"},{"id":"high"}],"experimental":{"defaultVariant":"high"}},
+                {"providerID":"opencode","modelID":"veo-3.1","name":"Veo 3.1","type":"video","status":"active","enabled":true,"cost":{"input":1.0,"output":1.0},"variants":[]},
+                {"providerID":"opencode","modelID":"old-model","name":"Old Model","type":"chat","status":"deprecated","enabled":true,"cost":{"input":1.0,"output":1.0},"variants":[]},
+                {"providerID":"opencode-go","modelID":"subq-savant-1.5","name":"SubQ Savant 1.5","type":"chat","status":"beta","enabled":true,"cost":{"input":0.1,"output":0.5},"variants":[{"id":"low"},{"id":"high"},{"id":"max"}],"experimental":{"defaultVariant":"high"}},
                 {"providerID":"opencode-go","modelID":"disabled-m","name":"Disabled","enabled":false,"variants":[]},
+                {"providerID":"anthropic","modelID":"claude-opus-4-6","name":"Claude Opus 4.6","type":"chat","status":"active","enabled":true,"cost":{"input":5.0,"output":25.0},"variants":[{"id":"high"}]},
                 {"providerID":"shisui","modelID":"deepseek-chat","name":"deepseek-chat","enabled":true,"variants":[]}
             ]
         }"#;
-        let models = parse_opencode_api_models_json(sample).expect("parse models");
-        assert_eq!(models.len(), 3);
+        let models = parse_opencode_api_catalog(sample, Some(providers)).expect("parse catalog");
+        // video + deprecated + disabled 必须全部过滤，剩下 5 个对话模型
+        assert_eq!(models.len(), 5);
         assert_eq!(models[0].id, "opencode-go/subq-savant-1.5");
+        assert_eq!(models[0].provider_name, "OpenCode Go");
+        assert!(!models[0].is_free);
+        assert_eq!(models[0].default_variant.as_deref(), Some("high"));
         assert_eq!(models[0].variants, vec!["low", "high", "max"]);
-        assert_eq!(models[0].source, "opencode");
-        assert_eq!(models[1].id, "shisui/deepseek-chat");
-        assert_eq!(models[1].source, "shisui_profile");
-        assert_eq!(models[2].id, "opencode/big-pickle");
-        assert!(models[2].variants.is_empty());
+
+        // OpenCode API 付费模型必须标记 is_free=false 且独立排在免费模型之前
+        assert_eq!(models[1].id, "opencode/claude-sonnet-4-6");
+        assert_eq!(models[1].provider_name, "OpenCode API");
+        assert!(!models[1].is_free);
+        assert_eq!(models[1].default_variant.as_deref(), Some("high"));
+
+        assert_eq!(models[2].id, "anthropic/claude-opus-4-6");
+        assert_eq!(models[2].provider_name, "Anthropic");
+        assert!(!models[2].is_free);
+
+        assert_eq!(models[3].id, "shisui/deepseek-chat");
+        assert_eq!(models[3].source, "shisui_profile");
+        assert!(!models[3].is_free);
+
+        // 真正免费的 OpenCode API 模型（cost.input == 0 && cost.output == 0）排在末尾且 is_free=true
+        assert_eq!(models[4].id, "opencode/big-pickle");
+        assert_eq!(models[4].provider_name, "OpenCode API");
+        assert!(models[4].is_free);
+        assert!(models[4].variants.is_empty());
+
+        // 兼容旧单参数测试辅助
+        let simple = parse_opencode_api_models_json(sample).expect("parse simple");
+        assert_eq!(simple.len(), 5);
 
         let fallback = parse_opencode_models_lines("opencode/big-pickle\nopencode-go/glm-5.3-flash\n");
         assert_eq!(fallback.len(), 2);
         assert_eq!(fallback[0].id, "opencode-go/glm-5.3-flash");
+        assert!(!fallback[0].is_free);
+        assert!(fallback[1].is_free);
+
+        // waitForPlugins 数据长度解析
+        assert_eq!(parse_plugins_data_len(r#"{"data":[]}"#), Some(0));
+        assert_eq!(parse_plugins_data_len(r#"{"data":[{},{}]}"#), Some(2));
+
+        // service.json 环回地址安全校验：只允许 http://127.0.0.1:<port> 或 http://localhost:<port>
+        assert_eq!(
+            validate_loopback_opencode_service_url("http://127.0.0.1:28894/").as_deref(),
+            Some("http://127.0.0.1:28894")
+        );
+        assert_eq!(
+            validate_loopback_opencode_service_url("http://localhost:4096").as_deref(),
+            Some("http://localhost:4096")
+        );
+        assert_eq!(validate_loopback_opencode_service_url("https://127.0.0.1:28894"), None);
+        assert_eq!(validate_loopback_opencode_service_url("http://192.168.1.10:28894"), None);
+        assert_eq!(validate_loopback_opencode_service_url("http://evil.example:80"), None);
+        assert_eq!(validate_loopback_opencode_service_url("http://127.0.0.1:28894/evil"), None);
+        assert_eq!(validate_loopback_opencode_service_url("http://user@127.0.0.1:28894"), None);
+        assert_eq!(validate_loopback_opencode_service_url("http://127.0.0.1:0"), None);
 
         assert_eq!(
             format_opencode_model_spec(Some("opencode-go/subq-savant-1.5"), Some("high")).as_deref(),

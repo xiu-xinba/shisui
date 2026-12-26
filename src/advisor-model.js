@@ -275,31 +275,77 @@
     max: "最强 (max)",
   });
 
-  function reasoningEffortLabel(variant) {
+  function reasoningEffortLabel(variant, defaultVariant) {
     const key = String(variant || "").trim();
-    if (!key) return "模型默认";
+    if (!key) {
+      const def = String(defaultVariant || "").trim();
+      if (def) {
+        const defLabel = EFFORT_LABELS[def.toLowerCase()] || def;
+        return `模型默认（${defLabel}）`;
+      }
+      return "模型默认";
+    }
     return EFFORT_LABELS[key.toLowerCase()] || key;
   }
 
+  function isFreeOpenCodeModel(m) {
+    if (!m || typeof m !== "object") return false;
+    if (typeof m.is_free === "boolean") return m.is_free;
+    const pid = String(m.provider_id || "").trim();
+    const mid = String(m.model_id || "").trim().toLowerCase();
+    return pid === "opencode" && (mid.endsWith("-free") || mid === "big-pickle");
+  }
+
+  function providerGroupLabel(providerId, providerName) {
+    const named = String(providerName || "").trim();
+    if (named) return named;
+    if (providerId === "opencode-go") return "OpenCode Go";
+    if (providerId === "opencode") return "OpenCode API";
+    if (providerId === "shisui") return "拾穗接口档案";
+    return providerId || "其他提供方";
+  }
+
+  function providerGroupRank(providerId) {
+    if (providerId === "opencode-go") return 0;
+    if (providerId === "opencode") return 1;
+    if (providerId === "shisui") return 3;
+    return 2;
+  }
+
+  /**
+   * 对齐 OpenCode 官方桌面端 `split_free_models` 与提供方排序：
+   * - 付费/订阅模型按真实提供方分组（`OpenCode Go`、`OpenCode API`、其他已连接提供方、`拾穗接口档案`）；
+   * - 免费模型（`cost.input === 0 && cost.output === 0`）单独归入末尾 `OpenCode 免费模型`，绝不与付费模型混在一起。
+   */
   function groupOpenCodeModels(models) {
     const list = Array.isArray(models) ? models : [];
-    const loggedIn = [];
-    const shisui = [];
-    const free = [];
+    const byProvider = new Map();
+    const freeItems = [];
     for (const m of list) {
       if (!m || !m.id) continue;
-      if (m.provider_id === "shisui" || m.source === "shisui_profile") {
-        shisui.push(m);
-      } else if (m.provider_id === "opencode") {
-        free.push(m);
-      } else {
-        loggedIn.push(m);
+      if (isFreeOpenCodeModel(m)) {
+        freeItems.push(m);
+        continue;
       }
+      const pid = String(m.provider_id || (m.source === "shisui_profile" ? "shisui" : "other"));
+      if (!byProvider.has(pid)) {
+        byProvider.set(pid, {
+          providerId: pid,
+          label: providerGroupLabel(pid, m.provider_name),
+          items: [],
+        });
+      }
+      byProvider.get(pid).items.push(m);
     }
-    const groups = [];
-    if (loggedIn.length) groups.push({ label: "OpenCode 已登录模型", items: loggedIn });
-    if (shisui.length) groups.push({ label: "拾穗接口档案", items: shisui });
-    if (free.length) groups.push({ label: "OpenCode 免费模型", items: free });
+    const groups = Array.from(byProvider.values()).sort((a, b) => {
+      const ra = providerGroupRank(a.providerId);
+      const rb = providerGroupRank(b.providerId);
+      if (ra !== rb) return ra - rb;
+      return a.label.localeCompare(b.label);
+    });
+    if (freeItems.length) {
+      groups.push({ providerId: "free:opencode", label: "OpenCode 免费模型", items: freeItems });
+    }
     return groups;
   }
 
@@ -309,17 +355,24 @@
     const wantedModel = String(selectedModelId || "").trim();
     let matched = wantedModel ? list.find((m) => m && m.id === wantedModel) : null;
     if (!matched && !wantedModel && autoPickFirst && list.length) {
-      // 首次自动导入且用户尚未显式选择时，优先预选第一个已登录 OpenCode 模型（非免费限额）
-      matched = list.find((m) => m && m.provider_id && m.provider_id !== "opencode" && m.provider_id !== "shisui") || null;
+      // 首次自动导入且用户尚未显式选择时，优先预选首个付费/订阅模型（如 OpenCode Go / OpenCode API 付费模型）
+      matched =
+        list.find((m) => m && !isFreeOpenCodeModel(m) && m.provider_id === "opencode-go") ||
+        list.find((m) => m && !isFreeOpenCodeModel(m) && m.provider_id !== "shisui") ||
+        list.find((m) => m && !isFreeOpenCodeModel(m)) ||
+        list[0] ||
+        null;
     }
     const modelId = matched ? matched.id : wantedModel;
     const variants = matched && Array.isArray(matched.variants) ? matched.variants.filter(Boolean) : [];
+    const defaultVariant = matched && matched.default_variant ? String(matched.default_variant) : "";
     const wantedEffort = String(selectedEffort || "").trim();
     const effort = wantedEffort && variants.includes(wantedEffort) ? wantedEffort : "";
     return {
       modelId,
       effort,
       variants,
+      defaultVariant,
       matched: matched || null,
     };
   }

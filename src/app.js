@@ -6856,7 +6856,7 @@ function buildAdvisorModelSelectOptionsHtml(models, selectedModelId, loading) {
   }
   for (const g of groups) {
     const inner = g.items.map((m) => {
-      const label = m.name && m.name !== m.model_id ? `${m.name} (${m.provider_id})` : m.id;
+      const label = m.name || m.model_id || m.id;
       return `<option value="${esc(m.id)}"${m.id === selectedModelId ? " selected" : ""}>${esc(label)}</option>`;
     }).join("");
     opts.push(`<optgroup label="${esc(g.label)}">${inner}</optgroup>`);
@@ -6864,11 +6864,11 @@ function buildAdvisorModelSelectOptionsHtml(models, selectedModelId, loading) {
   return opts.join("");
 }
 
-function buildAdvisorEffortOptionsHtml(variants, selectedEffort) {
+function buildAdvisorEffortOptionsHtml(variants, selectedEffort, defaultVariant) {
   if (!variants.length) {
     return `<option value="" selected>模型默认（无档位）</option>`;
   }
-  const opts = [`<option value=""${!selectedEffort ? " selected" : ""}>模型默认</option>`];
+  const opts = [`<option value=""${!selectedEffort ? " selected" : ""}>${esc(AM.reasoningEffortLabel("", defaultVariant))}</option>`];
   for (const v of variants) {
     opts.push(`<option value="${esc(v)}"${v === selectedEffort ? " selected" : ""}>${esc(AM.reasoningEffortLabel(v))}</option>`);
   }
@@ -6891,7 +6891,7 @@ function updateAdvisorModelControlsInPlace() {
   adv.selectedReasoningEffort = resolved.effort;
   modelSel.innerHTML = buildAdvisorModelSelectOptionsHtml(adv.models, resolved.modelId, adv.modelsLoading);
   modelSel.disabled = adv.modelsLoading && !adv.models.length;
-  effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort);
+  effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort, resolved.defaultVariant);
   effortSel.disabled = !resolved.variants.length;
   if (refreshBtn) {
     refreshBtn.disabled = adv.modelsLoading;
@@ -6991,7 +6991,7 @@ function advisorEngineBarHtml() {
         <label class="advisor-style-label advisor-effort-label">
           <span>思考强度</span>
           <select id="advisor-effort-select" class="report-reader-select advisor-effort-select" aria-label="选择思考强度"${!resolvedModel.variants.length ? " disabled" : ""}>
-            ${buildAdvisorEffortOptionsHtml(resolvedModel.variants, resolvedModel.effort)}
+            ${buildAdvisorEffortOptionsHtml(resolvedModel.variants, resolvedModel.effort, resolvedModel.defaultVariant)}
           </select>
         </label>`
     : "";
@@ -7048,7 +7048,7 @@ function wireReportAdvisorBar() {
     adv.selectedReasoningEffort = resolved.effort;
     const effortSel = $("#advisor-effort-select");
     if (effortSel) {
-      effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort);
+      effortSel.innerHTML = buildAdvisorEffortOptionsHtml(resolved.variants, resolved.effort, resolved.defaultVariant);
       effortSel.disabled = !resolved.variants.length;
     }
     persistOpenCodeModelPref(adv.selectedModelId, adv.selectedReasoningEffort);

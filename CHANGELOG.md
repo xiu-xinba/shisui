@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.5.7.19] - 2026-12-26
+
+> 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：按 OpenCode 官方开源仓库（`anomalyco/opencode`）契约彻底修复模型拉取竞态与付费/免费分组错误——优先发现并复用本机运行中的 OpenCode 后台服务（`service.json`），严格等待 `/api/plugin` 就绪（`waitForPlugins`）后再联合读取 `/api/provider` 与 `/api/model`，按 `cost` 真实区分 `OpenCode Go`、`OpenCode API`（付费）、第三方提供方与 `OpenCode 免费模型`。
+
+### Fixed
+
+- **修复冷启动竞态导致的 96 条未过滤原始缓存误读**：对齐 OpenCode 官方 `packages/cli/src/services/plugin-startup.ts`（`waitForPlugins`），读取模型前强制等待 `GET /api/plugin` 返回非空插件列表后再查询 `/api/provider` 与 `/api/model`，彻底消除启动前 1–2 秒缺失 `opencode-go` 且混入未授权模型的问题。
+- **优先对接本机已运行的 OpenCode 桌面端/CLI 后台服务**：按官方 `packages/client/src/service-probe.ts` 契约读取 `~/.local/state/opencode/service.json`（严格锁定环回 `127.0.0.1`/`localhost`），实时同步与本机 OpenCode 完全一致的已登录模型与提供方；同时在未安装受管 CLI 时自动识别 OpenCode 桌面端自带 `opencode-cli.exe`。
+- **修复 `OpenCode Go`、`OpenCode API` 与免费模型的分类口径**：对齐官方 `isFreeModel` 与 `split_free_models` 逻辑，依据 `/api/provider` 真实提供方名称与 `/api/model` 的 `cost`（兼容对象与分层数组）严格拆分 `OpenCode Go`、`OpenCode API`（付费）、其他已连接提供方、拾穗接口档案与 `OpenCode 免费模型`，过滤 `deprecated` 与非对话模型，并展示每个模型的官方 `defaultVariant` 推荐思考强度。
+
 ## [1.5.7.18] - 2026-12-26
 
 > 四段小步更新（不升三段号、不打 tag，直推本地签名更新源）：统一 OpenCode 工作区为 `shisui-advisor` 并按北京时间精确到分钟命名可见会话；升级五项深度研报提示词与盲区硬结构；在「每日研判」生成前支持直接从 OpenCode 导入并选择模型与思考强度档位（`provider/model#variant`）。

@@ -146,19 +146,27 @@ test("formatInstallProgressModel computes 5-step states, determinate percent and
   assert.equal(pm0.steps[0].state, "active");
 });
 
-test("groupOpenCodeModels and resolveOpenCodeModelSelection handle variants and fallback cleanly", () => {
+test("groupOpenCodeModels and resolveOpenCodeModelSelection handle OpenCode Go, OpenCode API paid vs free, and variants cleanly", () => {
   const models = [
-    { id: "opencode-go/subq-savant-1.5", provider_id: "opencode-go", model_id: "subq-savant-1.5", name: "SubQ Savant 1.5", variants: ["low", "high", "max"], source: "opencode" },
-    { id: "shisui/deepseek-chat", provider_id: "shisui", model_id: "deepseek-chat", name: "deepseek-chat", variants: [], source: "shisui_profile" },
-    { id: "opencode/big-pickle", provider_id: "opencode", model_id: "big-pickle", name: "Big Pickle", variants: [], source: "opencode" },
+    { id: "opencode-go/subq-savant-1.5", provider_id: "opencode-go", provider_name: "OpenCode Go", model_id: "subq-savant-1.5", name: "SubQ Savant 1.5", variants: ["low", "high", "max"], default_variant: "high", is_free: false, source: "opencode" },
+    { id: "opencode/claude-sonnet-4-6", provider_id: "opencode", provider_name: "OpenCode API", model_id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", variants: ["low", "medium", "high"], default_variant: "medium", is_free: false, source: "opencode" },
+    { id: "anthropic/claude-opus-4-6", provider_id: "anthropic", provider_name: "Anthropic", model_id: "claude-opus-4-6", name: "Claude Opus 4.6", variants: ["high"], is_free: false, source: "opencode" },
+    { id: "shisui/deepseek-chat", provider_id: "shisui", provider_name: "拾穗接口档案", model_id: "deepseek-chat", name: "deepseek-chat", variants: [], is_free: false, source: "shisui_profile" },
+    { id: "opencode/big-pickle", provider_id: "opencode", provider_name: "OpenCode API", model_id: "big-pickle", name: "Big Pickle", variants: [], is_free: true, source: "opencode" },
   ];
   const groups = AM.groupOpenCodeModels(models);
-  assert.deepEqual(groups.map((g) => g.label), ["OpenCode 已登录模型", "拾穗接口档案", "OpenCode 免费模型"]);
+  assert.deepEqual(
+    groups.map((g) => g.label),
+    ["OpenCode Go", "OpenCode API", "Anthropic", "拾穗接口档案", "OpenCode 免费模型"]
+  );
+  assert.deepEqual(groups[1].items.map((m) => m.id), ["opencode/claude-sonnet-4-6"]);
+  assert.deepEqual(groups[4].items.map((m) => m.id), ["opencode/big-pickle"]);
 
-  // 首次自动导入（autoPickFirst=true）且未选模型时默认优先选首个已登录模型
+  // 首次自动导入（autoPickFirst=true）且未选模型时默认优先选首个 OpenCode Go 模型并带出推荐默认思考强度
   const auto = AM.resolveOpenCodeModelSelection(models, "", "", { autoPickFirst: true });
   assert.equal(auto.modelId, "opencode-go/subq-savant-1.5");
   assert.deepEqual(auto.variants, ["low", "high", "max"]);
+  assert.equal(auto.defaultVariant, "high");
   assert.equal(auto.effort, "");
 
   // 显式选择「跟随引擎默认」（autoPickFirst=false）时保留空值不回弹
@@ -172,10 +180,11 @@ test("groupOpenCodeModels and resolveOpenCodeModelSelection handle variants and 
   assert.deepEqual(switched.variants, []);
   assert.equal(switched.effort, "");
 
-  // 有效档位保留并给出中文标签
+  // 有效档位保留并给出中文标签（含模型默认推荐档位展示）
   const valid = AM.resolveOpenCodeModelSelection(models, "opencode-go/subq-savant-1.5", "high");
   assert.equal(valid.effort, "high");
   assert.equal(AM.reasoningEffortLabel("high"), "高 (high)");
   assert.equal(AM.reasoningEffortLabel("xhigh"), "极高 (xhigh)");
+  assert.equal(AM.reasoningEffortLabel("", "high"), "模型默认（高 (high)）");
   assert.equal(AM.reasoningEffortLabel(""), "模型默认");
 });
